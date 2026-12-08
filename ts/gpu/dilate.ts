@@ -2,7 +2,7 @@
 // voxel across face neighbors, growing the leaf table where masks spill
 // across leaf boundaries.
 
-import dilateWgsl from 'picovdb/wgsl/dilate.wgsl' with { type: 'text' };
+import dilateWgsl from '../../wgsl/dilate.wgsl' with { type: 'text' };
 import { Scanner } from './scan.ts';
 import { Sorter } from './radix_sort.ts';
 import { dispatch2D, readBackTotals } from './device.ts';

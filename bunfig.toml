@@ -1,0 +1,4 @@
+[test]
+root = "ts"
+preload = ["./ts/gpu/test_setup.ts"]
+timeout = 120000

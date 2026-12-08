@@ -1,7 +1,7 @@
 // Host side of wgsl/scan.wgsl. Plans an exclusive prefix scan of u32
 // values in place over a storage buffer.
 
-import scanWgsl from 'picovdb/wgsl/scan.wgsl' with { type: 'text' };
+import scanWgsl from '../../wgsl/scan.wgsl' with { type: 'text' };
 
 const TILE = 1024;
 

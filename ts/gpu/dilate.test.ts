@@ -1,3 +1,4 @@
+import { test } from 'bun:test';
 import { hasWebGPU, requestDevice, createU32Buffer, readBackU32 } from './device.ts';
 import { mulberry32, assertU32ArrayEqual } from './test_util.ts';
 import { Dilator } from './dilate.ts';
@@ -61,7 +62,7 @@ async function checkDilate(dilator: Dilator, keys: Uint32Array<ArrayBuffer>, mas
   assertU32ArrayEqual(await readBackU32(dilator.device, result.masks, result.leafCount * 16), ref.masks, `${label} masks`);
 }
 
-Deno.test({ name: 'dilate matches brute-force reference', ignore: !gpu }, async () => {
+test.skipIf(!gpu)('dilate matches brute-force reference', async () => {
   const device = await requestDevice();
   const dilator = new Dilator(device);
   const rand = mulberry32(6);

@@ -1,7 +1,7 @@
 // Host side of wgsl/remap.wgsl: SDF offset, integer translation, and key
 // rebasing of op layer grids.
 
-import remapWgsl from 'picovdb/wgsl/remap.wgsl' with { type: 'text' };
+import remapWgsl from '../../wgsl/remap.wgsl' with { type: 'text' };
 import { Scanner } from './scan.ts';
 import { Sorter } from './radix_sort.ts';
 import { Extractor } from './extract.ts';

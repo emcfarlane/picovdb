@@ -1,7 +1,7 @@
 // Host side of wgsl/prune.wgsl. ANDs leaf masks with a retain set and
 // drops leaves left empty.
 
-import pruneWgsl from 'picovdb/wgsl/prune.wgsl' with { type: 'text' };
+import pruneWgsl from '../../wgsl/prune.wgsl' with { type: 'text' };
 import { Scanner } from './scan.ts';
 import { dispatch2D, readBackU32 } from './device.ts';
 

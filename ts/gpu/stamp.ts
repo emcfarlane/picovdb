@@ -2,7 +2,7 @@
 // adding or carving material. A shape is a WGSL distance function, from
 // the built-in library or the caller's.
 
-import stampWgsl from 'picovdb/wgsl/stamp.wgsl' with { type: 'text' };
+import stampWgsl from '../../wgsl/stamp.wgsl' with { type: 'text' };
 import { Scanner } from './scan.ts';
 import { Sorter } from './radix_sort.ts';
 import { dispatch2D, readBackTotals } from './device.ts';

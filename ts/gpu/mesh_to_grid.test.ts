@@ -1,3 +1,5 @@
+import { test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { hasWebGPU, requestDevice, readBackU32 } from './device.ts';
 import { mulberry32, assertU32ArrayEqual } from './test_util.ts';
 import { refBin, parseBinarySTL } from './reference.ts';
@@ -7,7 +9,7 @@ const gpu = await hasWebGPU();
 
 let stl: Uint8Array | null = null;
 try {
-  stl = Deno.readFileSync(new URL('../../data/bases/base_32mm.stl', import.meta.url));
+  stl = readFileSync(new URL('../../data/bases/base_32mm.stl', import.meta.url));
 } catch {
   // Sample data not present, so the STL test skips.
 }
@@ -34,7 +36,7 @@ async function checkAgainstRef(
   return result;
 }
 
-Deno.test({ name: 'triangle binning matches reference', ignore: !gpu }, async () => {
+test.skipIf(!gpu)('triangle binning matches reference', async () => {
   const device = await requestDevice();
   const binner = new Binner(device);
   const rand = mulberry32(3);
@@ -55,7 +57,7 @@ Deno.test({ name: 'triangle binning matches reference', ignore: !gpu }, async ()
   await checkAgainstRef(binner, point, new Uint32Array([0, 1, 2]), 1, 3, 'point');
 });
 
-Deno.test({ name: 'STL binning matches reference', ignore: !gpu || !stl }, async () => {
+test.skipIf(!gpu || !stl)('STL binning matches reference', async () => {
   const device = await requestDevice();
   const binner = new Binner(device);
   const { points, triangles } = parseBinarySTL(stl!);

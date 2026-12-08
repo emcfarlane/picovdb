@@ -1,3 +1,4 @@
+import { test } from 'bun:test';
 import { hasWebGPU, requestDevice, readBackU32 } from './device.ts';
 import { emptyGrid } from './test_util.ts';
 import { Stamper, sphere } from './stamp.ts';
@@ -5,7 +6,7 @@ import { Extractor } from './extract.ts';
 
 const gpu = await hasWebGPU();
 
-Deno.test({ name: 'extracted sphere mesh sits on the level set with the right area', ignore: !gpu }, async () => {
+test.skipIf(!gpu)('extracted sphere mesh sits on the level set with the right area', async () => {
   const device = await requestDevice();
   const halfWidth = 3;
   const center = [100.3, 97.2, 88.9];

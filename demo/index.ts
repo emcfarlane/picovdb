@@ -1,7 +1,7 @@
 import { vec3, mat4 } from 'wgpu-matrix';
 import DisplayShader from "./blit.wgsl" with { type: "text" };
 import ComputeShader from "./compute.wgsl" with { type: "text" };
-import { picovdbWgsl as PicoVDBShader } from "picovdb/ts/shaders.ts";
+import { picovdbWgsl as PicoVDBShader } from "../ts/shaders.ts";
 import { fetchPicoVDB, type PicoVDBFile, GRID_TYPE_SDF_FLOAT, PICOVDB_GRID_SIZE } from '../ts/picovdb.ts';
 import { gridLimits } from '../ts/gpu/device.ts';
 import { Space, Op, box, capsule, cylinder, sphere, type Solid, type PicoVDBTree } from '../ts/model.ts';
@@ -45,10 +45,9 @@ if (!navigator.gpu) {
 }
 console.log("WebGPU is supported!");
 
-// featureLevel is newer than Deno's bundled WebGPU types.
 const adapter = await navigator.gpu.requestAdapter({
   featureLevel: 'compatibility',
-} as unknown as GPURequestAdapterOptions);
+});
 if (!adapter) {
   throw new Error("No appropriate GPUAdapter found.");
 }
@@ -99,8 +98,7 @@ device.addEventListener('uncapturederror', event => {
   console.log(event.error);
 });
 
-// The DOM lib doesn't know the "webgpu" context id.
-const context = canvas.getContext("webgpu") as unknown as GPUCanvasContext | null;
+const context = canvas.getContext("webgpu");
 if (!context) {
   throw new Error("No context found.");
 }

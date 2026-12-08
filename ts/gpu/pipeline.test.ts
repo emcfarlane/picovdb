@@ -1,3 +1,5 @@
+import { test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 // Converts two meshes on the GPU in a shared key space, merges them, and
 // emits the tree, comparing against the CPU converter run on the combined
 // mesh. The copies sit far enough apart that bands and leaf sets stay
@@ -18,8 +20,8 @@ const gpu = await hasWebGPU();
 let stl: Uint8Array<ArrayBuffer> | null = null;
 let wasm: Uint8Array<ArrayBuffer> | null = null;
 try {
-  stl = Deno.readFileSync(new URL('../../data/bases/base_32mm.stl', import.meta.url));
-  wasm = Deno.readFileSync(new URL('../../zig-out/wasm/picovdb.wasm', import.meta.url));
+  stl = readFileSync(new URL('../../data/bases/base_32mm.stl', import.meta.url));
+  wasm = readFileSync(new URL('../../zig-out/wasm/picovdb.wasm', import.meta.url));
 } catch {
   // skip
 }
@@ -40,7 +42,7 @@ function writeBinarySTL(points: Float32Array, triangles: Uint32Array): Uint8Arra
   return bytes;
 }
 
-Deno.test({ name: 'full pipeline: convert x2, merge, re-emit matches CPU', ignore: !gpu || !stl || !wasm }, async () => {
+test.skipIf(!gpu || !stl || !wasm)('full pipeline: convert x2, merge, re-emit matches CPU', async () => {
   const device = await requestDevice();
   const meshA = parseBinarySTL(stl!);
   const voxelSize = 0.25;
@@ -91,7 +93,7 @@ Deno.test({ name: 'full pipeline: convert x2, merge, re-emit matches CPU', ignor
   );
 });
 
-Deno.test({ name: 'overlapping solids: CSG merge deactivates swallowed band', ignore: !gpu || !stl }, async () => {
+test.skipIf(!gpu || !stl)('overlapping solids: CSG merge deactivates swallowed band', async () => {
   const device = await requestDevice();
   const meshA = parseBinarySTL(stl!);
   const voxelSize = 0.25;

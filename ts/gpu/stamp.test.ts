@@ -1,3 +1,4 @@
+import { test } from 'bun:test';
 import { hasWebGPU, requestDevice } from './device.ts';
 import { checkAnalytic, emptyGrid } from './test_util.ts';
 import { Stamper, box as boxShape, capsule as capsuleShape, cylinder as cylinderShape, sphere as sphereShape } from './stamp.ts';
@@ -5,7 +6,7 @@ import { Emitter } from './emit.ts';
 
 const gpu = await hasWebGPU();
 
-Deno.test({ name: 'brush stamps sculpt from an empty grid', ignore: !gpu }, async () => {
+test.skipIf(!gpu)('brush stamps sculpt from an empty grid', async () => {
   const device = await requestDevice();
   const stamper = new Stamper(device);
   const emitter = new Emitter(device);
@@ -37,7 +38,7 @@ Deno.test({ name: 'brush stamps sculpt from an empty grid', ignore: !gpu }, asyn
   );
 });
 
-Deno.test({ name: 'box, capsule, and cylinder stamps match their SDFs', ignore: !gpu }, async () => {
+test.skipIf(!gpu)('box, capsule, and cylinder stamps match their SDFs', async () => {
   const device = await requestDevice();
   const stamper = new Stamper(device);
   const halfWidth = 3;

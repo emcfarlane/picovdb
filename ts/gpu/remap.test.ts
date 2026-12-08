@@ -1,3 +1,4 @@
+import { test } from 'bun:test';
 import { hasWebGPU, requestDevice, readBackU32 } from './device.ts';
 import { checkAnalytic, emptyGrid, assertU32ArrayEqual } from './test_util.ts';
 import { Stamper, sphere as sphereShape } from './stamp.ts';
@@ -5,7 +6,7 @@ import { Remapper } from './remap.ts';
 
 const gpu = await hasWebGPU();
 
-Deno.test({ name: 'offset, translate, and rebase match the analytic sphere', ignore: !gpu }, async () => {
+test.skipIf(!gpu)('offset, translate, and rebase match the analytic sphere', async () => {
   const device = await requestDevice();
   const stamper = new Stamper(device);
   const remapper = new Remapper(device);

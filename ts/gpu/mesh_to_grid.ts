@@ -2,7 +2,7 @@
 // blocks their dilated bounds touch, producing the sorted pair list and
 // the deduplicated leaf table, all kept on the GPU.
 
-import binWgsl from 'picovdb/wgsl/mesh_to_grid.wgsl' with { type: 'text' };
+import binWgsl from '../../wgsl/mesh_to_grid.wgsl' with { type: 'text' };
 import { Scanner } from './scan.ts';
 import { Sorter } from './radix_sort.ts';
 import { dispatch2D, readBackTotals } from './device.ts';

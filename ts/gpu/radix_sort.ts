@@ -1,7 +1,7 @@
 // Host side of wgsl/radix_sort.wgsl. Plans a stable sort of u32 keys with
 // u32 payloads. The result lands back in the caller's buffers.
 
-import sortWgsl from 'picovdb/wgsl/radix_sort.wgsl' with { type: 'text' };
+import sortWgsl from '../../wgsl/radix_sort.wgsl' with { type: 'text' };
 import { Scanner, type ScanPlan } from './scan.ts';
 
 const TILE = 1024;

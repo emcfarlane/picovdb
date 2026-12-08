@@ -1,3 +1,5 @@
+import { test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { hasWebGPU, requestDevice, readBackU32 } from './device.ts';
 import { mulberry32 } from './test_util.ts';
 import { refRasterize, parseBinarySTL } from './reference.ts';
@@ -8,7 +10,7 @@ const gpu = await hasWebGPU();
 
 let stl: Uint8Array | null = null;
 try {
-  stl = Deno.readFileSync(new URL('../../data/bases/base_32mm.stl', import.meta.url));
+  stl = readFileSync(new URL('../../data/bases/base_32mm.stl', import.meta.url));
 } catch {
   // Sample data not present, so the STL test skips.
 }
@@ -60,7 +62,7 @@ async function checkDistances(
   return { band, total: got.length };
 }
 
-Deno.test({ name: 'distance rasterization matches reference', ignore: !gpu }, async () => {
+test.skipIf(!gpu)('distance rasterization matches reference', async () => {
   const device = await requestDevice();
   const binner = new Binner(device);
   const rasterizer = new Rasterizer(device);
@@ -78,7 +80,7 @@ Deno.test({ name: 'distance rasterization matches reference', ignore: !gpu }, as
   await checkDistances(binner, rasterizer, line, new Uint32Array([0, 1, 2]), 1, 2, 'collinear');
 });
 
-Deno.test({ name: 'STL distance rasterization matches reference', ignore: !gpu || !stl }, async () => {
+test.skipIf(!gpu || !stl)('STL distance rasterization matches reference', async () => {
   const device = await requestDevice();
   const binner = new Binner(device);
   const rasterizer = new Rasterizer(device);

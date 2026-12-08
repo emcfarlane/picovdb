@@ -1,3 +1,4 @@
+import { test } from 'bun:test';
 import { hasWebGPU, requestDevice, createU32Buffer, readBackU32 } from './device.ts';
 import { mulberry32, assertU32ArrayEqual, packGrid, unpackGrid } from './test_util.ts';
 import { refCsgMerge } from './reference.ts';
@@ -23,7 +24,7 @@ function randomGrid(rand: () => number, count: number, withValues: boolean) {
   return { keys, masks, values };
 }
 
-Deno.test({ name: 'prune matches reference', ignore: !gpu }, async () => {
+test.skipIf(!gpu)('prune matches reference', async () => {
   const device = await requestDevice();
   const pruner = new Pruner(device);
   const rand = mulberry32(7);
@@ -61,7 +62,7 @@ Deno.test({ name: 'prune matches reference', ignore: !gpu }, async () => {
   assertU32ArrayEqual(await readBackU32(device, result.masks, result.leafCount * 16), new Uint32Array(refMasks), 'prune masks');
 });
 
-Deno.test({ name: 'topology merge matches reference', ignore: !gpu }, async () => {
+test.skipIf(!gpu)('topology merge matches reference', async () => {
   const device = await requestDevice();
   const merger = new Merger(device);
   const rand = mulberry32(8);
@@ -93,7 +94,7 @@ Deno.test({ name: 'topology merge matches reference', ignore: !gpu }, async () =
   assertU32ArrayEqual(await readBackU32(device, result.masks, result.leafCount * 16), refMasks, 'merge masks');
 });
 
-Deno.test({ name: 'CSG merge matches reference', ignore: !gpu }, async () => {
+test.skipIf(!gpu)('CSG merge matches reference', async () => {
   const device = await requestDevice();
   const merger = new Merger(device);
   const rand = mulberry32(9);

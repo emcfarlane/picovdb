@@ -1,3 +1,5 @@
+import { test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { hasWebGPU, requestDevice } from './gpu/device.ts';
 import { checkAnalytic, compareTreeToCpu } from './gpu/test_util.ts';
 import { Space, box as boxShape, sphere as sphereShape } from './model.ts';
@@ -7,7 +9,7 @@ const gpu = await hasWebGPU();
 
 let bunny: Uint8Array<ArrayBuffer> | null = null;
 try {
-  bunny = Deno.readFileSync(new URL('../data/bunny.pvdb', import.meta.url));
+  bunny = readFileSync(new URL('../data/bunny.pvdb', import.meta.url));
 } catch {
   // skip
 }
@@ -19,7 +21,7 @@ const box = (c: P, h: P) => (p: P) => {
   return Math.hypot(...q.map((x) => Math.max(x, 0))) + Math.min(Math.max(q[0], q[1], q[2]), 0);
 };
 
-Deno.test({ name: 'booleans between distant solids rebase and match the SDFs', ignore: !gpu }, async () => {
+test.skipIf(!gpu)('booleans between distant solids rebase and match the SDFs', async () => {
   const device = await requestDevice();
   const space = new Space(device);
   const hw = space.halfWidth;
@@ -69,7 +71,7 @@ Deno.test({ name: 'booleans between distant solids rebase and match the SDFs', i
   console.log(`  union: ${u.leafCount} leaves -> tree ${tree.leafCount} leaves / ${tree.upperCount} uppers, ${tree.surfaceVoxels} surface, ${file.getSize()} bytes`);
 });
 
-Deno.test({ name: 'bunny grows, hollows, moves, and emits', ignore: !gpu || !bunny }, async () => {
+test.skipIf(!gpu || !bunny)('bunny grows, hollows, moves, and emits', async () => {
   const device = await requestDevice();
   const space = new Space(device);
   using bunny_ = space.fromPvdb(new PicoVDBFile(bunny!.buffer));
@@ -84,7 +86,7 @@ Deno.test({ name: 'bunny grows, hollows, moves, and emits', ignore: !gpu || !bun
   console.log(`  bunny: ${base.leafCount} leaves -> shell ${tree.leafCount} leaves, ${tree.surfaceVoxels} surface, ${ms.toFixed(0)} ms for offset + subtract + translate + emit`);
 });
 
-Deno.test({ name: 'custom shape functions stamp by name and report compile errors', ignore: !gpu }, async () => {
+test.skipIf(!gpu)('custom shape functions stamp by name and report compile errors', async () => {
   const device = await requestDevice();
   const space = new Space(device, {
     shapes: /* wgsl */ `
@@ -150,7 +152,7 @@ function stitch(a: PicoVDBFile, b: PicoVDBFile): ArrayBuffer {
   return out.buffer;
 }
 
-Deno.test({ name: 'fromPvdb loads a chosen grid of a multi-grid file', ignore: !gpu }, async () => {
+test.skipIf(!gpu)('fromPvdb loads a chosen grid of a multi-grid file', async () => {
   const device = await requestDevice();
   const space = new Space(device);
   const hw = space.halfWidth;
