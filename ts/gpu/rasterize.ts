@@ -2,7 +2,7 @@
 // the minimum squared distance to any incident triangle in voxel units,
 // with infinity where no triangle is within the band.
 
-import rasterWgsl from 'picovdb/wgsl/rasterize.wgsl' with { type: 'text' };
+import rasterWgsl from '../../wgsl/rasterize.wgsl' with { type: 'text' };
 import { dispatch2D } from './device.ts';
 import type { BinResult } from './mesh_to_grid.ts';
 

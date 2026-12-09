@@ -1,7 +1,7 @@
 // Host side of wgsl/merge.wgsl. merge ORs two mask grids, for topology.
 // mergeCsg is an SDF boolean of two op layer grids.
 
-import mergeWgsl from 'picovdb/wgsl/merge.wgsl' with { type: 'text' };
+import mergeWgsl from '../../wgsl/merge.wgsl' with { type: 'text' };
 import { Scanner } from './scan.ts';
 import { Sorter } from './radix_sort.ts';
 import { dispatch2D, readBackTotals } from './device.ts';

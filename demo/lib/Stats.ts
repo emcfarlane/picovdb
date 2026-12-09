@@ -1,4 +1,3 @@
-// deno-lint-ignore-file no-explicit-any
 // stats based on stats.js
 
 export class Panel {

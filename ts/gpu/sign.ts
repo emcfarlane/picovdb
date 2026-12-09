@@ -1,7 +1,7 @@
 // Host side of wgsl/sign.wgsl. Computes inside parity for every voxel of
 // the binned leaves as one mask per leaf in slab bit order.
 
-import signWgsl from 'picovdb/wgsl/sign.wgsl' with { type: 'text' };
+import signWgsl from '../../wgsl/sign.wgsl' with { type: 'text' };
 import { Scanner } from './scan.ts';
 import { Sorter } from './radix_sort.ts';
 import { dispatch2D, readBackTotals } from './device.ts';

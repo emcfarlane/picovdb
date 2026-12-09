@@ -1,0 +1,28 @@
+{
+  "name": "@emcfarlane/picovdb",
+  "version": "0.0.1",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": "./ts/picovdb.ts",
+    "./stl": "./ts/stl.ts",
+    "./model": "./ts/model.ts",
+    "./shaders": "./ts/shaders.ts"
+  },
+  "scripts": {
+    "check": "tsc",
+    "build": "bun build --target browser --minify --outfile dist/picovdb.js ts/picovdb.ts",
+    "build:demo": "bun build --target browser --outfile demo/index.js demo/index.ts",
+    "watch:demo": "bun build --watch --target browser --outfile demo/index.js demo/index.ts",
+    "serve": "bun scripts/serve.ts demo 8000",
+    "dev": "mkdir -p demo/models && cp data/*.pvdb.gz demo/models/ && (bun run watch:demo & bun run serve)"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@webgpu/types": "^0.1.60",
+    "lil-gui": "^0.21.0",
+    "typescript": "^5.9.0",
+    "webgpu": "^0.3.0",
+    "wgpu-matrix": "^3.4.0"
+  }
+}

@@ -2,7 +2,7 @@
 // CPU walks the tree for the leaf origins; the GPU reorders the leaves
 // and rescales the values.
 
-import loadWgsl from 'picovdb/wgsl/load.wgsl' with { type: 'text' };
+import loadWgsl from '../../wgsl/load.wgsl' with { type: 'text' };
 import { GRID_TYPE_SDF_FLOAT, GRID_TYPE_SDF_UINT8, PICOVDB_LOWER_SIZE, PICOVDB_UPPER_SIZE, type PicoVDBFile } from '../picovdb.ts';
 import { checkBindingSize, createU32Buffer, dispatch2D } from './device.ts';
 import { LEAF_U32, type OpGrid } from './opgrid.ts';

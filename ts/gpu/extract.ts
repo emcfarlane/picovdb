@@ -1,7 +1,7 @@
 // Host side of wgsl/extract.wgsl: a level set of an op layer grid as
 // triangles, for redistancing and export.
 
-import extractWgsl from 'picovdb/wgsl/extract.wgsl' with { type: 'text' };
+import extractWgsl from '../../wgsl/extract.wgsl' with { type: 'text' };
 import { Scanner } from './scan.ts';
 import { createU32Buffer, dispatch2D, readBackTotals } from './device.ts';
 import { MC_TRI_COUNT, MC_TRI_TABLE } from './mc_table.ts';

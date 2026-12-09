@@ -1,3 +1,4 @@
+import { test } from 'bun:test';
 import { hasWebGPU, requestDevice, createU32Buffer, readBackU32 } from './device.ts';
 import { mulberry32, assertU32ArrayEqual } from './test_util.ts';
 import { Scanner } from './scan.ts';
@@ -14,7 +15,7 @@ function exclusiveScanRef(input: Uint32Array): Uint32Array {
   return out;
 }
 
-Deno.test({ name: 'exclusive scan matches JS reference', ignore: !gpu }, async () => {
+test.skipIf(!gpu)('exclusive scan matches JS reference', async () => {
   const device = await requestDevice();
   const scanner = new Scanner(device);
   const rand = mulberry32(1);

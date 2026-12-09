@@ -1,3 +1,5 @@
+import { test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { hasWebGPU, requestDevice, readBackU32 } from './device.ts';
 import { mulberry32 } from './test_util.ts';
 import { refSign, refRasterize, parseBinarySTL } from './reference.ts';
@@ -8,7 +10,7 @@ const gpu = await hasWebGPU();
 
 let stl: Uint8Array | null = null;
 try {
-  stl = Deno.readFileSync(new URL('../../data/bases/base_32mm.stl', import.meta.url));
+  stl = readFileSync(new URL('../../data/bases/base_32mm.stl', import.meta.url));
 } catch {
   // Sample data not present, so the STL test skips.
 }
@@ -61,7 +63,7 @@ function popcount(v: number): number {
   return (((v + (v >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
 }
 
-Deno.test({ name: 'parity signing matches f64 reference', ignore: !gpu }, async () => {
+test.skipIf(!gpu)('parity signing matches f64 reference', async () => {
   const device = await requestDevice();
   const binner = new Binner(device);
   const signer = new Signer(device);
@@ -94,7 +96,7 @@ Deno.test({ name: 'parity signing matches f64 reference', ignore: !gpu }, async 
   await checkSigns(binner, signer, points, new Uint32Array([...Array(triCount * 3).keys()]), 0.5, 3, 'soup');
 });
 
-Deno.test({ name: 'STL parity signing matches f64 reference', ignore: !gpu || !stl }, async () => {
+test.skipIf(!gpu || !stl)('STL parity signing matches f64 reference', async () => {
   const device = await requestDevice();
   const binner = new Binner(device);
   const signer = new Signer(device);

@@ -1,3 +1,5 @@
+import { test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { hasWebGPU, requestDevice } from './device.ts';
 import { compareTreeToCpu } from './test_util.ts';
 import { parseBinarySTL } from './reference.ts';
@@ -14,13 +16,13 @@ const gpu = await hasWebGPU();
 let stl: Uint8Array<ArrayBuffer> | null = null;
 let wasm: Uint8Array<ArrayBuffer> | null = null;
 try {
-  stl = Deno.readFileSync(new URL('../../data/bases/base_32mm.stl', import.meta.url));
-  wasm = Deno.readFileSync(new URL('../../zig-out/wasm/picovdb.wasm', import.meta.url));
+  stl = readFileSync(new URL('../../data/bases/base_32mm.stl', import.meta.url));
+  wasm = readFileSync(new URL('../../zig-out/wasm/picovdb.wasm', import.meta.url));
 } catch {
   // skip
 }
 
-Deno.test({ name: 'GPU tree emission matches CPU converter', ignore: !gpu || !stl || !wasm }, async () => {
+test.skipIf(!gpu || !stl || !wasm)('GPU tree emission matches CPU converter', async () => {
   const device = await requestDevice();
   const { points, triangles } = parseBinarySTL(stl!);
 

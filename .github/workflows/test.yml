@@ -11,13 +11,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: denoland/setup-deno@v2
-        with:
-          deno-version: v2.x
+      - uses: oven-sh/setup-bun@v2
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
-      - run: deno lint
-      - run: deno task check
+      - run: bun install --frozen-lockfile
+      - run: bun run check
       # GPU tests skip when no WebGPU adapter is available.
-      - run: deno task test:gpu
+      - run: bun test

@@ -1,3 +1,5 @@
+import { test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { hasWebGPU, requestDevice, readBackU32 } from './device.ts';
 import { compareTreeToCpu } from './test_util.ts';
 import { Emitter } from './emit.ts';
@@ -12,25 +14,25 @@ let wasm: Uint8Array<ArrayBuffer> | null = null;
 let bunny: Uint8Array<ArrayBuffer> | null = null;
 let bunnyU8: Uint8Array<ArrayBuffer> | null = null;
 try {
-  stl = Deno.readFileSync(new URL('../../data/bases/base_32mm.stl', import.meta.url));
-  wasm = Deno.readFileSync(new URL('../../zig-out/wasm/picovdb.wasm', import.meta.url));
+  stl = readFileSync(new URL('../../data/bases/base_32mm.stl', import.meta.url));
+  wasm = readFileSync(new URL('../../zig-out/wasm/picovdb.wasm', import.meta.url));
 } catch {
   // skip
 }
 try {
-  bunny = Deno.readFileSync(new URL('../../data/bunny.pvdb', import.meta.url));
+  bunny = readFileSync(new URL('../../data/bunny.pvdb', import.meta.url));
 } catch {
   // skip
 }
 try {
-  const gz = Deno.readFileSync(new URL('../../data/bunny.u8.pvdb.gz', import.meta.url));
+  const gz = readFileSync(new URL('../../data/bunny.u8.pvdb.gz', import.meta.url));
   const raw = await new Response(new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
   bunnyU8 = new Uint8Array(raw);
 } catch {
   // skip
 }
 
-Deno.test({ name: 'load then emit reproduces the CPU tree', ignore: !gpu || !stl || !wasm }, async () => {
+test.skipIf(!gpu || !stl || !wasm)('load then emit reproduces the CPU tree', async () => {
   const device = await requestDevice();
   initSTL({ wasmBinary: wasm! });
   const cpu = (await importSTL(stl!, { voxelsPerUnit: 4 })).file;
@@ -41,7 +43,7 @@ Deno.test({ name: 'load then emit reproduces the CPU tree', ignore: !gpu || !stl
   console.log(`  load round trip: ${tree.leafCount} leaves, ${tree.activeVoxels} active, max |Δv| ${maxAbs.toExponential(2)}`);
 });
 
-Deno.test({ name: 'leaf origins recover the leaf order of a converted file', ignore: !bunny }, () => {
+test.skipIf(!bunny)('leaf origins recover the leaf order of a converted file', () => {
   const file = new PicoVDBFile(bunny!.buffer);
   const origins = leafOrigins(file);
   const grid = file.getGrid(0);
@@ -55,7 +57,7 @@ Deno.test({ name: 'leaf origins recover the leaf order of a converted file', ign
   }
 });
 
-Deno.test({ name: 'bunny loads and re-emits with the same topology', ignore: !gpu || !bunny }, async () => {
+test.skipIf(!gpu || !bunny)('bunny loads and re-emits with the same topology', async () => {
   const device = await requestDevice();
   const file = new PicoVDBFile(bunny!.buffer);
   const grid = new Loader(device).load(file, { halfWidth: 3 });
@@ -75,7 +77,7 @@ Deno.test({ name: 'bunny loads and re-emits with the same topology', ignore: !gp
   console.log(`  bunny: ${tree.leafCount} leaves, ${tree.activeVoxels} active, ${tree.surfaceVoxels} surface, max |Δv| ${maxAbs.toExponential(2)}`);
 });
 
-Deno.test({ name: 'u8 bunny loads to the f32 bunny within quantization', ignore: !gpu || !bunny || !bunnyU8 }, async () => {
+test.skipIf(!gpu || !bunny || !bunnyU8)('u8 bunny loads to the f32 bunny within quantization', async () => {
   const device = await requestDevice();
   const loader = new Loader(device);
   const f32 = loader.load(new PicoVDBFile(bunny!.buffer), { halfWidth: 3 });

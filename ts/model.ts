@@ -22,7 +22,7 @@
 //   using shell = await bunny.offset(2).subtract(bunny).translate([0, 0, -10]);
 //
 //   // Outputs: file bytes, or the picovdb tree left on the GPU for a renderer.
-//   await Deno.writeFile('shell.pvdb', new Uint8Array(await shell.toPvdb()));
+//   await Bun.write('shell.pvdb', await shell.toPvdb());
 //   const tree = await shell.toTree(); // roots, uppers, lowers, leaves, data
 //
 // Solids carry their own key origin, so position is unbounded. The extent

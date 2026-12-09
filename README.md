@@ -1,10 +1,10 @@
-# PicoVDB
-
-Compact sparse volumetric data format optimized for WebGPU real-time rendering.
-
 ![WebGPU PicoVDB](bunny.png)
 
 **[Live Demo →](https://emcfarlane.github.io/picovdb/demo/)**
+
+# PicoVDB
+
+Compact sparse volumetric data format optimized for WebGPU real-time rendering.
 
 > [!WARNING]
 > This project is under active development. The data format and API are subject to change.
@@ -129,6 +129,22 @@ zig build
 # apply in command-line order (e.g. -90 about X re-orients Z-up meshes to Y-up).
 ./zig-out/bin/picovdb mesh --voxel 0.05 --rotate-x -90 input.stl output.pvdb
 ```
+
+## Development
+
+The TypeScript library and demo use [Bun](https://bun.sh).
+
+```bash
+bun install
+bun run check      # type check
+bun test           # GPU tests (WebGPU via Dawn; skipped without an adapter)
+bun run build      # bundle the library to dist/
+bun run dev        # build the demo, watch, and serve at http://localhost:8000
+```
+
+Some tests compare against the CPU converter and need `zig build wasm`
+first (for `zig-out/wasm/picovdb.wasm`) and the fixtures in `data/`; they skip
+when those are missing.
 
 ## Related Projects
 

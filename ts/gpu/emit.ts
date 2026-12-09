@@ -2,7 +2,7 @@
 // grid, and turns the mesh converter's distance slabs into an op layer
 // grid.
 
-import emitWgsl from 'picovdb/wgsl/emit.wgsl' with { type: 'text' };
+import emitWgsl from '../../wgsl/emit.wgsl' with { type: 'text' };
 import { PICOVDB_LOWER_SIZE, PICOVDB_UPPER_SIZE } from '../picovdb.ts';
 import { Scanner } from './scan.ts';
 import { Sorter } from './radix_sort.ts';

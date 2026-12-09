@@ -1,3 +1,4 @@
+import { test } from 'bun:test';
 import { hasWebGPU, requestDevice, createU32Buffer, readBackU32 } from './device.ts';
 import { mulberry32, assertU32ArrayEqual } from './test_util.ts';
 import { Sorter } from './radix_sort.ts';
@@ -25,7 +26,7 @@ async function sortOnGpu(sorter: Sorter, keys: Uint32Array<ArrayBuffer>): Promis
   return out;
 }
 
-Deno.test({ name: 'radix sort matches stable JS sort', ignore: !gpu }, async () => {
+test.skipIf(!gpu)('radix sort matches stable JS sort', async () => {
   const device = await requestDevice();
   const sorter = new Sorter(device);
   const rand = mulberry32(2);
