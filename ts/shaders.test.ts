@@ -3,7 +3,7 @@
 import { expect, test } from 'bun:test';
 import { hasWebGPU, requestDevice } from './gpu/device.ts';
 import { Space, color, sphere, type Solid } from './model.ts';
-import { FORMATS, joinFiles, storedAs, traceRays, uploadFile, type Ray } from './gpu/test_util.ts';
+import { FORMATS, joinFiles, joinLevels, storedAs, traceRays, uploadFile, type Ray } from './gpu/test_util.ts';
 import { decodePicoVDB, encodePicoVDB, type PicoVDBFile } from './picovdb.ts';
 
 const gpu = await hasWebGPU();
@@ -71,10 +71,7 @@ test.skipIf(!gpu)('a pixel reads the coarsest level whose voxels fit in it', asy
   using full = await space.solid(sphere([100, 100, 100], 40));
   using half = await space.solid(sphere([50, 50, 50], 20));
   using quarter = await space.solid(sphere([25, 25, 25], 10));
-  const file = joinFiles(joinFiles(await fileOf(full), await fileOf(half)), await fileOf(quarter));
-  file.names.length = 1;
-  file.grids[0].coarser = 1;
-  file.grids[1].coarser = 2;
+  const file = joinLevels([await fileOf(full), await fileOf(half), await fileOf(quarter)]);
   const ray: Ray = { origin: [20, 100, 100], dir: X, tmin: 0, tmax: 100 };
   const hits = await trace(space.device, file, [0, 1.9, 2, 3.9, 4, 1000].map((width) => ({ ...ray, width })));
   expect(hits.map((h) => h.grid)).toEqual([0, 0, 1, 1, 2, 2]);

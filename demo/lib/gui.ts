@@ -5,6 +5,8 @@ export interface ModelConfig {
 	url: string;
 	translation: [number, number, number];
 	scale: number;
+	/** How much light fog of density 1 takes away, per unit of the world. */
+	extinction?: number;
 }
 
 export interface Controls {

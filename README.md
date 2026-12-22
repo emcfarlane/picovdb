@@ -18,6 +18,7 @@ Compact sparse volumetric data format optimized for WebGPU real-time rendering.
 - **Fast traversal** with hierarchical raymarching (HDDA)
 - **Loads what is in view.** Coarse levels come first, then the regions that the camera sees, within a memory budget
 - **Paint.** A surface can have a color per voxel, which edits carry along
+- **Fog.** Smoke and clouds are grids of density in the same tree, and a shader marches through them voxel by voxel
 
 This repository includes, WGSL shader library, Typescript loader, GPU Modelling
 API, converter from NanoVDB and STL files.
@@ -39,7 +40,8 @@ of the same tree:
 A painted grid also has an RGBA color for each surface voxel, one whose cell
 the surface passes through. The colors come after the grid's values.
 
-Distances count in voxels. A file has no voxel size or world transform: the
+A grid holds the distances to a surface or the densities of fog. Distances
+count in voxels. A file has no voxel size or world transform: the
 scale and place of a volume belong to the scene that shows it.
 
 [`laze/file.json`](laze/file.json) declares the file and
@@ -102,6 +104,36 @@ much paint covers the material: 0 where the surface is bare.
 let paint = picovdbHitColor(ray, hit);
 let albedo = mix(material.color, paint.rgb, paint.a);
 ```
+
+### Fog
+
+A grid of densities has no surface to hit. March through it instead. Each turn
+gives a stretch of the ray and its mean density, and how the fog looks is up to
+the shader:
+
+```wgsl
+var fog = picovdbFogStart(1u, ray); // grid index
+var light = vec3f(0.0);
+var transmittance = 1.0; // how much of what is behind the fog gets through
+while (transmittance > 0.01 && picovdbFogNext(&fog)) {
+    let passed = exp(-fog.density * fog.length * extinction);
+    light += transmittance * (1.0 - passed) * fog_color;
+    transmittance *= passed;
+}
+color = light + transmittance * color;
+```
+
+There is no step size to choose. A stretch is the part of the ray in one
+voxel, or in a whole node where the density is constant. A turn can also give
+an empty stretch. To stop at a surface, trace it first and end the ray there.
+
+`picovdbFogDepth(grid, ray, limit)` adds up the density along a ray, for
+shadows: `exp(-depth * extinction)` of the light gets through. It stops when the
+sum is over the limit. Shadows in fog are soft, so a ray with a width of a few
+voxels, which reads a coarser level, looks the same and is faster.
+
+[`demo/compute.wgsl`](demo/compute.wgsl) lights the fog by the sun and the sky,
+and draws solids in it.
 
 ### Load what is in view
 

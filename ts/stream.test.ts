@@ -3,7 +3,7 @@
 import { expect, test } from 'bun:test';
 import { mat4 } from 'wgpu-matrix';
 import { hasWebGPU, readBackU32, requestDevice } from './gpu/device.ts';
-import { FORMATS, joinFiles, mulberry32, storedAs, traceRays, uploadFile, type Hit, type Ray } from './gpu/test_util.ts';
+import { FORMATS, joinFiles, joinLevels, mulberry32, storedAs, traceRays, uploadFile, type Hit, type Ray } from './gpu/test_util.ts';
 import { Space, sphere, type Solid } from './model.ts';
 import { LOWER_U32, NONE, VALUES_START, decodePicoVDB, encodePicoVDB, memoryRange, urlRange, type PicoVDBFile } from './picovdb.ts';
 import { PicoVDBStream, Pool, frustumPlanes, type StreamOptions, type View } from './stream.ts';
@@ -18,16 +18,12 @@ const R = 300;
 async function ballFile(): Promise<Uint8Array<ArrayBuffer>> {
   const paints = `fn place(p: vec3f, n: vec3f) -> vec4f { return vec4f(0.5 + 0.5 * n, 1.0); }`;
   const space = new Space(await requestDevice(), { paints });
-  let file: PicoVDBFile | null = null;
+  const levels: PicoVDBFile[] = [];
   for (const scale of [1, 2, 4]) {
     using ball = await space.solid(sphere(C.map((v) => v / scale) as P, R / scale)).paint({ fn: 'place' });
-    const level = await decodePicoVDB(await ball.toPvdb('ball'));
-    file = file ? joinFiles(file, level) : level;
+    levels.push(await decodePicoVDB(await ball.toPvdb('ball')));
   }
-  file!.names.length = 1;
-  file!.grids[0].coarser = 1;
-  file!.grids[1].coarser = 2;
-  return encodePicoVDB(file!);
+  return encodePicoVDB(joinLevels(levels));
 }
 const bytes = gpu ? await ballFile() : new Uint8Array(0);
 

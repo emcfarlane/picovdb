@@ -17,7 +17,8 @@ const models: ModelConfig[] = [
   { name: 'Bunny', url: `${MODEL_BASE}bunny.pvdb`, translation: [-40, 240, 0], scale: 120 },
   { name: 'Bunny u8', url: `${MODEL_BASE}bunny.u8.pvdb`, translation: [-40, 240, 0], scale: 120 },
   { name: 'Dragon u8', url: `${MODEL_BASE}dragon.u8.pvdb`, translation: [0, 80, 0], scale: 240 },
-  //{ name: 'Smoke', url: `${MODEL_BASE}smoke.pvdb`, translation: [0, 0, 0], scale: 60 },
+  { name: 'Smoke', url: `${MODEL_BASE}smoke.pvdb`, translation: [56, 120, 56], scale: 60, extinction: 40 },
+  { name: 'Cloud', url: `${MODEL_BASE}bunny_cloud.pvdb`, translation: [-12, 200, 10], scale: 150, extinction: 40 },
   { name: 'Sphere', url: `${MODEL_BASE}sphere.pvdb`, translation: [0, 0, 0], scale: 30 },
   //{ name: 'Skeleton', url: `${MODEL_BASE}skeleton.pvdb`, translation: [0, 240, 0], scale: 120 },
 ];
@@ -183,17 +184,6 @@ function createGPUResources() {
     ]
   });
 
-  // Bind group 0: per-frame
-  perFrameBindGroup = device.createBindGroup({
-    label: 'Per-frame bind group',
-    layout: perFrameBindGroupLayout,
-    entries: [
-      { binding: 0, resource: { buffer: inputBuffer } },
-      { binding: 1, resource: { buffer: objectsBuffer } },
-      { binding: 2, resource: { buffer: skyStateBuffer } },
-    ]
-  });
-
   // Bind group 2: pass
   passBindGroup = device.createBindGroup({
     label: 'Pass bind group',
@@ -242,10 +232,11 @@ function upload(label: string, bytes: Uint8Array<ArrayBuffer> | Uint32Array<Arra
   return buffer;
 }
 
-// Renders these arrays from now on, in place of the ones before.
-function setScene(b: PicoVDBStream['buffers'], free: () => void) {
+// Renders the first grids of these arrays from now on, in place of the scene before.
+function setScene(b: PicoVDBStream['buffers'], gridCount: number, free: () => void) {
   freeScene();
   freeScene = free;
+  createObjects(gridCount);
   dataBindGroup = device.createBindGroup({
     label: 'Data bind group',
     layout: dataBindGroupLayout,
@@ -271,12 +262,11 @@ function showStream(name: string, { grids, status }: PicoVDBStream) {
 function showTree(tree: PicoVDBTree, name: string) {
   const { grid, roots, uppers, lowers, leaves, values } = tree;
   const grids = upload('PicoVDB Grids', gridBytes([grid]));
-  setScene({ grids, roots, uppers, lowers, leaves, values }, () => {
+  setScene({ grids, roots, uppers, lowers, leaves, values }, 1, () => {
     grids.destroy();
     destroyTree(tree);
   });
   stream = null;
-  updateObjects();
   showInfo(name, grid, `Voxels: ${tree.activeVoxels}`);
 }
 
@@ -302,12 +292,11 @@ async function loadModel(config: ModelConfig) {
     opened.destroy();
     return;
   }
-  setScene(opened.buffers, () => opened.destroy());
-  stream = opened;
   currentModelConfig = config;
+  setScene(opened.buffers, opened.names.length, () => opened.destroy());
+  stream = opened;
   sceneSolid?.destroy();
   sceneSolid = null;
-  updateObjects();
   showStream(config.name, opened);
 }
 
@@ -344,40 +333,63 @@ const inputBuffer = device.createBuffer({
 });
 inputViews.fov_scale[0] = fovScaled;
 
-// --- Object buffer ---
-// Object struct: object_type(4) + type_id(4) + material_id(4) + _pad(4) + transform(64) + transform_inverse(64) = 144 bytes
+// --- Objects ---
+// Object struct: object_type(4) + type_index(4) + material_index(4) + extinction(4) + transform(64) + transform_inverse(64) = 144 bytes
 const OBJECT_STRUCT_SIZE = 144;
-const OBJECT_COUNT = 2;
-const objectsData = new ArrayBuffer(OBJECT_STRUCT_SIZE * OBJECT_COUNT);
-const objectsBuffer = device.createBuffer({
-  label: 'Objects',
-  size: objectsData.byteLength,
-  usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-});
-const objectViews = [];
-for (let index = 0; index < OBJECT_COUNT; index++) {
-  const offset = OBJECT_STRUCT_SIZE * index;
-  objectViews.push({
-    object_type: new Uint32Array(objectsData, offset + 0, 1),
-    type_index: new Uint32Array(objectsData, offset + 4, 1),
-    material_index: new Uint32Array(objectsData, offset + 8, 1),
-    _pad: new Uint32Array(objectsData, offset + 12, 1),
-    transform: new Float32Array(objectsData, offset + 16, 16),
-    transform_inverse: new Float32Array(objectsData, offset + 80, 16),
+let objectsData = new ArrayBuffer(0);
+let objectsBuffer: GPUBuffer | null = null;
+/** From the world to the voxels of the model, and back. */
+let modelTransform = mat4.identity();
+let modelTransformInverse = mat4.identity();
+
+// Makes the ground and an object for each grid of the model: a solid, or the fog around it.
+function createObjects(gridCount: number) {
+  objectsData = new ArrayBuffer(OBJECT_STRUCT_SIZE * (1 + gridCount));
+  objectsBuffer?.destroy();
+  objectsBuffer = device.createBuffer({
+    label: 'Objects',
+    size: objectsData.byteLength,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  updateObjects();
+  perFrameBindGroup = device.createBindGroup({
+    label: 'Per-frame bind group',
+    layout: perFrameBindGroupLayout,
+    entries: [
+      { binding: 0, resource: { buffer: inputBuffer } },
+      { binding: 1, resource: { buffer: objectsBuffer } },
+      { binding: 2, resource: { buffer: skyStateBuffer } },
+    ]
   });
 }
-// VDB object
-const vdbObjectView = objectViews[0];
-vdbObjectView.object_type[0] = 1; // VDB
-vdbObjectView.type_index[0] = 0; // first volume
-vdbObjectView.material_index[0] = 0;
-// Ground plane
-const groundObjectView = objectViews[1];
-groundObjectView.object_type[0] = 2; // SDF
-groundObjectView.type_index[0] = 0; // first sdf
-groundObjectView.material_index[0] = 1;
-groundObjectView.transform.set(mat4.translation(vec3.create(0, 2, 0)));
-groundObjectView.transform_inverse.set(mat4.translation(vec3.create(0, -2, 0)));
+
+function writeObject(index: number, [type, typeIndex, material]: [number, number, number], extinction: number, transform: Float32Array, inverse: Float32Array) {
+  const offset = OBJECT_STRUCT_SIZE * index;
+  new Uint32Array(objectsData, offset, 3).set([type, typeIndex, material]);
+  new Float32Array(objectsData, offset + 12, 1)[0] = extinction;
+  new Float32Array(objectsData, offset + 16, 16).set(transform);
+  new Float32Array(objectsData, offset + 80, 16).set(inverse);
+}
+
+// Places the objects, after a change of model or rotation.
+function updateObjects() {
+  if (!objectsBuffer) return;
+  const { translation, scale, extinction = 0 } = currentModelConfig;
+  modelTransform = mat4.translation(vec3.create(...translation));
+  mat4.scale(modelTransform, vec3.create(scale, scale, scale), modelTransform);
+  mat4.rotateY(modelTransform, (controls.rotation * Math.PI) / 180, modelTransform);
+  modelTransformInverse = mat4.inverse(modelTransform);
+
+  const up = vec3.create(0, 2, 0);
+  writeObject(0, [2, 0, 1], 0, mat4.translation(up), mat4.translation(vec3.negate(up)));
+  for (let offset = OBJECT_STRUCT_SIZE, grid = 0; offset < objectsData.byteLength; offset += OBJECT_STRUCT_SIZE, grid++) {
+    writeObject(grid + 1, [1, grid, 0], extinction, modelTransform, modelTransformInverse);
+  }
+  device.queue.writeBuffer(objectsBuffer, 0, objectsData);
+}
+
+// Update objects when rotation changes
+rotationController.onChange(updateObjects);
 
 // --- Sky buffer ---
 const sunZenith = 30.0 * Math.PI / 180;
@@ -429,32 +441,6 @@ function updatePixelRadius() {
 // Initialize cone constants
 updatePixelRadius();
 
-// Update VDB object transform (object 0)
-function updateObjects() {
-  const transformMatrix = mat4.identity();
-  const [tx, ty, tz] = currentModelConfig.translation;
-  const s = currentModelConfig.scale;
-  mat4.translation(vec3.create(tx, ty, tz), transformMatrix);
-  mat4.scale(transformMatrix, vec3.create(s, s, s), transformMatrix);
-
-  const rotationRadians = (controls.rotation * Math.PI) / 180;
-  mat4.rotateY(transformMatrix, rotationRadians, transformMatrix);
-
-  vdbObjectView.transform.set(transformMatrix);
-  vdbObjectView.transform_inverse.set(mat4.inverse(transformMatrix));
-
-  device.queue.writeBuffer(objectsBuffer, 0, objectsData);
-  device.queue.writeBuffer(skyStateBuffer, 0, skyStateData);
-}
-
-// Initial object setup
-updateObjects();
-
-// Update objects when rotation changes
-rotationController.onChange(() => {
-  updateObjects();
-});
-
 function updateInput(deltaTime: number) {
   // Update time delta
   inputViews.time_delta[0] = deltaTime;
@@ -475,14 +461,13 @@ function updateInput(deltaTime: number) {
 // Asks for the regions of the model that the camera sees.
 function updateStream() {
   if (!stream) return;
-  // The transform of an object takes the world to its voxels.
-  const { transform, transform_inverse } = vdbObjectView;
-  const viewFromVoxel = mat4.multiply(camera.view, transform_inverse);
-  stream.update([{
-    eye: vec3.transformMat4(camera.position, transform),
+  const viewFromVoxel = mat4.multiply(camera.view, modelTransformInverse);
+  const view = {
+    eye: vec3.transformMat4(camera.position, modelTransform),
     spread: inputViews.pixel_radius[0],
     planes: frustumPlanes(mat4.multiply(mat4.perspective(fov, width / height, 0.1, 1000), viewFromVoxel)),
-  }]);
+  };
+  stream.update(stream.names.map((_, grid) => ({ ...view, grid })));
 }
 
 // Combine PicoVDB shader library with compute shader

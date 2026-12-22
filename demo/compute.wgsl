@@ -15,7 +15,7 @@ struct Object { // 144
     object_type: u32,
     type_index: u32,
     material_index: u32,
-    _pad: u32,
+    extinction: f32, // How much light fog of density 1 takes away, per unit of the world.
     transform: mat4x4f,
     transform_inverse: mat4x4f,
 }
@@ -45,6 +45,7 @@ struct Material { // 32
 @group(2) @binding(0) var output_texture: texture_storage_2d<rgba8unorm, write>;
 
 const MAX_DIST: f32 = 1e7;
+const SHADOW: f32 = 1e7;
 
 struct Intersection {
     distance: f32,
@@ -125,7 +126,7 @@ fn intersect_scene(world_ray: Ray, iterations: ptr<function, u32>) -> Intersecti
         var hit_iterations = 0u;
         switch obj.object_type {
             case OBJECT_TYPE_VDB: {
-                // Skip fog grids during surface intersection — they use volumetric marching instead
+                // Fog has no surface. trace_fog draws it.
                 if (picovdb_grids[obj.type_index].kind == PICOVDB_KIND_DISTANCE) {
                     let vdb_hit = intersect_picovdb(index_ray, obj.type_index, &hit_paint);
                     hit = vdb_hit.hit;
@@ -161,38 +162,40 @@ fn intersect_scene(world_ray: Ray, iterations: ptr<function, u32>) -> Intersecti
     return min_hit;
 }
 
-// Occlusion query: any-hit semantics, returns at the first hit without
-// closest-hit bookkeeping (no distance sort, no normal transform). pixel_width
-// is that of the pixel that the shadow falls on.
-fn intersect_scene_shadow(world_ray: Ray, pixel_width: f32) -> bool {
+// How much is between a point and the sun: exp(-depth) of its light arrives.
+// Behind a solid it is SHADOW. pixel_width is that of the pixel which the light
+// falls on. Stops once the depth is over the limit.
+fn trace_sun(position: vec3f, pixel_width: f32, limit: f32) -> f32 {
+    var depth = 0.0;
     for (var i = 0i; i < i32(arrayLength(&objects)); i++) {
         let obj = objects[i];
-        let idx_origin = (obj.transform * vec4f(world_ray.origin, 1.0)).xyz;
-        let idx_dir_unnorm = (obj.transform * vec4f(world_ray.direction, 0.0)).xyz;
-        let idx_direction = normalize(idx_dir_unnorm);
-        let index_ray = Ray(idx_origin, idx_direction);
+        let origin = (obj.transform * vec4f(position, 1.0)).xyz;
+        let along = (obj.transform * vec4f(skyState.sunDirection, 0.0)).xyz;
+        let scale = length(along); // voxels per unit of the world
+        let ray = PicoVDBRay(origin, 0.0, along / scale, MAX_DIST, pixel_width * scale, 0.0);
 
         switch obj.object_type {
             case OBJECT_TYPE_VDB: {
                 if (picovdb_grids[obj.type_index].kind == PICOVDB_KIND_DISTANCE) {
-                    let width = pixel_width * length(idx_dir_unnorm);
-                    if (picovdbTrace(obj.type_index, PicoVDBRay(idx_origin, 0.0, idx_direction, MAX_DIST, width, 0.0)).hit) {
-                        return true;
-                    }
+                    if (picovdbTrace(obj.type_index, ray).hit) { return SHADOW; }
+                } else {
+                    let extinction = obj.extinction / scale;
+                    var wide = ray;
+                    wide.width = max(ray.width, FOG_SHADOW_WIDTH);
+                    depth += picovdbFogDepth(obj.type_index, wide, (limit - depth) / extinction) * extinction;
+                    if (depth >= limit) { return depth; }
                 }
             }
             case OBJECT_TYPE_SDF: {
                 var hit_distance = MAX_DIST;
                 var hit_normal = vec3f(0);
                 var hit_iterations = 0u;
-                if (intersect_sdf(index_ray, obj.type_index, &hit_distance, &hit_normal, &hit_iterations)) {
-                    return true;
-                }
+                if (intersect_sdf(Ray(origin, ray.direction), obj.type_index, &hit_distance, &hit_normal, &hit_iterations)) { return SHADOW; }
             }
             case default: {}
         }
     }
-    return false;
+    return depth;
 }
 
 fn generate_camera_ray(screen_coord: vec2f, screen_size: vec2f) -> Ray {
@@ -232,12 +235,12 @@ fn get_material(hit: Intersection, obj: Object) -> Material {
 }
 
 fn traceShadowRay(origin: vec3f, normal: vec3f, pixel_width: f32) -> f32 {
+    let limit = 5.0; // under 1% of the light
     // Offset origin along normal to avoid self-intersection. The shadow can
     // read another level than the hit did. The voxels of both fit in a pixel,
     // unless both are the full resolution.
     let shadowOrigin = origin + normal * max(0.01, pixel_width);
-    let shadowRay = Ray(shadowOrigin, skyState.sunDirection);
-    return select(1.0, 0.0, intersect_scene_shadow(shadowRay, pixel_width));
+    return exp(-trace_sun(shadowOrigin, pixel_width, limit));
 }
 
 fn applyFog(color: vec3f, distance: f32, rayDir: vec3f, fogDensity: f32) -> vec3f {
@@ -292,7 +295,7 @@ fn computeColor(ray: Ray, hit: Intersection) -> vec3f {
             var kD = vec3f(1.0) - kS;
             kD *= 1.0 - metallic;
 
-            lo = (kD * albedo / PI + specular) * sunRadiance * nDotL;
+            lo = (kD * albedo / PI + specular) * sunRadiance * nDotL * shadow;
         }
     }
 
@@ -351,23 +354,14 @@ fn computeMain(@builtin(global_invocation_id) global_id: vec3u) {
 
     var color = computeColor(ray, hit);
 
-    //// Fog volume compositing (HDR, before tone mapping)
-    //for (var i = 0i; i < i32(arrayLength(&objects)); i++) {
-    //    let obj = objects[i];
-    //    if (obj.object_type != OBJECT_TYPE_VDB) { continue; }
-    //    let fog_grid = picovdb_grids[obj.type_index];
-    //    if (fog_grid.kind != PICOVDB_KIND_DENSITY) { continue; }
-
-    //    let idx_origin     = (obj.transform * vec4f(ray.origin, 1.0)).xyz;
-    //    let idx_dir_unnorm = (obj.transform * vec4f(ray.direction, 0.0)).xyz;
-    //    let idx_direction  = normalize(idx_dir_unnorm);
-
-    //    var fog_acc: PicoVDBReadAccessor;
-    //    picovdbReadAccessorInit(&fog_acc, u32(obj.type_index));
-
-    //    let fog = picovdbFogMarch(&fog_acc, fog_grid, idx_origin, idx_direction, 0.0, 1e6);
-    //    color = fog.color + fog.transmittance * color;
-    //}
+    // The fog in front of it. Where several overlap, the last one is in front.
+    for (var i = 0i; i < i32(arrayLength(&objects)); i++) {
+        let obj = objects[i];
+        if (obj.object_type == OBJECT_TYPE_VDB && picovdb_grids[obj.type_index].kind == PICOVDB_KIND_DENSITY) {
+            let fog = trace_fog(ray, obj, hit.distance, &iterations);
+            color = fog.light + fog.transmittance * color;
+        }
+    }
 
     color = toneMapping(color);
     color = pow(color, vec3f(1.0 / 2.2));  // Gamma correction
@@ -377,6 +371,91 @@ fn computeMain(@builtin(global_invocation_id) global_id: vec3u) {
         color = vec3f(0.0, heat, 0.0);
     }
     textureStore(output_texture, global_id.xy, vec4f(color, 1.0));
+}
+
+// ============================================================================
+// Fog
+// ============================================================================
+
+const FOG_ALBEDO = vec3f(0.95);
+// A light is looked up each time that the fog hides this part of what is behind it.
+const FOG_LIGHTS = 6u;
+// Shadows in fog are soft, so they read a level with voxels up to this wide.
+const FOG_SHADOW_WIDTH = 8.0;
+
+struct Fog {
+    light: vec3f,
+    transmittance: f32, // the part of the light from behind that gets through
+}
+
+// The fog of an object, up to a distance.
+fn trace_fog(world_ray: Ray, obj: Object, max_distance: f32, iterations: ptr<function, u32>) -> Fog {
+    let along = (obj.transform * vec4f(world_ray.direction, 0.0)).xyz;
+    let scale = length(along); // voxels per unit of the world
+    let origin = (obj.transform * vec4f(world_ray.origin, 1.0)).xyz;
+    var fog = picovdbFogStart(obj.type_index, PicoVDBRay(origin, 0.0, along / scale, max_distance * scale, 0.0, input.pixel_radius));
+
+    // First find where to look up the light: where the fog starts, each time that
+    // it covers another part of the view, and where it ends.
+    var places: array<f32, FOG_LIGHTS + 1>;
+    var count = 0u;
+    var end = 0.0;
+    var transmittance = 1.0;
+    while (transmittance > 0.01 && picovdbFogNext(&fog)) {
+        if (fog.density == 0.0) { continue; }
+        if (count == 0u) {
+            places[0] = fog.distance;
+            count = 1u;
+        }
+        let loss = fog.density * obj.extinction / scale;
+        let after = transmittance * exp(-loss * fog.length);
+        for (; count < FOG_LIGHTS && after <= 1.0 - (f32(count) / f32(FOG_LIGHTS)); count++) {
+            places[count] = fog.distance + (log(transmittance / (1.0 - (f32(count) / f32(FOG_LIGHTS)))) / loss);
+        }
+        transmittance = after;
+        end = fog.distance + fog.length;
+    }
+    *iterations += fog.steps;
+    if (count == 0u) { return Fog(vec3f(0.0), 1.0); }
+    places[count] = end;
+
+    // Then add them up, each by how much of the view is covered around it.
+    var light = vec3f(0.0);
+    var covered = 0.0;
+    var before = vec3f(0.0);
+    for (var i = 0u; i <= count; i++) {
+        let distance = places[i] / scale;
+        let here = fog_light(world_ray.origin + (world_ray.direction * distance), world_ray.direction, distance * input.pixel_radius);
+        let now = select(f32(i) / f32(FOG_LIGHTS), 1.0 - transmittance, i == count);
+        light += (before + here) * 0.5 * (now - covered);
+        covered = now;
+        before = here;
+    }
+    return Fog(light, transmittance);
+}
+
+// The light that fog at a point sends towards the camera.
+fn fog_light(position: vec3f, direction: vec3f, pixel_width: f32) -> vec3f {
+    // Light bounces many times in fog. Each bounce reaches deeper and forgets more
+    // of where it came from, which three terms stand for.
+    // See "Oz: The Great and Volumetric", Wrenninge et al. 2013.
+    let depth = trace_sun(position, pixel_width, 12.0);
+    let cos_angle = dot(direction, skyState.sunDirection);
+    var sun = 0.0;
+    var part = 1.0;
+    for (var i = 0; i < 3; i++) {
+        sun += part * exp(-depth * part) * fog_phase(cos_angle, 0.6 * part);
+        part *= 0.5;
+    }
+    // The sky is the mean of all its sides. Less of it gets in deeper down. The sun
+    // is high, so its depth stands for that, and some comes in from the sides.
+    let sky = max(skyState.irradianceSH[0].xyz, vec3f(0.0)) / PI * max(exp(-depth * 0.25), 0.25);
+    return FOG_ALBEDO * ((sunIrradiance() * sun) + sky);
+}
+
+// Henyey-Greenstein: how much light turns by an angle. g of 0 is the same all around, 1 is straight on.
+fn fog_phase(cos_angle: f32, g: f32) -> f32 {
+    return (1.0 - (g * g)) / (4.0 * PI * pow(1.0 + (g * g) - (2.0 * g * cos_angle), 1.5));
 }
 
 // ============================================================================

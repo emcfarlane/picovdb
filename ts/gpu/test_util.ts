@@ -123,6 +123,24 @@ export function joinFiles(a: PicoVDBFile, b: PicoVDBFile): PicoVDBFile {
   };
 }
 
+/** Files with one grid each as the levels of one grid, the full resolution first. */
+export function joinLevels(files: PicoVDBFile[]): PicoVDBFile {
+  const file = files.reduce(joinFiles);
+  file.names.length = 1;
+  for (let i = 1; i < file.grids.length; i++) file.grids[i - 1].coarser = i;
+  return file;
+}
+
+/**
+ * The distances of a file with half width 3 read as fog: 1 inside, 0 outside,
+ * and 0.5 at the surface. Only the records of the grids change.
+ */
+export function asFog(file: PicoVDBFile): PicoVDBFile {
+  const kind = gpu.Kind.cases.indexOf('density');
+  const grids = file.grids.map((grid) => ({ ...grid, kind, valueMin: Math.fround(0.5 - grid.valueMin / 6), valueScale: Math.fround(-grid.valueScale / 6), outside: 0, inside: 1 }));
+  return { ...file, grids };
+}
+
 export function emptyGrid(device: GPUDevice): OpGrid {
   return emptyOpGrid(device, [0, 0, 0], [1023, 1023, 1023]);
 }
@@ -263,14 +281,17 @@ type P = [number, number, number];
 export type Ray = { origin: P; dir: P; tmin: number; tmax: number; grid?: number; width?: number; spread?: number };
 export type Hit = { value: number; distance: number; grid: number; steps: number; paint: number[]; normal: number[] };
 
-const traceWgsl = /* wgsl */ `
+const raysWgsl = /* wgsl */ `
 @group(0) @binding(0) var<storage> picovdb_grids: array<PicoVDBGrid>;
 @group(0) @binding(1) var<storage> picovdb_roots: array<PicoVDBRoot>;
 @group(0) @binding(2) var<storage> picovdb_uppers: array<PicoVDBUpper>;
 @group(0) @binding(3) var<storage> picovdb_lowers: array<PicoVDBLower>;
 @group(0) @binding(4) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
 @group(0) @binding(5) var<storage> picovdb_buffer: array<u32>;
-@group(0) @binding(6) var<storage> rays: array<array<vec4f, 3>>; // origin tmin, direction tmax, grid width spread
+@group(0) @binding(6) var<storage> rays: array<array<vec4f, 3>>; // origin tmin, direction tmax, grid width spread limit
+`;
+
+const traceWgsl = /* wgsl */ `
 @group(0) @binding(7) var<storage, read_write> results: array<Result>;
 
 struct Result {
@@ -294,6 +315,38 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
+const fogWgsl = /* wgsl */ `
+@group(0) @binding(7) var<storage, read_write> results: array<Result>;
+
+struct Result {
+    depth: f32,
+    limited: f32, // the depth that picovdbFogDepth gives with the limit
+    steps: u32,
+    isInOrder: u32, // whether each stretch starts at or after the end of the one before
+}
+
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    let grid = u32(rays[id.x][2].x);
+    let ray = PicoVDBRay(rays[id.x][0].xyz, rays[id.x][0].w, rays[id.x][1].xyz, rays[id.x][1].w, rays[id.x][2].y, rays[id.x][2].z);
+    var fog = picovdbFogStart(grid, ray);
+    var depth = 0.0;
+    var end = ray.tmin;
+    var is_in_order = true;
+    // A limit, so that a ray that doesn't end fails the test and not the GPU.
+    var turns = 0u;
+    while (picovdbFogNext(&fog)) {
+        turns++;
+        if (turns == 10000u) { return; }
+        if (fog.length == 0.0) { continue; }
+        is_in_order &= fog.length > 0.0 && fog.density >= 0.0 && fog.distance >= end - 1e-2 && fog.distance + fog.length <= ray.tmax + 1e-2;
+        end = fog.distance + fog.length;
+        depth += fog.density * fog.length;
+    }
+    results[id.x] = Result(depth, picovdbFogDepth(grid, ray, rays[id.x][2].w), fog.steps, u32(is_in_order));
+}
+`;
+
 /** The arrays of a file as buffers, in the order that shaders bind them. */
 export function uploadFile(device: GPUDevice, file: PicoVDBFile): GPUBuffer[] {
   return [gridBytes(file.grids), file.roots, file.uppers, file.lowers, file.leaves, file.values].map((array) => createU32Buffer(device, new Uint32Array(array.buffer, array.byteOffset, array.byteLength / 4)));
@@ -301,12 +354,7 @@ export function uploadFile(device: GPUDevice, file: PicoVDBFile): GPUBuffer[] {
 
 /** Traces rays through the grids of a file, and looks up the value at each origin. */
 export async function traceRays(device: GPUDevice, arrays: GPUBuffer[], rays: Ray[]): Promise<Hit[]> {
-  const rayData = new Float32Array(rays.flatMap((r) => [...r.origin, r.tmin, ...r.dir, r.tmax, r.grid ?? 0, r.width ?? 0, r.spread ?? 0, 0]));
-  const results = createU32Buffer(device, new Uint32Array(rays.length * 12));
-  let kernels = tracers.get(device);
-  if (!kernels) tracers.set(device, (kernels = new Kernels(device, 'trace', traceWgsl + picovdbWgsl)));
-  submitPass(device, (pass) => kernels.dispatch(pass, 'main', rays.length, { ...arrays, 6: createU32Buffer(device, new Uint32Array(rayData.buffer)), 7: results }));
-  const words = await readBackU32(device, results, rays.length * 12);
+  const words = await runRays(device, arrays, rays, traceWgsl, tracers, 12);
   const out = new Float32Array(words.buffer);
   return rays.map((_, i) => {
     const at = i * 12;
@@ -314,5 +362,23 @@ export async function traceRays(device: GPUDevice, arrays: GPUBuffer[], rays: Ra
   });
 }
 
-/** One pipeline per device, since it takes a while to compile. */
+/** Adds up the fog along rays through the grids of a file. */
+export async function marchRays(device: GPUDevice, arrays: GPUBuffer[], rays: (Ray & { limit?: number })[]): Promise<{ depth: number; limited: number; steps: number; isInOrder: boolean }[]> {
+  const words = await runRays(device, arrays, rays, fogWgsl, marchers, 4);
+  const out = new Float32Array(words.buffer);
+  return rays.map((_, i) => ({ depth: out[i * 4], limited: out[i * 4 + 1], steps: words[i * 4 + 2], isInOrder: words[i * 4 + 3] === 1 }));
+}
+
+/** One pipeline of each per device, since they take a while to compile. */
 const tracers = new WeakMap<GPUDevice, Kernels>();
+const marchers = new WeakMap<GPUDevice, Kernels>();
+
+/** Runs a shader for each ray, and reads back so many words of each. */
+async function runRays(device: GPUDevice, arrays: GPUBuffer[], rays: (Ray & { limit?: number })[], wgsl: string, cache: WeakMap<GPUDevice, Kernels>, size: number): Promise<Uint32Array<ArrayBuffer>> {
+  const rayData = new Float32Array(rays.flatMap((r) => [...r.origin, r.tmin, ...r.dir, r.tmax, r.grid ?? 0, r.width ?? 0, r.spread ?? 0, r.limit ?? 1e9]));
+  const results = createU32Buffer(device, new Uint32Array(rays.length * size));
+  let kernels = cache.get(device);
+  if (!kernels) cache.set(device, (kernels = new Kernels(device, 'rays', raysWgsl + wgsl + picovdbWgsl)));
+  submitPass(device, (pass) => kernels.dispatch(pass, 'main', rays.length, { ...arrays, 6: createU32Buffer(device, new Uint32Array(rayData.buffer)), 7: results }));
+  return readBackU32(device, results, rays.length * size);
+}
