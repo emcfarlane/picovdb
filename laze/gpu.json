@@ -42,7 +42,7 @@
     "words": { "$type": "list", "of": "maskWord", "len": 1024 } },
   "lower": { "$type": "record",
     "$doc": "128^3 voxels in 16^3 slots.",
-    "leafBase": { "$type": "u32", "$doc": "Its first leaf." },
+    "leafBase": { "$type": "u32", "$doc": "Its first leaf, or 0xffffffff when its region is not loaded. Then every slot is a stored value, and there are no values." },
     "upper": { "$type": "u32", "$doc": "The upper node that holds it." },
     "tileBase": { "$type": "u32", "$doc": "Its first stored value." },
     "slot": { "$type": "u32", "$doc": "Its slot in the upper node." },

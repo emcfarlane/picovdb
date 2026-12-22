@@ -51,7 +51,7 @@ struct PicoVDBLeaf {
 
 // 128^3 voxels in 16^3 slots.
 struct PicoVDBLower {
-    // Its first leaf.
+    // Its first leaf, or 0xffffffff when its region is not loaded. Then every slot is a stored value, and there are no values.
     leafBase: u32,
     // The upper node that holds it.
     upper: u32,

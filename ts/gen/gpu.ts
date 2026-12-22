@@ -72,7 +72,7 @@ export const Leaf: $.Type<Leaf> = $.record(208, 4, () => ({
 
 /** 128^3 voxels in 16^3 slots. */
 export interface Lower {
-  /** Its first leaf. */
+  /** Its first leaf, or 0xffffffff when its region is not loaded. Then every slot is a stored value, and there are no values. */
   leafBase: number;
   /** The upper node that holds it. */
   upper: number;

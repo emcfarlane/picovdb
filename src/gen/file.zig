@@ -131,7 +131,7 @@ pub const RegionBlock = extern struct {
     }
 };
 
-/// Where the block of an upper node is.
+/// Where the block of an upper node is. Writers put the upper blocks right after the head and the region blocks after them, both with the coarsest levels first, so that a reader finds everything with few requests.
 pub const Upper = extern struct {
     origin: [3]i32,
     /// Bytes of its block.

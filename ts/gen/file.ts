@@ -112,7 +112,7 @@ export const RegionBlock: $.Type<RegionBlock> = $.record(24, 4, () => ({
   channels: [16, $.list($.bytes)],
 }));
 
-/** Where the block of an upper node is. */
+/** Where the block of an upper node is. Writers put the upper blocks right after the head and the region blocks after them, both with the coarsest levels first, so that a reader finds everything with few requests. */
 export interface Upper {
   origin: number[];
   /** Bytes of its block. */

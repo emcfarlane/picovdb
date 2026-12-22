@@ -85,7 +85,7 @@ pub const Leaf = extern struct {
 
 /// 128^3 voxels in 16^3 slots.
 pub const Lower = extern struct {
-    /// Its first leaf.
+    /// Its first leaf, or 0xffffffff when its region is not loaded. Then every slot is a stored value, and there are no values.
     leaf_base: u32,
     /// The upper node that holds it.
     upper: u32,

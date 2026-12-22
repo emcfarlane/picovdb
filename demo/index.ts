@@ -2,7 +2,8 @@ import { vec3, mat4 } from 'wgpu-matrix';
 import DisplayShader from "./blit.wgsl" with { type: "text" };
 import ComputeShader from "./compute.wgsl" with { type: "text" };
 import { picovdbWgsl as PicoVDBShader } from "../ts/shaders.ts";
-import { fetchPicoVDB, gridBytes, gridLeaves, type PicoVDBFile, type PicoVDBGrid } from '../ts/picovdb.ts';
+import { fetchPicoVDB, gridBytes, type PicoVDBGrid } from '../ts/picovdb.ts';
+import { PicoVDBStream, frustumPlanes } from '../ts/stream.ts';
 import { gridLimits } from '../ts/gpu/device.ts';
 import { destroyTree } from '../ts/gpu/emit.ts';
 import { Space, Op, box, capsule, color, cylinder, sphere, triplanar, type Solid, type PicoVDBTree } from '../ts/model.ts';
@@ -21,8 +22,10 @@ const models: ModelConfig[] = [
   //{ name: 'Skeleton', url: `${MODEL_BASE}skeleton.pvdb`, translation: [0, 240, 0], scale: 120 },
 ];
 
-const modelParam = new URLSearchParams(globalThis.location.search).get('model');
-const initialModel = models.find(m => m.url.endsWith('/' + modelParam)) ?? models[0];
+const params = new URLSearchParams(globalThis.location.search);
+const initialModel = models.find(m => m.url.endsWith('/' + params.get('model'))) ?? models[0];
+/** GPU memory for the parts of a model that are in view: ?budget=<MB>. */
+const budget = Number(params.get('budget') ?? 256) * (1 << 20);
 
 const { controls, modelController, pauseController, highDPIController, rotationController } = initGUI(models, initialModel.name);
 import { createSkyState } from "./lib/hw_skymodel.ts";
@@ -149,10 +152,11 @@ const vertexBufferLayout: GPUVertexBufferLayout = {
   }],
 };
 
-// PicoVDB node buffers in binding order (replaced on model load)
-let gridBuffers: GPUBuffer[] = [];
 let currentModelConfig: ModelConfig = models[0];
-let currentFile: PicoVDBFile | null = null;
+/** The loaded model, while it is what is rendered. */
+let stream: PicoVDBStream | null = null;
+/** Frees what is rendered. */
+let freeScene = () => {};
 /** The rendered model as a solid, for the modelling console. */
 let sceneSolid: Solid | null = null;
 /** Counts scene changes, so a slow one that has been superseded is dropped. */
@@ -238,70 +242,73 @@ function upload(label: string, bytes: Uint8Array<ArrayBuffer> | Uint32Array<Arra
   return buffer;
 }
 
-// Swaps in a set of picovdb node buffers and rebuilds the data bind group.
-function setGridBuffers(b: { grids: GPUBuffer; roots: GPUBuffer; uppers: GPUBuffer; lowers: GPUBuffer; leaves: GPUBuffer; values: GPUBuffer }) {
-  for (const buffer of gridBuffers) buffer.destroy();
-  gridBuffers = [b.grids, b.roots, b.uppers, b.lowers, b.leaves, b.values];
+// Renders these arrays from now on, in place of the ones before.
+function setScene(b: PicoVDBStream['buffers'], free: () => void) {
+  freeScene();
+  freeScene = free;
   dataBindGroup = device.createBindGroup({
     label: 'Data bind group',
     layout: dataBindGroupLayout,
-    entries: gridBuffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
+    entries: [b.grids, b.roots, b.uppers, b.lowers, b.leaves, b.values].map((buffer, binding) => ({ binding, resource: { buffer } })),
   });
 }
 
-function showInfo(title: string, grid: PicoVDBGrid, voxels: number) {
+function showInfo(title: string, grid: PicoVDBGrid, detail: string) {
   const size = grid.boundsMax.map((v, a) => v - grid.boundsMin[a] + 1);
   infoTextElement.textContent = `PicoVDB
 ${title}
 Grid: ${size.join(' × ')} voxels
-Voxels: ${voxels}`;
+${detail}`;
+}
+
+const megabytes = (bytes: number) => (bytes / (1 << 20)).toFixed(1);
+
+function showStream(name: string, { grids, status }: PicoVDBStream) {
+  showInfo(name, grids[0], `Loaded: ${megabytes(status.loadedBytes)} of ${megabytes(status.totalBytes)} MB, ${status.loaded} of ${status.total} regions`);
 }
 
 // Renders an emitted tree in place of the loaded model, keeping its transform.
 function showTree(tree: PicoVDBTree, name: string) {
   const { grid, roots, uppers, lowers, leaves, values } = tree;
-  setGridBuffers({ grids: upload('PicoVDB Grids', gridBytes([grid])), roots, uppers, lowers, leaves, values });
+  const grids = upload('PicoVDB Grids', gridBytes([grid]));
+  setScene({ grids, roots, uppers, lowers, leaves, values }, () => {
+    grids.destroy();
+    destroyTree(tree);
+  });
+  stream = null;
   updateObjects();
-  showInfo(name, grid, tree.activeVoxels);
+  showInfo(name, grid, `Voxels: ${tree.activeVoxels}`);
 }
 
-// Load a PicoVDB model and create GPU buffers
+// Opens a model. Its coarsest level comes first, and each frame asks for what is in view.
 async function loadModel(config: ModelConfig) {
   const version = ++sceneVersion;
   infoTextElement.textContent = `Loading ${config.name}...`;
 
-  let file: PicoVDBFile;
+  let opened: PicoVDBStream;
   try {
-    file = await fetchPicoVDB(config.url);
+    opened = await PicoVDBStream.open(device, config.url, {
+      budget,
+      onload: () => {
+        if (stream === opened) showStream(config.name, opened);
+      },
+    });
   } catch (error) {
     console.error(error);
     if (version === sceneVersion) infoTextElement.textContent = `Could not load ${config.name}\n${(error as Error).message}`;
     return;
   }
-  if (version !== sceneVersion) return;
-  if (file.grids.length === 0) throw new Error('PicoVDB file contains no grids');
-  const arrays = { grids: gridBytes(file.grids), roots: file.roots, uppers: file.uppers, lowers: file.lowers, leaves: file.leaves, values: file.values };
-  console.log(`Loaded ${config.url}`, file);
-
-  setGridBuffers({
-    grids: upload('PicoVDB Grids', arrays.grids),
-    roots: upload('PicoVDB Roots', arrays.roots),
-    uppers: upload('PicoVDB Uppers', arrays.uppers),
-    lowers: upload('PicoVDB Lowers', arrays.lowers),
-    leaves: upload('PicoVDB Leaves', arrays.leaves),
-    values: upload('PicoVDB Values', arrays.values),
-  });
+  if (version !== sceneVersion) {
+    opened.destroy();
+    return;
+  }
+  setScene(opened.buffers, () => opened.destroy());
+  stream = opened;
   currentModelConfig = config;
-  currentFile = file;
   sceneSolid?.destroy();
   sceneSolid = null;
-
-  // Update transform for new model
   updateObjects();
-
-  const bytes = Object.values(arrays).reduce((n, array) => n + array.byteLength, 0);
-  const { valueStart, valueEnd } = gridLeaves(file, 0);
-  showInfo(`${config.name} ${(bytes / 1024 / 1024).toFixed(1)}MB`, file.grids[0], valueEnd - valueStart);
+  showStream(config.name, opened);
 }
 
 const fov = (2 * Math.PI) / 5; // 72 degrees
@@ -461,6 +468,21 @@ function updateInput(deltaTime: number) {
 
   // Write entire input buffer at once
   device.queue.writeBuffer(inputBuffer, 0, inputValues);
+
+  updateStream();
+}
+
+// Asks for the regions of the model that the camera sees.
+function updateStream() {
+  if (!stream) return;
+  // The transform of an object takes the world to its voxels.
+  const { transform, transform_inverse } = vdbObjectView;
+  const viewFromVoxel = mat4.multiply(camera.view, transform_inverse);
+  stream.update([{
+    eye: vec3.transformMat4(camera.position, transform),
+    spread: inputViews.pixel_radius[0],
+    planes: frustumPlanes(mat4.multiply(mat4.perspective(fov, width / height, 0.1, 1000), viewFromVoxel)),
+  }]);
 }
 
 // Combine PicoVDB shader library with compute shader
@@ -548,17 +570,25 @@ createGPUResources();
 await loadModel(initialModel);
 
 // Modelling console. Try in devtools:
-//   scene.solid = scene.solid.offset(2).subtract(scene.solid).subtract(box([4000, 0, 0], [4000, 4000, 4000]));
+//   const model = await scene.solid;
+//   scene.solid = model.offset(2).subtract(model).subtract(box([4000, 0, 0], [4000, 4000, 4000]));
 // The space is made on first use, since a device that renders may lack the
 // limits that modelling needs.
 let consoleSpace: Space | null = null;
 Object.defineProperty(globalThis, 'space', { get: () => (consoleSpace ??= new Space(device)) });
 Object.assign(globalThis, { sphere, box, capsule, cylinder, color, triplanar });
 globalThis.scene = {
-  /** The rendered model as a solid, loaded from the current file on first read. */
-  get solid(): Solid {
-    if (!currentFile) throw new Error('no model loaded');
-    return sceneSolid ??= space.fromPvdb(currentFile);
+  /** The rendered model as a solid. An edit needs all of it, so the first read fetches the whole file. */
+  get solid(): Promise<Solid> {
+    return (async () => {
+      const version = sceneVersion;
+      if (!sceneSolid) {
+        const file = await fetchPicoVDB(currentModelConfig.url);
+        if (version !== sceneVersion) throw new Error('the model changed while it was loading');
+        sceneSolid ??= space.fromPvdb(file);
+      }
+      return sceneSolid;
+    })();
   },
   /** Renders a solid, or the result of an op, in place of the loaded model. */
   set solid(value: Solid | Op) {
@@ -581,7 +611,7 @@ globalThis.scene = {
 };
 declare global {
   var space: Space;
-  var scene: { solid: Solid | Op };
+  var scene: { get solid(): Promise<Solid>; set solid(value: Solid | Op) };
   var color: typeof import('../ts/model.ts').color;
   var triplanar: typeof import('../ts/model.ts').triplanar;
   var sphere: typeof import('../ts/model.ts').sphere;

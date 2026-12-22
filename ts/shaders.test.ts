@@ -1,77 +1,23 @@
 // The renderer library, wgsl/picovdb.wgsl: value lookups and ray hits in
 // files, as a renderer binds them.
 import { expect, test } from 'bun:test';
-import { createU32Buffer, hasWebGPU, readBackU32, requestDevice } from './gpu/device.ts';
+import { hasWebGPU, requestDevice } from './gpu/device.ts';
 import { Space, color, sphere, type Solid } from './model.ts';
-import { FORMATS, joinFiles, storedAs } from './gpu/test_util.ts';
-import { decodePicoVDB, encodePicoVDB, gridBytes, type PicoVDBFile } from './picovdb.ts';
-import { picovdbWgsl } from './shaders.ts';
+import { FORMATS, joinFiles, storedAs, traceRays, uploadFile, type Ray } from './gpu/test_util.ts';
+import { decodePicoVDB, encodePicoVDB, type PicoVDBFile } from './picovdb.ts';
 
 const gpu = await hasWebGPU();
 
-type P = [number, number, number];
-type Ray = { origin: P; dir: P; tmin: number; tmax: number; grid?: number; pixelWidth?: number };
-
-const harness = /* wgsl */ `
-@group(0) @binding(0) var<storage> picovdb_grids: array<PicoVDBGrid>;
-@group(0) @binding(1) var<storage> picovdb_roots: array<PicoVDBRoot>;
-@group(0) @binding(2) var<storage> picovdb_uppers: array<PicoVDBUpper>;
-@group(0) @binding(3) var<storage> picovdb_lowers: array<PicoVDBLower>;
-@group(0) @binding(4) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
-@group(0) @binding(5) var<storage> picovdb_buffer: array<u32>;
-@group(0) @binding(6) var<storage> rays: array<array<vec4f, 3>>; // origin tmin, direction tmax, grid and pixel width
-@group(0) @binding(7) var<storage, read_write> results: array<array<vec4f, 2>>; // value at origin, hit distance or -1, any hit, grid that was read; paint at the hit
-
-@compute @workgroup_size(1)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-    let level = picovdbGetLevel(u32(rays[id.x][2].x), rays[id.x][2].y);
-    let ray = array(rays[id.x][0] / level.scale, vec4f(rays[id.x][1].xyz, rays[id.x][1].w / level.scale));
-    var acc: PicoVDBReadAccessor;
-    picovdbReadAccessorInit(&acc, level.grid);
-    let value = picovdbGetValue(acc.grid, picovdbReadAccessorGetLevelIndex(&acc, vec3i(floor(ray[0].xyz))).index);
-    var distance = -1.0;
-    var normal: vec3f;
-    var iterations: u32;
-    if (!picovdbHDDAZeroCrossing(&acc, ray[0].xyz, ray[0].w, ray[1].xyz, ray[1].w, 0.0, &distance, &normal, &iterations)) {
-        distance = -1.0 / level.scale;
-    }
-    let any_hit = picovdbHDDAZeroCrossingAnyHit(&acc, ray[0].xyz, ray[0].w, ray[1].xyz, ray[1].w);
-    results[id.x][0] = vec4f(value, distance * level.scale, select(0.0, 1.0, any_hit), f32(level.grid));
-    results[id.x][1] = picovdbSampleColor(&acc, ray[0].xyz + ray[1].xyz * distance);
-}
-`;
-
-/** Traces rays through the grids of a file, and looks up the value at each origin. */
-async function trace(device: GPUDevice, file: PicoVDBFile, rays: Ray[]): Promise<{ value: number; distance: number; anyHit: boolean; grid: number; paint: number[] }[]> {
-  const upload = (b: Uint8Array<ArrayBuffer> | Uint32Array<ArrayBuffer>) => createU32Buffer(device, new Uint32Array(b.buffer, b.byteOffset, b.byteLength / 4));
-  const rayData = new Float32Array(rays.flatMap((r) => [...r.origin, r.tmin, ...r.dir, r.tmax, r.grid ?? 0, r.pixelWidth ?? 0, 0, 0]));
-  const results = createU32Buffer(device, new Uint32Array(rays.length * 8));
-  const module = device.createShaderModule({ code: harness + picovdbWgsl });
-  const pipeline = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'main' } });
-  const buffers = [
-    ...[gridBytes(file.grids), file.roots, file.uppers, file.lowers, file.leaves, file.values].map(upload),
-    createU32Buffer(device, new Uint32Array(rayData.buffer)),
-    results,
-  ];
-  const encoder = device.createCommandEncoder();
-  const pass = encoder.beginComputePass();
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })) }));
-  pass.dispatchWorkgroups(rays.length);
-  pass.end();
-  device.queue.submit([encoder.finish()]);
-  const out = new Float32Array((await readBackU32(device, results, rays.length * 8)).buffer);
-  return rays.map((_, i) => ({ value: out[i * 8], distance: out[i * 8 + 1], anyHit: out[i * 8 + 2] === 1, grid: out[i * 8 + 3], paint: [...out.subarray(i * 8 + 4, i * 8 + 8)] }));
-}
-
-const X: P = [1, 0, 0];
+const X: Ray['dir'] = [1, 0, 0];
+/** Traces rays through the grids of a file. */
+const trace = (device: GPUDevice, file: PicoVDBFile, rays: Ray[]) => traceRays(device, uploadFile(device, file), rays);
 const fileOf = async (solid: Solid) => decodePicoVDB(await solid.toPvdb());
 
 test.skipIf(!gpu)('rays hit a sphere at its surface, within their range', async () => {
   const space = new Space(await requestDevice());
-  const c: P = [100, 100, 100];
+  const c: Ray['origin'] = [100, 100, 100];
   using ball = await space.solid(sphere(c, 20));
-  const from: P = [40, 100.5, 100.5];
+  const from: Ray['origin'] = [40, 100.5, 100.5];
   const [hit, short, shorter, miss, behind, inside] = await trace(space.device, await fileOf(ball), [
     { origin: from, dir: X, tmin: 0, tmax: 1000 },
     { origin: from, dir: X, tmin: 0, tmax: 40 }, // ends between the bounding box and the surface
@@ -82,8 +28,7 @@ test.skipIf(!gpu)('rays hit a sphere at its surface, within their range', async 
   ]);
   const expected = 100 - Math.sqrt(400 - 0.5) - 40;
   expect(Math.abs(hit.distance - expected)).toBeLessThan(0.02);
-  expect(hit.anyHit).toBe(true);
-  for (const r of [short, shorter, miss, behind]) expect([r.distance, r.anyHit]).toEqual([-1, false]);
+  for (const r of [short, shorter, miss, behind]) expect(r.distance).toBe(-1);
   expect(hit.value).toBe(3);
   expect(inside.value).toBe(-3);
 });
@@ -116,7 +61,7 @@ test.skipIf(!gpu)('every format and every grid of a file reads the same', async 
     const step = { u8: 6 / 255, u16: 1e-3, f16: 2e-3, f32: 1e-3 }[format];
     expect(Math.abs(first.distance - (60 - Math.sqrt(400 - 0.5)))).toBeLessThan(0.02);
     expect(Math.abs(second.distance - (50 - Math.sqrt(144 - 0.5)))).toBeLessThan(0.02 + step);
-    expect(wrong.anyHit).toBe(false);
+    expect(wrong.distance).toBe(-1);
     expect(Math.abs(value.value - 1)).toBeLessThan(step);
   }
 });
@@ -130,14 +75,16 @@ test.skipIf(!gpu)('a pixel reads the coarsest level whose voxels fit in it', asy
   file.names.length = 1;
   file.grids[0].coarser = 1;
   file.grids[1].coarser = 2;
-  const widths = [0, 1.9, 2, 3.9, 4, 1000];
-  const hits = await trace(space.device, file, widths.map((pixelWidth) => ({ origin: [20, 100, 100], dir: X, tmin: 0, tmax: 100, pixelWidth })));
+  const ray: Ray = { origin: [20, 100, 100], dir: X, tmin: 0, tmax: 100 };
+  const hits = await trace(space.device, file, [0, 1.9, 2, 3.9, 4, 1000].map((width) => ({ ...ray, width })));
   expect(hits.map((h) => h.grid)).toEqual([0, 0, 1, 1, 2, 2]);
   // The distance is the same on every level, in voxels of the full resolution.
-  for (const h of hits) {
-    expect(Math.abs(h.distance - 40)).toBeLessThan(0.05);
-    expect(h.anyHit).toBe(true);
-  }
+  for (const h of hits) expect(Math.abs(h.distance - 40)).toBeLessThan(0.05);
+  // A pixel that widens along the ray is 40 spreads wide at the surface. The
+  // start of the voxel is close enough then.
+  const wide = await trace(space.device, file, [0.049, 0.051, 0.099, 0.101].map((spread) => ({ ...ray, spread })));
+  expect(wide.map((h) => h.grid)).toEqual([0, 1, 1, 2]);
+  for (const h of wide) expect(Math.abs(h.distance - 40)).toBeLessThan([1, 2, 4][h.grid] + 0.05);
 });
 
 test.skipIf(!gpu)('a hit reads the paint around it', async () => {
@@ -152,7 +99,7 @@ test.skipIf(!gpu)('a hit reads the paint around it', async () => {
   const down = (x: number, grid: number): Ray => ({ origin: [x, 200, 100.5], dir: [0, -1, 0], tmin: 0, tmax: 1000, grid });
   const [whiteHit, bareHit, red, green, middle, near] = await trace(space.device, file, [down(90, 0), down(90, 1), down(80, 2), down(120, 2), down(100, 2), down(100.25, 2)]);
   const close = (a: number[], b: number[]) => a.forEach((v, i) => expect(Math.abs(v - b[i])).toBeLessThan(0.01));
-  expect(whiteHit.anyHit && bareHit.anyHit && red.anyHit).toBe(true);
+  for (const h of [whiteHit, bareHit, red]) expect(h.distance).toBeGreaterThan(0);
   close(whiteHit.paint, [1, 1, 1, 1]);
   expect(bareHit.paint).toEqual([0, 0, 0, 0]);
   close(red.paint, [0.2, 0, 0, 0.5]);

@@ -316,8 +316,8 @@ pub fn encode(gpa: Allocator, file: *const picovdb.File, compression: Compressio
     };
     defer encoder.deinit();
     const grids = try arena.alloc(GridEntry, file.names.items.len);
+    var most_levels: usize = 0;
     for (grids, file.names.items, 0..) |*entry, name, i| {
-        // The coarsest level comes first in the file, so a reader has something to show early.
         var levels: std.ArrayList(LevelEntry) = .empty;
         var index = i;
         while (index != picovdb.NONE) : (index = file.grids.items[index].coarser) {
@@ -330,26 +330,27 @@ pub fn encode(gpa: Allocator, file: *const picovdb.File, compression: Compressio
             try levels.append(arena, .{ .grid = grid, .uppers = try arena.alloc(pvdb.Upper, grid.upper_count) });
         }
         entry.* = .{ .name = name, .levels = levels.items };
-        var n = levels.items.len;
-        while (n > 0) {
-            n -= 1;
-            try encoder.writeLevel(&levels.items[n]);
+        most_levels = @max(most_levels, levels.items.len);
+    }
+    // The coarsest level of every grid comes first, so a reader has something to show early.
+    for (0..most_levels) |n| {
+        for (grids) |*entry| {
+            if (n < entry.levels.len) try encoder.writeLevel(&entry.levels[entry.levels.len - 1 - n]);
         }
     }
 
-    // Offsets count from the end of the head, whose size does not depend on them.
-    const base = (try writeHead(arena, grids, compression, 0)).len;
-    const head = try writeHead(arena, grids, compression, base);
-    const bytes = try gpa.alloc(u8, head.len + encoder.blocks.items.len);
-    @memcpy(bytes[0..head.len], head);
-    @memcpy(bytes[head.len..], encoder.blocks.items);
-    return bytes;
+    // The offsets don't change the size of the head.
+    const uppers = (try writeHead(arena, grids, compression, 0, 0)).len;
+    const regions = uppers + encoder.uppers.items.len;
+    const head = try writeHead(arena, grids, compression, uppers, regions);
+    return std.mem.concat(gpa, u8, &.{ head, encoder.uppers.items, encoder.regions.items });
 }
 
 const GridEntry = struct { name: []const u8, levels: []const LevelEntry };
 const LevelEntry = struct { grid: *const picovdb.Grid, uppers: []pvdb.Upper };
 
-fn writeHead(arena: Allocator, entries: []const GridEntry, compression: Compression, base: u64) EncodeError![]u8 {
+/// Writes the head of a file whose upper blocks and region blocks start at these bytes.
+fn writeHead(arena: Allocator, entries: []const GridEntry, compression: Compression, uppers_start: u64, regions_start: u64) EncodeError![]u8 {
     var writer: laze.Writer = try .init(arena, pvdb.Head);
     const grids = try arena.alloc(pvdb.Grid, entries.len);
     for (grids, entries) |*grid, entry| {
@@ -357,8 +358,8 @@ fn writeHead(arena: Allocator, entries: []const GridEntry, compression: Compress
         for (levels, entry.levels) |*level, from| {
             const uppers = try arena.dupe(pvdb.Upper, from.uppers);
             for (uppers) |*upper| {
-                upper.offset += base;
-                upper.regions += base;
+                upper.offset += uppers_start;
+                upper.regions += regions_start;
             }
             level.* = .{ .bounds_min = from.grid.bounds_min, .bounds_max = from.grid.bounds_max, .uppers = try writer.list(pvdb.Upper, uppers) };
         }
@@ -412,13 +413,13 @@ const Encoder = struct {
     gpa: Allocator,
     file: *const picovdb.File,
     window: ?[]u8,
-    /// The blocks so far.
-    blocks: std.ArrayList(u8) = .empty,
-    /// The region blocks of the level, which follow all of its upper blocks.
+    /// The upper blocks come before all region blocks, so that one read right
+    /// after the head finds where everything is.
+    uppers: std.ArrayList(u8) = .empty,
     regions: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *Encoder) void {
-        self.blocks.deinit(self.gpa);
+        self.uppers.deinit(self.gpa);
         self.regions.deinit(self.gpa);
     }
 
@@ -449,7 +450,6 @@ const Encoder = struct {
 
         const grid = level.grid;
         const coded: Coded = .shape(@fromBackingInt(@intCast(grid.format)));
-        self.regions.clearRetainingCapacity();
         for (level.uppers, self.file.roots.items[grid.upper_start..][0..grid.upper_count], self.file.uppers.items[grid.upper_start..][0..grid.upper_count]) |*entry, root, *upper| {
             _ = scratch_state.reset(.retain_capacity);
             entry.* = .{ .origin = picovdb.keyToCoord(root.key), .size = 0, .offset = 0, .regions = self.regions.items.len };
@@ -466,11 +466,9 @@ const Encoder = struct {
                 // Constant slots have no surface, so no colors.
                 .channels = try writeChannels(&writer, grid, values.stored, &.{}),
             };
-            entry.offset = self.blocks.items.len;
-            entry.size = try self.append(&self.blocks, writer.finish(block));
+            entry.offset = self.uppers.items.len;
+            entry.size = try self.append(&self.uppers, writer.finish(block));
         }
-        for (level.uppers) |*entry| entry.regions += self.blocks.items.len;
-        try self.blocks.appendSlice(self.gpa, self.regions.items);
     }
 
     fn writeRegion(self: *Encoder, grid: *const picovdb.Grid, lower: *const picovdb.Lower) EncodeError!pvdb.Region {

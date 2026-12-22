@@ -63,48 +63,25 @@ struct Ray {
     direction: vec3f,
 }
 
-fn intersect_picovdb(
-    ray: Ray,
-    grid_index: u32,
-    hit_distance: ptr<function, f32>,
-    hit_normal: ptr<function, vec3f>,
-    hit_paint: ptr<function, vec4f>,
-    hit_iterations: ptr<function, u32>,
-) -> bool {
-    var t_enter = 0.0;
-    var t_leave = MAX_DIST;
+fn intersect_picovdb(ray: Ray, grid_index: u32, hit_paint: ptr<function, vec4f>) -> PicoVDBHit {
     let grid = &picovdb_grids[grid_index];
-    if (!picovdbHDDARayClip(vec3f((*grid).boundsMin), vec3f((*grid).boundsMax + vec3i(1)), ray.origin, &t_enter, 1.0 / ray.direction, &t_leave)) {
-        return false;
-    }
 
-    // A pixel covers the fewest voxels where the ray enters the grid.
-    let level = picovdbGetLevel(grid_index, t_enter * input.pixel_radius);
-    let origin = ray.origin / level.scale;
-    var accessor: PicoVDBReadAccessor;
-    picovdbReadAccessorInit(&accessor, level.grid);
-
-    // Inside Check (Works even if camera is in background space).
-    // Only probe when the origin is within grid bounds — outside them the
-    // origin can't be inside the surface. A single voxel's sign is enough; no
-    // trilinear.
-    if (t_enter == 0.0) {
-        let res = picovdbReadAccessorGetLevelIndex(&accessor, vec3i(floor(origin)));
-        if (picovdbGetValue(level.grid, res.index) < 0.0) {
-            *hit_distance = 0.0;
-            *hit_normal = -ray.direction;
-            *hit_paint = vec4f(0);
-            return true;
+    // A camera inside the solid hits it right away. A single voxel's sign is
+    // enough to tell.
+    if (all(ray.origin >= vec3f((*grid).boundsMin)) && all(ray.origin < vec3f((*grid).boundsMax + vec3i(1)))) {
+        var accessor: PicoVDBReadAccessor;
+        picovdbReadAccessorInit(&accessor, grid_index);
+        let res = picovdbReadAccessorGetLevelIndex(&accessor, vec3i(floor(ray.origin)));
+        if (picovdbGetValue(grid_index, res.index) < 0.0) {
+            return PicoVDBHit(true, 0.0, -ray.direction, PicoVDBLevel(grid_index, 1.0), 0u);
         }
     }
 
-    let hit = picovdbHDDAZeroCrossing(
-        &accessor, origin, 0.0, ray.direction, MAX_DIST, input.pixel_radius, hit_distance, hit_normal, hit_iterations,
-    );
-    if (hit) {
-        *hit_paint = picovdbSampleColor(&accessor, origin + ray.direction * *hit_distance);
+    let index_ray = PicoVDBRay(ray.origin, 0.0, ray.direction, MAX_DIST, 0.0, input.pixel_radius);
+    let hit = picovdbTrace(grid_index, index_ray);
+    if (hit.hit) {
+        *hit_paint = picovdbHitColor(index_ray, hit);
     }
-    *hit_distance *= level.scale;
     return hit;
 }
 
@@ -150,7 +127,11 @@ fn intersect_scene(world_ray: Ray, iterations: ptr<function, u32>) -> Intersecti
             case OBJECT_TYPE_VDB: {
                 // Skip fog grids during surface intersection — they use volumetric marching instead
                 if (picovdb_grids[obj.type_index].kind == PICOVDB_KIND_DISTANCE) {
-                    hit = intersect_picovdb(index_ray, obj.type_index, &hit_distance, &hit_normal, &hit_paint, &hit_iterations);
+                    let vdb_hit = intersect_picovdb(index_ray, obj.type_index, &hit_paint);
+                    hit = vdb_hit.hit;
+                    hit_distance = vdb_hit.distance;
+                    hit_normal = vdb_hit.normal;
+                    hit_iterations = vdb_hit.steps;
                 }
             }
             case OBJECT_TYPE_SDF: {
@@ -194,10 +175,8 @@ fn intersect_scene_shadow(world_ray: Ray, pixel_width: f32) -> bool {
         switch obj.object_type {
             case OBJECT_TYPE_VDB: {
                 if (picovdb_grids[obj.type_index].kind == PICOVDB_KIND_DISTANCE) {
-                    let level = picovdbGetLevel(obj.type_index, pixel_width * length(idx_dir_unnorm));
-                    var accessor: PicoVDBReadAccessor;
-                    picovdbReadAccessorInit(&accessor, level.grid);
-                    if (picovdbHDDAZeroCrossingAnyHit(&accessor, index_ray.origin / level.scale, 0.0, index_ray.direction, MAX_DIST)) {
+                    let width = pixel_width * length(idx_dir_unnorm);
+                    if (picovdbTrace(obj.type_index, PicoVDBRay(idx_origin, 0.0, idx_direction, MAX_DIST, width, 0.0)).hit) {
                         return true;
                     }
                 }

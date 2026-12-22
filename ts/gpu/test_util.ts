@@ -1,12 +1,13 @@
 // Shared helpers for the GPU tests.
 
 import assert from 'node:assert/strict';
-import { readBackU32 } from './device.ts';
-import type { EmitResult } from './emit.ts';
-import { emptyOpGrid, type OpGrid } from './opgrid.ts';
-import { createU32Buffer } from './device.ts';
 import * as gpu from '../gen/gpu.ts';
-import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, gridLeaves, type Format, type PicoVDBFile } from '../picovdb.ts';
+import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, gridBytes, gridLeaves, type Format, type PicoVDBFile } from '../picovdb.ts';
+import { picovdbWgsl } from '../shaders.ts';
+import { createU32Buffer, readBackU32 } from './device.ts';
+import type { EmitResult } from './emit.ts';
+import { Kernels, submitPass } from './kernels.ts';
+import { emptyOpGrid, type OpGrid } from './opgrid.ts';
 
 /** Fast equality for large typed arrays. assert.deepEqual takes minutes at this size. */
 export function assertU32ArrayEqual(got: Uint32Array, expected: Uint32Array, label: string): void {
@@ -98,7 +99,12 @@ export function storedAs(file: PicoVDBFile, format: Format): PicoVDBFile {
 
 /** Two files with one grid each as one file. */
 export function joinFiles(a: PicoVDBFile, b: PicoVDBFile): PicoVDBFile {
-  const join = (x: Uint32Array, y: Uint32Array) => new Uint32Array([...x, ...y]);
+  const join = <T extends Uint32Array<ArrayBuffer> | Uint8Array<ArrayBuffer>>(out: T, x: ArrayLike<number>, y: ArrayLike<number>): T => {
+    out.set(x);
+    out.set(y, x.length);
+    return out;
+  };
+  const joinU32 = (x: Uint32Array, y: Uint32Array): Uint32Array<ArrayBuffer> => join(new Uint32Array(x.length + y.length), x, y);
   // The second file's values follow the first's, without the bytes that no value uses.
   const bytes = a.values.length - VALUES_START;
   const values = bytes / FORMAT_SIZE[FORMATS[b.grids[0].format]];
@@ -109,11 +115,11 @@ export function joinFiles(a: PicoVDBFile, b: PicoVDBFile): PicoVDBFile {
   return {
     names: [...a.names, ...b.names],
     grids: [...a.grids, { ...b.grids[0], upperStart: upper, colors: colors === NONE ? NONE : colors + bytes / 4 }],
-    roots: join(a.roots, b.roots),
-    uppers: join(a.uppers, shiftNodes(b.uppers, UPPER_U32, [lower, 0, values])),
-    lowers: join(a.lowers, shiftNodes(b.lowers, LOWER_U32, [leaf, upper, values])),
-    leaves: join(a.leaves, shiftNodes(b.leaves, LEAF_U32, [0, lower, values])),
-    values: new Uint8Array([...a.values, ...b.values.subarray(VALUES_START)]),
+    roots: joinU32(a.roots, b.roots),
+    uppers: joinU32(a.uppers, shiftNodes(b.uppers, UPPER_U32, [lower, 0, values])),
+    lowers: joinU32(a.lowers, shiftNodes(b.lowers, LOWER_U32, [leaf, upper, values])),
+    leaves: joinU32(a.leaves, shiftNodes(b.leaves, LEAF_U32, [0, lower, values])),
+    values: join(new Uint8Array(a.values.length + b.values.length - VALUES_START), a.values, b.values.subarray(VALUES_START)),
   };
 }
 
@@ -252,3 +258,61 @@ export async function checkAnalytic(
   }
   return { band };
 }
+
+type P = [number, number, number];
+export type Ray = { origin: P; dir: P; tmin: number; tmax: number; grid?: number; width?: number; spread?: number };
+export type Hit = { value: number; distance: number; grid: number; steps: number; paint: number[]; normal: number[] };
+
+const traceWgsl = /* wgsl */ `
+@group(0) @binding(0) var<storage> picovdb_grids: array<PicoVDBGrid>;
+@group(0) @binding(1) var<storage> picovdb_roots: array<PicoVDBRoot>;
+@group(0) @binding(2) var<storage> picovdb_uppers: array<PicoVDBUpper>;
+@group(0) @binding(3) var<storage> picovdb_lowers: array<PicoVDBLower>;
+@group(0) @binding(4) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
+@group(0) @binding(5) var<storage> picovdb_buffer: array<u32>;
+@group(0) @binding(6) var<storage> rays: array<array<vec4f, 3>>; // origin tmin, direction tmax, grid width spread
+@group(0) @binding(7) var<storage, read_write> results: array<Result>;
+
+struct Result {
+    value: f32, // at the origin
+    distance: f32, // of the hit, or -1
+    grid: u32, // the level that was hit
+    steps: u32,
+    paint: vec4f,
+    normal: vec3f,
+}
+
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    let grid = u32(rays[id.x][2].x);
+    let ray = PicoVDBRay(rays[id.x][0].xyz, rays[id.x][0].w, rays[id.x][1].xyz, rays[id.x][1].w, rays[id.x][2].y, rays[id.x][2].z);
+    var acc: PicoVDBReadAccessor;
+    picovdbReadAccessorInit(&acc, grid);
+    let value = picovdbGetValue(grid, picovdbReadAccessorGetLevelIndex(&acc, vec3i(floor(ray.origin))).index);
+    let hit = picovdbTrace(grid, ray);
+    results[id.x] = Result(value, select(-1.0, hit.distance, hit.hit), hit.level.grid, hit.steps, picovdbHitColor(ray, hit), normalize(hit.normal));
+}
+`;
+
+/** The arrays of a file as buffers, in the order that shaders bind them. */
+export function uploadFile(device: GPUDevice, file: PicoVDBFile): GPUBuffer[] {
+  return [gridBytes(file.grids), file.roots, file.uppers, file.lowers, file.leaves, file.values].map((array) => createU32Buffer(device, new Uint32Array(array.buffer, array.byteOffset, array.byteLength / 4)));
+}
+
+/** Traces rays through the grids of a file, and looks up the value at each origin. */
+export async function traceRays(device: GPUDevice, arrays: GPUBuffer[], rays: Ray[]): Promise<Hit[]> {
+  const rayData = new Float32Array(rays.flatMap((r) => [...r.origin, r.tmin, ...r.dir, r.tmax, r.grid ?? 0, r.width ?? 0, r.spread ?? 0, 0]));
+  const results = createU32Buffer(device, new Uint32Array(rays.length * 12));
+  let kernels = tracers.get(device);
+  if (!kernels) tracers.set(device, (kernels = new Kernels(device, 'trace', traceWgsl + picovdbWgsl)));
+  submitPass(device, (pass) => kernels.dispatch(pass, 'main', rays.length, { ...arrays, 6: createU32Buffer(device, new Uint32Array(rayData.buffer)), 7: results }));
+  const words = await readBackU32(device, results, rays.length * 12);
+  const out = new Float32Array(words.buffer);
+  return rays.map((_, i) => {
+    const at = i * 12;
+    return { value: out[at], distance: out[at + 1], grid: words[at + 2], steps: words[at + 3], paint: [...out.subarray(at + 4, at + 8)], normal: [...out.subarray(at + 8, at + 11)] };
+  });
+}
+
+/** One pipeline per device, since it takes a while to compile. */
+const tracers = new WeakMap<GPUDevice, Kernels>();

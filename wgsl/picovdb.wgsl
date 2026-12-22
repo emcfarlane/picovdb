@@ -14,6 +14,8 @@ struct PicoVDBLevelIndex {
   index: u32,  // Index of its value. 0 is outside and 1 is inside, which have no stored value.
   isSurface: bool,
 }
+// In a region that is not loaded, the index is PICOVDB_INVALID_INDEX and
+// isSurface is true: a ray has to stop there too.
 
 // The nodes on the path to the last voxel read, as indices of their arrays.
 struct PicoVDBReadAccessor {
@@ -159,7 +161,11 @@ fn picovdbReadAccessorLowerGetLevelIndexAndCache(
     }
     let preceding_mask = (1u << bit_index) - 1u;
     if (!is_state) {
-        // Stored value: value & ~state
+        // Stored value: value & ~state. In a region that is not loaded every slot is
+        // one, so that the test for it is not on the way to a leaf.
+        if ((*lower).leafBase == PICOVDB_INVALID_INDEX) {
+            return PicoVDBLevelIndex(2u, PICOVDB_INVALID_INDEX, true);
+        }
         let index = (*lower).tileBase
             + (word.counts & 0xFFFFu)
             + countOneBits(word.value & ~word.state & preceding_mask);
@@ -362,12 +368,16 @@ fn picovdbGetStored(format: u32, index: u32) -> f32 {
     }
 }
 
+// What a region that is not loaded reads as. No grid has this value.
+const PICOVDB_UNKNOWN: f32 = 1e30;
+
 // The value at an index from picovdbReadAccessorGetLevelIndex.
 fn picovdbGetValue(gridIndex: u32, index: u32) -> f32 {
     let grid = &picovdb_grids[gridIndex];
     if (index < 2u) {
         return select((*grid).outside, (*grid).inside, index == 1u);
     }
+    if (index == PICOVDB_INVALID_INDEX) { return PICOVDB_UNKNOWN; }
     return (*grid).valueMin + picovdbGetStored((*grid).format, index) * (*grid).valueScale;
 }
 
@@ -448,102 +458,61 @@ fn picovdbSampleColor(acc: ptr<function, PicoVDBReadAccessor>, pos: vec3f) -> ve
     return vec4f(light / paint, paint / total);
 }
 
-// Zero-crossing detection for level set raymarching.
-fn picovdbHDDAZeroCrossing(
-    acc: ptr<function, PicoVDBReadAccessor>,
+// A ray through a grid, in voxels of the full resolution.
+struct PicoVDBRay {
     origin: vec3f,
     tmin: f32,
     direction: vec3f,
     tmax: f32,
-    pixel_radius: f32,
-    out_distance: ptr<function, f32>,
-    out_normal: ptr<function, vec3f>,
-    out_iterations: ptr<function, u32>,
-) -> bool {
-    let gridIndex = (*acc).grid;
-    let direction_inv = 1 / direction;
-    var tmin_mut = tmin;
-    var tmax_mut = tmax;
-    if (!picovdbHDDARayClip(vec3f(picovdb_grids[gridIndex].boundsMin), vec3f(picovdb_grids[gridIndex].boundsMax + vec3i(1)), origin, &tmin_mut, direction_inv, &tmax_mut)) {
-        *out_iterations = 0u;
-        return false;
-    }
-
-    // Get initial hierarchy level
-    let start_pos = origin + direction * tmin_mut;
-    let res0 = picovdbReadAccessorGetLevelIndex(acc, vec3i(floor(start_pos)));
-
-    var hdda: PicoVDBHDDA;
-    picovdbHDDAInit(&hdda, origin, tmin_mut, direction, tmax_mut, direction_inv, picovdbDimForLevel[res0.level]);
-
-    var step_count = 0u;
-    for (var i = 0; i < 512; i++) { // Fixed loop limit for GPU safety
-        step_count += 1u;
-        let result = picovdbReadAccessorGetLevelIndex(acc, hdda.voxel);
-        let target_dim = picovdbDimForLevel[result.level];
-
-        // If hierarchy changed, update HDDA and re-read
-        if (hdda.dim != target_dim) {
-            picovdbHDDAUpdate(&hdda, origin, target_dim, direction, direction_inv);
-            continue; // Re-evaluate with the new aligned voxel
-        }
-
-        if (hdda.dim == 1 && result.isSurface) {
-            let stencil = picovdbSampleStencil(acc, hdda.voxel);
-            let cone_radius = hdda.tmin * pixel_radius;
-            if (cone_radius < 0.5) {
-                // Voxel projects larger than a pixel — use analytical cubic solver
-                // for smooth, sub-voxel accurate intersection.
-                let o_local = clamp(origin + direction * hdda.tmin - vec3f(hdda.voxel), vec3f(0.0), vec3f(1.0));
-                let t_exit = min(min(hdda.next.x, hdda.next.y), min(hdda.next.z, hdda.tmax)) - hdda.tmin;
-                let hit = picovdbVoxelIntersect(o_local, direction, t_exit, stencil);
-                if (hit.hit) {
-                    *out_distance = hdda.tmin + hit.t;
-                    *out_normal = hit.normal;
-                    *out_iterations = step_count;
-                    return true;
-                }
-            } else {
-                let p_local = fract(origin + direction * hdda.tmin);
-                *out_distance = hdda.tmin;
-                *out_normal = picovdbTrilinearGradient(p_local, stencil);
-                *out_iterations = step_count;
-                return true;
-            }
-        }
-        // Step to next boundary
-        if (!picovdbHDDAStep(&hdda)) {
-            break;
-        }
-    }
-    *out_iterations = step_count;
-    return false;
+    // How wide its pixel is at the origin, and how much wider it gets per unit of
+    // distance. They pick the level. Once the ray has spread to half a voxel, a hit
+    // is only as exact as the voxel. A shadow ray has a width and no spread, so
+    // that it doesn't hit the surface that it leaves.
+    width: f32,
+    spread: f32,
 }
 
-// Occlusion-only variant of picovdbHDDAZeroCrossing.
-fn picovdbHDDAZeroCrossingAnyHit(
-    acc: ptr<function, PicoVDBReadAccessor>,
-    origin: vec3f,
-    tmin: f32,
-    direction: vec3f,
+struct PicoVDBHit {
+    hit: bool,
+    distance: f32, // along the ray
+    normal: vec3f, // not normalized
+    level: PicoVDBLevel, // the level that was hit
+    steps: u32, // of the walk, to show its cost
+}
+
+const PICOVDB_WALK_MISS = 0u;
+const PICOVDB_WALK_HIT = 1u;
+const PICOVDB_WALK_GAP = 2u; // tmin to tmax passes through a region that is not loaded
+
+struct PicoVDBWalk {
+    result: u32,
+    steps: u32,
+    tmin: f32, // of the hit, or where the gap starts
     tmax: f32,
-) -> bool {
-    let gridIndex = (*acc).grid;
+    normal: vec3f,
+}
+
+// Walks a ray through one grid, up to a surface or a gap. The ray is in voxels
+// of this grid.
+fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> PicoVDBWalk {
+    let grid = &picovdb_grids[(*acc).grid];
+    let origin = ray.origin;
+    let direction = ray.direction;
     let direction_inv = 1 / direction;
-    var tmin_mut = tmin;
-    var tmax_mut = tmax;
-    if (!picovdbHDDARayClip(vec3f(picovdb_grids[gridIndex].boundsMin), vec3f(picovdb_grids[gridIndex].boundsMax + vec3i(1)), origin, &tmin_mut, direction_inv, &tmax_mut)) {
-        return false;
+    var tmin = ray.tmin;
+    var tmax = ray.tmax;
+    var walk = PicoVDBWalk(PICOVDB_WALK_MISS, 0u, tmin, tmax, vec3f(0.0));
+    if (!picovdbHDDARayClip(vec3f((*grid).boundsMin), vec3f((*grid).boundsMax + vec3i(1)), origin, &tmin, direction_inv, &tmax)) {
+        return walk;
     }
 
     // Get initial hierarchy level
-    let start_pos = origin + direction * tmin_mut;
-    let res0 = picovdbReadAccessorGetLevelIndex(acc, vec3i(floor(start_pos)));
-
+    let start = picovdbReadAccessorGetLevelIndex(acc, vec3i(floor(origin + direction * tmin)));
     var hdda: PicoVDBHDDA;
-    picovdbHDDAInit(&hdda, origin, tmin_mut, direction, tmax_mut, direction_inv, picovdbDimForLevel[res0.level]);
+    picovdbHDDAInit(&hdda, origin, tmin, direction, tmax, direction_inv, picovdbDimForLevel[start.level]);
 
     for (var i = 0; i < 512; i++) { // Fixed loop limit for GPU safety
+        walk.steps += 1u;
         let result = picovdbReadAccessorGetLevelIndex(acc, hdda.voxel);
         let target_dim = picovdbDimForLevel[result.level];
 
@@ -553,12 +522,35 @@ fn picovdbHDDAZeroCrossingAnyHit(
             continue; // Re-evaluate with the new aligned voxel
         }
 
-        if (hdda.dim == 1 && result.isSurface) {
-            let stencil = picovdbSampleStencil(acc, hdda.voxel);
-            let o_local = clamp(origin + direction * hdda.tmin - vec3f(hdda.voxel), vec3f(0.0), vec3f(1.0));
-            let t_exit = min(min(hdda.next.x, hdda.next.y), min(hdda.next.z, hdda.tmax)) - hdda.tmin;
-            if (picovdbVoxelIntersect(o_local, direction, t_exit, stencil).hit) {
-                return true;
+        if (result.isSurface) {
+            let exit = min(min(hdda.next.x, hdda.next.y), min(hdda.next.z, hdda.tmax));
+            var stencil: PicoVDBStencil;
+            var is_gap = result.index == PICOVDB_INVALID_INDEX;
+            if (!is_gap) {
+                stencil = picovdbSampleStencil(acc, hdda.voxel);
+                // The last voxels of a region read their far corners from the next one.
+                is_gap = any((hdda.voxel & vec3i(127)) == vec3i(127)) && picovdbStencilIsUnknown(stencil);
+            }
+            if (is_gap) {
+                walk.result = PICOVDB_WALK_GAP;
+                walk.tmin = hdda.tmin;
+                walk.tmax = exit;
+                return walk;
+            }
+            let local = clamp(origin + direction * hdda.tmin - vec3f(hdda.voxel), vec3f(0.0), vec3f(1.0));
+            if (hdda.tmin * ray.spread >= 0.5) {
+                // The voxel is not wider than a pixel, so where it starts is close enough.
+                walk.result = PICOVDB_WALK_HIT;
+                walk.tmin = hdda.tmin;
+                walk.normal = picovdbTrilinearGradient(local, stencil);
+                return walk;
+            }
+            let hit = picovdbVoxelIntersect(local, direction, exit - hdda.tmin, stencil);
+            if (hit.hit) {
+                walk.result = PICOVDB_WALK_HIT;
+                walk.tmin = hdda.tmin + hit.t;
+                walk.normal = hit.normal;
+                return walk;
             }
         }
         // Step to next boundary
@@ -566,12 +558,79 @@ fn picovdbHDDAZeroCrossingAnyHit(
             break;
         }
     }
-    return false;
+    return walk;
+}
+
+// The first surface along a ray. Each part of the ray reads the level that
+// suits its pixel, and where that is not loaded, the next coarser one that is.
+//
+// Two levels don't meet exactly, but no ray slips through between them: one
+// that enters a cell behind its surface hits it there.
+fn picovdbTrace(grid: u32, ray: PicoVDBRay) -> PicoVDBHit {
+    var hit = PicoVDBHit(false, ray.tmax, vec3f(0.0), PicoVDBLevel(grid, 1.0), 0u);
+    var t = ray.tmin;
+    var tmax = ray.tmax;
+    let bounds_min = vec3f(picovdb_grids[grid].boundsMin);
+    let bounds_max = vec3f(picovdb_grids[grid].boundsMax + vec3i(1));
+    if (!picovdbHDDARayClip(bounds_min, bounds_max, ray.origin, &t, 1 / ray.direction, &tmax)) {
+        return hit;
+    }
+    var level = hit.level;
+    var end = t;
+    var is_fallback = false;
+    for (var i = 0; i < 256; i++) { // Fixed loop limit for GPU safety
+        if (!is_fallback) {
+            level = picovdbGetLevel(grid, ray.width + (t * ray.spread));
+            // Up to where the pixel has room for the next level.
+            end = tmax;
+            if (ray.spread > 0.0 && picovdb_grids[level.grid].coarser != PICOVDB_INVALID_INDEX) {
+                end = min(end, max(t, ((level.scale * 2.0) - ray.width) / ray.spread));
+            }
+        }
+        var acc: PicoVDBReadAccessor;
+        picovdbReadAccessorInit(&acc, level.grid);
+        let walk = picovdbWalk(&acc, PicoVDBRay(ray.origin / level.scale, t / level.scale, ray.direction, end / level.scale, ray.width / level.scale, ray.spread));
+        hit.steps += walk.steps;
+        if (walk.result == PICOVDB_WALK_HIT) {
+            hit.hit = true;
+            hit.distance = walk.tmin * level.scale;
+            hit.normal = walk.normal;
+            hit.level = level;
+            break;
+        }
+        let coarser = picovdb_grids[level.grid].coarser;
+        is_fallback = walk.result == PICOVDB_WALK_GAP && coarser != PICOVDB_INVALID_INDEX;
+        if (is_fallback) {
+            // Cross the gap in the coarser level, then come back to this one.
+            t = max(t, walk.tmin * level.scale);
+            end = min(end, walk.tmax * level.scale);
+            level = PicoVDBLevel(coarser, level.scale * 2.0);
+        } else {
+            // A little further, so that rounding doesn't leave it in the same cell.
+            t = end + max(1e-4, end * 1e-6);
+            if (t > tmax) { break; }
+        }
+    }
+    return hit;
+}
+
+// The paint where a ray hit, as picovdbSampleColor.
+fn picovdbHitColor(ray: PicoVDBRay, hit: PicoVDBHit) -> vec4f {
+    var acc: PicoVDBReadAccessor;
+    picovdbReadAccessorInit(&acc, hit.level.grid);
+    return picovdbSampleColor(&acc, (ray.origin + (ray.direction * hit.distance)) / hit.level.scale);
 }
 
 struct PicoVDBStencil {
     v000: f32, v001: f32, v010: f32, v011: f32,
     v100: f32, v101: f32, v110: f32, v111: f32,
+}
+
+// Whether a corner is in a region that is not loaded.
+fn picovdbStencilIsUnknown(s: PicoVDBStencil) -> bool {
+    let near = max(max(s.v000, s.v001), max(s.v010, s.v011));
+    let far = max(max(s.v100, s.v101), max(s.v110, s.v111));
+    return max(near, far) == PICOVDB_UNKNOWN;
 }
 
 // Values for the corner pair (ijk, ijk+z) within one leaf. Requires both

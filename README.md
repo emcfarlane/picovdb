@@ -16,6 +16,7 @@ Compact sparse volumetric data format optimized for WebGPU real-time rendering.
 - **WebGPU-native** data layout with WGSL shader library
 - **32-bit addressing** for better GPU compatibility
 - **Fast traversal** with hierarchical raymarching (HDDA)
+- **Loads what is in view.** Coarse levels come first, then the regions that the camera sees, within a memory budget
 - **Paint.** A surface can have a color per voxel, which edits carry along
 
 This repository includes, WGSL shader library, Typescript loader, GPU Modelling
@@ -32,8 +33,8 @@ of the same tree:
   Values are `u8`, `u16`, `f16`, or `f32`.
 - **In a file**, there are only masks and values. Integers are stored as
   differences and every 128³ region is compressed on its own, so that a
-  reader can fetch only the parts in view (the library loads whole files for
-  now). Counts and offsets are worked out on loading.
+  reader can fetch only the parts in view. Counts and offsets are worked out
+  on loading.
 
 A painted grid also has an RGBA color for each surface voxel, one whose cell
 the surface passes through. The colors come after the grid's values.
@@ -76,46 +77,62 @@ Then trace rays in a shader:
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) global_id: vec3u) {
-    // An accessor caches the path to the last leaf of one grid.
-    var accessor: PicoVDBReadAccessor;
-    picovdbReadAccessorInit(&accessor, 0u); // grid index
-
-    // Walk the ray to the surface. Rays are in voxels. pixel_radius is the
-    // width of a pixel per unit of distance: where a voxel is smaller than
-    // a pixel, the hit skips the exact surface solve. Zero always solves.
-    var distance: f32;
-    var normal: vec3f; // not normalized
-    var iterations: u32;
-    let hit = picovdbHDDAZeroCrossing(
-        &accessor, ray_origin, t_near, ray_direction, t_far, pixel_radius,
-        &distance, &normal, &iterations
-    );
+    // Rays are in voxels. The last two are the width of the pixel at the
+    // origin and how much wider it gets per unit of distance.
+    let ray = PicoVDBRay(ray_origin, t_near, ray_direction, t_far, 0.0, pixel_radius);
+    let hit = picovdbTrace(0u, ray); // grid index
+    if (hit.hit) {
+        let position = ray_origin + ray_direction * hit.distance;
+        let normal = normalize(hit.normal);
+    }
 }
 ```
 
 A grid can have coarser levels, each at half the resolution of the one
-before. Far away, trace the coarsest level whose voxels still fit in a
-pixel:
-
-```wgsl
-let level = picovdbGetLevel(0u, t_near * pixel_radius); // grid index, pixel width in voxels
-picovdbReadAccessorInit(&accessor, level.grid);
-let hit = picovdbHDDAZeroCrossing(
-    &accessor, ray_origin / level.scale, t_near / level.scale, ray_direction, t_far / level.scale, pixel_radius,
-    &distance, &normal, &iterations
-);
-distance *= level.scale;
-```
+before. The trace reads the coarsest level whose voxels still fit in the
+pixel, and moves on to the next level as the pixel gets wider. A width and a
+spread of zero always read the full resolution. For a shadow ray, pass the
+width of the pixel at the surface and no spread: a ray that spreads to half a
+voxel stops at the first surface voxel, which could be the one it leaves.
 
 On a painted grid, read the color at the hit. It is linear, and alpha is how
 much paint covers the material: 0 where the surface is bare.
 
 ```wgsl
-// The position is in voxels of the grid that the accessor reads, so before
-// distance is scaled.
-let paint = picovdbSampleColor(&accessor, ray_origin / level.scale + ray_direction * distance);
+let paint = picovdbHitColor(ray, hit);
 let albedo = mix(material.color, paint.rgb, paint.a);
 ```
+
+### Load what is in view
+
+`PicoVDBStream` loads a file by region, into buffers that never grow. Bind
+them once, and tell it before each frame what the camera sees:
+
+```ts
+import { PicoVDBStream, frustumPlanes } from '@emcfarlane/picovdb/stream';
+
+const stream = await PicoVDBStream.open(device, 'dragon.pvdb', { budget: 64 << 20 }); // bytes
+const { grids, roots, uppers, lowers, leaves, values } = stream.buffers;
+
+function frame() {
+  // Everything is in voxels. spread is the pixel_radius of the shader.
+  stream.update([{ eye, spread: pixelRadius, planes: frustumPlanes(clipFromVoxel) }]);
+  // ... trace as above
+}
+```
+
+`open` loads the coarsest level, so there is a whole model to draw from the
+start. Each region then comes at the level that its distance needs, the ones
+that would look coarsest first. A ray that comes to a region that isn't loaded
+crosses it in the next coarser level. When the budget is full, the regions that
+were in view longest ago make room.
+
+A model that shows up several times on screen needs one view for each place,
+in the same `update`. Apps that draw only on a change can pass `onload`.
+
+This needs a file with coarser levels, which the converter adds, and a server
+that answers range requests. Any other server sends the whole file, and the
+stream takes its regions from that.
 
 ## Modelling
 
@@ -207,14 +224,17 @@ It reads its arguments from `args` and its image from `image`. See `Paint` in
 
 **Try it in the demo.** The [live demo](https://emcfarlane.github.io/picovdb/demo/)
 exposes `space`, `scene.solid`, and the shape and paint functions in the browser
-console. `scene.solid` is the loaded model. Assign a solid or an op to render it. The following
-makes a half shell out of the model:
+console. `scene.solid` is a promise of the loaded model. Assign a solid or an op to render it.
+The following makes a half shell out of the model:
 
 ```js
-scene.solid = scene.solid.offset(2)
-  .subtract(scene.solid)
+const model = await scene.solid;
+scene.solid = model.offset(2)
+  .subtract(model)
   .subtract(box([4000, 0, 0], [4000, 4000, 4000]));
 ```
+
+Add `?budget=16` to the address to see it stream into 16 MB of GPU memory.
 
 ## Converting Files
 ```bash
