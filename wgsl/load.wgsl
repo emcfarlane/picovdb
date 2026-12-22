@@ -18,13 +18,6 @@ struct LoadParams {
 @group(0) @binding(4) var<storage, read_write> out_leaves: array<u32>;
 @group(0) @binding(5) var<storage, read_write> out_data: array<u32>;
 
-const DISPATCH_STRIDE: u32 = 65535u;
-const LEAF_U32: u32 = 52u; // 208 bytes
-
-fn globalIndex(wid: vec3<u32>, lid: vec3<u32>) -> u32 {
-    return (((wid.y * DISPATCH_STRIDE) + wid.x) * 256u) + lid.x;
-}
-
 @compute @workgroup_size(256)
 fn gather_leaves(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let j = globalIndex(wid, lid);

@@ -16,8 +16,9 @@
 // pass writes the band values into their slots.
 
 import { PICOVDB_LEAF_SIZE } from '../picovdb.ts';
+import { Scratch, createStorage, readBackTotals } from './device.ts';
+import { indexWgsl, submitCopies, submitPass, type Bindings, type Kernels } from './kernels.ts';
 import type { Scanner } from './scan.ts';
-import { checkBindingSize, dispatch2D, readBackTotals } from './device.ts';
 
 export const LEAF_U32 = PICOVDB_LEAF_SIZE / 4;
 
@@ -36,35 +37,34 @@ export interface OpGrid {
 }
 
 export function emptyOpGrid(device: GPUDevice, leafMin: [number, number, number] = [0, 0, 0], leafMax: [number, number, number] = [0, 0, 0]): OpGrid {
-  const placeholder = () => device.createBuffer({ size: 4, usage: GPUBufferUsage.STORAGE });
-  return { leafKeys: placeholder(), leaves: placeholder(), data: placeholder(), leafCount: 0, activeVoxels: 0, leafMin, leafMax };
+  const placeholder = (label: string) => createStorage(device, 0, label);
+  return { leafKeys: placeholder('empty keys'), leaves: placeholder('empty leaves'), data: placeholder('empty data'), leafCount: 0, activeVoxels: 0, leafMin, leafMax };
 }
 
-/** Prelude of every kernel: indexing, key packing, the leaf layout, and the writer. Kernels must declare params.half_width. */
-export const preludeWgsl = /* wgsl */ `
-const DISPATCH_STRIDE: u32 = 65535u;
+export function copyOpGrid(device: GPUDevice, grid: OpGrid): OpGrid {
+  if (grid.leafCount === 0) return emptyOpGrid(device, grid.leafMin, grid.leafMax);
+  const sizes = { leafKeys: grid.leafCount * 4, leaves: grid.leafCount * LEAF_U32 * 4, data: (2 + grid.activeVoxels) * 4 };
+  const leafKeys = createStorage(device, sizes.leafKeys, 'leaf keys');
+  const leaves = createStorage(device, sizes.leaves, 'leaves');
+  const data = createStorage(device, sizes.data, 'values');
+  submitCopies(device, [
+    [grid.leafKeys, leafKeys, 0, sizes.leafKeys],
+    [grid.leaves, leaves, 0, sizes.leaves],
+    [grid.data, data, 0, sizes.data],
+  ]);
+  return { ...grid, leafKeys, leaves, data };
+}
+
+export function destroyOpGrid(grid: OpGrid): void {
+  grid.leafKeys.destroy();
+  grid.leaves.destroy();
+  grid.data.destroy();
+}
+
+/** Prelude of the op grid kernels: indexing, the leaf layout, and the writer. Kernels must declare params.half_width. */
+export const preludeWgsl = indexWgsl + /* wgsl */ `
 const NOT_FOUND: u32 = 0xffffffffu;
 const LEAF_U32: u32 = ${LEAF_U32}u;
-
-fn globalIndex(wid: vec3<u32>, lid: vec3<u32>) -> u32 {
-    return (((wid.y * DISPATCH_STRIDE) + wid.x) * 256u) + lid.x;
-}
-
-fn unpack(key: u32) -> vec3<i32> {
-    return vec3<i32>(i32(key >> 20u), i32((key >> 10u) & 0x3ffu), i32(key & 0x3ffu));
-}
-
-fn pack(c: vec3<i32>) -> u32 {
-    return (u32(c.x) << 20u) | (u32(c.y) << 10u) | u32(c.z);
-}
-
-fn voxelOffset(ijk: vec3<i32>) -> u32 {
-    return (u32(ijk.x & 7) << 6u) | (u32(ijk.y & 7) << 3u) | u32(ijk.z & 7);
-}
-
-fn voxelLocal(n: u32) -> vec3<i32> {
-    return vec3<i32>(i32(n >> 6u), i32((n >> 3u) & 7u), i32(n & 7u));
-}
 
 // Writer bindings. w_counts and w_kept have one extra entry for the scan
 // totals.
@@ -226,90 +226,53 @@ fn ${p}_valueAt(ijk: vec3<i32>) -> f32 {
 `;
 }
 
-/** Host side of the writer. Construct one per output grid, run the kernel's mark pass with markBindings, then call finish. */
-export class GridWriter {
-  readonly device: GPUDevice;
-  readonly cand: number;
-  readonly candLeaves: GPUBuffer;
-  readonly counts: GPUBuffer;
-  readonly kept: GPUBuffer;
+/** A writer pass: its entry point, and the bindings besides the writer's own. */
+export interface WriterPass {
+  name: string;
+  bindings: Bindings;
+}
 
-  constructor(device: GPUDevice, cand: number) {
-    this.device = device;
-    this.cand = cand;
-    const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-    this.candLeaves = device.createBuffer({ size: Math.max(cand, 1) * LEAF_U32 * 4, usage: storage });
-    this.counts = device.createBuffer({ size: (cand + 1) * 4, usage: storage });
-    this.kept = device.createBuffer({ size: (cand + 1) * 4, usage: storage });
+/**
+ * Host side of the writer. Runs mark over the candidate leaves, drops the
+ * band-empty ones, and runs apply over the rest. candKeys holds the
+ * candidates that mark indexes. The caller owns the result.
+ */
+export async function writeOpGrid(
+  kernels: Kernels,
+  scanner: Scanner,
+  opts: {
+    candKeys: GPUBuffer;
+    candCount: number;
+    halfWidth: number;
+    leafMin: [number, number, number];
+    leafMax: [number, number, number];
+    mark: WriterPass;
+    apply: WriterPass;
   }
-
-  get markBindings(): Record<number, GPUBuffer> {
-    return { 41: this.candLeaves, 42: this.counts, 43: this.kept };
-  }
-
-  /**
-   * Scans the mark results, allocates the grid, runs the kernel's
-   * opgrid_compact pipeline, then runs apply with the output bindings.
-   * candKeys must be the candidate keys the mark pass indexed.
-   */
-  async finish(
-    scanner: Scanner,
-    compact: GPUComputePipeline,
-    candKeys: GPUBuffer,
-    halfWidth: number,
-    bounds: { leafMin: [number, number, number]; leafMax: [number, number, number] },
-    apply: (pass: GPUComputePassEncoder, bindings: Record<number, GPUBuffer>, leafCount: number) => void
-  ): Promise<OpGrid> {
-    const device = this.device;
-    const n = this.cand + 1;
-    {
-      const encoder = device.createCommandEncoder();
-      const pass = encoder.beginComputePass();
-      scanner.plan(this.kept, n).encode(pass);
-      scanner.plan(this.counts, n).encode(pass);
-      pass.end();
-      device.queue.submit([encoder.finish()]);
-    }
-    const [leafCount, activeVoxels] = await readBackTotals(device, [
-      { buffer: this.kept, index: this.cand },
-      { buffer: this.counts, index: this.cand },
-    ]);
-    const release = () => {
-      this.candLeaves.destroy();
-      this.counts.destroy();
-      this.kept.destroy();
-    };
-    if (leafCount === 0) {
-      release();
-      return emptyOpGrid(device, bounds.leafMin, bounds.leafMax);
-    }
-    checkBindingSize(device, leafCount * LEAF_U32 * 4, 'op grid leaves');
-    checkBindingSize(device, (2 + activeVoxels) * 4, 'op grid values');
-    const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-    const leafKeys = device.createBuffer({ size: leafCount * 4, usage: storage });
-    const leaves = device.createBuffer({ size: leafCount * LEAF_U32 * 4, usage: storage });
-    const data = device.createBuffer({ size: (2 + activeVoxels) * 4, usage: storage });
-    device.queue.writeBuffer(data, 0, new Float32Array([halfWidth, -halfWidth]));
-    {
-      const encoder = device.createCommandEncoder();
-      const pass = encoder.beginComputePass();
-      pass.setPipeline(compact);
-      pass.setBindGroup(
-        0,
-        device.createBindGroup({
-          layout: compact.getBindGroupLayout(0),
-          entries: Object.entries({ 40: candKeys, ...this.markBindings, 44: leafKeys, 45: leaves }).map(([binding, buffer]) => ({
-            binding: Number(binding),
-            resource: { buffer },
-          })),
-        })
-      );
-      dispatch2D(pass, Math.ceil(this.cand / 256));
-      apply(pass, { 44: leafKeys, 45: leaves, 46: data }, leafCount);
-      pass.end();
-      device.queue.submit([encoder.finish()]);
-    }
-    release();
-    return { leafKeys, leaves, data, leafCount, activeVoxels, leafMin: bounds.leafMin, leafMax: bounds.leafMax };
-  }
+): Promise<OpGrid> {
+  const { device } = kernels;
+  const { candKeys, candCount, halfWidth, leafMin, leafMax, mark, apply } = opts;
+  using scratch = new Scratch(device);
+  const candLeaves = scratch.storage(candCount * LEAF_U32 * 4, 'candidate leaves');
+  const counts = scratch.storage((candCount + 1) * 4, 'band counts');
+  const kept = scratch.storage((candCount + 1) * 4, 'kept flags');
+  submitPass(device, (pass) => {
+    kernels.run(pass, mark.name, candCount + 1, { ...mark.bindings, 41: candLeaves, 42: counts, 43: kept });
+    scanner.plan(scratch, kept, candCount + 1).encode(pass);
+    scanner.plan(scratch, counts, candCount + 1).encode(pass);
+  });
+  const [leafCount, activeVoxels] = await readBackTotals(device, [
+    { buffer: kept, index: candCount },
+    { buffer: counts, index: candCount },
+  ]);
+  if (leafCount === 0) return emptyOpGrid(device, leafMin, leafMax);
+  const leafKeys = createStorage(device, leafCount * 4, 'leaf keys');
+  const leaves = createStorage(device, leafCount * LEAF_U32 * 4, 'leaves');
+  const data = createStorage(device, (2 + activeVoxels) * 4, 'values');
+  device.queue.writeBuffer(data, 0, new Float32Array([halfWidth, -halfWidth]));
+  submitPass(device, (pass) => {
+    kernels.run(pass, 'opgrid_compact', candCount, { 40: candKeys, 41: candLeaves, 42: counts, 43: kept, 44: leafKeys, 45: leaves });
+    kernels.run(pass, apply.name, leafCount, { ...apply.bindings, 44: leafKeys, 45: leaves, 46: data });
+  });
+  return { leafKeys, leaves, data, leafCount, activeVoxels, leafMin, leafMax };
 }

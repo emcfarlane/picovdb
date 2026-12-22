@@ -50,9 +50,6 @@ struct EmitParams {
 @group(0) @binding(27) var<storage, read_write> idx: array<u32>;
 @group(0) @binding(28) var<storage, read_write> flat_lower: array<u32>;
 
-const LOWER_U32: u32 = 388u; // 1552 bytes
-const UPPER_U32: u32 = 3076u; // 12304 bytes
-
 // Signed value of voxel n of binned leaf c: its distance inside the band,
 // the background elsewhere.
 fn classifyValue(c: u32, n: u32) -> f32 {

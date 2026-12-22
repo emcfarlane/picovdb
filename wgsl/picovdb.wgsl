@@ -23,11 +23,11 @@ struct PicoVDBGrid {
   leafStart: u32,     // Index into leaves array (4 bytes)
   dataStart: u32,     // 16-byte index into data buffer (4 bytes)
   dataElemCount: u32, // Number of data elements for this grid (4 bytes)
-  gridType: u32,      // GRID_TYPE_SDF_FLOAT=1, GRID_TYPE_SDF_UINT8=2 (4 bytes)
+  gridType: u32,      // GRID_TYPE_SDF_FLOAT=1, GRID_TYPE_SDF_UINT8=2, GRID_TYPE_FOG_FLOAT=3 (4 bytes)
   _pad1: u32,
   indexBoundsMin: vec3i, // Index min (12 bytes)
   _pad2: u32,
-  indexBoundsMax: vec3i, // Index min (12 bytes)
+  indexBoundsMax: vec3i, // Index max (12 bytes)
   _pad3: u32,
 }
 
@@ -166,11 +166,12 @@ fn picovdbReadAccessorFindUpperIndex(
 ) -> i32 {
     let coordKey = picovdbCoordToKey(ijk);
     let startIndex = picovdb_grids[gridIndex].upperStart;
-    let endIndex = select(
-      picovdb_grids[gridIndex + 1u].upperStart, // false: use next grid's start
-      arrayLength(&picovdb_roots),              // true: use total roots count
-      arrayLength(&picovdb_grids) - 1u == gridIndex,
-    );
+    // The last grid ends with the uppers. The roots may have a padding entry
+    // after that, which would match the tile at the origin.
+    var endIndex = arrayLength(&picovdb_uppers);
+    if (gridIndex + 1u < arrayLength(&picovdb_grids)) {
+        endIndex = picovdb_grids[gridIndex + 1u].upperStart;
+    }
     for (var i = startIndex; i < endIndex; i++) {
         let root = picovdb_roots[i];
         if (coordKey.x == root.key.x && coordKey.y == root.key.y) {
@@ -393,7 +394,7 @@ fn picovdbHDDAStep(hdda: ptr<function, PicoVDBHDDA>) -> bool {
     return (*hdda).tmin <= (*hdda).tmax;
 }
 
-// Clip ray to bounding box
+// Clips the ray's range to a bounding box. Returns false when nothing is left.
 fn picovdbHDDARayClip(
     bbox_min: vec3f,
     bbox_max: vec3f,
@@ -408,10 +409,9 @@ fn picovdbHDDARayClip(
     let tmax3 = max(t0, t1);
     let tnear = max(tmin3.x, max(tmin3.y, tmin3.z));
     let tfar = min(tmax3.x, min(tmax3.y, tmax3.z));
-    let hit = tnear <= tfar;
     *tmin = max(*tmin, tnear);
     *tmax = min(*tmax, tfar);
-    return hit;
+    return *tmin <= *tmax;
 }
 
 // Dimension based on level (for HDDA stepping)
@@ -426,7 +426,7 @@ const picovdbDimForLevel = array(1, 8, 128, 4096);
 fn picovdbGetValue(gridIndex: u32, count: u32) -> f32 {
     let dataStart = picovdb_grids[gridIndex].dataStart;
     if (picovdb_grids[gridIndex].gridType == GRID_TYPE_SDF_UINT8) {
-        // The dataStart is in 16-byte units. Multiple by 8 (shift by 4) to get byte offset.
+        // The dataStart is in 16-byte units. Multiply by 16 (shift by 4) to get the byte offset.
         let byteOffset = (dataStart << 4u) + count;
         let u32Index = byteOffset >> 2u;
         let byteIndex = byteOffset & 3u;
@@ -510,9 +510,8 @@ fn picovdbHDDAZeroCrossing(
             if (cone_radius < 0.5) {
                 // Voxel projects larger than a pixel — use analytical cubic solver
                 // for smooth, sub-voxel accurate intersection.
-                //let o_local = origin + direction * hdda.tmin - vec3f(hdda.voxel);
                 let o_local = clamp(origin + direction * hdda.tmin - vec3f(hdda.voxel), vec3f(0.0), vec3f(1.0));
-                let t_exit = min(min(hdda.next.x, hdda.next.y), hdda.next.z) - hdda.tmin;
+                let t_exit = min(min(hdda.next.x, hdda.next.y), min(hdda.next.z, hdda.tmax)) - hdda.tmin;
                 let hit = picovdbVoxelIntersect(o_local, direction, t_exit, stencil);
                 if (hit.hit) {
                     *out_distance = hdda.tmin + hit.t;
@@ -573,7 +572,7 @@ fn picovdbHDDAZeroCrossingAnyHit(
         if (hdda.dim == 1 && result.isSurface) {
             let stencil = picovdbSampleStencil(acc, hdda.voxel);
             let o_local = clamp(origin + direction * hdda.tmin - vec3f(hdda.voxel), vec3f(0.0), vec3f(1.0));
-            let t_exit = min(min(hdda.next.x, hdda.next.y), hdda.next.z) - hdda.tmin;
+            let t_exit = min(min(hdda.next.x, hdda.next.y), min(hdda.next.z, hdda.tmax)) - hdda.tmin;
             if (picovdbVoxelIntersect(o_local, direction, t_exit, stencil).hit) {
                 return true;
             }

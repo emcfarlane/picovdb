@@ -3,9 +3,8 @@
 // end up with band voxels are kept.
 //
 // The old grid binds as old_keys, old_leaves, old_data. The host supplies
-// the candidate leaves. For a translation they are the old leaves and
-// their neighbors, deduped here. For an offset they are the leaves of the
-// distance table.
+// the candidate leaves. For a translation they are the leaves the old ones
+// land on. For an offset they are the leaves of the distance table.
 //
 // An offset uses only the old zero level set. The host extracts it
 // (extract.wgsl) and rasterizes exact distances to its triangles out to
@@ -17,29 +16,28 @@
 
 struct RemapParams {
     old_count: u32,
-    concat_count: u32,
     new_count: u32,
     mode: u32, // 0 offset, 1 translate
+    half_width: f32,
     shift: vec3<i32>, // translate, voxels
     amount: f32, // offset, voxels
-    nb_lo: vec3<i32>, // neighborhood box, leaf units
-    half_width: f32,
+    nb_lo: vec3<i32>, // translate, neighborhood box in leaf units
+    pad0: u32,
     nb_dims: vec3<i32>,
-    dist_count: u32, // offset, leaves in the distance table
-    delta: vec3<i32>, // rebase, leaf units
     pad1: u32,
+    delta: vec3<i32>, // rebase, leaf units
+    pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: RemapParams;
 @group(0) @binding(1) var<storage, read> old_keys: array<u32>;
 @group(0) @binding(2) var<storage, read> old_leaves: array<u32>;
-@group(0) @binding(3) var<storage, read_write> concat_keys: array<u32>;
-@group(0) @binding(4) var<storage, read_write> flags: array<u32>;
+@group(0) @binding(3) var<storage, read_write> cand_keys: array<u32>;
 @group(0) @binding(5) var<storage, read_write> new_keys: array<u32>;
 @group(0) @binding(6) var<storage, read> old_data: array<u32>;
-// Offset only. new_keys is the sorted leaf table of the distances,
-// dist_count long. dist_values holds their squared distances as f32 bits,
-// INF_BITS beyond the reach.
+// Offset only. new_keys is the sorted leaf table of the distances.
+// dist_values holds their squared distances as f32 bits, INF_BITS beyond
+// the reach.
 @group(0) @binding(9) var<storage, read> dist_values: array<u32>;
 
 const INF_BITS: u32 = 0x7f800000u;
@@ -54,8 +52,8 @@ fn rebase(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) l
     new_keys[i] = pack(unpack(old_keys[i]) + params.delta);
 }
 
-// One candidate per old leaf and neighborhood cell, after the old keys.
-// Cells outside the key range repeat the leaf's own key.
+// One candidate per old leaf and neighborhood cell. Cells outside the key
+// range repeat the leaf's own key.
 @compute @workgroup_size(256)
 fn generate_candidates(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = globalIndex(wid, lid);
@@ -72,33 +70,7 @@ fn generate_candidates(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_inv
     if (all(c >= vec3<i32>(0)) && all(c <= vec3<i32>(1023))) {
         key = pack(c);
     }
-    concat_keys[params.old_count + i] = key;
-}
-
-// flags has one extra entry for the scan total.
-@compute @workgroup_size(256)
-fn mark_unique(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let i = globalIndex(wid, lid);
-    if (i > params.concat_count) {
-        return;
-    }
-    if (i == params.concat_count) {
-        flags[i] = 0u;
-        return;
-    }
-    flags[i] = select(0u, 1u, i == 0u || concat_keys[i] != concat_keys[i - 1u]);
-}
-
-// flags now holds the scanned unique positions.
-@compute @workgroup_size(256)
-fn compact_unique(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let i = globalIndex(wid, lid);
-    if (i >= params.concat_count) {
-        return;
-    }
-    if (i == 0u || concat_keys[i] != concat_keys[i - 1u]) {
-        new_keys[flags[i]] = concat_keys[i];
-    }
+    cand_keys[i] = key;
 }
 
 // Squared distance to the old surface at a relative voxel coordinate, as
@@ -110,7 +82,7 @@ fn distSqBitsAt(ijk: vec3<i32>) -> u32 {
     }
     let key = pack(leaf);
     var lo = 0u;
-    var hi = params.dist_count;
+    var hi = params.new_count;
     while (lo < hi) {
         let mid = (lo + hi) >> 1u;
         if (new_keys[mid] < key) {
@@ -119,7 +91,7 @@ fn distSqBitsAt(ijk: vec3<i32>) -> u32 {
             hi = mid;
         }
     }
-    if (lo < params.dist_count && new_keys[lo] == key) {
+    if (lo < params.new_count && new_keys[lo] == key) {
         return dist_values[(lo * 512u) + voxelOffset(ijk)];
     }
     return INF_BITS;

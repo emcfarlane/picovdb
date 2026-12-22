@@ -2,11 +2,11 @@
     .name = .picovdb,
     .version = "0.0.0",
     .fingerprint = 0x1179013ac30aff1a,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .openvdb = .{
-            .url = "https://github.com/AcademySoftwareFoundation/openvdb/archive/refs/tags/v13.0.0.tar.gz",
-            .hash = "N-V-__8AAL_dUAFqAwgdNbiQweFikEaFUuflWBm44TIMwNYd",
+            .url = "https://github.com/AcademySoftwareFoundation/openvdb/archive/refs/tags/v14.0.0.tar.gz",
+            .hash = "N-V-__8AAEdojgGgTcfxobxoZ47jHa5oDBBDElfxzlNJERVd",
         },
     },
     .paths = .{

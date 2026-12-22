@@ -1,7 +1,10 @@
 // PicoVDB file format
 
-// "PicoVDB0" in hex little endian  
+// "PicoVDB0" in hex little endian
 export const PICOVDB_MAGIC = [0x6f636950, 0x30424456];
+
+/** The format version this reader understands. */
+export const PICOVDB_VERSION = 0;
 
 // Grid type constants
 export const GRID_TYPE_SDF_FLOAT = 1;
@@ -12,7 +15,6 @@ export const PICOVDB_FILE_HEADER_SIZE = 32;
 export const PICOVDB_GRID_SIZE = 64;
 export const PICOVDB_ROOT_SIZE = 8;
 export const PICOVDB_NODE_MASK_SIZE = 12;
-export const PICOVDB_LEAF_MASK_SIZE = 8;
 export const PICOVDB_UPPER_SIZE = 12304;
 export const PICOVDB_LOWER_SIZE = 1552;
 export const PICOVDB_LEAF_SIZE = 208;
@@ -37,7 +39,7 @@ export interface PicoVDBGrid {
   dataElemCount: number;
   gridType: number;
   indexBoundsMin: Int32Array, // 3 elements (min)
-  indexBoundsMax: Int32Array, // 6 elements (max)
+  indexBoundsMax: Int32Array, // 3 elements (max)
 }
 
 export interface PicoVDBRoot {
@@ -56,22 +58,11 @@ export interface PicoVDBNodeElement {
   packedLocalIndex: number; // (localState_u16 << 16) | localValue_u16
 }
 
-export interface PicoVDBUpper {
+/** An upper, lower, or leaf node. The levels differ only in their element count. */
+export interface PicoVDBNode {
   baseInsideIndex: number;
   baseActiveIndex: number;
-  elements: PicoVDBNodeElement[]; // 1024 elements
-}
-
-export interface PicoVDBLower {
-  baseInsideIndex: number;
-  baseActiveIndex: number;
-  elements: PicoVDBNodeElement[]; // 128 elements
-}
-
-export interface PicoVDBLeaf {
-  baseInsideIndex: number;
-  baseActiveIndex: number;
-  elements: PicoVDBNodeElement[]; // 16 elements
+  elements: PicoVDBNodeElement[]; // 1024 for an upper, 128 for a lower, 16 for a leaf
 }
 
 export class PicoVDBFile {
@@ -89,48 +80,42 @@ export class PicoVDBFile {
   leavesBuffer: Uint8Array<ArrayBuffer>;
   dataBuffer: Uint8Array<ArrayBuffer>;
 
+  /** Throws when the buffer is not a complete picovdb file of a version this reader understands. */
   constructor(buffer: ArrayBuffer) {
+    if (buffer.byteLength < PICOVDB_FILE_HEADER_SIZE) {
+      throw new Error(`Truncated PicoVDB file: ${buffer.byteLength} bytes is less than the header`);
+    }
     this.buffer = buffer;
     this.view = new DataView(buffer);
-
-    let offset = 0;
-
-    // Parse header
-    this.header = {
-      magic: [this.view.getUint32(offset + 0, true), this.view.getUint32(offset + 4, true)],
-      version: this.view.getUint32(offset + 8, true),
-      gridCount: this.view.getUint32(offset + 12, true),
-      upperCount: this.view.getUint32(offset + 16, true),
-      lowerCount: this.view.getUint32(offset + 20, true),
-      leafCount: this.view.getUint32(offset + 24, true),
-      dataCount: this.view.getUint32(offset + 28, true),
-    };
-    offset += PICOVDB_FILE_HEADER_SIZE;
+    const [magic0, magic1, version, gridCount, upperCount, lowerCount, leafCount, dataCount] = Array.from({ length: 8 }, (_, i) => this.view.getUint32(i * 4, true));
+    this.header = { magic: [magic0, magic1], version, gridCount, upperCount, lowerCount, leafCount, dataCount };
 
     // Validate magic
     if (this.header.magic[0] !== PICOVDB_MAGIC[0] || this.header.magic[1] !== PICOVDB_MAGIC[1]) {
       throw new Error(`Invalid PicoVDB magic: [0x${this.header.magic[0].toString(16)}, 0x${this.header.magic[1].toString(16)}]`);
     }
 
-    // Create buffer slices for WebGPU
-    this.gridsBuffer = new Uint8Array(buffer, offset, this.header.gridCount * PICOVDB_GRID_SIZE);
-    offset += this.header.gridCount * PICOVDB_GRID_SIZE;
+    if (version !== PICOVDB_VERSION) {
+      throw new Error(`Unsupported PicoVDB version ${version}, expected ${PICOVDB_VERSION}`);
+    }
 
-    const rootCount = this.getRootCountPadded()
-    this.rootsBuffer = new Uint8Array(buffer, offset, rootCount * PICOVDB_ROOT_SIZE);
-    offset += rootCount * PICOVDB_ROOT_SIZE;
-
-    this.uppersBuffer = new Uint8Array(buffer, offset, this.header.upperCount * PICOVDB_UPPER_SIZE);
-    offset += this.header.upperCount * PICOVDB_UPPER_SIZE;
-
-    this.lowersBuffer = new Uint8Array(buffer, offset, this.header.lowerCount * PICOVDB_LOWER_SIZE);
-    offset += this.header.lowerCount * PICOVDB_LOWER_SIZE;
-
-    this.leavesBuffer = new Uint8Array(buffer, offset, this.header.leafCount * PICOVDB_LEAF_SIZE);
-    offset += this.header.leafCount * PICOVDB_LEAF_SIZE;
-
-    this.dataBuffer = new Uint8Array(buffer, offset, this.header.dataCount * PICOVDB_DATA_SIZE);
-    offset += this.header.dataCount * PICOVDB_DATA_SIZE;
+    // Slice the sections for WebGPU.
+    let offset = PICOVDB_FILE_HEADER_SIZE;
+    const section = (count: number, size: number): Uint8Array<ArrayBuffer> => {
+      const end = offset + count * size;
+      if (end > buffer.byteLength) {
+        throw new Error(`Truncated PicoVDB file: ${buffer.byteLength} bytes, the header describes at least ${end}`);
+      }
+      const bytes = new Uint8Array(buffer, offset, count * size);
+      offset = end;
+      return bytes;
+    };
+    this.gridsBuffer = section(gridCount, PICOVDB_GRID_SIZE);
+    this.rootsBuffer = section(this.getRootCountPadded(), PICOVDB_ROOT_SIZE);
+    this.uppersBuffer = section(upperCount, PICOVDB_UPPER_SIZE);
+    this.lowersBuffer = section(lowerCount, PICOVDB_LOWER_SIZE);
+    this.leavesBuffer = section(leafCount, PICOVDB_LEAF_SIZE);
+    this.dataBuffer = section(dataCount, PICOVDB_DATA_SIZE);
   }
 
   getSize(): number {
@@ -142,9 +127,7 @@ export class PicoVDBFile {
       throw new Error(`Grid index ${index} out of bounds (max: ${this.header.gridCount - 1})`);
     }
 
-    const baseOffset = PICOVDB_FILE_HEADER_SIZE + index * PICOVDB_GRID_SIZE;
-    const offset = baseOffset;
-
+    const offset = this.gridsBuffer.byteOffset + index * PICOVDB_GRID_SIZE;
     return {
       gridIndex: this.view.getUint32(offset + 0, true),
       upperStart: this.view.getUint32(offset + 4, true),
@@ -175,112 +158,43 @@ export class PicoVDBFile {
   }
 
   getRootCountPadded(): number {
-    return ((this.header.upperCount + 1) / 2 | 0) * 2 // Padding to even number
+    return Math.ceil(this.header.upperCount / 2) * 2; // 16 byte alignment
   }
 
   getRoot(index: number): PicoVDBRoot {
     if (index >= this.header.upperCount) {
       throw new Error(`Root index ${index} out of bounds (max: ${this.header.upperCount - 1})`);
     }
-    const baseOffset = PICOVDB_FILE_HEADER_SIZE +
-      this.header.gridCount * PICOVDB_GRID_SIZE +
-      index * PICOVDB_ROOT_SIZE;
-    return {
-      key: [
-        this.view.getUint32(baseOffset + 0, true),
-        this.view.getUint32(baseOffset + 4, true),
-      ],
-    };
+    const offset = this.rootsBuffer.byteOffset + index * PICOVDB_ROOT_SIZE;
+    return { key: [this.view.getUint32(offset, true), this.view.getUint32(offset + 4, true)] };
   }
 
-  getUpper(index: number): PicoVDBUpper {
-    if (index >= this.header.upperCount) {
-      throw new Error(`Upper index ${index} out of bounds (max: ${this.header.upperCount - 1})`);
-    }
-
-    const baseOffset = PICOVDB_FILE_HEADER_SIZE +
-      this.header.gridCount * PICOVDB_GRID_SIZE +
-      this.getRootCountPadded() * PICOVDB_ROOT_SIZE +
-      index * PICOVDB_UPPER_SIZE;
-
-    let offset = baseOffset;
-    const baseInsideIndex = this.view.getUint32(offset + 0, true);
-    console.assert(this.view.getUint32(offset + 4, true) === 0, 'baseInsideIndex high u32 must be 0');
-    const baseActiveIndex = this.view.getUint32(offset + 8, true);
-    console.assert(this.view.getUint32(offset + 12, true) === 0, 'baseActiveIndex high u32 must be 0');
-    offset += 16;
-
-    const elements: PicoVDBNodeElement[] = [];
-    for (let i = 0; i < 1024; i++) {
-      const maskOffset = offset + i * PICOVDB_NODE_MASK_SIZE;
-      elements.push({
-        stateMask: this.view.getUint32(maskOffset + 0, true),
-        valueMask: this.view.getUint32(maskOffset + 4, true),
-        packedLocalIndex: this.view.getUint32(maskOffset + 8, true),
-      });
-    }
-    return { baseInsideIndex, baseActiveIndex, elements };
+  getUpper(index: number): PicoVDBNode {
+    return this.getNode('Upper', this.uppersBuffer, PICOVDB_UPPER_SIZE, index);
   }
 
-  getLower(index: number): PicoVDBLower {
-    if (index >= this.header.lowerCount) {
-      throw new Error(`Lower index ${index} out of bounds (max: ${this.header.lowerCount - 1})`);
-    }
-
-    const baseOffset = PICOVDB_FILE_HEADER_SIZE +
-      this.header.gridCount * PICOVDB_GRID_SIZE +
-      this.getRootCountPadded() * PICOVDB_ROOT_SIZE +
-      this.header.upperCount * PICOVDB_UPPER_SIZE +
-      index * PICOVDB_LOWER_SIZE;
-
-    let offset = baseOffset;
-    const baseInsideIndex = this.view.getUint32(offset + 0, true);
-    console.assert(this.view.getUint32(offset + 4, true) === 0, 'baseInsideIndex high u32 must be 0');
-    const baseActiveIndex = this.view.getUint32(offset + 8, true);
-    console.assert(this.view.getUint32(offset + 12, true) === 0, 'baseActiveIndex high u32 must be 0');
-    offset += 16;
-
-    const elements: PicoVDBNodeElement[] = [];
-    for (let i = 0; i < 128; i++) {
-      const maskOffset = offset + i * PICOVDB_NODE_MASK_SIZE;
-      elements.push({
-        stateMask: this.view.getUint32(maskOffset + 0, true),
-        valueMask: this.view.getUint32(maskOffset + 4, true),
-        packedLocalIndex: this.view.getUint32(maskOffset + 8, true),
-      });
-    }
-    return { baseInsideIndex, baseActiveIndex, elements };
+  getLower(index: number): PicoVDBNode {
+    return this.getNode('Lower', this.lowersBuffer, PICOVDB_LOWER_SIZE, index);
   }
 
-  getLeaf(index: number): PicoVDBLeaf {
-    if (index >= this.header.leafCount) {
-      throw new Error(`Leaf index ${index} out of bounds (max: ${this.header.leafCount - 1})`);
-    }
+  getLeaf(index: number): PicoVDBNode {
+    return this.getNode('Leaf', this.leavesBuffer, PICOVDB_LEAF_SIZE, index);
+  }
 
-    const baseOffset = PICOVDB_FILE_HEADER_SIZE +
-      this.header.gridCount * PICOVDB_GRID_SIZE +
-      this.getRootCountPadded() * PICOVDB_ROOT_SIZE +
-      this.header.upperCount * PICOVDB_UPPER_SIZE +
-      this.header.lowerCount * PICOVDB_LOWER_SIZE +
-      index * PICOVDB_LEAF_SIZE;
-
-    let offset = baseOffset;
-    const baseInsideIndex = this.view.getUint32(offset + 0, true);
-    console.assert(this.view.getUint32(offset + 4, true) === 0, 'baseInsideIndex high u32 must be 0');
-    const baseActiveIndex = this.view.getUint32(offset + 8, true);
-    console.assert(this.view.getUint32(offset + 12, true) === 0, 'baseActiveIndex high u32 must be 0');
-    offset += 16;
-
+  private getNode(level: string, section: Uint8Array, size: number, index: number): PicoVDBNode {
+    const count = section.byteLength / size;
+    if (index >= count) throw new Error(`${level} index ${index} out of bounds (max: ${count - 1})`);
+    const start = section.byteOffset + index * size;
     const elements: PicoVDBNodeElement[] = [];
-    for (let i = 0; i < 16; i++) {
-      const maskOffset = offset + i * PICOVDB_NODE_MASK_SIZE;
+    // The node header is two u64 indices whose high words are zero.
+    for (let offset = start + 16; offset < start + size; offset += PICOVDB_NODE_MASK_SIZE) {
       elements.push({
-        stateMask: this.view.getUint32(maskOffset + 0, true),
-        valueMask: this.view.getUint32(maskOffset + 4, true),
-        packedLocalIndex: this.view.getUint32(maskOffset + 8, true),
+        stateMask: this.view.getUint32(offset, true),
+        valueMask: this.view.getUint32(offset + 4, true),
+        packedLocalIndex: this.view.getUint32(offset + 8, true),
       });
     }
-    return { baseInsideIndex, baseActiveIndex, elements };
+    return { baseInsideIndex: this.view.getUint32(start, true), baseActiveIndex: this.view.getUint32(start + 8, true), elements };
   }
 
   getVoxelCount(): number {
@@ -290,63 +204,19 @@ export class PicoVDBFile {
     }
     return count
   }
-
-  // TODO: this needs to use the dataStart to first slice the dataBuffer in 16 byte chunks
-  // then capture the value with the dataElemCount.
-  //getGridFloat(grid: PicoVDBGrid, index: number): number {
-  //  const dataPtr = new Float32Array(this.dataBuffer.buffer, this.dataBuffer.byteOffset);
-  //  return dataPtr[grid.dataIndex / 4 + index]; // dataIndex is in bytes, convert to float index
-  //}
 }
 
-export async function fetchPicoVDB(
-  url: string,
-  options: RequestInit = {}
-): Promise<PicoVDBFile> {
-  const response = await fetch(url, {
-    ...options,
-    headers: {
-      'Accept': 'application/octet-stream',
-      ...options.headers,
-    },
-  });
-
+/** Fetches a .pvdb file. A gzipped file is recognised by its content, whatever its name or headers. */
+export async function fetchPicoVDB(url: string, options: RequestInit = {}): Promise<PicoVDBFile> {
+  const headers = new Headers(options.headers);
+  if (!headers.has('Accept')) headers.set('Accept', 'application/octet-stream');
+  const response = await fetch(url, { ...options, headers });
   if (!response.ok) {
     throw new Error(`Failed to load PicoVDB: ${response.status} ${response.statusText}`);
   }
-
-  // We check the Content-Type, Content-Encoding, and the URL extension as a fallback
-  const contentType = response.headers.get('Content-Type') ?? '';
-  const contentEncoding = response.headers.get('Content-Encoding') ?? '';
-  const isGzipped =
-    url.endsWith('.gz') ||
-    contentType.includes('gzip') ||
-    contentEncoding.includes('gzip');
-
-  let buffer: ArrayBuffer;
-
-  // If the browser already handled decompression (via Content-Encoding),
-  // we don't need to do it manually.
-  if (isGzipped && contentEncoding !== 'gzip') {
-    if (typeof DecompressionStream === 'undefined') {
-      throw new Error('Gzip decompression requires DecompressionStream API support.');
-    }
-
-    const decompressionStream = new DecompressionStream('gzip');
-    const stream = response.body!.pipeThrough(decompressionStream);
-    buffer = await new Response(stream).arrayBuffer();
-  } else {
-    buffer = await response.arrayBuffer();
-  }
-
-  // Ensure 4-byte alignment.
-  const remainder = buffer.byteLength % 4;
-  const alignedBuffer = remainder === 0
-    ? buffer
-    : new ArrayBuffer(buffer.byteLength + (4 - remainder));
-
-  if (remainder !== 0) {
-    new Uint8Array(alignedBuffer).set(new Uint8Array(buffer));
-  }
-  return new PicoVDBFile(alignedBuffer);
+  const buffer = await response.arrayBuffer();
+  const [b0, b1] = new Uint8Array(buffer, 0, Math.min(2, buffer.byteLength));
+  if (b0 !== 0x1f || b1 !== 0x8b) return new PicoVDBFile(buffer);
+  const inflated = new Response(buffer).body!.pipeThrough(new DecompressionStream('gzip'));
+  return new PicoVDBFile(await new Response(inflated).arrayBuffer());
 }

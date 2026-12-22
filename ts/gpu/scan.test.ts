@@ -1,5 +1,5 @@
 import { test } from 'bun:test';
-import { hasWebGPU, requestDevice, createU32Buffer, readBackU32 } from './device.ts';
+import { Scratch, hasWebGPU, requestDevice, createU32Buffer, readBackU32 } from './device.ts';
 import { mulberry32, assertU32ArrayEqual } from './test_util.ts';
 import { Scanner } from './scan.ts';
 
@@ -26,7 +26,8 @@ test.skipIf(!gpu)('exclusive scan matches JS reference', async () => {
     const expected = exclusiveScanRef(input);
 
     const buffer = createU32Buffer(device, input);
-    const plan = scanner.plan(buffer, n);
+    using scratch = new Scratch(device);
+    const plan = scanner.plan(scratch, buffer, n);
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginComputePass();
     plan.encode(pass);

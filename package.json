@@ -18,11 +18,11 @@
     "dev": "mkdir -p demo/models && cp data/*.pvdb.gz demo/models/ && (bun run watch:demo & bun run serve)"
   },
   "devDependencies": {
-    "@types/bun": "latest",
-    "@webgpu/types": "^0.1.60",
+    "@types/bun": "^1.5.0",
+    "@webgpu/types": "^0.1.74",
     "lil-gui": "^0.21.0",
-    "typescript": "^5.9.0",
-    "webgpu": "^0.3.0",
-    "wgpu-matrix": "^3.4.0"
+    "typescript": "^7.1.2",
+    "webgpu": "^0.6.2",
+    "wgpu-matrix": "^3.4.3"
   }
 }

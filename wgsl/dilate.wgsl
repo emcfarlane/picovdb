@@ -13,9 +13,7 @@
 
 struct DilateParams {
     old_count: u32,
-    spawn_count: u32,
     new_count: u32,
-    pad: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: DilateParams;
@@ -23,24 +21,9 @@ struct DilateParams {
 @group(0) @binding(2) var<storage, read> old_masks: array<u32>;
 @group(0) @binding(3) var<storage, read_write> counts: array<u32>;
 @group(0) @binding(4) var<storage, read_write> spawn_keys: array<u32>;
-@group(0) @binding(5) var<storage, read_write> flags: array<u32>;
-@group(0) @binding(6) var<storage, read_write> new_keys: array<u32>;
+@group(0) @binding(6) var<storage, read> new_keys: array<u32>;
 @group(0) @binding(7) var<storage, read_write> new_masks: array<u32>;
 @group(0) @binding(8) var<storage, read_write> clipped: atomic<u32>;
-
-const DISPATCH_STRIDE: u32 = 65535u;
-
-fn globalIndex(wid: vec3<u32>, lid: vec3<u32>) -> u32 {
-    return (((wid.y * DISPATCH_STRIDE) + wid.x) * 256u) + lid.x;
-}
-
-fn unpack(key: u32) -> vec3<i32> {
-    return vec3<i32>(i32(key >> 20u), i32((key >> 10u) & 0x3ffu), i32(key & 0x3ffu));
-}
-
-fn pack(c: vec3<i32>) -> u32 {
-    return (u32(c.x) << 20u) | (u32(c.y) << 10u) | u32(c.z);
-}
 
 fn inRange(c: vec3<i32>) -> bool {
     return all(c >= vec3<i32>(0)) && all(c <= vec3<i32>(1023));
@@ -133,32 +116,6 @@ fn emit_spawn(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_i
     let i = globalIndex(wid, lid);
     if (i < params.old_count) {
         let unused = spawn(i, true, counts[i]);
-    }
-}
-
-// flags has one extra entry so the scanned total lands in the last slot.
-@compute @workgroup_size(256)
-fn mark_unique(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let i = globalIndex(wid, lid);
-    if (i > params.spawn_count) {
-        return;
-    }
-    if (i == params.spawn_count) {
-        flags[i] = 0u;
-        return;
-    }
-    flags[i] = select(0u, 1u, i == 0u || spawn_keys[i] != spawn_keys[i - 1u]);
-}
-
-// flags now holds the scanned unique positions.
-@compute @workgroup_size(256)
-fn compact_unique(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let i = globalIndex(wid, lid);
-    if (i >= params.spawn_count) {
-        return;
-    }
-    if (i == 0u || spawn_keys[i] != spawn_keys[i - 1u]) {
-        new_keys[flags[i]] = spawn_keys[i];
     }
 }
 

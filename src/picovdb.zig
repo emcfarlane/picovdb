@@ -6,6 +6,7 @@ const testing = std.testing;
 
 // "PicoVDB0" in hex little endian
 const PICOVDB_MAGIC: [2]u32 = .{ 0x6f636950, 0x30424456 };
+const PICOVDB_VERSION: u32 = 0;
 
 // Result structure for getValue operations
 pub const AddressAndLevel = struct {
@@ -29,6 +30,26 @@ pub const GRID_TYPE_SDF_FLOAT = 1;
 pub const GRID_TYPE_SDF_UINT8 = 2;
 pub const GRID_TYPE_FOG_FLOAT = 3;
 
+/// Encoding of a level set's values in the data buffer.
+pub const ValueType = enum {
+    f32,
+    u8,
+
+    pub fn elemSize(self: ValueType) usize {
+        return switch (self) {
+            .f32 => 4,
+            .u8 => 1,
+        };
+    }
+
+    pub fn gridType(self: ValueType) u32 {
+        return switch (self) {
+            .f32 => GRID_TYPE_SDF_FLOAT,
+            .u8 => GRID_TYPE_SDF_UINT8,
+        };
+    }
+};
+
 // Grid header (64 bytes)
 pub const PicoVDBGrid = extern struct {
     grid_index: u32, // This grid's index (4 bytes)
@@ -37,9 +58,9 @@ pub const PicoVDBGrid = extern struct {
     leaf_start: u32, // Index into leaves array (4 bytes)
     data_start: u32, // 16-byte index into data buffer (4 bytes)
     data_elem_count: u32, // Number of data elements for this grid (4 bytes)
-    grid_type: u32, // GRID_TYPE_SDF_FLOAT=1, GRID_TYPE_SDF_UINT8=2 (4 bytes)
+    grid_type: u32, // GRID_TYPE_* (4 bytes)
     _pad1: u32,
-    index_bounds_min: [3]i32, // Index spaac bounding box min (12 bytes)
+    index_bounds_min: [3]i32, // Index space bounding box min (12 bytes)
     _pad2: u32,
     index_bounds_max: [3]i32, // Index space bounding box max (12 bytes)
     _pad3: u32, // Padding to 64 bytes (4 bytes)
@@ -336,38 +357,6 @@ pub const PicoVDBReadAccessor = extern struct {
 
 pub const LEVEL_SET_HALF_WIDTH: f32 = 3.0;
 
-pub fn getGridFloat(
-    picovdb_file: *const PicoVDBFile,
-    grid: *const PicoVDBGrid,
-    index: u32,
-) f32 {
-    const data_ptr: [*]const f32 = @ptrCast(@alignCast(picovdb_file.data_buffer.ptr));
-    // data_start is in 16-byte units, multiply by 4 to get f32 index (16 bytes = 4 f32s)
-    return data_ptr[grid.data_start * 4 + index];
-}
-
-pub fn getGridUint8(
-    picovdb_file: *const PicoVDBFile,
-    grid: *const PicoVDBGrid,
-    index: u32,
-) f32 {
-    const byte_offset = grid.data_start * 16 + index;
-    const raw = picovdb_file.data_buffer[byte_offset];
-    return (@as(f32, @floatFromInt(raw)) / 127.5 - 1.0) * LEVEL_SET_HALF_WIDTH;
-}
-
-pub fn getGridValue(
-    picovdb_file: *const PicoVDBFile,
-    grid: *const PicoVDBGrid,
-    index: u32,
-) f32 {
-    return switch (grid.grid_type) {
-        GRID_TYPE_SDF_FLOAT => getGridFloat(picovdb_file, grid, index),
-        GRID_TYPE_SDF_UINT8 => getGridUint8(picovdb_file, grid, index),
-        else => 0.0,
-    };
-}
-
 // Mutable container for building PicoVDB data
 pub const PicoVDBFileMutable = struct {
     header: PicoVDBFileHeader,
@@ -399,8 +388,26 @@ pub const PicoVDBFileMutable = struct {
         self.data_buffer.deinit(allocator);
     }
 
+    /// Append one level-set distance (voxel units) or fog density.
+    /// u8 quantizes +-LEVEL_SET_HALF_WIDTH to 0..255.
+    pub fn appendValue(self: *PicoVDBFileMutable, allocator: std.mem.Allocator, value: f32, value_type: ValueType) !void {
+        switch (value_type) {
+            .f32 => try self.data_buffer.appendSlice(allocator, std.mem.asBytes(&value)),
+            .u8 => {
+                const quantized: u8 = @intFromFloat(std.math.clamp(@round((value / LEVEL_SET_HALF_WIDTH + 1.0) * 127.5), 0.0, 255.0));
+                try self.data_buffer.append(allocator, quantized);
+            },
+        }
+    }
+
+    /// Pad the data buffer to 16 bytes, where the next grid's data starts.
+    pub fn padData(self: *PicoVDBFileMutable, allocator: std.mem.Allocator) !void {
+        const size = self.data_buffer.items.len;
+        try self.data_buffer.appendNTimes(allocator, 0, std.mem.alignForward(usize, size, 16) - size);
+    }
+
     // encode to read-only serialized buffer
-    pub fn encode(self: *const PicoVDBFileMutable, allocator: std.mem.Allocator) ![]align(4) const u8 {
+    pub fn encode(self: *const PicoVDBFileMutable, allocator: std.mem.Allocator) ![]align(16) const u8 {
         // Calculate sizes with padding
         const root_count = self.roots.items.len;
         const root_count_padded = if (root_count % 2 == 1) root_count + 1 else root_count;
@@ -425,6 +432,7 @@ pub const PicoVDBFileMutable = struct {
         // Create updated header with final counts
         var header = self.header;
         header.magic = PICOVDB_MAGIC;
+        header.version = PICOVDB_VERSION;
         header.grid_count = @intCast(self.grids.items.len);
         header.upper_count = @intCast(self.uppers.items.len);
         header.lower_count = @intCast(self.lowers.items.len);
@@ -483,83 +491,44 @@ pub const PicoVDBFile = struct {
     leaves: []const PicoVDBLeaf,
     data_buffer: []const u8,
 
+    pub const ParseError = error{ BufferTooSmall, InvalidMagic, UnsupportedVersion };
+
     // Load PicoVDB file from static buffer
-    pub fn fromBytes(buffer: []align(4) const u8) error{ BufferTooSmall, InvalidMagic, Misaligned }!PicoVDBFile {
-        if (buffer.len < @sizeOf(PicoVDBFileHeader)) {
-            return error.BufferTooSmall;
-        }
-
-        // Parse header (buffer is aligned to 16, so this is safe)
+    pub fn fromBytes(buffer: []align(8) const u8) ParseError!PicoVDBFile {
+        if (buffer.len < @sizeOf(PicoVDBFileHeader)) return error.BufferTooSmall;
         const header: *const PicoVDBFileHeader = @ptrCast(buffer.ptr);
+        if (!std.mem.eql(u32, &header.magic, &PICOVDB_MAGIC)) return error.InvalidMagic;
+        if (header.version != PICOVDB_VERSION) return error.UnsupportedVersion;
 
-        // Verify magic number ('PicoVDB0' little endian)
-        if (!std.mem.eql(u32, &header.magic, &PICOVDB_MAGIC)) {
-            return error.InvalidMagic;
-        }
-
+        // Sections follow the header back to back. Roots are 1:1 with uppers
+        // and padded to an even count to keep 16-byte alignment.
         var offset: usize = @sizeOf(PicoVDBFileHeader);
-
-        // Parse grids
-        const grids_bytes = header.grid_count * @sizeOf(PicoVDBGrid);
-        if (offset + grids_bytes > buffer.len) return error.BufferTooSmall;
-        std.debug.assert(offset % @alignOf(PicoVDBGrid) == 0);
-
-        const grids_slice: []align(@alignOf(PicoVDBGrid)) const u8 = @alignCast(buffer[offset .. offset + grids_bytes]);
-        const grids: []const PicoVDBGrid = std.mem.bytesAsSlice(PicoVDBGrid, grids_slice);
-        offset += grids_bytes;
-
-        // Parse roots (upper_count = root_count, padded to even for 16-byte alignment)
-        const root_count_padded = if (header.upper_count % 2 == 1) header.upper_count + 1 else header.upper_count;
-        const roots_bytes = root_count_padded * @sizeOf(PicoVDBRoot);
-        if (offset + roots_bytes > buffer.len) return error.BufferTooSmall;
-        std.debug.assert(offset % @alignOf(PicoVDBRoot) == 0);
-
-        const roots_slice: []align(@alignOf(PicoVDBRoot)) const u8 = @alignCast(buffer[offset .. offset + roots_bytes]);
-        const roots_all: []const PicoVDBRoot = std.mem.bytesAsSlice(PicoVDBRoot, roots_slice);
-        const roots = roots_all[0..header.upper_count]; // Exclude padding root
-        offset += roots_bytes;
-
-        // Parse uppers
-        const uppers_bytes = header.upper_count * @sizeOf(PicoVDBUpper);
-        if (offset + uppers_bytes > buffer.len) return error.BufferTooSmall;
-        std.debug.assert(offset % @alignOf(PicoVDBUpper) == 0);
-
-        const uppers_slice: []align(@alignOf(PicoVDBUpper)) const u8 = @alignCast(buffer[offset .. offset + uppers_bytes]);
-        const uppers: []const PicoVDBUpper = std.mem.bytesAsSlice(PicoVDBUpper, uppers_slice);
-        offset += uppers_bytes;
-
-        // Parse lowers
-        const lowers_bytes = header.lower_count * @sizeOf(PicoVDBLower);
-        if (offset + lowers_bytes > buffer.len) return error.BufferTooSmall;
-        std.debug.assert(offset % @alignOf(PicoVDBLower) == 0);
-
-        const lowers_slice: []align(@alignOf(PicoVDBLower)) const u8 = @alignCast(buffer[offset .. offset + lowers_bytes]);
-        const lowers: []const PicoVDBLower = std.mem.bytesAsSlice(PicoVDBLower, lowers_slice);
-        offset += lowers_bytes;
-
-        // Parse leaves
-        const leaves_bytes = header.leaf_count * @sizeOf(PicoVDBLeaf);
-        if (offset + leaves_bytes > buffer.len) return error.BufferTooSmall;
-        std.debug.assert(offset % @alignOf(PicoVDBLeaf) == 0);
-
-        const leaves_slice: []align(@alignOf(PicoVDBLeaf)) const u8 = @alignCast(buffer[offset .. offset + leaves_bytes]);
-        const leaves: []const PicoVDBLeaf = std.mem.bytesAsSlice(PicoVDBLeaf, leaves_slice);
-        offset += leaves_bytes;
-
-        // Parse data (data_count is in 16-byte units)
-        const data_size_bytes = header.data_count * 16;
-        if (offset + data_size_bytes > buffer.len) return error.BufferTooSmall;
-        const data_buffer = buffer[offset .. offset + data_size_bytes];
+        const grids = try takeSection(PicoVDBGrid, buffer, &offset, header.grid_count);
+        const roots = try takeSection(PicoVDBRoot, buffer, &offset, @as(u64, header.upper_count) + header.upper_count % 2);
+        const uppers = try takeSection(PicoVDBUpper, buffer, &offset, header.upper_count);
+        const lowers = try takeSection(PicoVDBLower, buffer, &offset, header.lower_count);
+        const leaves = try takeSection(PicoVDBLeaf, buffer, &offset, header.leaf_count);
+        const data_buffer = try takeSection(u8, buffer, &offset, @as(u64, header.data_count) * 16);
 
         return PicoVDBFile{
             .header = header,
             .grids = grids,
-            .roots = roots,
+            .roots = roots[0..header.upper_count],
             .uppers = uppers,
             .lowers = lowers,
             .leaves = leaves,
             .data_buffer = data_buffer,
         };
+    }
+
+    fn takeSection(comptime T: type, buffer: []align(8) const u8, offset: *usize, count: u64) ParseError![]const T {
+        // Counts come from the file. A u32 count times a node size always
+        // fits in u64, but not in the usize of a 32-bit target.
+        const size = count * @sizeOf(T);
+        if (size > buffer.len - offset.*) return error.BufferTooSmall;
+        const bytes: []align(@alignOf(T)) const u8 = @alignCast(buffer[offset.*..][0..@intCast(size)]);
+        offset.* += bytes.len;
+        return std.mem.bytesAsSlice(T, bytes);
     }
 
     // Get float value from data buffer
@@ -579,7 +548,7 @@ pub const PicoVDBFile = struct {
     // Get value from data buffer, dispatching on grid_type
     pub fn getGridValue(self: *const PicoVDBFile, grid: *const PicoVDBGrid, index: u32) f32 {
         return switch (grid.grid_type) {
-            GRID_TYPE_SDF_FLOAT => self.getGridFloat(grid, index),
+            GRID_TYPE_SDF_FLOAT, GRID_TYPE_FOG_FLOAT => self.getGridFloat(grid, index),
             GRID_TYPE_SDF_UINT8 => self.getGridUint8(grid, index),
             else => 0.0,
         };
@@ -648,6 +617,40 @@ test "rank query function" {
     try std.testing.expectEqual(@as(u32, 12), rankQuery(value, count, 3));
     // Test bit 5: bits 0-4 - bits 1,2,4 are set, should return count + 3 (13)
     try std.testing.expectEqual(@as(u32, 13), rankQuery(value, count, 5));
+}
+
+fn testHeader() PicoVDBFileHeader {
+    return .{
+        .magic = PICOVDB_MAGIC,
+        .version = PICOVDB_VERSION,
+        .grid_count = 0,
+        .upper_count = 0,
+        .lower_count = 0,
+        .leaf_count = 0,
+        .data_count = 0,
+    };
+}
+
+test "fromBytes rejects counts that overflow 32-bit sizes" {
+    var header align(8) = testHeader();
+    const bytes: []align(8) const u8 = std.mem.asBytes(&header);
+    _ = try PicoVDBFile.fromBytes(bytes);
+
+    // Each count wraps to zero bytes when multiplied in u32.
+    header.data_count = 1 << 28;
+    try testing.expectError(error.BufferTooSmall, PicoVDBFile.fromBytes(bytes));
+    header = testHeader();
+    header.leaf_count = 1 << 28;
+    try testing.expectError(error.BufferTooSmall, PicoVDBFile.fromBytes(bytes));
+    header = testHeader();
+    header.upper_count = std.math.maxInt(u32);
+    try testing.expectError(error.BufferTooSmall, PicoVDBFile.fromBytes(bytes));
+}
+
+test "fromBytes rejects a newer version" {
+    var header align(8) = testHeader();
+    header.version = PICOVDB_VERSION + 1;
+    try testing.expectError(error.UnsupportedVersion, PicoVDBFile.fromBytes(std.mem.asBytes(&header)));
 }
 
 test "coordinate to key conversion" {

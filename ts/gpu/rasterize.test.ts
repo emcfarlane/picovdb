@@ -1,6 +1,6 @@
 import { test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { hasWebGPU, requestDevice, readBackU32 } from './device.ts';
+import { Scratch, hasWebGPU, requestDevice, readBackU32 } from './device.ts';
 import { mulberry32 } from './test_util.ts';
 import { refRasterize, parseBinarySTL } from './reference.ts';
 import { Binner } from './mesh_to_grid.ts';
@@ -24,8 +24,9 @@ async function checkDistances(
   halfWidth: number,
   label: string
 ): Promise<{ band: number; total: number }> {
-  const bin = await binner.bin(points, triangles, { voxelSize, halfWidth });
-  const leafValues = rasterizer.rasterize(bin, { halfWidth });
+  using scratch = new Scratch(binner.device);
+  const bin = await binner.bin(scratch, points, triangles, { voxelSize, halfWidth });
+  const leafValues = rasterizer.rasterize(scratch, bin, { halfWidth });
   const got = await readBackU32(binner.device, leafValues, bin.leafCount * 512);
   const ref = refRasterize(points, triangles, voxelSize, halfWidth, bin.leafMin);
   const expected = new Uint32Array(ref.values.buffer);

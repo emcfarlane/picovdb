@@ -1,5 +1,5 @@
 import { test } from 'bun:test';
-import { hasWebGPU, requestDevice, readBackU32 } from './device.ts';
+import { Scratch, hasWebGPU, requestDevice, readBackU32 } from './device.ts';
 import { checkAnalytic, emptyGrid, assertU32ArrayEqual } from './test_util.ts';
 import { Stamper, sphere as sphereShape } from './stamp.ts';
 import { Remapper } from './remap.ts';
@@ -32,11 +32,12 @@ test.skipIf(!gpu)('offset, translate, and rebase match the analytic sphere', asy
   const moved = await remapper.translate(base, shift, halfWidth);
   await checkAnalytic(device, moved, sphere(center.map((c, a) => c + shift[a]), 20), halfWidth, 'translate');
   const movedLeaf = await remapper.translate(base, [8, -16, 0], halfWidth);
-  if (movedLeaf.leafKeys !== base.leafKeys || movedLeaf.leafMin[1] !== base.leafMin[1] - 2) throw new Error('leaf multiple translate should only move the origin');
+  await checkAnalytic(device, movedLeaf, sphere([center[0] + 8, center[1] - 16, center[2]], 20), halfWidth, 'leaf translate');
   await checkAnalytic(device, movedLeaf, sphere([center[0] + 8, center[1] - 16, center[2]], 20), halfWidth, 'translate leaves');
 
   // Rebase moves the key origin and nothing else.
-  const rebased = remapper.rebase(base, [-3, 1, -7]);
+  using scratch = new Scratch(device);
+  const rebased = remapper.rebase(scratch, base, [-3, 1, -7]);
   await checkAnalytic(device, rebased, sphere(center, 20), halfWidth, 'rebase');
   const keys = await readBackU32(device, rebased.leafKeys, rebased.leafCount);
   const expect = (await readBackU32(device, base.leafKeys, base.leafCount)).map((k) => (k + (3 << 20) + (-1 << 10) + 7) >>> 0);

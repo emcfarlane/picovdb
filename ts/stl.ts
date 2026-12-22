@@ -78,14 +78,16 @@ let modulePromise: Promise<WebAssembly.Module> | null = null;
 export function initSTL(
   options: { wasmURL?: string | URL; wasmBinary?: BufferSource } = {}
 ): Promise<WebAssembly.Module> {
-  if (options.wasmBinary) {
-    modulePromise = WebAssembly.compile(options.wasmBinary);
-  } else if (options.wasmURL) {
-    modulePromise = compileFromURL(options.wasmURL);
-  } else {
-    modulePromise ??= compileFromURL(new URL('../zig-out/wasm/picovdb.wasm', import.meta.url));
-  }
-  return modulePromise;
+  if (modulePromise && !options.wasmBinary && !options.wasmURL) return modulePromise;
+  const promise = options.wasmBinary
+    ? WebAssembly.compile(options.wasmBinary)
+    : compileFromURL(options.wasmURL ?? new URL('../zig-out/wasm/picovdb.wasm', import.meta.url));
+  modulePromise = promise;
+  // A failed load must not stick. The next call tries again.
+  promise.catch(() => {
+    if (modulePromise === promise) modulePromise = null;
+  });
+  return promise;
 }
 
 async function compileFromURL(url: string | URL): Promise<WebAssembly.Module> {

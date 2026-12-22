@@ -19,6 +19,7 @@ extern "C" {
 #define PICOVDB_ERROR_NON_FINITE (-4)
 #define PICOVDB_ERROR_BAD_OPTIONS (-5)
 #define PICOVDB_ERROR_TOO_MANY_VOXELS (-6)
+#define PICOVDB_ERROR_BAD_GEOMETRY (-7)
 
 typedef enum { PICOVDB_VALUE_F32 = 0, PICOVDB_VALUE_U8 = 1 } picovdb_value_type;
 

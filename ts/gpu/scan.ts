@@ -2,12 +2,12 @@
 // values in place over a storage buffer.
 
 import scanWgsl from '../../wgsl/scan.wgsl' with { type: 'text' };
+import type { Scratch } from './device.ts';
 
 const TILE = 1024;
 
 interface ScanLevel {
   count: number; // tiles at this level
-  partials: GPUBuffer;
   bindGroup: GPUBindGroup;
 }
 
@@ -32,9 +32,9 @@ export class Scanner {
     this.addOffsets = device.createComputePipeline({ layout, compute: { module, entryPoint: 'add_offsets' } });
   }
 
-  /** Plans an exclusive scan of the first n u32 elements of buffer. */
-  plan(buffer: GPUBuffer, n: number): ScanPlan {
-    return new ScanPlan(this, buffer, n);
+  /** Plans an exclusive scan of the first n u32 elements of buffer. The plan is valid while scratch is. */
+  plan(scratch: Scratch, buffer: GPUBuffer, n: number): ScanPlan {
+    return new ScanPlan(this, scratch, buffer, n);
   }
 }
 
@@ -42,7 +42,7 @@ export class ScanPlan {
   private readonly scanner: Scanner;
   private readonly levels: ScanLevel[] = [];
 
-  constructor(scanner: Scanner, buffer: GPUBuffer, n: number) {
+  constructor(scanner: Scanner, scratch: Scratch, buffer: GPUBuffer, n: number) {
     this.scanner = scanner;
     const { device } = scanner;
     let data = buffer;
@@ -50,15 +50,11 @@ export class ScanPlan {
     for (;;) {
       const count = Math.max(1, Math.ceil(size / TILE));
       if (count > 65535) throw new Error(`scan of ${n} elements exceeds one dispatch dimension`);
-      const params = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+      const params = scratch.uniform(16);
       device.queue.writeBuffer(params, 0, new Uint32Array([size]));
-      const partials = device.createBuffer({
-        size: count * 4,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-      });
+      const partials = scratch.storage(count * 4, 'scan partials');
       this.levels.push({
         count,
-        partials,
         bindGroup: device.createBindGroup({
           layout: scanner.layout,
           entries: [

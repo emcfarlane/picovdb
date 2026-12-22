@@ -4,10 +4,9 @@
 
 import loadWgsl from '../../wgsl/load.wgsl' with { type: 'text' };
 import { GRID_TYPE_SDF_FLOAT, GRID_TYPE_SDF_UINT8, PICOVDB_LOWER_SIZE, PICOVDB_UPPER_SIZE, type PicoVDBFile } from '../picovdb.ts';
-import { checkBindingSize, createU32Buffer, dispatch2D } from './device.ts';
+import { Scratch, createStorage, createU32Buffer } from './device.ts';
+import { Kernels, indexWgsl, submitPass } from './kernels.ts';
 import { LEAF_U32, type OpGrid } from './opgrid.ts';
-
-const WG_SIZE = 256;
 
 export interface LoadOptions {
   /** Narrow band half width in voxels of the op layer. */
@@ -74,14 +73,11 @@ export function leafOrigins(file: PicoVDBFile, gridIndex = 0): Int32Array {
 
 export class Loader {
   readonly device: GPUDevice;
-  private readonly pipelines: Record<string, GPUComputePipeline> = {};
+  private readonly kernels: Kernels;
 
   constructor(device: GPUDevice) {
     this.device = device;
-    const module = device.createShaderModule({ code: loadWgsl });
-    for (const entryPoint of ['gather_leaves', 'convert_data']) {
-      this.pipelines[entryPoint] = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint } });
-    }
+    this.kernels = new Kernels(device, 'load', `${indexWgsl}const LEAF_U32: u32 = ${LEAF_U32}u;\n${loadWgsl}`, ['gather_leaves', 'convert_data']);
   }
 
   /**
@@ -132,43 +128,21 @@ export class Loader {
     for (let j = 0; j < leafCount; j++) sortedKeys[j] = keys[order[j]];
 
     const dataCount = grid.dataElemCount;
-    checkBindingSize(device, dataCount * 4, 'loaded values');
-    const params = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    using scratch = new Scratch(device);
+    const params = scratch.uniform(16);
     device.queue.writeBuffer(params, 0, new Uint32Array([leafCount, dataCount]));
     device.queue.writeBuffer(params, 8, new Float32Array([opts.halfWidth / background]));
     device.queue.writeBuffer(params, 12, new Uint32Array([grid.gridType]));
-    const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-    const leafKeys = createU32Buffer(device, sortedKeys);
-    const orderBuffer = createU32Buffer(device, Uint32Array.from(order));
-    const fileLeaves = createU32Buffer(device, new Uint32Array(leafBytes.buffer, leafBytes.byteOffset, leafCount * LEAF_U32));
-    const fileData = createU32Buffer(device, new Uint32Array(dataBytes.buffer, dataBytes.byteOffset, dataBytes.byteLength / 4));
-    const leaves = device.createBuffer({ size: leafCount * LEAF_U32 * 4, usage: storage });
-    const data = device.createBuffer({ size: dataCount * 4, usage: storage });
-
-    const encoder = device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
-    const run = (name: string, threads: number, buffers: Record<number, GPUBuffer>) => {
-      pass.setPipeline(this.pipelines[name]);
-      pass.setBindGroup(
-        0,
-        device.createBindGroup({
-          layout: this.pipelines[name].getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: params } },
-            ...Object.entries(buffers).map(([binding, buffer]) => ({ binding: Number(binding), resource: { buffer } })),
-          ],
-        })
-      );
-      dispatch2D(pass, Math.ceil(threads / WG_SIZE));
-    };
-    run('gather_leaves', leafCount, { 1: orderBuffer, 2: fileLeaves, 4: leaves });
-    run('convert_data', dataCount, { 3: fileData, 5: data });
-    pass.end();
-    device.queue.submit([encoder.finish()]);
-    orderBuffer.destroy();
-    fileLeaves.destroy();
-    fileData.destroy();
-    params.destroy();
+    const orderBuffer = scratch.own(createU32Buffer(device, Uint32Array.from(order), 'leaf order'));
+    const fileLeaves = scratch.own(createU32Buffer(device, new Uint32Array(leafBytes.buffer, leafBytes.byteOffset, leafCount * LEAF_U32), 'file leaves'));
+    const fileData = scratch.own(createU32Buffer(device, new Uint32Array(dataBytes.buffer, dataBytes.byteOffset, dataBytes.byteLength / 4), 'file values'));
+    const leaves = createStorage(device, leafCount * LEAF_U32 * 4, 'leaves');
+    const data = createStorage(device, dataCount * 4, 'values');
+    const leafKeys = createU32Buffer(device, sortedKeys, 'leaf keys');
+    submitPass(device, (pass) => {
+      this.kernels.run(pass, 'gather_leaves', leafCount, { 0: params, 1: orderBuffer, 2: fileLeaves, 4: leaves });
+      this.kernels.run(pass, 'convert_data', dataCount, { 0: params, 3: fileData, 5: data });
+    });
     return { leafKeys, leaves, data, leafCount, activeVoxels: dataCount - 2, leafMin, leafMax };
   }
 }

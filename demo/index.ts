@@ -4,6 +4,7 @@ import ComputeShader from "./compute.wgsl" with { type: "text" };
 import { picovdbWgsl as PicoVDBShader } from "../ts/shaders.ts";
 import { fetchPicoVDB, type PicoVDBFile, GRID_TYPE_SDF_FLOAT, PICOVDB_GRID_SIZE } from '../ts/picovdb.ts';
 import { gridLimits } from '../ts/gpu/device.ts';
+import { destroyTree } from '../ts/gpu/emit.ts';
 import { Space, Op, box, capsule, cylinder, sphere, type Solid, type PicoVDBTree } from '../ts/model.ts';
 import { createOrbitCamera } from './lib/camera.ts';
 import { createInputHandler } from "./lib/input.ts";
@@ -57,7 +58,7 @@ let height = canvas.height;
 let raytracedTexture: GPUTexture;
 let displayBindGroup: GPUBindGroup;
 let perFrameBindGroup: GPUBindGroup;
-let dataBindGroup: GPUBindGroup;
+let dataBindGroup: GPUBindGroup | null = null; // null until a model loads
 let passBindGroup: GPUBindGroup;
 
 // Set canvas to fullscreen size and recreate GPU resources
@@ -148,15 +149,14 @@ const vertexBufferLayout: GPUVertexBufferLayout = {
   }],
 };
 
-// GPU buffers for PicoVDB data (reassigned on model load)
-let gridsBuffer: GPUBuffer;
-let rootsBuffer: GPUBuffer;
-let uppersBuffer: GPUBuffer;
-let lowersBuffer: GPUBuffer;
-let leavesBuffer: GPUBuffer;
-let dataBuffer: GPUBuffer;
+// PicoVDB node buffers in binding order (replaced on model load)
+let gridBuffers: GPUBuffer[] = [];
 let currentModelConfig: ModelConfig = models[0];
 let currentFile: PicoVDBFile | null = null;
+/** The rendered model as a solid, for the modelling console. */
+let sceneSolid: Solid | null = null;
+/** Counts scene changes, so a slow one that has been superseded is dropped. */
+let sceneVersion = 0;
 
 // Create size-dependent GPU resources
 function createGPUResources() {
@@ -189,22 +189,6 @@ function createGPUResources() {
       { binding: 2, resource: { buffer: skyStateBuffer } },
     ]
   });
-
-  // Bind group 1: data
-  if (gridsBuffer) {
-    dataBindGroup = device.createBindGroup({
-      label: 'Data bind group',
-      layout: dataBindGroupLayout,
-      entries: [
-        { binding: 0, resource: { buffer: gridsBuffer } },
-        { binding: 1, resource: { buffer: rootsBuffer } },
-        { binding: 2, resource: { buffer: uppersBuffer } },
-        { binding: 3, resource: { buffer: lowersBuffer } },
-        { binding: 4, resource: { buffer: leavesBuffer } },
-        { binding: 5, resource: { buffer: dataBuffer } },
-      ]
-    });
-  }
 
   // Bind group 2: pass
   passBindGroup = device.createBindGroup({
@@ -256,31 +240,12 @@ function uploadBytes(label: string, bytes: Uint8Array<ArrayBuffer>): GPUBuffer {
 
 // Swaps in a set of picovdb node buffers and rebuilds the data bind group.
 function setGridBuffers(b: { grids: GPUBuffer; roots: GPUBuffer; uppers: GPUBuffer; lowers: GPUBuffer; leaves: GPUBuffer; data: GPUBuffer }) {
-  if (gridsBuffer) {
-    gridsBuffer.destroy();
-    rootsBuffer.destroy();
-    uppersBuffer.destroy();
-    lowersBuffer.destroy();
-    leavesBuffer.destroy();
-    dataBuffer.destroy();
-  }
-  gridsBuffer = b.grids;
-  rootsBuffer = b.roots;
-  uppersBuffer = b.uppers;
-  lowersBuffer = b.lowers;
-  leavesBuffer = b.leaves;
-  dataBuffer = b.data;
+  for (const buffer of gridBuffers) buffer.destroy();
+  gridBuffers = [b.grids, b.roots, b.uppers, b.lowers, b.leaves, b.data];
   dataBindGroup = device.createBindGroup({
     label: 'Data bind group',
     layout: dataBindGroupLayout,
-    entries: [
-      { binding: 0, resource: { buffer: gridsBuffer } },
-      { binding: 1, resource: { buffer: rootsBuffer } },
-      { binding: 2, resource: { buffer: uppersBuffer } },
-      { binding: 3, resource: { buffer: lowersBuffer } },
-      { binding: 4, resource: { buffer: leavesBuffer } },
-      { binding: 5, resource: { buffer: dataBuffer } },
-    ]
+    entries: gridBuffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
   });
 }
 
@@ -308,9 +273,18 @@ Voxels: ${tree.activeVoxels}`;
 
 // Load a PicoVDB model and create GPU buffers
 async function loadModel(config: ModelConfig) {
+  const version = ++sceneVersion;
   infoTextElement.textContent = `Loading ${config.name}...`;
 
-  const picoVDBFile = await fetchPicoVDB(config.url);
+  let picoVDBFile: PicoVDBFile;
+  try {
+    picoVDBFile = await fetchPicoVDB(config.url);
+  } catch (error) {
+    console.error(error);
+    if (version === sceneVersion) infoTextElement.textContent = `Could not load ${config.name}\n${(error as Error).message}`;
+    return;
+  }
+  if (version !== sceneVersion) return;
   console.log('PicoVDB File loaded successfully:');
   console.log('PicoVDB File Header:');
   console.log(`  Magic: [0x${picoVDBFile.header.magic[0].toString(16)}, 0x${picoVDBFile.header.magic[1].toString(16)}]`);
@@ -319,7 +293,7 @@ async function loadModel(config: ModelConfig) {
   console.log(`  Upper Count: ${picoVDBFile.header.upperCount}`);
   console.log(`  Lower Count: ${picoVDBFile.header.lowerCount}`);
   console.log(`  Leaf Count: ${picoVDBFile.header.leafCount}`);
-  console.log(`  Data Count: ${picoVDBFile.header.dataCount} bytes`);
+  console.log(`  Data Count: ${picoVDBFile.header.dataCount} x 16 bytes`);
   console.log(`  Voxel Count: ${picoVDBFile.getVoxelCount()}`);
   if (picoVDBFile.header.gridCount === 0) {
     throw new Error('PicoVDB file contains no grids');
@@ -398,7 +372,6 @@ const objectsBuffer = device.createBuffer({
   size: objectsData.byteLength,
   usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
 });
-new Array(27).slice()
 const objectViews = [];
 for (let index = 0; index < OBJECT_COUNT; index++) {
   const offset = OBJECT_STRUCT_SIZE * index;
@@ -601,9 +574,11 @@ await loadModel(initialModel);
 
 // Modelling console. Try in devtools:
 //   scene.solid = scene.solid.offset(2).subtract(scene.solid).subtract(box([4000, 0, 0], [4000, 4000, 4000]));
-globalThis.space = new Space(device);
+// The space is made on first use, since a device that renders may lack the
+// limits that modelling needs.
+let consoleSpace: Space | null = null;
+Object.defineProperty(globalThis, 'space', { get: () => (consoleSpace ??= new Space(device)) });
 Object.assign(globalThis, { sphere, box, capsule, cylinder });
-let sceneSolid: Solid | null = null;
 globalThis.scene = {
   /** The rendered model as a solid, loaded from the current file on first read. */
   get solid(): Solid {
@@ -612,12 +587,18 @@ globalThis.scene = {
   },
   /** Renders a solid, or the result of an op, in place of the loaded model. */
   set solid(value: Solid | Op) {
+    const version = ++sceneVersion;
     (async () => {
       const t0 = performance.now();
       const solid = await value;
       const tree = await solid.toTree();
+      if (version !== sceneVersion) {
+        destroyTree(tree);
+        if (value instanceof Op) solid.destroy();
+        return;
+      }
       showTree(tree, value instanceof Op ? 'op' : 'solid');
-      if (sceneSolid && sceneSolid !== solid) sceneSolid.destroy();
+      if (sceneSolid !== solid) sceneSolid?.destroy();
       sceneSolid = solid;
       console.log(`scene: ${tree.leafCount} leaves, ${tree.activeVoxels} active, ${tree.surfaceVoxels} surface in ${(performance.now() - t0).toFixed(0)} ms`);
     })().catch(console.error);
@@ -654,14 +635,16 @@ const renderPassDescriptor: GPURenderPassDescriptor = {
   colorAttachments: [colorAttachment],
 }
 
-let lastFrameMS = (performance || Date).now();
+let lastFrameMS = performance.now();
 function requestFrame() {
   if (!context) {
     throw new Error("No context found.");
   }
   const beginTime = stats.begin();
-  const deltaTime = (beginTime - lastFrameMS) / 1000;
+  // A pause or a hidden tab must not turn into one large camera step.
+  const deltaTime = Math.min((beginTime - lastFrameMS) / 1000, 0.1);
   lastFrameMS = beginTime;
+  if (!dataBindGroup) return;
 
   const encoder = device.createCommandEncoder({ label: "Command Encoder" });
 

@@ -1,6 +1,6 @@
 import { test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { hasWebGPU, requestDevice, readBackU32 } from './device.ts';
+import { Scratch, hasWebGPU, requestDevice, readBackU32 } from './device.ts';
 import { mulberry32 } from './test_util.ts';
 import { refSign, refRasterize, parseBinarySTL } from './reference.ts';
 import { Binner } from './mesh_to_grid.ts';
@@ -24,8 +24,9 @@ async function checkSigns(
   halfWidth: number,
   label: string
 ): Promise<{ inside: number; total: number }> {
-  const bin = await binner.bin(points, triangles, { voxelSize, halfWidth });
-  const sign = await signer.sign(bin);
+  using scratch = new Scratch(binner.device);
+  const bin = await binner.bin(scratch, points, triangles, { voxelSize, halfWidth });
+  const sign = await signer.sign(scratch, bin);
   const got = await readBackU32(binner.device, sign.inside, bin.leafCount * 16);
   const leafKeys = await readBackU32(binner.device, bin.leafKeys, bin.leafCount);
   const expected = refSign(points, triangles, voxelSize, leafKeys, bin.leafMin);

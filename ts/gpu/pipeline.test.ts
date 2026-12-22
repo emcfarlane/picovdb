@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 // mesh. The copies sit far enough apart that bands and leaf sets stay
 // disjoint, so the CPU oracle applies.
 
-import { hasWebGPU, requestDevice } from './device.ts';
+import { Scratch, hasWebGPU, requestDevice } from './device.ts';
 import { assertU32ArrayEqual, compareTreeToCpu, unpackGrid } from './test_util.ts';
 import { parseBinarySTL, refCsgMerge } from './reference.ts';
 import { Binner, leafBounds } from './mesh_to_grid.ts';
@@ -74,10 +74,11 @@ test.skipIf(!gpu || !stl || !wasm)('full pipeline: convert x2, merge, re-emit ma
   const emitter = new Emitter(device);
 
   const convert = async (points: Float32Array<ArrayBuffer>, triangles: Uint32Array<ArrayBuffer>) => {
-    const bin = await binner.bin(points, triangles, opts);
-    const values = rasterizer.rasterize(bin, opts);
-    const sign = await signer.sign(bin);
-    return emitter.classifyOnly(bin, values, sign, opts);
+    using scratch = new Scratch(device);
+    const bin = await binner.bin(scratch, points, triangles, opts);
+    const values = rasterizer.rasterize(scratch, bin, opts);
+    const sign = await signer.sign(scratch, bin);
+    return await emitter.classifyOnly(bin, values, sign, opts);
   };
   const gridA = await convert(meshA.points, meshA.triangles);
   const gridB = await convert(pointsB, meshA.triangles);
@@ -114,10 +115,11 @@ test.skipIf(!gpu || !stl)('overlapping solids: CSG merge deactivates swallowed b
   const emitter = new Emitter(device);
 
   const convert = async (points: Float32Array<ArrayBuffer>, triangles: Uint32Array<ArrayBuffer>) => {
-    const bin = await binner.bin(points, triangles, opts);
-    const values = rasterizer.rasterize(bin, opts);
-    const sign = await signer.sign(bin);
-    return emitter.classifyOnly(bin, values, sign, opts);
+    using scratch = new Scratch(device);
+    const bin = await binner.bin(scratch, points, triangles, opts);
+    const values = rasterizer.rasterize(scratch, bin, opts);
+    const sign = await signer.sign(scratch, bin);
+    return await emitter.classifyOnly(bin, values, sign, opts);
   };
   const gridA = await convert(meshA.points, meshA.triangles);
   const gridB = await convert(pointsB, meshA.triangles);

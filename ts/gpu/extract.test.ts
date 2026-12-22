@@ -1,5 +1,5 @@
 import { test } from 'bun:test';
-import { hasWebGPU, requestDevice, readBackU32 } from './device.ts';
+import { Scratch, hasWebGPU, requestDevice, readBackU32 } from './device.ts';
 import { emptyGrid } from './test_util.ts';
 import { Stamper, sphere } from './stamp.ts';
 import { Extractor } from './extract.ts';
@@ -12,7 +12,8 @@ test.skipIf(!gpu)('extracted sphere mesh sits on the level set with the right ar
   const center = [100.3, 97.2, 88.9];
   const r = 20;
   const grid = await new Stamper(device).stamp(emptyGrid(device), { shape: sphere([center[0], center[1], center[2]], r), mode: 'add', halfWidth });
-  const mesh = await new Extractor(device).extract(grid, halfWidth);
+  using scratch = new Scratch(device);
+  const mesh = await new Extractor(device).extract(scratch, grid, halfWidth);
   const pts = new Float32Array((await readBackU32(device, mesh.points, mesh.triangleCount * 9)).buffer);
   let maxDev = 0;
   let area = 0;

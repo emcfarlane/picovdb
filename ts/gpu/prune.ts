@@ -2,10 +2,9 @@
 // drops leaves left empty.
 
 import pruneWgsl from '../../wgsl/prune.wgsl' with { type: 'text' };
+import { Scratch, createStorage, readBackTotals } from './device.ts';
+import { Kernels, indexWgsl, submitPass } from './kernels.ts';
 import { Scanner } from './scan.ts';
-import { dispatch2D, readBackU32 } from './device.ts';
-
-const WG_SIZE = 256;
 
 export interface PruneResult {
   leafKeys: GPUBuffer;
@@ -16,56 +15,31 @@ export interface PruneResult {
 export class Pruner {
   readonly device: GPUDevice;
   readonly scanner: Scanner;
-  readonly mark: GPUComputePipeline;
-  readonly compact: GPUComputePipeline;
+  private readonly kernels: Kernels;
 
   constructor(device: GPUDevice, scanner = new Scanner(device)) {
     this.device = device;
     this.scanner = scanner;
-    const module = device.createShaderModule({ code: pruneWgsl });
-    this.mark = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'mark' } });
-    this.compact = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'compact' } });
+    this.kernels = new Kernels(device, 'prune', indexWgsl + pruneWgsl, ['mark', 'compact']);
   }
 
+  /** The caller owns the result. */
   async prune(leafKeys: GPUBuffer, masks: GPUBuffer, retain: GPUBuffer, leafCount: number): Promise<PruneResult> {
-    const device = this.device;
-    const params = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const { device, kernels } = this;
+    using scratch = new Scratch(device);
+    const params = scratch.uniform(16);
     device.queue.writeBuffer(params, 0, new Uint32Array([leafCount]));
-    const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-    const flags = device.createBuffer({ size: (leafCount + 1) * 4, usage: storage });
-
-    const group = (pipeline: GPUComputePipeline, buffers: Record<number, GPUBuffer>) =>
-      device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: params } },
-          ...Object.entries(buffers).map(([binding, buffer]) => ({ binding: Number(binding), resource: { buffer } })),
-        ],
-      });
-
-    {
-      const encoder = device.createCommandEncoder();
-      const pass = encoder.beginComputePass();
-      pass.setPipeline(this.mark);
-      pass.setBindGroup(0, group(this.mark, { 2: masks, 3: retain, 4: flags }));
-      dispatch2D(pass, Math.ceil((leafCount + 1) / WG_SIZE));
-      this.scanner.plan(flags, leafCount + 1).encode(pass);
-      pass.end();
-      device.queue.submit([encoder.finish()]);
-    }
-    const outCount = (await readBackU32(device, flags, leafCount + 1))[leafCount];
-
-    const outKeys = device.createBuffer({ size: Math.max(outCount, 1) * 4, usage: storage });
-    const outMasks = device.createBuffer({ size: Math.max(outCount, 1) * 16 * 4, usage: storage });
-    {
-      const encoder = device.createCommandEncoder();
-      const pass = encoder.beginComputePass();
-      pass.setPipeline(this.compact);
-      pass.setBindGroup(0, group(this.compact, { 1: leafKeys, 2: masks, 3: retain, 4: flags, 5: outKeys, 6: outMasks }));
-      dispatch2D(pass, Math.ceil(leafCount / WG_SIZE));
-      pass.end();
-      device.queue.submit([encoder.finish()]);
-    }
-    return { leafKeys: outKeys, masks: outMasks, leafCount: outCount };
+    // One extra entry holds the scan total.
+    const flags = scratch.storage((leafCount + 1) * 4, 'prune flags');
+    const bindings = { 0: params, 2: masks, 3: retain, 4: flags };
+    submitPass(device, (pass) => {
+      kernels.run(pass, 'mark', leafCount + 1, bindings);
+      this.scanner.plan(scratch, flags, leafCount + 1).encode(pass);
+    });
+    const [count] = await readBackTotals(device, [{ buffer: flags, index: leafCount }]);
+    const outKeys = createStorage(device, count * 4, 'pruned keys');
+    const outMasks = createStorage(device, count * 16 * 4, 'pruned masks');
+    submitPass(device, (pass) => kernels.run(pass, 'compact', leafCount, { ...bindings, 1: leafKeys, 5: outKeys, 6: outMasks }));
+    return { leafKeys: outKeys, masks: outMasks, leafCount: count };
   }
 }

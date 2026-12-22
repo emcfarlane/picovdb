@@ -4,9 +4,9 @@
 // The bounds match rasterizeTriangle in src/mesh_to_grid.zig. A triangle
 // covers the voxels inside its index space bounds dilated by the half
 // width and touches the leaves containing them. count_pairs counts leaves
-// per triangle, the host scans the counts into write offsets, emit_pairs
-// writes (leaf key, triangle) pairs, radix sort orders them by key, and
-// mark_unique plus compact_unique build the deduplicated leaf table.
+// per triangle, the host scans the counts into write offsets, and
+// emit_pairs writes (leaf key, triangle) pairs. The host sorts them by key
+// and dedupes the keys into the leaf table.
 //
 // A leaf key packs the leaf coordinate relative to leaf_min with 10 bits
 // per axis, so grids may span up to 1024 leaves per axis. The host
@@ -28,14 +28,6 @@ struct BinParams {
 @group(0) @binding(4) var<storage, read_write> counts: array<u32>;
 @group(0) @binding(5) var<storage, read_write> pair_keys: array<u32>;
 @group(0) @binding(6) var<storage, read_write> pair_tris: array<u32>;
-@group(0) @binding(7) var<storage, read_write> flags: array<u32>;
-@group(0) @binding(8) var<storage, read_write> unique_keys: array<u32>;
-
-const DISPATCH_STRIDE: u32 = 65535u;
-
-fn globalIndex(wid: vec3<u32>, lid: vec3<u32>) -> u32 {
-    return (((wid.y * DISPATCH_STRIDE) + wid.x) * 256u) + lid.x;
-}
 
 @compute @workgroup_size(256)
 fn transform_points(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -92,37 +84,10 @@ fn emit_pairs(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_i
     for (var x = r.lo.x; x <= r.hi.x; x = x + 1) {
         for (var y = r.lo.y; y <= r.hi.y; y = y + 1) {
             for (var z = r.lo.z; z <= r.hi.z; z = z + 1) {
-                let rel = vec3<u32>(vec3<i32>(x, y, z) - params.leaf_min);
-                pair_keys[w] = (rel.x << 20u) | (rel.y << 10u) | rel.z;
+                pair_keys[w] = pack(vec3<i32>(x, y, z) - params.leaf_min);
                 pair_tris[w] = t;
                 w = w + 1u;
             }
         }
-    }
-}
-
-// flags has one extra entry so the scanned total lands in the last slot.
-@compute @workgroup_size(256)
-fn mark_unique(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let i = globalIndex(wid, lid);
-    if (i > params.pair_count) {
-        return;
-    }
-    if (i == params.pair_count) {
-        flags[i] = 0u;
-        return;
-    }
-    flags[i] = select(0u, 1u, i == 0u || pair_keys[i] != pair_keys[i - 1u]);
-}
-
-// flags now holds the scanned unique positions.
-@compute @workgroup_size(256)
-fn compact_unique(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let i = globalIndex(wid, lid);
-    if (i >= params.pair_count) {
-        return;
-    }
-    if (i == 0u || pair_keys[i] != pair_keys[i - 1u]) {
-        unique_keys[flags[i]] = pair_keys[i];
     }
 }

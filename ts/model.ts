@@ -9,6 +9,7 @@
 //
 //   import { Space, box, cylinder, sphere } from '@emcfarlane/picovdb/model';
 //
+//   // const device = await adapter.requestDevice({ requiredLimits: gridLimits(adapter) });
 //   const space = new Space(device, { halfWidth: 3 });
 //
 //   // Shapes are values. As operands they stamp straight into the solid.
@@ -29,17 +30,17 @@
 // of one solid, or of the two operands of a boolean, is limited to 1024
 // leaves (8192 voxels) per axis.
 
-import { Binner } from './gpu/mesh_to_grid.ts';
-import { Rasterizer } from './gpu/rasterize.ts';
-import { Signer } from './gpu/sign.ts';
-import { Emitter, type EmitResult, LOWER_U32, UPPER_U32 } from './gpu/emit.ts';
-import { LEAF_U32, emptyOpGrid, type OpGrid } from './gpu/opgrid.ts';
-import { Merger, type CsgOp } from './gpu/merge.ts';
-import { Stamper, box, capsule, cylinder, sphere, type Shape, type Vec3 } from './gpu/stamp.ts';
-import { Remapper } from './gpu/remap.ts';
+import { Scratch, checkGridLimits, gridLimits } from './gpu/device.ts';
+import { Emitter, LOWER_U32, UPPER_U32, destroyTree, type EmitResult } from './gpu/emit.ts';
 import { Loader } from './gpu/load.ts';
-import { Scanner } from './gpu/scan.ts';
+import { Merger, type CsgOp } from './gpu/merge.ts';
+import { Binner } from './gpu/mesh_to_grid.ts';
+import { LEAF_U32, copyOpGrid, destroyOpGrid, emptyOpGrid, type OpGrid } from './gpu/opgrid.ts';
 import { Sorter } from './gpu/radix_sort.ts';
+import { Rasterizer } from './gpu/rasterize.ts';
+import { Remapper } from './gpu/remap.ts';
+import { Signer } from './gpu/sign.ts';
+import { Stamper, box, capsule, cylinder, sphere, type Shape, type Vec3 } from './gpu/stamp.ts';
 import {
   GRID_TYPE_SDF_FLOAT,
   PICOVDB_FILE_HEADER_SIZE,
@@ -57,10 +58,13 @@ export type { Shape, Vec3, OpGrid };
 // built-in shapes; SpaceOptions.shapes adds your own functions.
 export { box, capsule, cylinder, sphere };
 
+// The limits to request for a device that a Space can use.
+export { gridLimits };
+
 /** The picovdb node buffers of a solid, GPU resident in the file layout. */
 export type PicoVDBTree = EmitResult;
 
-/** Inclusive leaf coordinate bounds, or null for an empty solid. */
+/** Inclusive leaf coordinates that contain the solid, or null for an empty solid. They may be loose: a carve keeps the bounds it started with. */
 export type Bounds = { min: Vec3; max: Vec3 } | null;
 
 /** A boolean operand: a solid, a pending op, or a shape, which stamps directly. */
@@ -119,26 +123,29 @@ function originFor(bounds: Bounds): Vec3 {
 export class Space {
   readonly device: GPUDevice;
   readonly halfWidth: number;
-  readonly scanner: Scanner;
-  readonly sorter: Sorter;
   readonly emitter: Emitter;
   readonly merger: Merger;
   readonly stamper: Stamper;
   readonly remapper: Remapper;
   readonly loader: Loader;
-  private binner?: Binner;
-  private rasterizer?: Rasterizer;
-  private signer?: Signer;
+  private readonly binner: Binner;
+  private readonly rasterizer: Rasterizer;
+  private readonly signer: Signer;
 
+  /** Throws when the device lacks the limits the kernels need. See gridLimits. */
   constructor(device: GPUDevice, opts: SpaceOptions = {}) {
+    checkGridLimits(device);
     this.device = device;
     this.halfWidth = opts.halfWidth ?? 3;
-    this.scanner = new Scanner(device);
-    this.sorter = new Sorter(device, this.scanner);
-    this.emitter = new Emitter(device, this.scanner, this.sorter);
-    this.merger = new Merger(device, this.scanner, this.sorter);
-    this.stamper = new Stamper(device, this.scanner, this.sorter, opts.shapes);
-    this.remapper = new Remapper(device, this.scanner, this.sorter);
+    if (!(this.halfWidth > 0 && Number.isFinite(this.halfWidth))) throw new Error(`half width ${this.halfWidth} is not positive`);
+    const sorter = new Sorter(device);
+    this.binner = new Binner(device, sorter);
+    this.rasterizer = new Rasterizer(device);
+    this.signer = new Signer(device, sorter);
+    this.emitter = new Emitter(device, sorter);
+    this.merger = new Merger(device, sorter);
+    this.stamper = new Stamper(device, sorter, opts.shapes);
+    this.remapper = new Remapper(device, sorter, this.binner, this.rasterizer);
     this.loader = new Loader(device);
   }
 
@@ -168,15 +175,12 @@ export class Space {
   /** A closed triangle mesh in world units, voxelized at voxelSize world units per voxel. */
   fromMesh(points: Float32Array<ArrayBuffer>, triangles: Uint32Array<ArrayBuffer>, voxelSize: number): Op {
     return new Op(this, async () => {
-      this.binner ??= new Binner(this.device, this.scanner, this.sorter);
-      this.rasterizer ??= new Rasterizer(this.device);
-      this.signer ??= new Signer(this.device, this.scanner, this.sorter);
-      const halfWidth = this.halfWidth;
-      const bin = await this.binner.bin(points, triangles, { voxelSize, halfWidth });
-      const dist2 = this.rasterizer.rasterize(bin, { halfWidth });
-      const sign = await this.signer.sign(bin);
-      const grid = await this.emitter.classifyOnly(bin, dist2, sign, { halfWidth });
-      for (const b of [bin.pointsIndex, bin.triangles, bin.pairKeys, bin.pairTris, bin.leafKeys, dist2, sign.inside]) b.destroy();
+      using scratch = new Scratch(this.device);
+      const opts = { voxelSize, halfWidth: this.halfWidth };
+      const bin = await this.binner.bin(scratch, points, triangles, opts);
+      const dist2 = this.rasterizer.rasterize(scratch, bin, opts);
+      const sign = await this.signer.sign(scratch, bin);
+      const grid = await this.emitter.classifyOnly(bin, dist2, sign, opts);
       return new Solid(this, grid, { min: grid.leafMin, max: grid.leafMax });
     });
   }
@@ -190,7 +194,7 @@ export class Solid {
   constructor(space: Space, grid: OpGrid, bounds: Bounds) {
     this.space = space;
     this.grid = grid;
-    this.bounds = bounds;
+    this.bounds = grid.leafCount === 0 ? null : bounds;
   }
 
   get leafCount(): number {
@@ -209,7 +213,7 @@ export class Solid {
     return new Op(this.space, () => combine(this, other, 'subtract'));
   }
 
-  intersect(other: Solid | Op): Op {
+  intersect(other: Operand): Op {
     return new Op(this.space, () => combine(this, other, 'intersect'));
   }
 
@@ -238,15 +242,13 @@ export class Solid {
     try {
       return await writePvdb(this.space.device, tree);
     } finally {
-      for (const b of [tree.roots, tree.uppers, tree.lowers, tree.leaves, tree.data]) b.destroy();
+      destroyTree(tree);
     }
   }
 
   /** Releases the GPU buffers. The solid is unusable afterwards. */
   destroy(): void {
-    this.grid.leafKeys.destroy();
-    this.grid.leaves.destroy();
-    this.grid.data.destroy();
+    destroyOpGrid(this.grid);
   }
 
   [Symbol.dispose](): void {
@@ -276,7 +278,7 @@ export class Op implements PromiseLike<Solid> {
     return this.then_((s) => combine(s, other, 'subtract'));
   }
 
-  intersect(other: Solid | Op): Op {
+  intersect(other: Operand): Op {
     return this.then_((s) => combine(s, other, 'intersect'));
   }
 
@@ -311,96 +313,68 @@ export class Op implements PromiseLike<Solid> {
 // The immediate operations. Each returns a new Solid and leaves its inputs as they are.
 
 async function combine(self: Solid, other: Operand, op: CsgOp): Promise<Solid> {
-  if (other instanceof Op) {
-    const s = await other;
-    try {
-      return await combine(self, s, op);
-    } finally {
-      s.destroy();
-    }
-  }
+  const { space } = self;
   if (!(other instanceof Solid)) {
-    if (op === 'intersect') throw new Error('intersect takes a solid');
-    return stamp(self, other, op === 'union' ? 'add' : 'carve');
+    // Shapes stamp in place, but an intersection needs the shape as a solid.
+    if (!(other instanceof Op) && op !== 'intersect') return stamp(self, other, op === 'union' ? 'add' : 'carve');
+    using operand = await (other instanceof Op ? other : space.solid(other));
+    return await combine(self, operand, op);
   }
-  const space = self.space;
   if (other.space !== space) throw new Error('solids belong to different spaces');
-  if (self.grid.leafCount === 0 || other.grid.leafCount === 0) {
+  if (self.leafCount === 0 || other.leafCount === 0) {
     // An empty solid is all outside: union and subtract keep this,
     // intersect empties it. Subtracting from empty stays empty.
-    const keep = op === 'intersect' ? null : self.grid.leafCount === 0 && op === 'union' ? other : self;
-    return keep ? copy(keep) : space.empty();
+    if (op === 'intersect') return space.empty();
+    return copy(self.leafCount === 0 && op === 'union' ? other : self);
   }
+  using scratch = new Scratch(space.device);
   const bounds = unionBounds(self.bounds, other.bounds);
-  const a = rebased(self, bounds);
-  const b = rebased(other, bounds);
-  const out = await space.merger.mergeCsg(a.grid, b.grid, { halfWidth: space.halfWidth, op });
-  a.release();
-  b.release();
-  return new Solid(space, { ...out, leafMax: bounds!.max }, bounds);
+  const out = await space.merger.mergeCsg(rebased(scratch, self, bounds), rebased(scratch, other, bounds), { halfWidth: space.halfWidth, op });
+  return new Solid(space, out, bounds);
 }
 
 async function stamp(self: Solid, shape: Shape, mode: 'add' | 'carve'): Promise<Solid> {
-  const space = self.space;
+  const { space } = self;
+  using scratch = new Scratch(space.device);
   // Carving cannot extend the solid, so a carve keeps its bounds.
   const bounds = mode === 'carve' ? self.bounds : unionBounds(self.bounds, shapeLeafBounds(shape, space.halfWidth));
-  const { grid, release } = rebased(self, bounds);
-  const out = await space.stamper.stamp(grid, { shape, mode, halfWidth: space.halfWidth });
-  release();
+  const out = await space.stamper.stamp(rebased(scratch, self, bounds), { shape, mode, halfWidth: space.halfWidth });
   return new Solid(space, out, bounds);
 }
 
 async function offset(self: Solid, amount: number): Promise<Solid> {
-  const space = self.space;
-  if (self.grid.leafCount === 0) return space.empty();
+  const { space } = self;
+  if (!Number.isFinite(amount)) throw new Error(`offset amount ${amount} is not finite`);
+  if (amount === 0 || self.leafCount === 0) return copy(self);
+  using scratch = new Scratch(space.device);
   const m = Remapper.leafMargin(amount, space.halfWidth);
   const bounds = growBounds(self.bounds, [-m, -m, -m], [m, m, m]);
-  const { grid, release } = rebased(self, bounds);
-  const out = await space.remapper.offset(grid, amount, space.halfWidth);
-  release();
+  const out = await space.remapper.offset(rebased(scratch, self, bounds), amount, space.halfWidth);
   return new Solid(space, out, bounds);
 }
 
 async function translate(self: Solid, shift: Vec3): Promise<Solid> {
-  const space = self.space;
-  if (self.grid.leafCount === 0) return space.empty();
+  const { space } = self;
   if (shift.some((s) => !Number.isInteger(s))) throw new Error('translate takes whole voxels');
   // Leaf multiples move the key origin; the remainder remaps voxels.
   const q = shift.map((s) => Math.floor(s / 8)) as Vec3;
   const r = shift.map((s, a) => s - 8 * q[a]) as Vec3;
-  const shifted: OpGrid = { ...self.grid, leafMin: self.grid.leafMin.map((v, a) => v + q[a]) as Vec3, leafMax: self.grid.leafMax.map((v, a) => v + q[a]) as Vec3 };
-  let bounds = growBounds(self.bounds, q, q);
-  if (r.every((v) => v === 0)) return new Solid(space, copyGrid(space.device, shifted), bounds);
-  bounds = growBounds(bounds, [0, 0, 0], r.map((v) => (v > 0 ? 1 : 0)) as Vec3);
-  const grid = space.remapper.rebase(shifted, originFor(bounds));
-  const out = await space.remapper.translate(grid, r, space.halfWidth);
-  if (grid.leafKeys !== self.grid.leafKeys) grid.leafKeys.destroy();
+  const moved = new Solid(space, { ...self.grid, leafMin: self.grid.leafMin.map((v, a) => v + q[a]) as Vec3 }, growBounds(self.bounds, q, q));
+  if (moved.leafCount === 0 || r.every((v) => v === 0)) return copy(moved);
+  using scratch = new Scratch(space.device);
+  const bounds = growBounds(moved.bounds, [0, 0, 0], r.map((v) => (v > 0 ? 1 : 0)) as Vec3);
+  const out = await space.remapper.translate(rebased(scratch, moved, bounds), r, space.halfWidth);
   return new Solid(space, out, bounds);
 }
 
-/** The grid keyed from an origin that fits bounds, carrying the solid's exact leaf bounds. release frees the temporary keys. */
-function rebased(self: Solid, bounds: Bounds): { grid: OpGrid; release: () => void } {
+/** The solid's grid keyed from an origin that fits bounds. It shares the solid's leaves and values, and scratch owns any new keys. */
+function rebased(scratch: Scratch, self: Solid, bounds: Bounds): OpGrid {
   const origin = originFor(bounds);
-  const grid = { ...self.space.remapper.rebase(self.grid, origin), leafMax: bounds ? bounds.max : origin };
-  return { grid, release: () => { if (grid.leafKeys !== self.grid.leafKeys) grid.leafKeys.destroy(); } };
+  return { ...self.space.remapper.rebase(scratch, self.grid, origin), leafMax: self.bounds?.max ?? origin };
 }
 
 function copy(self: Solid): Solid {
-  return new Solid(self.space, copyGrid(self.space.device, self.grid), self.bounds);
-}
-
-function copyGrid(device: GPUDevice, grid: OpGrid): OpGrid {
-  const dup = (src: GPUBuffer, size: number) => {
-    const dst = device.createBuffer({ size: Math.max(size, 4), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
-    if (size > 0) {
-      const encoder = device.createCommandEncoder();
-      encoder.copyBufferToBuffer(src, 0, dst, 0, size);
-      device.queue.submit([encoder.finish()]);
-    }
-    return dst;
-  };
-  const n = grid.leafCount;
-  return { ...grid, leafKeys: dup(grid.leafKeys, n * 4), leaves: dup(grid.leaves, n * LEAF_U32 * 4), data: dup(grid.data, (2 + grid.activeVoxels) * 4) };
+  return new Solid(self.space, copyOpGrid(self.space.device, self.grid), self.bounds);
 }
 
 /** Reads a tree back into .pvdb bytes: header, one grid record, then the node buffers. */

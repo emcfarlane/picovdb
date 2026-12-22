@@ -14,12 +14,6 @@ struct PruneParams {
 @group(0) @binding(5) var<storage, read_write> out_keys: array<u32>;
 @group(0) @binding(6) var<storage, read_write> out_masks: array<u32>;
 
-const DISPATCH_STRIDE: u32 = 65535u;
-
-fn globalIndex(wid: vec3<u32>, lid: vec3<u32>) -> u32 {
-    return (((wid.y * DISPATCH_STRIDE) + wid.x) * 256u) + lid.x;
-}
-
 fn survives(i: u32) -> bool {
     var any = 0u;
     for (var w = 0u; w < 16u; w = w + 1u) {

@@ -1,6 +1,6 @@
 import { test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { hasWebGPU, requestDevice, readBackU32 } from './device.ts';
+import { Scratch, hasWebGPU, requestDevice, readBackU32 } from './device.ts';
 import { mulberry32, assertU32ArrayEqual } from './test_util.ts';
 import { refBin, parseBinarySTL } from './reference.ts';
 import { Binner, type BinResult } from './mesh_to_grid.ts';
@@ -22,7 +22,8 @@ async function checkAgainstRef(
   halfWidth: number,
   label: string
 ): Promise<BinResult> {
-  const result = await binner.bin(points, triangles, { voxelSize, halfWidth });
+  using scratch = new Scratch(binner.device);
+  const result = await binner.bin(scratch, points, triangles, { voxelSize, halfWidth });
   const ref = refBin(points, triangles, voxelSize, halfWidth, result.leafMin);
   if (result.pairCount !== ref.pairKeys.length) {
     throw new Error(`${label}: pair count ${result.pairCount} != ref ${ref.pairKeys.length}`);

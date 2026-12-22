@@ -1,6 +1,6 @@
 import { test } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { hasWebGPU, requestDevice } from './device.ts';
+import { Scratch, hasWebGPU, requestDevice } from './device.ts';
 import { compareTreeToCpu } from './test_util.ts';
 import { parseBinarySTL } from './reference.ts';
 import { Binner } from './mesh_to_grid.ts';
@@ -31,9 +31,10 @@ test.skipIf(!gpu || !stl || !wasm)('GPU tree emission matches CPU converter', as
 
   const binner = new Binner(device);
   const opts = { voxelSize: 0.25, halfWidth: 3 };
-  const bin = await binner.bin(points, triangles, opts);
-  const leafValues = new Rasterizer(device).rasterize(bin, opts);
-  const sign = await new Signer(device).sign(bin);
+  using scratch = new Scratch(device);
+  const bin = await binner.bin(scratch, points, triangles, opts);
+  const leafValues = new Rasterizer(device).rasterize(scratch, bin, opts);
+  const sign = await new Signer(device).sign(scratch, bin);
   const tree = await new Emitter(device).emit(bin, leafValues, sign, opts);
 
   const maxAbs = await compareTreeToCpu(device, tree, cpu);

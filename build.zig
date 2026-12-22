@@ -12,6 +12,15 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
+    // NanoVDB's C accessors, for reading .nvdb files.
+    const pnanovdb = b.addTranslateC(.{
+        .root_source_file = openvdb.path("nanovdb/nanovdb/PNanoVDB.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    pnanovdb.defineCMacro("PNANOVDB_C", "1");
+    pnanovdb.defineCMacro("PNANOVDB_BUF_BOUNDS_CHECK", "1");
+
     const exe = b.addExecutable(.{
         .name = "picovdb",
         .root_module = b.createModule(.{
@@ -20,13 +29,10 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "picovdb", .module = mod },
+                .{ .name = "pnanovdb", .module = pnanovdb.createModule() },
             },
         }),
     });
-
-    // Configure NanoVDB headers
-    exe.root_module.addIncludePath(openvdb.path("nanovdb/nanovdb"));
-    exe.root_module.link_libc = true;
 
     b.installArtifact(exe);
 
@@ -37,9 +43,7 @@ pub fn build(b: *std.Build) void {
 
     run_cmd.step.dependOn(b.getInstallStep());
 
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     const mod_tests = b.addTest(.{
         .root_module = mod,
@@ -50,10 +54,6 @@ pub fn build(b: *std.Build) void {
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
     });
-
-    // Add NanoVDB headers and C library for tests
-    exe_tests.root_module.addIncludePath(openvdb.path("nanovdb/nanovdb"));
-    exe_tests.root_module.link_libc = true;
 
     // A run step that will run the second test executable.
     const run_exe_tests = b.addRunArtifact(exe_tests);
@@ -105,10 +105,7 @@ pub fn build(b: *std.Build) void {
     }).step);
 
     // Apple static libs -> PicoVDB.xcframework (macOS host only).
-    const xc_out = b.getInstallPath(.prefix, "PicoVDB.xcframework");
-    const xc_rm = b.addSystemCommand(&.{ "rm", "-rf", xc_out });
     const xcodebuild = b.addSystemCommand(&.{ "xcodebuild", "-create-xcframework" });
-    xcodebuild.step.dependOn(&xc_rm.step);
     const apple_slices = [_]std.Target.Query{
         // The `zig build-lib -target aarch64-ios` CLI mis-tags Mach-O as macOS;
         // an explicit os_version_min here makes LC_BUILD_VERSION correct.
@@ -146,7 +143,12 @@ pub fn build(b: *std.Build) void {
         xcodebuild.addArg("-headers");
         xcodebuild.addDirectoryArg(b.path("include"));
     }
-    xcodebuild.addArgs(&.{ "-output", xc_out });
+    xcodebuild.addArg("-output");
+    const xcframework = xcodebuild.addOutputDirectoryArg("PicoVDB.xcframework");
     const xc_step = b.step("xcframework", "Build PicoVDB.xcframework (macOS host only)");
-    xc_step.dependOn(&xcodebuild.step);
+    xc_step.dependOn(&b.addInstallDirectory(.{
+        .source_dir = xcframework,
+        .install_dir = .prefix,
+        .install_subdir = "PicoVDB.xcframework",
+    }).step);
 }

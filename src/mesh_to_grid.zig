@@ -14,24 +14,10 @@
 const std = @import("std");
 const picovdb = @import("picovdb.zig");
 
-pub const ValueType = enum {
-    f32,
-    u8,
+pub const ValueType = picovdb.ValueType;
 
-    pub fn elemSize(self: ValueType) usize {
-        return switch (self) {
-            .f32 => 4,
-            .u8 => 1,
-        };
-    }
-
-    pub fn gridType(self: ValueType) u32 {
-        return switch (self) {
-            .f32 => picovdb.GRID_TYPE_SDF_FLOAT,
-            .u8 => picovdb.GRID_TYPE_SDF_UINT8,
-        };
-    }
-};
+/// Widest supported narrow band, in voxels.
+pub const MAX_HALF_WIDTH: f32 = 1024;
 
 pub const Options = struct {
     /// World units per voxel.
@@ -55,7 +41,15 @@ pub const Error = error{
     EmptyMesh,
     NoActiveVoxels,
     NonFiniteVertex,
+    /// A vertex lies more than MAX_INDEX_COORD voxels from the origin.
+    VertexOutOfRange,
+    /// A triangle references a vertex that does not exist.
+    TriangleIndexOutOfRange,
 } || std.mem.Allocator.Error;
+
+/// Largest vertex coordinate in voxels: well inside i32 once dilated by the
+/// band, and still sub-voxel precise in f32.
+const MAX_INDEX_COORD: f32 = 1 << 22;
 
 const V3 = @Vector(3, f32);
 
@@ -337,13 +331,7 @@ const Builder = struct {
     }
 
     fn appendValue(self: *Builder, value: f32) !void {
-        switch (self.value_type) {
-            .f32 => try self.out.data_buffer.appendSlice(self.allocator, std.mem.asBytes(&value)),
-            .u8 => {
-                const quantized: u8 = @intFromFloat(std.math.clamp(@round((value / picovdb.LEVEL_SET_HALF_WIDTH + 1.0) * 127.5), 0.0, 255.0));
-                try self.out.data_buffer.append(self.allocator, quantized);
-            },
-        }
+        try self.out.appendValue(self.allocator, value, self.value_type);
     }
 
     /// Signed value at any coordinate: stored narrow-band/leaf value, or the
@@ -570,8 +558,8 @@ pub fn meshToGrid(
     opts: Options,
 ) Error!Stats {
     if (triangles.len < 3 or vertices.len < 9) return error.EmptyMesh;
-    std.debug.assert(opts.voxel_size > 0);
-    std.debug.assert(opts.half_width > 0);
+    std.debug.assert(opts.voxel_size > 0 and std.math.isFinite(opts.voxel_size));
+    std.debug.assert(opts.half_width > 0 and opts.half_width <= MAX_HALF_WIDTH);
     const hw = opts.half_width;
 
     // All intermediate storage lives in the arena; only `out` uses `allocator`.
@@ -588,6 +576,10 @@ pub fn meshToGrid(
     for (vertices, 0..) |v, i| {
         if (!std.math.isFinite(v)) return error.NonFiniteVertex;
         pts[i] = v * inv_voxel_size;
+        if (@abs(pts[i]) > MAX_INDEX_COORD) return error.VertexOutOfRange;
+    }
+    for (triangles) |index| {
+        if (index >= vertices.len / 3) return error.TriangleIndexOutOfRange;
     }
 
     var mesh_min = V3{ pts[0], pts[1], pts[2] };
@@ -719,13 +711,7 @@ pub fn meshToGrid(
 
     grid.data_elem_count = builder.dataElems();
 
-    // Pad the data buffer to 16-byte alignment for any following grid.
-    const data_end_bytes = out.data_buffer.items.len;
-    const data_padding = std.mem.alignForward(usize, data_end_bytes, 16) - data_end_bytes;
-    if (data_padding > 0) {
-        const padding = [_]u8{0} ** 16;
-        try out.data_buffer.appendSlice(allocator, padding[0..data_padding]);
-    }
+    try out.padData(allocator);
 
     const stats = Stats{
         .active_voxels = active_voxels,
@@ -890,4 +876,18 @@ test "empty mesh is rejected" {
     var file_mutable = picovdb.PicoVDBFileMutable.init();
     defer file_mutable.deinit(allocator);
     try std.testing.expectError(error.EmptyMesh, meshToGrid(allocator, &file_mutable, &.{}, &.{}, .{ .voxel_size = 1 }));
+}
+
+test "invalid geometry is rejected" {
+    const allocator = std.testing.allocator;
+    var file_mutable = picovdb.PicoVDBFileMutable.init();
+    defer file_mutable.deinit(allocator);
+    const triangle = [9]f32{ 0, 0, 0, 1, 0, 0, 0, 1, 0 };
+
+    try std.testing.expectError(error.TriangleIndexOutOfRange, meshToGrid(allocator, &file_mutable, &triangle, &.{ 0, 1, 3 }, .{ .voxel_size = 1 }));
+
+    // Finite in world units, but past the i32 voxel range once scaled.
+    var far = triangle;
+    far[0] = 1e9;
+    try std.testing.expectError(error.VertexOutOfRange, meshToGrid(allocator, &file_mutable, &far, &.{ 0, 1, 2 }, .{ .voxel_size = 0.01 }));
 }

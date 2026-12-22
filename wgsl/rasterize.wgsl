@@ -32,7 +32,6 @@ struct RasterParams {
 @group(0) @binding(6) var<storage, read_write> leaf_values: array<u32>;
 
 const INF_BITS: u32 = 0x7f800000u;
-const DISPATCH_STRIDE: u32 = 65535u;
 
 fn dot3(a: vec3<f32>, b: vec3<f32>) -> f32 {
     return ((a.x * b.x) + (a.y * b.y)) + (a.z * b.z);
@@ -130,8 +129,7 @@ fn rasterize(
         return;
     }
     let key = leaf_keys[i];
-    let leaf = vec3<i32>(i32(key >> 20u), i32((key >> 10u) & 0x3ffu), i32(key & 0x3ffu)) + params.leaf_min;
-    let origin = leaf << vec3<u32>(3u);
+    let origin = (unpack(key) + params.leaf_min) << vec3<u32>(3u);
 
     atomicStore(&slab[lid.x], INF_BITS);
     atomicStore(&slab[lid.x + 256u], INF_BITS);
@@ -160,9 +158,7 @@ fn rasterize(
         let hi_v = vec3<i32>(floor(max(a, max(b, c)) + vec3<f32>(hw)));
 
         for (var n = lid.x; n < 512u; n = n + 256u) {
-            // Voxel order matches picovdb leafCoordToOffset.
-            let local = vec3<i32>(i32(n >> 6u), i32((n >> 3u) & 7u), i32(n & 7u));
-            let ijk = origin + local;
+            let ijk = origin + voxelLocal(n);
             if (any(ijk < lo_v) || any(ijk > hi_v)) {
                 continue;
             }

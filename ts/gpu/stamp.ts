@@ -3,12 +3,10 @@
 // the built-in library or the caller's.
 
 import stampWgsl from '../../wgsl/stamp.wgsl' with { type: 'text' };
-import { Scanner } from './scan.ts';
-import { Sorter } from './radix_sort.ts';
-import { dispatch2D, readBackTotals } from './device.ts';
-import { GridWriter, preludeWgsl, readerWgsl, type OpGrid } from './opgrid.ts';
-
-const WG_SIZE = 256;
+import { Scratch } from './device.ts';
+import { Kernels, submitCopies, submitPass } from './kernels.ts';
+import { emptyOpGrid, preludeWgsl, readerWgsl, writeOpGrid, type OpGrid } from './opgrid.ts';
+import { MAX_SORT_KEYS, Sorter } from './radix_sort.ts';
 
 export type Vec3 = [number, number, number];
 
@@ -40,7 +38,8 @@ fn picovdb_box(p: vec3<f32>) -> f32 {
 fn picovdb_capsule(p: vec3<f32>) -> f32 {
     let ba = args[1].xyz - args[0].xyz;
     let pa = p - args[0].xyz;
-    let h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+    let baba = dot(ba, ba);
+    let h = select(0.0, clamp(dot(pa, ba) / baba, 0.0, 1.0), baba > 0.0);
     return length(pa - (ba * h)) - args[0].w;
 }
 
@@ -86,11 +85,14 @@ export function box(center: Vec3, half: Vec3, radius = 0): Shape {
   return { fn: 'picovdb_box', args: [...center, 0, ...half, radius], bounds: aabb([corner, opposite], radius) };
 }
 
+/** A sphere swept from a to b. The two may coincide. */
 export function capsule(a: Vec3, b: Vec3, radius: number): Shape {
   return { fn: 'picovdb_capsule', args: [...a, radius, ...b, 0], bounds: aabb([a, b], radius) };
 }
 
+/** A capped cylinder with its axis from a to b. */
 export function cylinder(a: Vec3, b: Vec3, radius: number): Shape {
+  if (a.every((v, i) => v === b[i])) throw new Error('a cylinder needs two distinct end points');
   return { fn: 'picovdb_cylinder', args: [...a, radius, ...b, 0], bounds: aabb([a, b], radius) };
 }
 
@@ -102,54 +104,45 @@ export interface StampOptions {
 
 export class Stamper {
   readonly device: GPUDevice;
-  readonly scanner: Scanner;
   readonly sorter: Sorter;
   /** The shape library: the built-ins plus the caller's functions. */
   readonly shapes: string;
-  private readonly pipelines = new Map<string, Record<string, GPUComputePipeline>>();
+  private readonly kernels = new Map<string, Promise<Kernels>>();
 
-  constructor(device: GPUDevice, scanner: Scanner = new Scanner(device), sorter: Sorter = new Sorter(device, scanner), shapes = '') {
+  constructor(device: GPUDevice, sorter: Sorter = new Sorter(device), shapes = '') {
     this.device = device;
-    this.scanner = scanner;
     this.sorter = sorter;
     this.shapes = shapesWgsl + shapes;
   }
 
-  /** The pipelines for one shape function, compiled on first use. */
-  private async pipelinesFor(fn: string): Promise<Record<string, GPUComputePipeline>> {
-    const cached = this.pipelines.get(fn);
-    if (cached) return cached;
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(fn)) throw new Error(`shape function name ${JSON.stringify(fn)} is not an identifier`);
-    const code = preludeWgsl + readerWgsl('old', 'params.old_count') + this.shapes + `fn sdf(p: vec3<f32>) -> f32 { return ${fn}(p); }\n` + stampWgsl;
-    const module = this.device.createShaderModule({ code });
-    const info = await module.getCompilationInfo();
-    const errors = info.messages.filter((m) => m.type === 'error');
-    if (errors.length > 0) {
-      throw new Error(`shapes do not compile for ${fn}:\n` + errors.map((m) => `  line ${m.lineNum}: ${m.message}`).join('\n'));
+  /** The kernels for one shape function, compiled on first use. */
+  private kernelsFor(fn: string): Promise<Kernels> {
+    let kernels = this.kernels.get(fn);
+    if (!kernels) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(fn)) throw new Error(`shape function name ${JSON.stringify(fn)} is not an identifier`);
+      const code = preludeWgsl + readerWgsl('old', 'params.old_count') + this.shapes + `fn sdf(p: vec3<f32>) -> f32 { return ${fn}(p); }\n` + stampWgsl;
+      kernels = Kernels.compile(this.device, `shape ${fn}`, code, ['generate_candidates', 'mark', 'apply', 'opgrid_compact']);
+      this.kernels.set(fn, kernels);
     }
-    const pipelines: Record<string, GPUComputePipeline> = {};
-    for (const entryPoint of ['generate_candidates', 'mark_unique', 'compact_unique', 'mark', 'apply', 'opgrid_compact']) {
-      pipelines[entryPoint] = this.device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint } });
-    }
-    this.pipelines.set(fn, pipelines);
-    return pipelines;
+    return kernels;
   }
 
   async stamp(grid: OpGrid, opts: StampOptions): Promise<OpGrid> {
-    const device = this.device;
-    const hw = opts.halfWidth;
-    const shape = opts.shape;
-    const pipelines = await this.pipelinesFor(shape.fn);
+    const { device } = this;
+    const { shape, mode, halfWidth } = opts;
+    if ((shape.args?.length ?? 0) > 32) throw new Error(`shape ${shape.fn} has more than 32 arguments`);
+    const kernels = await this.kernelsFor(shape.fn);
+    if (mode === 'carve' && grid.leafCount === 0) return emptyOpGrid(device);
     // The box of leaves the shape's band can touch. A carve only changes
     // existing material, so its box clips to the grid's leaves. An add
     // that reaches the key range throws, so nothing truncates silently.
     let lo = [0, 0, 0];
     let hi = grid.leafMax.map((v, a) => v - grid.leafMin[a]);
     if (shape.bounds) {
-      lo = shape.bounds.min.map((c, a) => Math.floor((c - hw) / 8) - grid.leafMin[a]);
-      hi = shape.bounds.max.map((c, a) => Math.floor((c + hw) / 8) - grid.leafMin[a]);
+      lo = shape.bounds.min.map((c, a) => Math.floor((c - halfWidth) / 8) - grid.leafMin[a]);
+      hi = shape.bounds.max.map((c, a) => Math.floor((c + halfWidth) / 8) - grid.leafMin[a]);
     }
-    if (opts.mode === 'carve') {
+    if (mode === 'carve') {
       lo = lo.map((v) => Math.max(v, 0));
       hi = hi.map((v, a) => Math.min(v, grid.leafMax[a] - grid.leafMin[a]));
     } else if (!shape.bounds) {
@@ -158,77 +151,40 @@ export class Stamper {
       throw new Error('stamp reaches the leaf key space boundary');
     }
     const dims = lo.map((v, a) => Math.max(hi[a] - v + 1, 0));
-    const boxVol = dims[0] * dims[1] * dims[2];
-    const concatCount = grid.leafCount + boxVol;
+    const boxCount = dims[0] * dims[1] * dims[2];
+    // The old leaves, then the box.
+    const concatCount = grid.leafCount + boxCount;
+    if (concatCount > MAX_SORT_KEYS) {
+      throw new Error(`shape ${shape.fn} tests a box of ${dims.join(' x ')} leaves, over the limit of ${MAX_SORT_KEYS} in all. Give it tighter bounds`);
+    }
 
-    const params = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    device.queue.writeBuffer(params, 0, new Uint32Array([grid.leafCount, concatCount, 0, opts.mode === 'carve' ? 1 : 0]));
-    device.queue.writeBuffer(params, 16, new Float32Array([grid.leafMin[0] * 8, grid.leafMin[1] * 8, grid.leafMin[2] * 8, hw]));
+    using scratch = new Scratch(device);
+    const params = scratch.uniform(64);
+    device.queue.writeBuffer(params, 0, new Uint32Array([grid.leafCount, 0, mode === 'carve' ? 1 : 0]));
+    device.queue.writeBuffer(params, 16, new Float32Array([...grid.leafMin.map((v) => v * 8), halfWidth]));
     device.queue.writeBuffer(params, 32, new Int32Array(lo));
     device.queue.writeBuffer(params, 48, new Int32Array(dims));
-    const u = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    if ((shape.args?.length ?? 0) > 32) throw new Error(`shape ${shape.fn} has more than 32 arguments`);
+    const args = scratch.uniform(128);
     const packed = new Float32Array(32);
     packed.set(shape.args ?? []);
-    device.queue.writeBuffer(u, 0, packed);
+    device.queue.writeBuffer(args, 0, packed);
 
-    const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-    const concatKeys = device.createBuffer({ size: concatCount * 4, usage: storage });
-    const sortVals = device.createBuffer({ size: concatCount * 4, usage: GPUBufferUsage.STORAGE });
-    const flags = device.createBuffer({ size: (concatCount + 1) * 4, usage: storage });
+    const concat = scratch.storage(concatCount * 4, 'stamp candidates');
+    submitCopies(device, [[grid.leafKeys, concat, 0, grid.leafCount * 4]]);
+    submitPass(device, (pass) => kernels.run(pass, 'generate_candidates', boxCount, { 0: params, 3: concat, 7: args }));
+    const { keys, count } = await this.sorter.unique(concat, concatCount);
+    scratch.own(keys);
+    device.queue.writeBuffer(params, 4, new Uint32Array([count]));
 
-    const run = (pass: GPUComputePassEncoder, name: string, threads: number, buffers: Record<number, GPUBuffer>) => {
-      pass.setPipeline(pipelines[name]);
-      pass.setBindGroup(
-        0,
-        device.createBindGroup({
-          layout: pipelines[name].getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: params } },
-            ...Object.entries(buffers).map(([binding, buffer]) => ({ binding: Number(binding), resource: { buffer } })),
-          ],
-        })
-      );
-      dispatch2D(pass, Math.ceil(threads / WG_SIZE));
-    };
-
-    {
-      const encoder = device.createCommandEncoder();
-      if (grid.leafCount > 0) {
-        encoder.copyBufferToBuffer(grid.leafKeys, 0, concatKeys, 0, grid.leafCount * 4);
-      }
-      const pass = encoder.beginComputePass();
-      run(pass, 'generate_candidates', boxVol, { 3: concatKeys, 7: u });
-      this.sorter.plan(concatKeys, sortVals, concatCount).encode(pass);
-      run(pass, 'mark_unique', concatCount + 1, { 3: concatKeys, 4: flags });
-      this.scanner.plan(flags, concatCount + 1).encode(pass);
-      pass.end();
-      device.queue.submit([encoder.finish()]);
-    }
-    const [newCount] = await readBackTotals(device, [{ buffer: flags, index: concatCount }]);
-
-    device.queue.writeBuffer(params, 8, new Uint32Array([newCount]));
-    const newKeys = device.createBuffer({ size: newCount * 4, usage: storage });
-    const old = { 1: grid.leafKeys, 2: grid.leaves, 6: grid.data };
-    const writer = new GridWriter(device, newCount);
-    {
-      const encoder = device.createCommandEncoder();
-      const pass = encoder.beginComputePass();
-      run(pass, 'compact_unique', concatCount, { 3: concatKeys, 4: flags, 5: newKeys });
-      run(pass, 'mark', newCount + 1, { ...old, 5: newKeys, 7: u, ...writer.markBindings });
-      pass.end();
-      device.queue.submit([encoder.finish()]);
-    }
-    concatKeys.destroy();
-    sortVals.destroy();
-    flags.destroy();
-    const leafMax = grid.leafMax.map((v, a) => (opts.mode === 'add' ? Math.max(v, hi[a] + grid.leafMin[a]) : v)) as Vec3;
-    const out = await writer.finish(this.scanner, pipelines['opgrid_compact'], newKeys, hw, { leafMin: grid.leafMin, leafMax }, (pass, bindings, count) => {
-      run(pass, 'apply', count, { ...old, 7: u, ...bindings });
+    const bindings = { 0: params, 1: grid.leafKeys, 2: grid.leaves, 6: grid.data, 7: args };
+    return await writeOpGrid(kernels, this.sorter.scanner, {
+      candKeys: keys,
+      candCount: count,
+      halfWidth,
+      leafMin: grid.leafMin,
+      leafMax: grid.leafMax.map((v, a) => (mode === 'add' ? Math.max(v, hi[a] + grid.leafMin[a]) : v)) as Vec3,
+      mark: { name: 'mark', bindings: { ...bindings, 5: keys } },
+      apply: { name: 'apply', bindings },
     });
-    newKeys.destroy();
-    params.destroy();
-    u.destroy();
-    return out;
   }
 }

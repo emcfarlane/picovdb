@@ -41,17 +41,19 @@ PicoVDB compresses NanoVDB files through:
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) global_id: vec3u) {
-    let grid = picovdb_grids[0];
-
-    // Initialize read accessor
+    // An accessor caches the path to the last leaf of one grid.
     var accessor: PicoVDBReadAccessor;
-    picovdbReadAccessorInit(&accessor);
+    picovdbReadAccessorInit(&accessor, 0u); // grid index
 
-    // Sample voxel data using HDDA traversal
-    var hit_t: f32;
-    var hit_value: f32;
+    // Walk the ray to the surface. Rays are in voxels. pixel_radius is the
+    // width of a pixel per unit of distance: where a voxel is smaller than
+    // a pixel, the hit skips the exact surface solve. Zero always solves.
+    var distance: f32;
+    var normal: vec3f; // not normalized
+    var iterations: u32;
     let hit = picovdbHDDAZeroCrossing(
-        &accessor, grid, ray_origin, t_near, ray_direction, t_far, &hit_t, &hit_value
+        &accessor, ray_origin, t_near, ray_direction, t_far, pixel_radius,
+        &distance, &normal, &iterations
     );
 }
 ```
@@ -64,8 +66,11 @@ primitives, then union, intersect, subtract, or offset them. See
 `ts/model.ts` for the API.
 
 ```ts
-import { Space, box, cylinder, sphere } from '@emcfarlane/picovdb/model';
+import { Space, box, cylinder, gridLimits, sphere } from '@emcfarlane/picovdb/model';
 
+// The kernels need more than the default device limits.
+const adapter = await navigator.gpu.requestAdapter();
+const device = await adapter.requestDevice({ requiredLimits: gridLimits(adapter) });
 const space = new Space(device, { halfWidth: 3 });
 
 // A bolt: a ball and a cylinder with a slot cut out.
@@ -103,7 +108,7 @@ using ring = await space.solid({
 
 A function takes absolute voxel coordinates, reads its arguments from
 `args`, an `array<vec4f, 8>`, and returns the signed distance in voxels.
-Adding needs bounds. Carving does not.
+Adding needs bounds. Carving does not, but bounds make it faster.
 
 **Try it in the demo.** The [live demo](https://emcfarlane.github.io/picovdb/demo/)
 exposes `space`, `scene.solid`, and the shape functions in the browser
@@ -118,7 +123,7 @@ scene.solid = scene.solid.offset(2)
 
 ## Converting Files
 ```bash
-# Build converter
+# Build converter (Zig 0.17.1)
 zig build
 
 # Convert NanoVDB to PicoVDB

@@ -1,5 +1,5 @@
 import { test } from 'bun:test';
-import { hasWebGPU, requestDevice, createU32Buffer, readBackU32 } from './device.ts';
+import { Scratch, hasWebGPU, requestDevice, createU32Buffer, readBackU32 } from './device.ts';
 import { mulberry32, assertU32ArrayEqual } from './test_util.ts';
 import { Sorter } from './radix_sort.ts';
 
@@ -13,7 +13,8 @@ async function sortOnGpu(sorter: Sorter, keys: Uint32Array<ArrayBuffer>): Promis
 
   const keyBuf = createU32Buffer(device, keys);
   const valBuf = createU32Buffer(device, vals);
-  const plan = sorter.plan(keyBuf, valBuf, n);
+  using scratch = new Scratch(sorter.device);
+  const plan = sorter.plan(scratch, keyBuf, valBuf, n);
   const encoder = device.createCommandEncoder();
   const pass = encoder.beginComputePass();
   plan.encode(pass);

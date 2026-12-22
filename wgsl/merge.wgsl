@@ -9,18 +9,13 @@
 struct MergeParams {
     a_count: u32,
     b_count: u32,
-    concat_count: u32,
     out_count: u32,
-    half_width: f32,
     op: u32, // 0 union, 1 intersect, 2 subtract
-    pad1: u32,
-    pad2: u32,
+    half_width: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: MergeParams;
-@group(0) @binding(1) var<storage, read> concat_keys: array<u32>;
-@group(0) @binding(2) var<storage, read_write> flags: array<u32>;
-@group(0) @binding(3) var<storage, read_write> out_keys: array<u32>;
+@group(0) @binding(3) var<storage, read> out_keys: array<u32>;
 @group(0) @binding(4) var<storage, read> a_keys: array<u32>;
 @group(0) @binding(5) var<storage, read> a_masks: array<u32>;
 @group(0) @binding(6) var<storage, read> b_keys: array<u32>;
@@ -30,31 +25,6 @@ struct MergeParams {
 @group(0) @binding(11) var<storage, read> a_data: array<u32>;
 @group(0) @binding(12) var<storage, read> b_leaves: array<u32>;
 @group(0) @binding(13) var<storage, read> b_data: array<u32>;
-
-// flags has one extra entry for the scan total.
-@compute @workgroup_size(256)
-fn mark_unique(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let i = globalIndex(wid, lid);
-    if (i > params.concat_count) {
-        return;
-    }
-    if (i == params.concat_count) {
-        flags[i] = 0u;
-        return;
-    }
-    flags[i] = select(0u, 1u, i == 0u || concat_keys[i] != concat_keys[i - 1u]);
-}
-
-@compute @workgroup_size(256)
-fn compact_unique(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let i = globalIndex(wid, lid);
-    if (i >= params.concat_count) {
-        return;
-    }
-    if (i == 0u || concat_keys[i] != concat_keys[i - 1u]) {
-        out_keys[flags[i]] = concat_keys[i];
-    }
-}
 
 // Topology merge: ORs the 16 mask words per leaf.
 @compute @workgroup_size(256)

@@ -7,11 +7,17 @@ export async function hasWebGPU(): Promise<boolean> {
   return (await gpu.requestAdapter()) !== null;
 }
 
+/** What the grid kernels need above the WebGPU defaults: csg_mark binds ten storage buffers. */
+const REQUIRED_LIMITS = {
+  maxStorageBuffersPerShaderStage: 10,
+  maxComputeWorkgroupSizeX: 256,
+  maxComputeInvocationsPerWorkgroup: 256,
+} as const;
+
 /**
- * Device limits the grid kernels need above the WebGPU defaults, raised to
- * what the adapter supports: value slabs are 2 KB per leaf, workgroups are
- * 256 wide, and kernels bind up to ten storage buffers, which the defaults
- * of a compatibility mode adapter do not allow.
+ * Limits to request for a device that runs the grid kernels, raised to what
+ * the adapter supports. Besides REQUIRED_LIMITS, larger bindings allow
+ * larger grids.
  */
 export function gridLimits(adapter: GPUAdapter): Record<string, number> {
   const l = adapter.limits;
@@ -26,6 +32,16 @@ export function gridLimits(adapter: GPUAdapter): Record<string, number> {
   };
 }
 
+/** Throws when the device cannot run the grid kernels. Without the limits every pipeline is silently invalid. */
+export function checkGridLimits(device: GPUDevice): void {
+  for (const [name, needed] of Object.entries(REQUIRED_LIMITS)) {
+    const limit = device.limits[name as keyof typeof REQUIRED_LIMITS];
+    if (limit < needed) {
+      throw new Error(`the device has ${name} ${limit}, the grid kernels need ${needed}. Request the device with requiredLimits: gridLimits(adapter)`);
+    }
+  }
+}
+
 export async function requestDevice(): Promise<GPUDevice> {
   const gpu = (globalThis as { navigator?: Navigator }).navigator?.gpu;
   if (!gpu) throw new Error('WebGPU unavailable');
@@ -34,13 +50,52 @@ export async function requestDevice(): Promise<GPUDevice> {
   return adapter.requestDevice({ requiredLimits: gridLimits(adapter) });
 }
 
-export function createU32Buffer(device: GPUDevice, data: Uint32Array<ArrayBuffer>, extraUsage: GPUBufferUsageFlags = 0): GPUBuffer {
-  const buffer = device.createBuffer({
-    size: Math.max(data.byteLength, 4),
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | extraUsage,
+/** A storage buffer of at least one word. Throws when it is too large to bind. */
+export function createStorage(device: GPUDevice, bytes: number, label: string): GPUBuffer {
+  const limit = device.limits.maxStorageBufferBindingSize;
+  if (bytes > limit) throw new Error(`${label} needs ${bytes} bytes, over the ${limit} byte storage binding limit`);
+  return device.createBuffer({
+    label,
+    size: Math.max(bytes, 4),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
   });
+}
+
+export function createU32Buffer(device: GPUDevice, data: Uint32Array<ArrayBuffer>, label = 'upload'): GPUBuffer {
+  const buffer = createStorage(device, data.byteLength, label);
   device.queue.writeBuffer(buffer, 0, data);
   return buffer;
+}
+
+/**
+ * Buffers that live for one operation. Declare it with `using`, so they
+ * are freed on every way out. Work already submitted still completes.
+ */
+export class Scratch {
+  readonly device: GPUDevice;
+  private readonly buffers: GPUBuffer[] = [];
+
+  constructor(device: GPUDevice) {
+    this.device = device;
+  }
+
+  storage(bytes: number, label: string): GPUBuffer {
+    return this.own(createStorage(this.device, bytes, label));
+  }
+
+  uniform(bytes: number): GPUBuffer {
+    return this.own(this.device.createBuffer({ size: bytes, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
+  }
+
+  /** Frees buffer with the rest. */
+  own(buffer: GPUBuffer): GPUBuffer {
+    this.buffers.push(buffer);
+    return buffer;
+  }
+
+  [Symbol.dispose](): void {
+    for (const buffer of this.buffers) buffer.destroy();
+  }
 }
 
 export const DISPATCH_STRIDE = 65535;
@@ -74,13 +129,6 @@ export async function readBackTotals(
   const out = [...new Uint32Array(staging.getMappedRange().slice(0))];
   staging.destroy();
   return out;
-}
-
-/** Throws when a storage binding would exceed the device limit. */
-export function checkBindingSize(device: GPUDevice, bytes: number, label: string): void {
-  if (bytes > device.limits.maxStorageBufferBindingSize) {
-    throw new Error(`${label} needs ${bytes} bytes, over the ${device.limits.maxStorageBufferBindingSize} byte storage binding limit`);
-  }
 }
 
 export async function readBackU32(device: GPUDevice, src: GPUBuffer, count: number): Promise<Uint32Array> {

@@ -6,13 +6,12 @@
 //
 // The old grid binds as old_keys, old_leaves, old_data. args holds the
 // shape's arguments. The candidates are the old leaves plus the leaves
-// the shape's shell crosses, deduped here. Voxels read the old leaf where
+// the shape's shell crosses. Voxels read the old leaf where
 // one exists and the implicit background elsewhere, so a carve through a
 // leafless interior forms a correct band.
 
 struct StampParams {
     old_count: u32,
-    concat_count: u32,
     new_count: u32,
     mode: u32, // 0 adds material and 1 carves
     origin: vec3<f32>, // voxel origin of the key space, absolute voxels
@@ -27,8 +26,7 @@ struct StampParams {
 @group(0) @binding(1) var<storage, read> old_keys: array<u32>;
 @group(0) @binding(2) var<storage, read> old_leaves: array<u32>;
 @group(0) @binding(3) var<storage, read_write> concat_keys: array<u32>;
-@group(0) @binding(4) var<storage, read_write> flags: array<u32>;
-@group(0) @binding(5) var<storage, read_write> new_keys: array<u32>;
+@group(0) @binding(5) var<storage, read> new_keys: array<u32>;
 @group(0) @binding(6) var<storage, read> old_data: array<u32>;
 @group(0) @binding(7) var<uniform> args: array<vec4<f32>, 8>; // the shape's arguments
 
@@ -54,34 +52,9 @@ fn generate_candidates(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_inv
     concat_keys[params.old_count + i] = key;
 }
 
-// flags has one extra entry for the scan total.
-@compute @workgroup_size(256)
-fn mark_unique(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let i = globalIndex(wid, lid);
-    if (i > params.concat_count) {
-        return;
-    }
-    if (i == params.concat_count) {
-        flags[i] = 0u;
-        return;
-    }
-    flags[i] = select(0u, 1u, i == 0u || concat_keys[i] != concat_keys[i - 1u]);
-}
-
-// flags now holds the scanned unique positions.
-@compute @workgroup_size(256)
-fn compact_unique(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let i = globalIndex(wid, lid);
-    if (i >= params.concat_count) {
-        return;
-    }
-    if (i == 0u || concat_keys[i] != concat_keys[i - 1u]) {
-        new_keys[flags[i]] = concat_keys[i];
-    }
-}
-
 // Shape distance at a relative voxel position.
 fn shapeDistance(p: vec3<f32>) -> f32 {
+    _ = args[0]; // keeps the binding in the layout when sdf ignores it
     return sdf(p + params.origin);
 }
 

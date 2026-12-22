@@ -2,12 +2,10 @@
 // the binned leaves as one mask per leaf in slab bit order.
 
 import signWgsl from '../../wgsl/sign.wgsl' with { type: 'text' };
-import { Scanner } from './scan.ts';
-import { Sorter } from './radix_sort.ts';
-import { dispatch2D, readBackTotals } from './device.ts';
+import { readBackTotals, type Scratch } from './device.ts';
+import { Kernels, indexWgsl, submitPass } from './kernels.ts';
 import type { BinResult } from './mesh_to_grid.ts';
-
-const WG_SIZE = 256;
+import { Sorter } from './radix_sort.ts';
 
 export interface SignResult {
   /** One 512 bit mask per leaf. A set bit marks an inside voxel. */
@@ -17,112 +15,51 @@ export interface SignResult {
 
 export class Signer {
   readonly device: GPUDevice;
-  readonly scanner: Scanner;
   readonly sorter: Sorter;
-  readonly layout: GPUBindGroupLayout;
-  private readonly pipelines: Record<string, GPUComputePipeline> = {};
+  private readonly kernels: Kernels;
 
-  constructor(device: GPUDevice, scanner = new Scanner(device), sorter = new Sorter(device, scanner)) {
+  constructor(device: GPUDevice, sorter: Sorter = new Sorter(device)) {
     this.device = device;
-    this.scanner = scanner;
     this.sorter = sorter;
-    const entry = (binding: number, type: GPUBufferBindingType): GPUBindGroupLayoutEntry => ({
-      binding,
-      visibility: GPUShaderStage.COMPUTE,
-      buffer: { type },
-    });
-    this.layout = device.createBindGroupLayout({
-      entries: [
-        entry(0, 'uniform'),
-        entry(1, 'read-only-storage'),
-        entry(2, 'read-only-storage'),
-        entry(3, 'storage'),
-        entry(4, 'storage'),
-        entry(5, 'storage'),
-        entry(6, 'read-only-storage'),
-        entry(7, 'storage'),
-      ],
-    });
-    const module = device.createShaderModule({ code: signWgsl });
-    const layout = device.createPipelineLayout({ bindGroupLayouts: [this.layout] });
-    for (const entryPoint of ['count_crossings', 'emit_crossings', 'sign_leaves']) {
-      this.pipelines[entryPoint] = device.createComputePipeline({ layout, compute: { module, entryPoint } });
-    }
+    this.kernels = new Kernels(device, 'sign', indexWgsl + signWgsl, ['count_crossings', 'emit_crossings', 'sign_leaves']);
   }
 
-  async sign(bin: BinResult): Promise<SignResult> {
-    const device = this.device;
-    const triangleCount = bin.triangles.size / 12; // 3 u32 indices per triangle
+  /** Inside masks of the binned leaves. The result's buffer belongs to scratch. */
+  async sign(scratch: Scratch, bin: BinResult): Promise<SignResult> {
+    const { device, kernels } = this;
+    const { triangleCount } = bin;
     // Column grid covering all candidate leaves. Parity per column does
     // not depend on the grid bounds.
-    const minX = bin.leafMin[0] * 8;
-    const minY = bin.leafMin[1] * 8;
-    const nx = (bin.leafMax[0] - bin.leafMin[0] + 1) * 8;
-    const ny = (bin.leafMax[1] - bin.leafMin[1] + 1) * 8;
-
-    const params = device.createBuffer({ size: 48, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const [nx, ny] = [0, 1].map((a) => (bin.leafMax[a] - bin.leafMin[a] + 1) * 8);
+    const params = scratch.uniform(48);
     device.queue.writeBuffer(params, 0, new Uint32Array([triangleCount, 0]));
-    device.queue.writeBuffer(params, 8, new Int32Array([minX, minY]));
-    device.queue.writeBuffer(params, 16, new Uint32Array([nx, ny, bin.leafCount, 0]));
+    device.queue.writeBuffer(params, 8, new Int32Array([bin.leafMin[0] * 8, bin.leafMin[1] * 8]));
+    device.queue.writeBuffer(params, 16, new Uint32Array([nx, ny, bin.leafCount]));
     device.queue.writeBuffer(params, 32, new Int32Array(bin.leafMin));
 
-    const storage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
-    const counts = device.createBuffer({ size: (triangleCount + 1) * 4, usage: storage });
-    // Distinct placeholders: writable bindings may not alias one buffer.
-    const placeholders = [0, 1].map(() => device.createBuffer({ size: 4, usage: GPUBufferUsage.STORAGE }));
-    const inside = device.createBuffer({ size: bin.leafCount * 16 * 4, usage: storage });
-
-    const bindGroup = (crossCols: GPUBuffer, crossZ: GPUBuffer) =>
-      device.createBindGroup({
-        layout: this.layout,
-        entries: [
-          { binding: 0, resource: { buffer: params } },
-          { binding: 1, resource: { buffer: bin.pointsIndex } },
-          { binding: 2, resource: { buffer: bin.triangles } },
-          { binding: 3, resource: { buffer: counts } },
-          { binding: 4, resource: { buffer: crossCols } },
-          { binding: 5, resource: { buffer: crossZ } },
-          { binding: 6, resource: { buffer: bin.leafKeys } },
-          { binding: 7, resource: { buffer: inside } },
-        ],
-      });
-
-    // Count crossings per triangle, scan, and read the total.
-    const countScan = this.scanner.plan(counts, triangleCount + 1);
-    {
-      const encoder = device.createCommandEncoder();
-      const pass = encoder.beginComputePass();
-      pass.setBindGroup(0, bindGroup(placeholders[0], placeholders[1]));
-      pass.setPipeline(this.pipelines['count_crossings']);
-      dispatch2D(pass, Math.ceil((triangleCount + 1) / WG_SIZE));
-      countScan.encode(pass);
-      pass.end();
-      device.queue.submit([encoder.finish()]);
-    }
+    // Crossings per triangle, scanned into write offsets. One extra entry
+    // holds the total.
+    const counts = scratch.storage((triangleCount + 1) * 4, 'crossing counts');
+    const mesh = { 0: params, 1: bin.pointsIndex, 2: bin.triangles, 3: counts };
+    submitPass(device, (pass) => {
+      // The count and emit passes share code, so counting binds unused outputs.
+      kernels.run(pass, 'count_crossings', triangleCount + 1, { ...mesh, 4: scratch.storage(0, 'no columns'), 5: scratch.storage(0, 'no heights') });
+      this.sorter.scanner.plan(scratch, counts, triangleCount + 1).encode(pass);
+    });
     const [crossingCount] = await readBackTotals(device, [{ buffer: counts, index: triangleCount }]);
-
-    // Emit, sort by column then height, and walk each leaf column.
     device.queue.writeBuffer(params, 4, new Uint32Array([crossingCount]));
-    const crossCols = device.createBuffer({ size: Math.max(crossingCount, 1) * 4, usage: storage });
-    const crossZ = device.createBuffer({ size: Math.max(crossingCount, 1) * 4, usage: storage });
-    const group = bindGroup(crossCols, crossZ);
-    {
-      const encoder = device.createCommandEncoder();
-      const pass = encoder.beginComputePass();
-      pass.setBindGroup(0, group);
-      pass.setPipeline(this.pipelines['emit_crossings']);
-      dispatch2D(pass, Math.ceil(triangleCount / WG_SIZE));
-      if (crossingCount > 0) {
-        // Two stable sorts give column then height order.
-        this.sorter.plan(crossZ, crossCols, crossingCount).encode(pass);
-        this.sorter.plan(crossCols, crossZ, crossingCount).encode(pass);
-      }
-      pass.setBindGroup(0, group);
-      pass.setPipeline(this.pipelines['sign_leaves']);
-      dispatch2D(pass, bin.leafCount);
-      pass.end();
-      device.queue.submit([encoder.finish()]);
-    }
+
+    const cols = scratch.storage(crossingCount * 4, 'crossing columns');
+    const heights = scratch.storage(crossingCount * 4, 'crossing heights');
+    const inside = scratch.storage(bin.leafCount * 16 * 4, 'inside masks');
+    submitPass(device, (pass) => {
+      kernels.run(pass, 'emit_crossings', triangleCount, { ...mesh, 4: cols, 5: heights });
+      // Two stable sorts give column then height order.
+      this.sorter.plan(scratch, heights, cols, crossingCount).encode(pass);
+      this.sorter.plan(scratch, cols, heights, crossingCount).encode(pass);
+      // One workgroup per leaf.
+      kernels.dispatch(pass, 'sign_leaves', bin.leafCount, { 0: params, 4: cols, 5: heights, 6: bin.leafKeys, 7: inside });
+    });
     return { inside, crossingCount };
   }
 }

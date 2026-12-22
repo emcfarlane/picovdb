@@ -37,12 +37,6 @@ struct SignParams {
 @group(0) @binding(6) var<storage, read> leaf_keys: array<u32>;
 @group(0) @binding(7) var<storage, read_write> inside: array<atomic<u32>>;
 
-const DISPATCH_STRIDE: u32 = 65535u;
-
-fn globalIndex(wid: vec3<u32>, lid: vec3<u32>) -> u32 {
-    return (((wid.y * DISPATCH_STRIDE) + wid.x) * 256u) + lid.x;
-}
-
 fn loadPoint(i: u32) -> vec3<f32> {
     return vec3<f32>(points_index[i * 3u], points_index[(i * 3u) + 1u], points_index[(i * 3u) + 2u]);
 }
@@ -166,9 +160,7 @@ fn sign_leaves(
     if (leaf_i >= params.leaf_count) {
         return;
     }
-    let key = leaf_keys[leaf_i];
-    let leaf = vec3<i32>(i32(key >> 20u), i32((key >> 10u) & 0x3ffu), i32(key & 0x3ffu)) + params.leaf_min;
-    let origin = leaf << vec3<u32>(3u);
+    let origin = (unpack(leaf_keys[leaf_i]) + params.leaf_min) << vec3<u32>(3u);
 
     let x = origin.x + i32(lid.x >> 3u);
     let y = origin.y + i32(lid.x & 7u);

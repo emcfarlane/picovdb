@@ -30,6 +30,7 @@ pub const ERROR_EMPTY_MESH: i32 = -3;
 pub const ERROR_NON_FINITE: i32 = -4;
 pub const ERROR_BAD_OPTIONS: i32 = -5;
 pub const ERROR_TOO_MANY_VOXELS: i32 = -6;
+pub const ERROR_BAD_GEOMETRY: i32 = -7;
 
 pub const MeshInfo = extern struct {
     triangle_count: u32,
@@ -99,7 +100,7 @@ export fn picovdb_free(ptr: [*]u8, len: usize) void {
 
 export fn picovdb_buffer_free(buf: *Buffer) void {
     if (buf.data) |data| {
-        const slice: []align(4) const u8 = @alignCast(data[0..buf.len]);
+        const slice: []align(16) const u8 = @alignCast(data[0..buf.len]);
         gpa.free(slice);
         buf.data = null;
         buf.len = 0;
@@ -115,6 +116,7 @@ export fn picovdb_error_string(code: i32) [*:0]const u8 {
         ERROR_NON_FINITE => "mesh contains non-finite vertices",
         ERROR_BAD_OPTIONS => "invalid options",
         ERROR_TOO_MANY_VOXELS => "estimated voxel count exceeds max_voxels",
+        ERROR_BAD_GEOMETRY => "vertex or triangle index out of range",
         else => "unknown error",
     };
 }
@@ -168,7 +170,14 @@ export fn picovdb_stl_to_grid(bytes: [*]const u8, len: usize, opts: *const MeshT
 }
 
 fn validOptions(opts: *const MeshToGridOptions) bool {
-    return opts.voxels_per_unit > 0 and opts.half_width >= 0 and opts.value_type <= 1;
+    // The reciprocal is the voxel size, so it must be finite and nonzero too.
+    const voxel_size = 1.0 / opts.voxels_per_unit;
+    for (opts.rotate_deg) |deg| {
+        if (!std.math.isFinite(deg)) return false;
+    }
+    return voxel_size > 0 and std.math.isFinite(voxel_size) and
+        opts.half_width >= 0 and opts.half_width <= picovdb.mesh_to_grid.MAX_HALF_WIDTH and
+        opts.value_type <= 1;
 }
 
 fn rotate(vertices: []f32, rotate_deg: [3]f32) void {
@@ -203,6 +212,7 @@ fn meshToGrid(vertices: []const f32, triangles: []const u32, opts: *const MeshTo
     }) catch |err| return switch (err) {
         error.EmptyMesh, error.NoActiveVoxels => ERROR_EMPTY_MESH,
         error.NonFiniteVertex => ERROR_NON_FINITE,
+        error.VertexOutOfRange, error.TriangleIndexOutOfRange => ERROR_BAD_GEOMETRY,
         error.OutOfMemory => ERROR_OOM,
     };
 
@@ -298,8 +308,18 @@ test "error codes" {
     try std.testing.expectEqual(ERROR_PARSE, picovdb_stl_info(garbage.ptr, garbage.len, &info));
 
     var opts = test_options;
-    opts.voxels_per_unit = 0;
+    for ([_]f32{ 0, -1, std.math.inf(f32), std.math.nan(f32) }) |voxels_per_unit| {
+        opts.voxels_per_unit = voxels_per_unit;
+        try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stl_to_grid(&stl_buf, stl_buf.len, &opts, &out));
+        try std.testing.expect(out.data == null);
+    }
+    opts = test_options;
+    opts.half_width = std.math.nan(f32);
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stl_to_grid(&stl_buf, stl_buf.len, &opts, &out));
+
+    const points = [9]f32{ 0, 0, 0, 1, 0, 0, 0, 1, 0 };
+    const bad_triangle = [3]u32{ 0, 1, 1 << 20 };
+    try std.testing.expectEqual(ERROR_BAD_GEOMETRY, picovdb_mesh_to_grid(&points, 3, &bad_triangle, 1, &test_options, &out));
     try std.testing.expect(out.data == null);
 
     // The unit triangle at vpu=4 dilates to ~12^3 voxels; a limit of 10 must
