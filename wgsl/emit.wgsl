@@ -392,74 +392,99 @@ fn hasLower(key: u32) -> bool {
     return lo < params.lower_count && flat_lower[lo] == key;
 }
 
-// Writes lower nodes in the CPU's child slot order.
+// Writes the masks of lower nodes in the CPU's child slot order, one thread
+// per word. A thread for a whole node would take as long as all of its slots.
+@compute @workgroup_size(256)
+fn lower_masks(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = globalIndex(wid, lid);
+    let l = i >> 7u;
+    let w = i & 127u;
+    if (l >= params.lower_count) {
+        return;
+    }
+    let lower_abs = unpack(lower_keys[l]) + params.lower_min;
+    var state = 0u;
+    var value = 0u;
+    for (var b = 0u; b < 32u; b = b + 1u) {
+        let n = (w * 32u) + b;
+        let local = vec3<i32>(i32((n >> 8u) & 15u), i32((n >> 4u) & 15u), i32(n & 15u));
+        let leaf_abs = (lower_abs << vec3<u32>(4u)) + local;
+        if (hasFinalLeaf(pack(leaf_abs - params.leaf_min))) {
+            state = state | (1u << b);
+            value = value | (1u << b);
+        } else if (leafInside((leaf_abs << vec3<u32>(3u)) + vec3<i32>(4))) {
+            state = state | (1u << b);
+        }
+    }
+    let e = (l * LOWER_U32) + 4u + (w * 3u);
+    lowers_out[e] = state;
+    lowers_out[e + 1u] = value;
+}
+
+// The same for upper nodes.
+@compute @workgroup_size(256)
+fn upper_masks(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = globalIndex(wid, lid);
+    let u = i >> 10u;
+    let w = i & 1023u;
+    if (u >= params.upper_count) {
+        return;
+    }
+    let upper_abs = unpack(upper_keys[u]) + params.upper_min;
+    var state = 0u;
+    var value = 0u;
+    for (var b = 0u; b < 32u; b = b + 1u) {
+        let n = (w * 32u) + b;
+        let local = vec3<i32>(i32((n >> 10u) & 31u), i32((n >> 5u) & 31u), i32(n & 31u));
+        let lower_abs = (upper_abs << vec3<u32>(5u)) + local;
+        if (hasLower(pack(lower_abs - params.lower_min))) {
+            state = state | (1u << b);
+            value = value | (1u << b);
+        } else if (leafInside((lower_abs << vec3<u32>(7u)) + vec3<i32>(64))) {
+            state = state | (1u << b);
+        }
+    }
+    let e = (u * UPPER_U32) + 4u + (w * 3u);
+    uppers_out[e] = state;
+    uppers_out[e + 1u] = value;
+}
+
+// Writes the rest of the lower nodes. Runs after their masks.
 @compute @workgroup_size(256)
 fn write_lowers(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let l = globalIndex(wid, lid);
     if (l >= params.lower_count) {
         return;
     }
-    let lower_abs = unpack(lower_keys[l]) + params.lower_min;
     let base = l * LOWER_U32;
     lowers_out[base] = lower_first[l];
     lowers_out[base + 1u] = upperOf(l);
     lowers_out[base + 2u] = 2u + value_counts[lower_first[l]];
-    let slot = vec3<u32>(lower_abs & vec3<i32>(31));
+    let slot = vec3<u32>((unpack(lower_keys[l]) + params.lower_min) & vec3<i32>(31));
     lowers_out[base + 3u] = (slot.x << 10u) | (slot.y << 5u) | slot.z;
-    var local_state = 0u;
-    for (var w = 0u; w < 128u; w = w + 1u) {
-        var state = 0u;
-        var value = 0u;
-        for (var b = 0u; b < 32u; b = b + 1u) {
-            let n = (w * 32u) + b;
-            let local = vec3<i32>(i32((n >> 8u) & 15u), i32((n >> 4u) & 15u), i32(n & 15u));
-            let leaf_abs = (lower_abs << vec3<u32>(4u)) + local;
-            if (hasFinalLeaf(pack(leaf_abs - params.leaf_min))) {
-                state = state | (1u << b);
-                value = value | (1u << b);
-            } else if (leafInside((leaf_abs << vec3<u32>(3u)) + vec3<i32>(4))) {
-                state = state | (1u << b);
-            }
-        }
-        lowers_out[base + 4u + (w * 3u)] = state;
-        lowers_out[base + 5u + (w * 3u)] = value;
-        lowers_out[base + 6u + (w * 3u)] = local_state << 16u;
-        local_state = local_state + countOneBits(value & state);
+    var children = 0u;
+    for (var e = base + 4u; e < base + LOWER_U32; e = e + 3u) {
+        lowers_out[e + 2u] = children << 16u;
+        children = children + countOneBits(lowers_out[e] & lowers_out[e + 1u]);
     }
 }
 
-// Writes upper nodes in the CPU's child slot order.
+// Writes the rest of the upper nodes. Runs after their masks and the lowers.
 @compute @workgroup_size(256)
 fn write_uppers(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let u = globalIndex(wid, lid);
     if (u >= params.upper_count) {
         return;
     }
-    let upper_abs = unpack(upper_keys[u]) + params.upper_min;
     let base = u * UPPER_U32;
     uppers_out[base] = upper_first[u];
     uppers_out[base + 1u] = 0u;
     uppers_out[base + 2u] = lowers_out[(upper_first[u] * LOWER_U32) + 2u];
     uppers_out[base + 3u] = 0u;
-    var local_state = 0u;
-    for (var w = 0u; w < 1024u; w = w + 1u) {
-        var state = 0u;
-        var value = 0u;
-        for (var b = 0u; b < 32u; b = b + 1u) {
-            let n = (w * 32u) + b;
-            let local = vec3<i32>(i32((n >> 10u) & 31u), i32((n >> 5u) & 31u), i32(n & 31u));
-            let lower_abs = (upper_abs << vec3<u32>(5u)) + local;
-            if (hasLower(pack(lower_abs - params.lower_min))) {
-                state = state | (1u << b);
-                value = value | (1u << b);
-            } else if (leafInside((lower_abs << vec3<u32>(7u)) + vec3<i32>(64))) {
-                state = state | (1u << b);
-            }
-        }
-        uppers_out[base + 4u + (w * 3u)] = state;
-        uppers_out[base + 5u + (w * 3u)] = value;
-        uppers_out[base + 6u + (w * 3u)] = local_state << 16u;
-        local_state = local_state + countOneBits(value & state);
+    var children = 0u;
+    for (var e = base + 4u; e < base + UPPER_U32; e = e + 3u) {
+        uppers_out[e + 2u] = children << 16u;
+        children = children + countOneBits(uppers_out[e] & uppers_out[e + 1u]);
     }
 }
 

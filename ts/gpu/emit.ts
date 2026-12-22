@@ -145,8 +145,10 @@ export class Emitter {
       run(pass, 'write_leaves', cand, { 2: grid.leaves, 8: finalKeys, 9: finalCand, 10: valueCounts, 13: surfMasks, 14: surfCounts, 15: leaves, 18: lowerFirst });
       run(pass, 'write_data', cand, { 2: grid.leaves, 3: grid.data, 5: bandCounts, 9: finalCand, 10: valueCounts, 16: values });
       if (grid.colorCount > 0) run(pass, 'write_colors', cand, { 2: grid.leaves, 3: grid.data, 9: finalCand, 14: surfCounts, 16: values });
-      run(pass, 'write_lowers', lowerCount, { ...reader, 10: valueCounts, 17: lowerKeys, 18: lowerFirst, 19: lowers, 21: upperFirst });
-      run(pass, 'write_uppers', upperCount, { ...reader, 19: lowers, 20: upperKeys, 21: upperFirst, 22: uppers, 28: flatLower });
+      run(pass, 'lower_masks', lowerCount * 128, { ...reader, 17: lowerKeys, 19: lowers });
+      run(pass, 'write_lowers', lowerCount, { 10: valueCounts, 17: lowerKeys, 18: lowerFirst, 19: lowers, 21: upperFirst });
+      run(pass, 'upper_masks', upperCount * 1024, { ...reader, 20: upperKeys, 22: uppers, 28: flatLower });
+      run(pass, 'write_uppers', upperCount, { 19: lowers, 21: upperFirst, 22: uppers });
       run(pass, 'write_roots', upperCount, { 20: upperKeys, 23: roots });
     });
     const [surfaceVoxels] = await readBackTotals(device, [{ buffer: surfCounts, index: cand }]);
