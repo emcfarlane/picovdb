@@ -95,6 +95,13 @@ pub const Values = struct {
         return .{ .kind = kind, .format = format, .min = if (integer) min else 0, .max = if (integer) max else 1, .outside = outside, .inside = inside };
     }
 
+    /// The values of a grid, for another one like it.
+    pub fn of(grid: *const Grid) Values {
+        const format: Format = @fromBackingInt(@intCast(grid.format));
+        const max: f32 = @floatCast(grid.value_min + @as(f64, grid.value_scale) * formatMax(format));
+        return .{ .kind = @fromBackingInt(@intCast(grid.kind)), .format = format, .min = grid.value_min, .max = max, .outside = grid.outside, .inside = grid.inside };
+    }
+
     /// Distances of a narrow band, in voxels.
     pub fn distance(format: Format, half_width: f32) Values {
         return .init(.distance, format, -half_width, half_width, half_width, -half_width);

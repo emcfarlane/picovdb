@@ -89,6 +89,20 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
 }
 ```
 
+A grid can have coarser levels, each at half the resolution of the one
+before. Far away, trace the coarsest level whose voxels still fit in a
+pixel:
+
+```wgsl
+let level = picovdbGetLevel(0u, t_near * pixel_radius); // grid index, pixel width in voxels
+picovdbReadAccessorInit(&accessor, level.grid);
+let hit = picovdbHDDAZeroCrossing(
+    &accessor, ray_origin / level.scale, t_near / level.scale, ray_direction, t_far / level.scale, pixel_radius,
+    &distance, &normal, &iterations
+);
+distance *= level.scale;
+```
+
 ## Modelling
 
 Grids can be edited with Constructive Solid Geometry (CSG). Modelling
@@ -167,6 +181,11 @@ zig build
 # apply in command-line order (e.g. -90 about X re-orients Z-up meshes to Y-up).
 ./zig-out/bin/picovdb mesh --voxel 0.05 --rotate-x -90 input.stl output.pvdb
 ```
+
+Both commands add coarser levels until one is at most 128 voxels across.
+`--levels <n>` sets how many to add at most, and `--levels 0` adds none.
+Parts of a surface that are thinner than a voxel of a level are missing
+from it. Files saved with `toPvdb` have no coarser levels yet.
 
 ## Development
 

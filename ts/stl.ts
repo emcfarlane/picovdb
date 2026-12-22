@@ -36,6 +36,12 @@ export interface STLImportOptions {
   /** Rotations in degrees, applied about x, then y, then z. */
   rotateDeg?: [number, number, number];
   /**
+   * How many coarser levels to add at most, each at half the resolution of the
+   * one before. They stop when one is at most 128 voxels across. Default:
+   * unlimited.
+   */
+  maxLevels?: number;
+  /**
    * Fail if the voxel estimate (mesh bbox dilated by the narrow band) exceeds
    * this, instead of voxelizing; peak memory is ~8 bytes per estimated voxel.
    * Default: unlimited.
@@ -43,6 +49,7 @@ export interface STLImportOptions {
   maxVoxels?: number;
 }
 
+/** Counts of the full resolution. */
 export interface STLImportStats {
   activeVoxels: number;
   surfaceVoxels: number;
@@ -163,8 +170,8 @@ export async function importSTL(stl: Uint8Array, options: STLImportOptions): Pro
   const ex = await instantiate();
   const stlPtr = stage(ex, stl);
 
-  // picovdb_mesh_to_grid_options { max_voxels u64, voxels_per_unit, half_width, value_type, rotate_deg[3] }
-  const optsPtr = ex.picovdb_alloc(32);
+  // picovdb_mesh_to_grid_options { max_voxels u64, voxels_per_unit, half_width, value_type, rotate_deg[3], max_levels }
+  const optsPtr = ex.picovdb_alloc(40);
   {
     const view = new DataView(ex.memory.buffer);
     const maxVoxels = options.maxVoxels ?? 0;
@@ -173,6 +180,7 @@ export async function importSTL(stl: Uint8Array, options: STLImportOptions): Pro
     view.setFloat32(optsPtr + 12, halfWidth, true);
     view.setUint32(optsPtr + 16, VALUE_TYPES.indexOf(options.valueType ?? 'f32'), true);
     for (let axis = 0; axis < 3; axis++) view.setFloat32(optsPtr + 20 + axis * 4, rotateDeg[axis], true);
+    view.setUint32(optsPtr + 32, Math.min(options.maxLevels ?? Infinity, 0xffffffff), true);
   }
 
   const outPtr = ex.picovdb_alloc(88); // picovdb_buffer, wasm32 layout

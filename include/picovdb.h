@@ -45,8 +45,12 @@ typedef struct {
     float half_width;      /* narrow band half-width in voxels; 0 => 3.0 */
     uint32_t value_type;   /* picovdb_value_type */
     float rotate_deg[3];   /* applied about x, then y, then z; zeros = none */
+    /* How many coarser levels to add at most, each at half the resolution of
+     * the one before. They stop when one is at most 128 voxels across. */
+    uint32_t max_levels;
 } picovdb_mesh_to_grid_options;
 
+/* Counts of the full resolution. */
 typedef struct {
     uint64_t active_voxels;
     uint64_t surface_voxels;

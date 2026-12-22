@@ -69,29 +69,37 @@ fn intersect_picovdb(
     hit_normal: ptr<function, vec3f>,
     hit_iterations: ptr<function, u32>,
 ) -> bool {
-    let tmin = 0.0;
-    let tmax = 10000.0;
+    var t_enter = 0.0;
+    var t_leave = MAX_DIST;
+    let grid = &picovdb_grids[grid_index];
+    if (!picovdbHDDARayClip(vec3f((*grid).boundsMin), vec3f((*grid).boundsMax + vec3i(1)), ray.origin, &t_enter, 1.0 / ray.direction, &t_leave)) {
+        return false;
+    }
 
+    // A pixel covers the fewest voxels where the ray enters the grid.
+    let level = picovdbGetLevel(grid_index, t_enter * input.pixel_radius);
+    let origin = ray.origin / level.scale;
     var accessor: PicoVDBReadAccessor;
-    picovdbReadAccessorInit(&accessor, grid_index);
+    picovdbReadAccessorInit(&accessor, level.grid);
 
     // Inside Check (Works even if camera is in background space).
     // Only probe when the origin is within grid bounds — outside them the
-    // origin can't be inside the surface, and the probe would pay 8 root
-    // lookups for nothing. A single voxel's sign is enough; no trilinear.
-    if (all(ray.origin >= vec3f(picovdb_grids[grid_index].boundsMin))
-        && all(ray.origin < vec3f(picovdb_grids[grid_index].boundsMax + vec3i(1)))) {
-        let res = picovdbReadAccessorGetLevelIndex(&accessor, vec3i(floor(ray.origin)));
-        if (picovdbGetValue(grid_index, res.index) < 0.0) {
-            *hit_distance = tmin;
+    // origin can't be inside the surface. A single voxel's sign is enough; no
+    // trilinear.
+    if (t_enter == 0.0) {
+        let res = picovdbReadAccessorGetLevelIndex(&accessor, vec3i(floor(origin)));
+        if (picovdbGetValue(level.grid, res.index) < 0.0) {
+            *hit_distance = 0.0;
             *hit_normal = -ray.direction;
             return true;
         }
     }
 
-    return picovdbHDDAZeroCrossing(
-        &accessor, ray.origin, tmin, ray.direction, tmax, input.pixel_radius, hit_distance, hit_normal, hit_iterations,
+    let hit = picovdbHDDAZeroCrossing(
+        &accessor, origin, 0.0, ray.direction, MAX_DIST, input.pixel_radius, hit_distance, hit_normal, hit_iterations,
     );
+    *hit_distance *= level.scale;
+    return hit;
 }
 
 fn intersect_sdf(
@@ -165,20 +173,23 @@ fn intersect_scene(world_ray: Ray, iterations: ptr<function, u32>) -> Intersecti
 }
 
 // Occlusion query: any-hit semantics, returns at the first hit without
-// closest-hit bookkeeping (no distance sort, no normal transform).
-fn intersect_scene_shadow(world_ray: Ray) -> bool {
+// closest-hit bookkeeping (no distance sort, no normal transform). pixel_width
+// is that of the pixel that the shadow falls on.
+fn intersect_scene_shadow(world_ray: Ray, pixel_width: f32) -> bool {
     for (var i = 0i; i < i32(arrayLength(&objects)); i++) {
         let obj = objects[i];
         let idx_origin = (obj.transform * vec4f(world_ray.origin, 1.0)).xyz;
-        let idx_direction = normalize((obj.transform * vec4f(world_ray.direction, 0.0)).xyz);
+        let idx_dir_unnorm = (obj.transform * vec4f(world_ray.direction, 0.0)).xyz;
+        let idx_direction = normalize(idx_dir_unnorm);
         let index_ray = Ray(idx_origin, idx_direction);
 
         switch obj.object_type {
             case OBJECT_TYPE_VDB: {
                 if (picovdb_grids[obj.type_index].kind == PICOVDB_KIND_DISTANCE) {
+                    let level = picovdbGetLevel(obj.type_index, pixel_width * length(idx_dir_unnorm));
                     var accessor: PicoVDBReadAccessor;
-                    picovdbReadAccessorInit(&accessor, obj.type_index);
-                    if (picovdbHDDAZeroCrossingAnyHit(&accessor, index_ray.origin, 0.0, index_ray.direction, 10000.0)) {
+                    picovdbReadAccessorInit(&accessor, level.grid);
+                    if (picovdbHDDAZeroCrossingAnyHit(&accessor, index_ray.origin / level.scale, 0.0, index_ray.direction, MAX_DIST)) {
                         return true;
                     }
                 }
@@ -233,11 +244,13 @@ fn get_material(hit: Intersection, obj: Object) -> Material {
     }
 }
 
-fn traceShadowRay(origin: vec3f, normal: vec3f) -> f32 {
-    // Offset origin slightly along normal to avoid self-intersection
-    let shadowOrigin = origin + normal * 0.01;
+fn traceShadowRay(origin: vec3f, normal: vec3f, pixel_width: f32) -> f32 {
+    // Offset origin along normal to avoid self-intersection. The shadow can
+    // read another level than the hit did. The voxels of both fit in a pixel,
+    // unless both are the full resolution.
+    let shadowOrigin = origin + normal * max(0.01, pixel_width);
     let shadowRay = Ray(shadowOrigin, skyState.sunDirection);
-    return select(1.0, 0.0, intersect_scene_shadow(shadowRay));
+    return select(1.0, 0.0, intersect_scene_shadow(shadowRay, pixel_width));
 }
 
 fn applyFog(color: vec3f, distance: f32, rayDir: vec3f, fogDensity: f32) -> vec3f {
@@ -276,7 +289,7 @@ fn computeColor(ray: Ray, hit: Intersection) -> vec3f {
     var lo = vec3f(0.0);
 
     if nDotL > 0.0 {
-        let shadow = traceShadowRay(hitPoint, n);
+        let shadow = traceShadowRay(hitPoint, n, hit.distance * input.pixel_radius);
         if shadow > 0.0 {
             let sunRadiance = sunIrradiance();
 

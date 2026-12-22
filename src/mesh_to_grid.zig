@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const picovdb = @import("picovdb.zig");
+const LeafMap = @import("leaf_map.zig").LeafMap;
 
 /// Widest supported narrow band, in voxels.
 pub const MAX_HALF_WIDTH: f32 = 1024;
@@ -131,35 +132,9 @@ fn distSqPointTriangle(p: V3, a: V3, b: V3, c: V3) f32 {
     return dot2(ap - (ab * @as(V3, @splat(v)) + ac * @as(V3, @splat(w)))); // face
 }
 
-// Sparse narrow-band scratch storage: one block per 8^3 leaf.
-const Leaf = struct {
-    // Squared unsigned distance during rasterization; signed distance (voxel
-    // units) for every voxel after the sign pass (non-band voxels hold +-hw).
-    values: [512]f32,
-    // Bit n set if voxel n is within the narrow band (active). Filled by the
-    // sign pass.
-    band: [16]u32,
-    band_count: u32,
-
-    fn create(allocator: std.mem.Allocator) !*Leaf {
-        const leaf = try allocator.create(Leaf);
-        @memset(&leaf.values, std.math.inf(f32));
-        @memset(&leaf.band, 0);
-        leaf.band_count = 0;
-        return leaf;
-    }
-};
-
-const LeafMap = std.AutoHashMapUnmanaged([3]i32, *Leaf);
-const OriginSet = std.AutoHashMapUnmanaged([3]i32, void);
-
-inline fn leafOrigin(ijk: [3]i32) [3]i32 {
-    return .{ ijk[0] & ~@as(i32, 7), ijk[1] & ~@as(i32, 7), ijk[2] & ~@as(i32, 7) };
-}
-
 /// Rasterize one triangle: for every voxel center within `hw` of the triangle,
 /// min-update the squared distance in the leaf map.
-fn rasterizeTriangle(arena: std.mem.Allocator, map: *LeafMap, a: V3, b: V3, c: V3, hw: f32) !void {
+fn rasterizeTriangle(map: *LeafMap, a: V3, b: V3, c: V3, hw: f32) !void {
     const hw2 = hw * hw;
     const lo_f: [3]f32 = @min(a, @min(b, c)) - @as(V3, @splat(hw));
     const hi_f: [3]f32 = @max(a, @max(b, c)) + @as(V3, @splat(hw));
@@ -178,11 +153,7 @@ fn rasterizeTriangle(arena: std.mem.Allocator, map: *LeafMap, a: V3, b: V3, c: V
         while (ly <= hi[1]) : (ly += 8) {
             var lz = lo[2] & ~@as(i32, 7);
             while (lz <= hi[2]) : (lz += 8) {
-                const gop = try map.getOrPut(arena, .{ lx, ly, lz });
-                if (!gop.found_existing) {
-                    gop.value_ptr.* = try Leaf.create(arena);
-                }
-                const leaf = gop.value_ptr.*;
+                const leaf = try map.getOrAdd(.{ lx, ly, lz }, std.math.inf(f32));
 
                 var x = @max(lo[0], lx);
                 const x_end = @min(hi[0], lx + 7);
@@ -301,7 +272,7 @@ const ColumnGrid = struct {
     }
 
     /// Parity test: odd number of surface crossings below the voxel center.
-    fn isInside(self: *const ColumnGrid, ijk: [3]i32) bool {
+    pub fn isInside(self: *const ColumnGrid, ijk: [3]i32) bool {
         const index = self.columnIndex(ijk[0], ijk[1]) orelse return false;
         const z: f64 = @floatFromInt(ijk[2]);
         var count: usize = 0;
@@ -311,75 +282,6 @@ const ColumnGrid = struct {
         return count % 2 == 1;
     }
 };
-
-/// Emits the tree of one grid from the signed leaf map.
-const Emitter = struct {
-    builder: picovdb.Builder,
-    map: *const LeafMap,
-    columns: *const ColumnGrid,
-    lower_set: *const OriginSet,
-    hw: f32,
-
-    /// Signed value at any coordinate: the value of a leaf in the map, or the
-    /// implicit +-hw classified by column parity.
-    pub fn valueAt(self: *const Emitter, ijk: [3]i32) f32 {
-        if (self.map.get(leafOrigin(ijk))) |leaf| {
-            return leaf.values[picovdb.leafCoordToOffset(ijk)];
-        }
-        return if (self.columns.isInside(ijk)) -self.hw else self.hw;
-    }
-
-    fn emitUpper(self: *Emitter, origin: [3]i32) !void {
-        var children: picovdb.UpperMask = .empty;
-        var state: picovdb.UpperMask = .empty;
-        for (0..picovdb.UpperMask.bit_length) |slot| {
-            const child_origin = picovdb.slotOrigin(origin, @intCast(slot), 7, 5);
-            const is_child = self.lower_set.contains(child_origin);
-            children.setValue(slot, is_child);
-            // An empty 128^3 region is inside if its center is inside the mesh
-            // (uniform sign for watertight meshes).
-            state.setValue(slot, is_child or self.columns.isInside(.{ child_origin[0] + 64, child_origin[1] + 64, child_origin[2] + 64 }));
-        }
-        try self.builder.upper(origin, &state.masks, &children.masks);
-        var it = children.iterator(.{});
-        while (it.next()) |slot| try self.emitLower(@intCast(slot), picovdb.slotOrigin(origin, @intCast(slot), 7, 5));
-    }
-
-    fn emitLower(self: *Emitter, slot: u32, origin: [3]i32) !void {
-        var children: picovdb.LowerMask = .empty;
-        var state: picovdb.LowerMask = .empty;
-        for (0..picovdb.LowerMask.bit_length) |leaf_slot| {
-            const child_origin = picovdb.slotOrigin(origin, @intCast(leaf_slot), 3, 4);
-            const is_child = if (self.map.get(child_origin)) |leaf| leaf.band_count > 0 else false;
-            children.setValue(leaf_slot, is_child);
-            state.setValue(leaf_slot, is_child or self.columns.isInside(.{ child_origin[0] + 4, child_origin[1] + 4, child_origin[2] + 4 }));
-        }
-        try self.builder.lower(slot, &state.masks, &children.masks);
-        var it = children.iterator(.{});
-        while (it.next()) |leaf_slot| {
-            const child_origin = picovdb.slotOrigin(origin, @intCast(leaf_slot), 3, 4);
-            try self.emitLeaf(@intCast(leaf_slot), child_origin, self.map.get(child_origin).?);
-        }
-    }
-
-    fn emitLeaf(self: *Emitter, slot: u32, origin: [3]i32, leaf: *const Leaf) !void {
-        const band: picovdb.LeafMask = .{ .masks = leaf.band };
-        // Voxels outside the band are inside or outside by their sign.
-        var state = picovdb.surfaceVoxels(&leaf.values, &band, origin, self);
-        for (leaf.values, 0..) |value, n| {
-            if (!band.isSet(n) and value < 0) state.set(n);
-        }
-        try self.builder.leaf(slot, &state.masks, &band.masks);
-        var it = band.iterator(.{});
-        while (it.next()) |n| try self.builder.append(leaf.values[n]);
-    }
-};
-
-fn lessThanOrigin(_: void, a: [3]i32, b: [3]i32) bool {
-    if (a[0] != b[0]) return a[0] < b[0];
-    if (a[1] != b[1]) return a[1] < b[1];
-    return a[2] < b[2];
-}
 
 /// Convert a triangle mesh (world units) into a narrow-band signed distance
 /// grid appended to `out`. Vertices are xyz triples, triangles are vertex
@@ -435,96 +337,46 @@ pub fn meshToGrid(
 
     // Pass 1: unsigned squared distances into the sparse leaf map + column
     // crossings for parity signing.
-    var map: LeafMap = .empty;
+    var map: LeafMap = .{ .arena = arena };
     var ti: usize = 0;
     while (ti < triangles.len) : (ti += 3) {
         const a = V3{ pts[triangles[ti] * 3], pts[triangles[ti] * 3 + 1], pts[triangles[ti] * 3 + 2] };
         const b = V3{ pts[triangles[ti + 1] * 3], pts[triangles[ti + 1] * 3 + 1], pts[triangles[ti + 1] * 3 + 2] };
         const c = V3{ pts[triangles[ti + 2] * 3], pts[triangles[ti + 2] * 3 + 1], pts[triangles[ti + 2] * 3 + 2] };
-        try rasterizeTriangle(arena, &map, a, b, c, hw);
+        try rasterizeTriangle(&map, a, b, c, hw);
         try columns.binTriangle(arena, a, b, c);
     }
     columns.sortAll();
 
-    // Pass 2: sign the band (parity), fill non-band voxels with +-hw, and
-    // collect the active bounds and node origin sets.
+    // Pass 2: sign the band, and fill the other voxels with +-hw.
     const hw2 = hw * hw;
-    var active_min = [3]i32{ std.math.maxInt(i32), std.math.maxInt(i32), std.math.maxInt(i32) };
-    var active_max = [3]i32{ std.math.minInt(i32), std.math.minInt(i32), std.math.minInt(i32) };
     var active_voxels: u64 = 0;
-    var lower_set: OriginSet = .empty;
-    var upper_set: OriginSet = .empty;
-
-    var it = map.iterator();
+    var it = map.leaves.iterator();
     while (it.next()) |entry| {
-        const origin = entry.key_ptr.*;
         const leaf = entry.value_ptr.*;
-        for (0..512) |n| {
-            const ijk = [3]i32{
-                origin[0] + @as(i32, @intCast(n >> 6)),
-                origin[1] + @as(i32, @intCast((n >> 3) & 7)),
-                origin[2] + @as(i32, @intCast(n & 7)),
-            };
-            const inside = columns.isInside(ijk);
-            const d2 = leaf.values[n];
-            if (d2 <= hw2) {
-                const d = @sqrt(d2);
-                leaf.values[n] = if (inside) -d else d;
-                leaf.band[n / 32] |= @as(u32, 1) << @intCast(n % 32);
-                leaf.band_count += 1;
-                for (0..3) |axis| {
-                    active_min[axis] = @min(active_min[axis], ijk[axis]);
-                    active_max[axis] = @max(active_max[axis], ijk[axis]);
-                }
-            } else {
-                leaf.values[n] = if (inside) -hw else hw;
-            }
+        for (&leaf.values, 0..) |*value, n| {
+            const in_band = value.* <= hw2;
+            const d = if (in_band) @sqrt(value.*) else hw;
+            value.* = if (columns.isInside(picovdb.slotOrigin(entry.key_ptr.*, @intCast(n), 0, 3))) -d else d;
+            leaf.active.setValue(n, in_band);
         }
-        if (leaf.band_count > 0) {
-            active_voxels += leaf.band_count;
-            try lower_set.put(arena, .{
-                origin[0] & ~@as(i32, 127),
-                origin[1] & ~@as(i32, 127),
-                origin[2] & ~@as(i32, 127),
-            }, {});
-            try upper_set.put(arena, .{
-                origin[0] & ~@as(i32, 4095),
-                origin[1] & ~@as(i32, 4095),
-                origin[2] & ~@as(i32, 4095),
-            }, {});
-        }
-    }
-    if (active_voxels == 0) return error.NoActiveVoxels;
-
-    const upper_origins = try arena.alloc([3]i32, upper_set.count());
-    {
-        var i: usize = 0;
-        var uit = upper_set.keyIterator();
-        while (uit.next()) |key| : (i += 1) upper_origins[i] = key.*;
-        std.mem.sort([3]i32, upper_origins, {}, lessThanOrigin);
+        active_voxels += leaf.active.count();
     }
 
     // Pass 3: emit the grid.
     const first_lower = out.lowers.items.len;
     const first_leaf = out.leaves.items.len;
-    var emitter: Emitter = .{
-        .builder = try .init(allocator, out, .distance(opts.format, hw), active_min, active_max),
-        .map = &map,
-        .columns = &columns,
-        .lower_set = &lower_set,
-        .hw = hw,
-    };
-    for (upper_origins) |origin| try emitter.emitUpper(origin);
-    try emitter.builder.finish(opts.name);
+    var builder = try map.write(allocator, out, .distance(opts.format, hw), &columns) orelse return error.NoActiveVoxels;
+    try builder.finish(opts.name);
 
     return .{
         .active_voxels = active_voxels,
-        .surface_voxels = emitter.builder.surface,
+        .surface_voxels = builder.surface,
         .leaf_count = @intCast(out.leaves.items.len - first_leaf),
         .lower_count = @intCast(out.lowers.items.len - first_lower),
-        .upper_count = emitter.builder.grid.upper_count,
-        .index_bounds_min = active_min,
-        .index_bounds_max = active_max,
+        .upper_count = builder.grid.upper_count,
+        .index_bounds_min = builder.grid.bounds_min,
+        .index_bounds_max = builder.grid.bounds_max,
     };
 }
 

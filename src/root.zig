@@ -20,9 +20,12 @@ pub const Values = picovdb.Values;
 pub const Builder = picovdb.Builder;
 pub const Accessor = picovdb.Accessor;
 pub const LEVEL_SET_HALF_WIDTH = picovdb.LEVEL_SET_HALF_WIDTH;
+pub const NONE = picovdb.NONE;
 pub const keyToCoord = picovdb.keyToCoord;
 pub const slotOrigin = picovdb.slotOrigin;
 pub const surfaceVoxels = picovdb.surfaceVoxels;
+
+pub const addLevels = @import("levels.zig").addLevels;
 
 pub const Compression = file.Compression;
 pub const encode = file.encode;
@@ -35,6 +38,8 @@ test {
     _ = picovdb;
     _ = file;
     _ = @import("laze.zig");
+    _ = @import("leaf_map.zig");
+    _ = @import("levels.zig");
     _ = stl;
     _ = mesh_to_grid;
 }

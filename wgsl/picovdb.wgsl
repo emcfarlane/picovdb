@@ -370,6 +370,25 @@ fn picovdbGetValue(gridIndex: u32, index: u32) -> f32 {
     return (*grid).valueMin + picovdbGetStored((*grid).format, index) * (*grid).valueScale;
 }
 
+struct PicoVDBLevel {
+    grid: u32,
+    scale: f32, // How many voxels of the full resolution fit along one of its voxels.
+}
+
+// The level of a grid to read for a pixel that is so many voxels wide: the
+// coarsest whose voxels are not wider than the pixel. A position in the grid is
+// position / scale in the level, and a distance along a ray is
+// distance / scale.
+fn picovdbGetLevel(grid: u32, pixel_width: f32) -> PicoVDBLevel {
+    var level = PicoVDBLevel(grid, 1.0);
+    loop {
+        let coarser = picovdb_grids[level.grid].coarser;
+        if (coarser == PICOVDB_INVALID_INDEX || level.scale * 2.0 > pixel_width) { break; }
+        level = PicoVDBLevel(coarser, level.scale * 2.0);
+    }
+    return level;
+}
+
 // Check if a voxel at the given coordinate is a surface voxel (value=1, state=1 at leaf level).
 // The accessor's leaf cache must already be set (call after getLevelIndex returns level 0).
 fn picovdbIsSurface(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) -> bool {

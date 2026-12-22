@@ -319,18 +319,17 @@ fn writeHead(arena: Allocator, entries: []const GridEntry, compression: Compress
             level.* = .{ .bounds_min = from.grid.bounds_min, .bounds_max = from.grid.bounds_max, .uppers = try writer.list(pvdb.Upper, uppers) };
         }
         const first = entry.levels[0].grid;
-        const kind: picovdb.Kind = @fromBackingInt(@intCast(first.kind));
-        const format: picovdb.Format = @fromBackingInt(@intCast(first.format));
+        const values: picovdb.Values = .of(first);
         const shape: pvdb.Channel = .{
-            .name = try writer.list(u8, @tagName(kind)),
+            .name = try writer.list(u8, @tagName(values.kind)),
             .on = .active,
-            .format = format,
+            .format = values.format,
             .components = 1,
-            .coding = codingOf(format),
-            .min = first.value_min,
-            .max = @floatCast(first.value_min + @as(f64, first.value_scale) * picovdb.formatMax(format)),
-            .outside = first.outside,
-            .inside = first.inside,
+            .coding = codingOf(values.format),
+            .min = values.min,
+            .max = values.max,
+            .outside = values.outside,
+            .inside = values.inside,
         };
         grid.* = .{
             .name = try writer.list(u8, entry.name),
@@ -531,7 +530,7 @@ fn addRandomGrid(gpa: Allocator, file: *picovdb.File, random: std.Random, format
     return builder.grid;
 }
 
-fn expectSameFile(expected: *const picovdb.File, actual: *const picovdb.File) !void {
+pub fn expectSameFile(expected: *const picovdb.File, actual: *const picovdb.File) !void {
     try testing.expectEqual(expected.names.items.len, actual.names.items.len);
     for (expected.names.items, actual.names.items) |a, b| try testing.expectEqualStrings(a, b);
     try testing.expectEqualSlices(picovdb.Grid, expected.grids.items, actual.grids.items);

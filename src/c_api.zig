@@ -54,6 +54,9 @@ pub const MeshToGridOptions = extern struct {
     /// Rotations in degrees applied to the input points about x, then y, then
     /// z; zeros = none.
     rotate_deg: [3]f32,
+    /// How many coarser levels to add at most, each at half the resolution of
+    /// the one before. They stop when one is at most 128 voxels across.
+    max_levels: u32,
 };
 
 pub const GridStats = extern struct {
@@ -76,8 +79,9 @@ pub const Buffer = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(MeshInfo) == 28);
-    std.debug.assert(@sizeOf(MeshToGridOptions) == 32);
+    std.debug.assert(@sizeOf(MeshToGridOptions) == 40);
     std.debug.assert(@offsetOf(MeshToGridOptions, "voxels_per_unit") == 8);
+    std.debug.assert(@offsetOf(MeshToGridOptions, "max_levels") == 32);
     if (builtin.target.cpu.arch == .wasm32) {
         // stl.ts hardcodes these offsets.
         std.debug.assert(@offsetOf(Buffer, "stats") == 8);
@@ -223,6 +227,11 @@ fn meshToGrid(vertices: []const f32, triangles: []const u32, opts: *const MeshTo
         error.OutOfMemory => ERROR_OOM,
     };
 
+    picovdb.addLevels(gpa, &file, opts.max_levels) catch |err| return switch (err) {
+        error.GridTooLarge => ERROR_TOO_MANY_VOXELS,
+        error.OutOfMemory => ERROR_OOM,
+    };
+
     const encoded = picovdb.encode(gpa, &file, .gzip) catch |err| return switch (err) {
         error.FileTooLarge => ERROR_TOO_MANY_VOXELS,
         error.OutOfMemory => ERROR_OOM,
@@ -271,6 +280,7 @@ const test_options = MeshToGridOptions{
     .half_width = 0,
     .value_type = .f32,
     .rotate_deg = .{ 0, 0, 0 },
+    .max_levels = 0,
 };
 
 test "info and convert roundtrip" {
@@ -290,6 +300,23 @@ test "info and convert roundtrip" {
     var file = try picovdb.decode(std.testing.allocator, out.data.?[0..out.len]);
     defer file.deinit(std.testing.allocator);
     try std.testing.expectEqual(out.stats.leaf_count, file.leaves.items.len);
+}
+
+test "levels of a mesh" {
+    // A tetrahedron, 200 voxels across.
+    const points = [_]f32{ 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+    const triangles = [_]u32{ 0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3 };
+    for ([_]u32{ 0, std.math.maxInt(u32) }, [_]usize{ 1, 2 }) |max_levels, count| {
+        var options = test_options;
+        options.voxels_per_unit = 200;
+        options.max_levels = max_levels;
+        var out: Buffer = undefined;
+        try std.testing.expectEqual(0, picovdb_mesh_to_grid(&points, 4, &triangles, 4, &options, &out));
+        defer picovdb_buffer_free(&out);
+        var file = try picovdb.decode(std.testing.allocator, out.data.?[0..out.len]);
+        defer file.deinit(std.testing.allocator);
+        try std.testing.expectEqual(count, file.grids.items.len);
+    }
 }
 
 test "mesh_to_grid matches stl_to_grid" {

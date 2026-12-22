@@ -31,18 +31,23 @@ export function mulberry32(seed: number): () => number {
 }
 
 /**
- * Compares an emitted tree with a file of one f32 grid from the CPU
- * converter. Grids and nodes must be equal. Values must have the same sign
- * and be within tolerance. Returns the largest value difference.
+ * Compares an emitted tree with the first grid of an f32 file from the CPU
+ * converter, without its coarser levels. Grids and nodes must be equal. Values
+ * must have the same sign and be within tolerance. Returns the largest value
+ * difference.
  */
 export async function compareTreeToCpu(device: GPUDevice, tree: EmitResult, cpu: PicoVDBFile): Promise<number> {
-  assert.deepEqual([tree.grid], cpu.grids);
-  assertU32ArrayEqual(await readBackU32(device, tree.roots, tree.upperCount * 2), cpu.roots, 'roots');
-  assertU32ArrayEqual(await readBackU32(device, tree.uppers, tree.upperCount * UPPER_U32), cpu.uppers, 'uppers');
-  assertU32ArrayEqual(await readBackU32(device, tree.lowers, tree.lowerCount * LOWER_U32), cpu.lowers, 'lowers');
-  assertU32ArrayEqual(await readBackU32(device, tree.leaves, tree.leafCount * LEAF_U32), cpu.leaves, 'leaves');
+  assert.deepEqual(tree.grid, { ...cpu.grids[0], coarser: 0xffffffff });
+  const { leafCount, valueEnd } = gridLeaves(cpu, 0);
+  assert.equal(tree.leafCount, leafCount, 'leaves');
+  // Its nodes come before those of the levels.
+  const compare = async (label: string, buffer: GPUBuffer, words: number, expected: Uint32Array) =>
+    assertU32ArrayEqual(await readBackU32(device, buffer, words), expected.subarray(0, words), label);
+  await compare('roots', tree.roots, tree.upperCount * 2, cpu.roots);
+  await compare('uppers', tree.uppers, tree.upperCount * UPPER_U32, cpu.uppers);
+  await compare('lowers', tree.lowers, tree.lowerCount * LOWER_U32, cpu.lowers);
+  await compare('leaves', tree.leaves, tree.leafCount * LEAF_U32, cpu.leaves);
 
-  const { valueEnd } = gridLeaves(cpu, 0);
   assert.equal(2 + tree.activeVoxels, valueEnd, 'values');
   const gpuValues = new Float32Array((await readBackU32(device, tree.values, valueEnd)).buffer);
   const cpuValues = new Float32Array(cpu.values.buffer, 0, valueEnd);

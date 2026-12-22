@@ -5,7 +5,7 @@ import { compareTreeToCpu } from './test_util.ts';
 import { Emitter } from './emit.ts';
 import { Loader, leafCoords } from './load.ts';
 import { initSTL, importSTL } from '../stl.ts';
-import { LEAF_U32, decodePicoVDB } from '../picovdb.ts';
+import { decodePicoVDB, gridLeaves } from '../picovdb.ts';
 
 const gpu = await hasWebGPU();
 
@@ -43,18 +43,19 @@ test.skipIf(!gpu || !stl || !wasm)('load then emit reproduces the CPU tree', asy
 
 test.skipIf(!bunny)('every leaf of a converted file is inside the bounds of its grid', async () => {
   const file = await decodePicoVDB(bunny!);
-  const leafCount = file.leaves.length / LEAF_U32;
-  const coords = leafCoords(file, 0, leafCount);
-  const { boundsMin, boundsMax } = file.grids[0];
-  const seen = new Set<string>();
-  for (let i = 0; i < leafCount; i++) {
-    const place = coords.subarray(i * 3, i * 3 + 3);
-    seen.add(place.join());
-    place.forEach((c, a) => {
-      if (c * 8 + 7 < boundsMin[a] || c * 8 > boundsMax[a]) throw new Error(`leaf ${i} at ${place} is outside the bounds on axis ${a}`);
-    });
+  for (const [index, { boundsMin, boundsMax }] of file.grids.entries()) {
+    const { leafStart, leafCount } = gridLeaves(file, index);
+    const coords = leafCoords(file, leafStart, leafCount);
+    const seen = new Set<string>();
+    for (let i = 0; i < leafCount; i++) {
+      const place = coords.subarray(i * 3, i * 3 + 3);
+      seen.add(place.join());
+      place.forEach((c, a) => {
+        if (c * 8 + 7 < boundsMin[a] || c * 8 > boundsMax[a]) throw new Error(`leaf ${i} of grid ${index} at ${place} is outside the bounds on axis ${a}`);
+      });
+    }
+    if (seen.size !== leafCount) throw new Error(`${leafCount - seen.size} leaves of grid ${index} share a place`);
   }
-  if (seen.size !== leafCount) throw new Error(`${leafCount - seen.size} leaves share a place`);
 });
 
 test.skipIf(!gpu || !bunny)('bunny loads and re-emits with the same topology', async () => {

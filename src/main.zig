@@ -69,12 +69,13 @@ pub fn main(init: std.process.Init) !void {
 fn printUsage() void {
     std.debug.print("Usage: picovdb <command> [args]\n", .{});
     std.debug.print("\nCommands:\n", .{});
-    std.debug.print("  convert [--type <type>] <src>.nvdb <dst>.pvdb\n", .{});
+    std.debug.print("  convert [--type <type>] [--levels <n>] <src>.nvdb <dst>.pvdb\n", .{});
     std.debug.print("                                                   Convert a NanoVDB file to PicoVDB\n", .{});
-    std.debug.print("  mesh --voxel <size> [--width <hw>] [--rotate-x|y|z <deg>]... [--type <type>] <src>.stl <dst>.pvdb\n", .{});
+    std.debug.print("  mesh --voxel <size> [--width <hw>] [--rotate-x|y|z <deg>]... [--type <type>] [--levels <n>] <src>.stl <dst>.pvdb\n", .{});
     std.debug.print("                                                   Voxelize an STL mesh to a PicoVDB level set\n", .{});
     std.debug.print("                                                   (rotations apply in command-line order)\n", .{});
     std.debug.print("\nThe type is how values are stored: " ++ FORMATS ++ ". The default is f32.\n", .{});
+    std.debug.print("Levels is how many coarser versions of each grid to add at most, each at half the resolution\nof the one before. The default is to add them until one is at most 128 voxels across.\n", .{});
 }
 
 /// The two positional <src> <dst> arguments, checked for their extensions.
@@ -96,8 +97,13 @@ const Paths = struct {
     }
 };
 
+fn parseLevels(value: []const u8) u32 {
+    return std.fmt.parseInt(u32, value, 10) catch fatal("invalid number '{s}' for --levels", .{value});
+}
+
 fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !void {
     var format: picovdb.Format = .f32;
+    var max_levels: u32 = std.math.maxInt(u32);
     var paths: Paths = .{};
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -105,6 +111,10 @@ fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []cons
             i += 1;
             if (i >= args.len) fatal("--type requires a value: " ++ FORMATS, .{});
             format = parseFormat(args[i]);
+        } else if (std.mem.eql(u8, args[i], "--levels")) {
+            i += 1;
+            if (i >= args.len) fatal("--levels requires a value", .{});
+            max_levels = parseLevels(args[i]);
         } else {
             paths.add(args[i]);
         }
@@ -119,6 +129,7 @@ fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []cons
     var file: picovdb.File = .{};
     defer file.deinit(allocator);
     convertNanoVDB(allocator, buffer, &file, format) catch |err| fatal("could not convert '{s}': {t}", .{ src_path, err });
+    picovdb.addLevels(allocator, &file, max_levels) catch |err| fatal("could not add levels to '{s}': {t}", .{ src_path, err });
     try writeFile(io, allocator, dst_path, &file);
 }
 
@@ -138,6 +149,7 @@ fn meshCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const u
     var rotations: std.ArrayList(Rotation) = .empty;
     defer rotations.deinit(allocator);
     var format: picovdb.Format = .f32;
+    var max_levels: u32 = std.math.maxInt(u32);
     var paths: Paths = .{};
 
     var i: usize = 0;
@@ -145,13 +157,18 @@ fn meshCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const u
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--voxel") or std.mem.eql(u8, arg, "--width") or
             std.mem.eql(u8, arg, "--rotate-x") or std.mem.eql(u8, arg, "--rotate-y") or
-            std.mem.eql(u8, arg, "--rotate-z") or std.mem.eql(u8, arg, "--type"))
+            std.mem.eql(u8, arg, "--rotate-z") or std.mem.eql(u8, arg, "--type") or
+            std.mem.eql(u8, arg, "--levels"))
         {
             i += 1;
             if (i >= args.len) fatal("{s} requires a value", .{arg});
             const value = args[i];
             if (std.mem.eql(u8, arg, "--type")) {
                 format = parseFormat(value);
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--levels")) {
+                max_levels = parseLevels(value);
                 continue;
             }
             const parsed = std.fmt.parseFloat(f32, value) catch fatal("invalid number '{s}' for {s}", .{ value, arg });
@@ -210,14 +227,18 @@ fn meshCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const u
     }) catch |err| fatal("mesh conversion failed: {t}", .{err});
 
     std.debug.print("Voxelized: {} active voxels, {} surface voxels\n", .{ stats.active_voxels, stats.surface_voxels });
+    picovdb.addLevels(allocator, &file, max_levels) catch |err| fatal("could not add levels: {t}", .{err});
     try writeFile(io, allocator, dst_path, &file);
 }
 
 fn writeFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, file: *const picovdb.File) !void {
-    for (file.grids.items, file.names.items) |*grid, name| {
+    for (file.grids.items[0..file.names.items.len], file.names.items) |*grid, name| {
         const min = grid.bounds_min;
         const max = grid.bounds_max;
-        std.debug.print("Grid '{s}': {t}, voxels [{}, {}, {}] to [{}, {}, {}]\n", .{ name, @as(picovdb.Kind, @fromBackingInt(@intCast(grid.kind))), min[0], min[1], min[2], max[0], max[1], max[2] });
+        var levels: u32 = 0;
+        var level = grid.coarser;
+        while (level != picovdb.NONE) : (level = file.grids.items[level].coarser) levels += 1;
+        std.debug.print("Grid '{s}': {t}, voxels [{}, {}, {}] to [{}, {}, {}], {} coarser levels\n", .{ name, @as(picovdb.Kind, @fromBackingInt(@intCast(grid.kind))), min[0], min[1], min[2], max[0], max[1], max[2], levels });
     }
     std.debug.print("Tree: {} uppers, {} lowers, {} leaves, {} bytes of values\n", .{ file.uppers.items.len, file.lowers.items.len, file.leaves.items.len, file.values.items.len });
     const bytes = try picovdb.encode(allocator, file, .gzip);
