@@ -2,7 +2,7 @@ import { vec3, mat4 } from 'wgpu-matrix';
 import DisplayShader from "./blit.wgsl" with { type: "text" };
 import ComputeShader from "./compute.wgsl" with { type: "text" };
 import { picovdbWgsl as PicoVDBShader } from "../ts/shaders.ts";
-import { fetchPicoVDB, type PicoVDBFile, GRID_TYPE_SDF_FLOAT, PICOVDB_GRID_SIZE } from '../ts/picovdb.ts';
+import { fetchPicoVDB, gridBytes, gridLeaves, type PicoVDBFile, type PicoVDBGrid } from '../ts/picovdb.ts';
 import { gridLimits } from '../ts/gpu/device.ts';
 import { destroyTree } from '../ts/gpu/emit.ts';
 import { Space, Op, box, capsule, cylinder, sphere, type Solid, type PicoVDBTree } from '../ts/model.ts';
@@ -13,12 +13,12 @@ import type { ModelConfig } from './lib/gui.ts';
 
 const MODEL_BASE = './models/';
 const models: ModelConfig[] = [
-  { name: 'Bunny', url: `${MODEL_BASE}bunny.pvdb.gz`, translation: [-40, 240, 0], scale: 120 },
-  { name: 'Bunny u8', url: `${MODEL_BASE}bunny.u8.pvdb.gz`, translation: [-40, 240, 0], scale: 120 },
-  { name: 'Dragon u8', url: `${MODEL_BASE}dragon.u8.pvdb.gz`, translation: [0, 80, 0], scale: 240 },
-  //{ name: 'Smoke', url: `${MODEL_BASE}smoke.pvdb.gz`, translation: [0, 0, 0], scale: 60 },
-  { name: 'Sphere', url: `${MODEL_BASE}sphere.pvdb.gz`, translation: [0, 0, 0], scale: 30 },
-  //{ name: 'Skeleton', url: `${MODEL_BASE}skeleton.pvdb.gz`, translation: [0, 240, 0], scale: 120 },
+  { name: 'Bunny', url: `${MODEL_BASE}bunny.pvdb`, translation: [-40, 240, 0], scale: 120 },
+  { name: 'Bunny u8', url: `${MODEL_BASE}bunny.u8.pvdb`, translation: [-40, 240, 0], scale: 120 },
+  { name: 'Dragon u8', url: `${MODEL_BASE}dragon.u8.pvdb`, translation: [0, 80, 0], scale: 240 },
+  //{ name: 'Smoke', url: `${MODEL_BASE}smoke.pvdb`, translation: [0, 0, 0], scale: 60 },
+  { name: 'Sphere', url: `${MODEL_BASE}sphere.pvdb`, translation: [0, 0, 0], scale: 30 },
+  //{ name: 'Skeleton', url: `${MODEL_BASE}skeleton.pvdb`, translation: [0, 240, 0], scale: 120 },
 ];
 
 const modelParam = new URLSearchParams(globalThis.location.search).get('model');
@@ -232,16 +232,16 @@ const displayPipeline = device.createRenderPipeline({
 
 const inputHandler = createInputHandler(window, canvas);
 
-function uploadBytes(label: string, bytes: Uint8Array<ArrayBuffer>): GPUBuffer {
+function upload(label: string, bytes: Uint8Array<ArrayBuffer> | Uint32Array<ArrayBuffer>): GPUBuffer {
   const buffer = device.createBuffer({ label, size: bytes.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(buffer, 0, bytes);
   return buffer;
 }
 
 // Swaps in a set of picovdb node buffers and rebuilds the data bind group.
-function setGridBuffers(b: { grids: GPUBuffer; roots: GPUBuffer; uppers: GPUBuffer; lowers: GPUBuffer; leaves: GPUBuffer; data: GPUBuffer }) {
+function setGridBuffers(b: { grids: GPUBuffer; roots: GPUBuffer; uppers: GPUBuffer; lowers: GPUBuffer; leaves: GPUBuffer; values: GPUBuffer }) {
   for (const buffer of gridBuffers) buffer.destroy();
-  gridBuffers = [b.grids, b.roots, b.uppers, b.lowers, b.leaves, b.data];
+  gridBuffers = [b.grids, b.roots, b.uppers, b.lowers, b.leaves, b.values];
   dataBindGroup = device.createBindGroup({
     label: 'Data bind group',
     layout: dataBindGroupLayout,
@@ -249,26 +249,20 @@ function setGridBuffers(b: { grids: GPUBuffer; roots: GPUBuffer; uppers: GPUBuff
   });
 }
 
+function showInfo(title: string, grid: PicoVDBGrid, voxels: number) {
+  const size = grid.boundsMax.map((v, a) => v - grid.boundsMin[a] + 1);
+  infoTextElement.textContent = `PicoVDB
+${title}
+Grid: ${size.join(' × ')} voxels
+Voxels: ${voxels}`;
+}
+
 // Renders an emitted tree in place of the loaded model, keeping its transform.
 function showTree(tree: PicoVDBTree, name: string) {
-  const grid = new ArrayBuffer(PICOVDB_GRID_SIZE);
-  new Uint32Array(grid, 0, 8).set([0, 0, 0, 0, 0, tree.dataElemCount, GRID_TYPE_SDF_FLOAT, 0]);
-  new Int32Array(grid, 32, 3).set(tree.indexBoundsMin);
-  new Int32Array(grid, 48, 3).set(tree.indexBoundsMax);
-  setGridBuffers({
-    grids: uploadBytes('PicoVDB Grids', new Uint8Array(grid)),
-    roots: tree.roots,
-    uppers: tree.uppers,
-    lowers: tree.lowers,
-    leaves: tree.leaves,
-    data: tree.data,
-  });
+  const { grid, roots, uppers, lowers, leaves, values } = tree;
+  setGridBuffers({ grids: upload('PicoVDB Grids', gridBytes([grid])), roots, uppers, lowers, leaves, values });
   updateObjects();
-  const size = tree.indexBoundsMax.map((v, a) => v - tree.indexBoundsMin[a]);
-  infoTextElement.textContent = `PicoVDB
-${name}
-Grid: ${size[0]} × ${size[1]} × ${size[2]} units
-Voxels: ${tree.activeVoxels}`;
+  showInfo(name, grid, tree.activeVoxels);
 }
 
 // Load a PicoVDB model and create GPU buffers
@@ -276,57 +270,38 @@ async function loadModel(config: ModelConfig) {
   const version = ++sceneVersion;
   infoTextElement.textContent = `Loading ${config.name}...`;
 
-  let picoVDBFile: PicoVDBFile;
+  let file: PicoVDBFile;
   try {
-    picoVDBFile = await fetchPicoVDB(config.url);
+    file = await fetchPicoVDB(config.url);
   } catch (error) {
     console.error(error);
     if (version === sceneVersion) infoTextElement.textContent = `Could not load ${config.name}\n${(error as Error).message}`;
     return;
   }
   if (version !== sceneVersion) return;
-  console.log('PicoVDB File loaded successfully:');
-  console.log('PicoVDB File Header:');
-  console.log(`  Magic: [0x${picoVDBFile.header.magic[0].toString(16)}, 0x${picoVDBFile.header.magic[1].toString(16)}]`);
-  console.log(`  Version: ${picoVDBFile.header.version}`);
-  console.log(`  Grid Count: ${picoVDBFile.header.gridCount}`);
-  console.log(`  Upper Count: ${picoVDBFile.header.upperCount}`);
-  console.log(`  Lower Count: ${picoVDBFile.header.lowerCount}`);
-  console.log(`  Leaf Count: ${picoVDBFile.header.leafCount}`);
-  console.log(`  Data Count: ${picoVDBFile.header.dataCount} x 16 bytes`);
-  console.log(`  Voxel Count: ${picoVDBFile.getVoxelCount()}`);
-  if (picoVDBFile.header.gridCount === 0) {
-    throw new Error('PicoVDB file contains no grids');
-  }
+  if (file.grids.length === 0) throw new Error('PicoVDB file contains no grids');
+  const arrays = { grids: gridBytes(file.grids), roots: file.roots, uppers: file.uppers, lowers: file.lowers, leaves: file.leaves, values: file.values };
+  console.log(`Loaded ${config.url}`, file);
 
   setGridBuffers({
-    grids: uploadBytes('PicoVDB Grids', picoVDBFile.gridsBuffer),
-    roots: uploadBytes('PicoVDB Roots', picoVDBFile.rootsBuffer),
-    uppers: uploadBytes('PicoVDB Uppers', picoVDBFile.uppersBuffer),
-    lowers: uploadBytes('PicoVDB Lowers', picoVDBFile.lowersBuffer),
-    leaves: uploadBytes('PicoVDB Leaves', picoVDBFile.leavesBuffer),
-    data: uploadBytes('PicoVDB Data', picoVDBFile.dataBuffer),
+    grids: upload('PicoVDB Grids', arrays.grids),
+    roots: upload('PicoVDB Roots', arrays.roots),
+    uppers: upload('PicoVDB Uppers', arrays.uppers),
+    lowers: upload('PicoVDB Lowers', arrays.lowers),
+    leaves: upload('PicoVDB Leaves', arrays.leaves),
+    values: upload('PicoVDB Values', arrays.values),
   });
   currentModelConfig = config;
-  currentFile = picoVDBFile;
+  currentFile = file;
   sceneSolid?.destroy();
   sceneSolid = null;
 
   // Update transform for new model
   updateObjects();
 
-  // Update info display
-  const sizeMB = (picoVDBFile.getSize() / 1024 / 1024).toFixed(1);
-  const grid = picoVDBFile.getGrid(0);
-  const bboxSize = [
-    (grid.indexBoundsMax[0] - grid.indexBoundsMin[0]),
-    (grid.indexBoundsMax[1] - grid.indexBoundsMin[1]),
-    (grid.indexBoundsMax[2] - grid.indexBoundsMin[2])
-  ];
-  infoTextElement.textContent = `PicoVDB
-${config.name} ${sizeMB}MB
-Grid: ${bboxSize[0]} × ${bboxSize[1]} × ${bboxSize[2]} units
-Voxels: ${picoVDBFile.getVoxelCount()}`;
+  const bytes = Object.values(arrays).reduce((n, array) => n + array.byteLength, 0);
+  const { valueStart, valueEnd } = gridLeaves(file, 0);
+  showInfo(`${config.name} ${(bytes / 1024 / 1024).toFixed(1)}MB`, file.grids[0], valueEnd - valueStart);
 }
 
 const fov = (2 * Math.PI) / 5; // 72 degrees

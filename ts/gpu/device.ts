@@ -131,7 +131,7 @@ export async function readBackTotals(
   return out;
 }
 
-export async function readBackU32(device: GPUDevice, src: GPUBuffer, count: number): Promise<Uint32Array> {
+export async function readBackU32(device: GPUDevice, src: GPUBuffer, count: number): Promise<Uint32Array<ArrayBuffer>> {
   const staging = device.createBuffer({
     size: count * 4,
     usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,

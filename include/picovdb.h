@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 1
+#define PICOVDB_ABI_VERSION 2
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -21,7 +21,13 @@ extern "C" {
 #define PICOVDB_ERROR_TOO_MANY_VOXELS (-6)
 #define PICOVDB_ERROR_BAD_GEOMETRY (-7)
 
-typedef enum { PICOVDB_VALUE_F32 = 0, PICOVDB_VALUE_U8 = 1 } picovdb_value_type;
+/* How distances are stored. */
+typedef enum {
+    PICOVDB_VALUE_F32 = 0,
+    PICOVDB_VALUE_U8 = 1,
+    PICOVDB_VALUE_U16 = 2,
+    PICOVDB_VALUE_F16 = 3
+} picovdb_value_type;
 
 /* Cheap pre-voxelization pass: triangle count + world bounds. */
 typedef struct {

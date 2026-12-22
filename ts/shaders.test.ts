@@ -1,15 +1,16 @@
-// The renderer library, wgsl/picovdb.wgsl: value lookups and ray hits
-// against files written by the modelling API.
+// The renderer library, wgsl/picovdb.wgsl: value lookups and ray hits in
+// files, as a renderer binds them.
 import { expect, test } from 'bun:test';
 import { createU32Buffer, hasWebGPU, readBackU32, requestDevice } from './gpu/device.ts';
 import { Space, sphere, type Solid } from './model.ts';
-import { PicoVDBFile } from './picovdb.ts';
+import { FORMATS, joinFiles, storedAs } from './gpu/test_util.ts';
+import { decodePicoVDB, encodePicoVDB, gridBytes, type PicoVDBFile } from './picovdb.ts';
 import { picovdbWgsl } from './shaders.ts';
 
 const gpu = await hasWebGPU();
 
 type P = [number, number, number];
-type Ray = { origin: P; dir: P; tmin: number; tmax: number };
+type Ray = { origin: P; dir: P; tmin: number; tmax: number; grid?: number };
 
 const harness = /* wgsl */ `
 @group(0) @binding(0) var<storage> picovdb_grids: array<PicoVDBGrid>;
@@ -18,15 +19,15 @@ const harness = /* wgsl */ `
 @group(0) @binding(3) var<storage> picovdb_lowers: array<PicoVDBLower>;
 @group(0) @binding(4) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
 @group(0) @binding(5) var<storage> picovdb_buffer: array<u32>;
-@group(0) @binding(6) var<storage> rays: array<array<vec4f, 2>>; // origin tmin, direction tmax
+@group(0) @binding(6) var<storage> rays: array<array<vec4f, 3>>; // origin tmin, direction tmax, grid
 @group(0) @binding(7) var<storage, read_write> results: array<vec4f>; // value at origin, hit distance or -1, any hit
 
 @compute @workgroup_size(1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     let ray = rays[id.x];
     var acc: PicoVDBReadAccessor;
-    picovdbReadAccessorInit(&acc, 0u);
-    let value = picovdbGetValue(0u, picovdbReadAccessorGetLevelIndex(&acc, vec3i(floor(ray[0].xyz))).index);
+    picovdbReadAccessorInit(&acc, u32(rays[id.x][2].x));
+    let value = picovdbGetValue(acc.grid, picovdbReadAccessorGetLevelIndex(&acc, vec3i(floor(ray[0].xyz))).index);
     var distance = -1.0;
     var normal: vec3f;
     var iterations: u32;
@@ -38,17 +39,15 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
-/** Traces rays through a solid's file, and looks up the value at each origin. */
-async function trace(solid: Solid, rays: Ray[]): Promise<{ value: number; distance: number; anyHit: boolean }[]> {
-  const { device } = solid.space;
-  const file = new PicoVDBFile(await solid.toPvdb());
-  const upload = (b: Uint8Array<ArrayBuffer>) => createU32Buffer(device, new Uint32Array(b.buffer, b.byteOffset, b.byteLength / 4));
-  const rayData = new Float32Array(rays.flatMap((r) => [...r.origin, r.tmin, ...r.dir, r.tmax]));
+/** Traces rays through the grids of a file, and looks up the value at each origin. */
+async function trace(device: GPUDevice, file: PicoVDBFile, rays: Ray[]): Promise<{ value: number; distance: number; anyHit: boolean }[]> {
+  const upload = (b: Uint8Array<ArrayBuffer> | Uint32Array<ArrayBuffer>) => createU32Buffer(device, new Uint32Array(b.buffer, b.byteOffset, b.byteLength / 4));
+  const rayData = new Float32Array(rays.flatMap((r) => [...r.origin, r.tmin, ...r.dir, r.tmax, r.grid ?? 0, 0, 0, 0]));
   const results = createU32Buffer(device, new Uint32Array(rays.length * 4));
   const module = device.createShaderModule({ code: harness + picovdbWgsl });
   const pipeline = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'main' } });
   const buffers = [
-    ...[file.gridsBuffer, file.rootsBuffer, file.uppersBuffer, file.lowersBuffer, file.leavesBuffer, file.dataBuffer].map(upload),
+    ...[gridBytes(file.grids), file.roots, file.uppers, file.lowers, file.leaves, file.values].map(upload),
     createU32Buffer(device, new Uint32Array(rayData.buffer)),
     results,
   ];
@@ -64,13 +63,14 @@ async function trace(solid: Solid, rays: Ray[]): Promise<{ value: number; distan
 }
 
 const X: P = [1, 0, 0];
+const fileOf = async (solid: Solid) => decodePicoVDB(await solid.toPvdb());
 
 test.skipIf(!gpu)('rays hit a sphere at its surface, within their range', async () => {
   const space = new Space(await requestDevice());
   const c: P = [100, 100, 100];
   using ball = await space.solid(sphere(c, 20));
   const from: P = [40, 100.5, 100.5];
-  const [hit, short, shorter, miss, behind, inside] = await trace(ball, [
+  const [hit, short, shorter, miss, behind, inside] = await trace(space.device, await fileOf(ball), [
     { origin: from, dir: X, tmin: 0, tmax: 1000 },
     { origin: from, dir: X, tmin: 0, tmax: 40 }, // ends between the bounding box and the surface
     { origin: from, dir: X, tmin: 0, tmax: 5 }, // ends before the bounding box
@@ -86,19 +86,35 @@ test.skipIf(!gpu)('rays hit a sphere at its surface, within their range', async 
   expect(inside.value).toBe(-3);
 });
 
-test.skipIf(!gpu)('the root table padding is not a tile', async () => {
+test.skipIf(!gpu)('unused roots are not tiles', async () => {
   const space = new Space(await requestDevice());
-  // One upper node away from the origin. The file pads its roots with key 0,
-  // the key of the tile at the origin.
+  // One upper node away from the origin. The spare root has key 0, the key
+  // of the tile at the origin.
   using ball = await space.solid(sphere([5000, 100, 100], 20));
-  const file = new PicoVDBFile(await ball.toPvdb());
-  expect(file.header.upperCount).toBe(1);
-  expect(file.getRootCountPadded()).toBe(2);
+  const file = await fileOf(ball);
+  expect(file.grids[0].upperCount).toBe(1);
   // The same offsets inside the tile at the origin are empty.
-  const [there, here] = await trace(ball, [
+  const [there, here] = await trace(space.device, { ...file, roots: new Uint32Array([...file.roots, 0, 0]) }, [
     { origin: [5000, 100, 100], dir: X, tmin: 0, tmax: 1 },
     { origin: [5000 - 4096, 100, 100], dir: X, tmin: 0, tmax: 1 },
   ]);
   expect(there.value).toBe(-3);
   expect(here.value).toBe(3);
+});
+
+test.skipIf(!gpu)('every format and every grid of a file reads the same', async () => {
+  const space = new Space(await requestDevice());
+  using ball = await space.solid(sphere([100, 100, 100], 20));
+  using other = await space.solid(sphere([5000, 100, 100], 12));
+  const [a, b] = [await fileOf(ball), await fileOf(other)];
+  const ray = (x: number, grid: number): Ray => ({ origin: [x, 100.5, 100.5], dir: X, tmin: 0, tmax: 1000, grid });
+  for (const format of FORMATS) {
+    const file = await decodePicoVDB(await encodePicoVDB(joinFiles(a, storedAs(b, format))));
+    const [first, second, wrong, value] = await trace(space.device, file, [ray(40, 0), ray(4950, 1), ray(40, 1), { ...ray(5013, 1), origin: [5013, 100, 100] }]);
+    const step = { u8: 6 / 255, u16: 1e-3, f16: 2e-3, f32: 1e-3 }[format];
+    expect(Math.abs(first.distance - (60 - Math.sqrt(400 - 0.5)))).toBeLessThan(0.02);
+    expect(Math.abs(second.distance - (50 - Math.sqrt(144 - 0.5)))).toBeLessThan(0.02 + step);
+    expect(wrong.anyHit).toBe(false);
+    expect(Math.abs(value.value - 1)).toBeLessThan(step);
+  }
 });

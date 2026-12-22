@@ -6,83 +6,15 @@
 //@group(0) @binding(4) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
 //@group(0) @binding(5) var<storage> picovdb_buffer: array<u32>;
 
-struct PicoVDBFileHeader {
-  magic: vec2u,    // 'PicoVDB0' little endian (8 bytes)
-  version: u32,    // Format version (4 bytes)
-  gridCount: u32,  // Number of grids (4 bytes)
-  upperCount: u32, // Total upper nodes (4 bytes)
-  lowerCount: u32, // Total lower nodes (4 bytes)
-  leafCount: u32,  // Total leaf nodes (4 bytes)
-  dataCount: u32,  // Total data buffer size in 16-byte units (4 bytes)
-}
-
-struct PicoVDBGrid {
-  gridIndex: u32,     // This grid's index (4 bytes)
-  upperStart: u32,    // Index into uppers array (= root index) (4 bytes)
-  lowerStart: u32,    // Index into lowers array (4 bytes)
-  leafStart: u32,     // Index into leaves array (4 bytes)
-  dataStart: u32,     // 16-byte index into data buffer (4 bytes)
-  dataElemCount: u32, // Number of data elements for this grid (4 bytes)
-  gridType: u32,      // GRID_TYPE_SDF_FLOAT=1, GRID_TYPE_SDF_UINT8=2, GRID_TYPE_FOG_FLOAT=3 (4 bytes)
-  _pad1: u32,
-  indexBoundsMin: vec3i, // Index min (12 bytes)
-  _pad2: u32,
-  indexBoundsMax: vec3i, // Index max (12 bytes)
-  _pad3: u32,
-}
-
-const GRID_TYPE_SDF_FLOAT = 1;
-const GRID_TYPE_SDF_UINT8 = 2;
-const GRID_TYPE_FOG_FLOAT = 3;
-
-// https://webgpufundamentals.org/webgpu/lessons/resources/wgsl-offset-computer.html
-
-// Root key for spatial lookup - maps coordinate to upper node index.
-// Roots are 1:1 with uppers (root[i] -> upper[i]).
-// Count derived from upperCount. Padded to 16-byte alignment.
-struct PicoVDBRoot {
-  key: vec2u,  // 64-bit coordinate key (8 bytes)
-}
-
-// Node element encoding:
-//   state=0,value=0 -> outside implicit    state=0,value=1 -> value explicit
-//   state=1,value=0 -> inside implicit     state=1,value=1 -> child/surface reference
-struct PicoVDBNodeElement {
-  stateMask: u32,
-  valueMask: u32,
-  packedLocalIndicies: u32, // stateOffset: u16 | valueOffset: u16
-}
-
-struct PicoVDBUpper {
-  baseInsideIndex: u32,
-  _pad1: u32,
-  baseActiveIndex: u32,
-  _pad2: u32,
-  elements: array<PicoVDBNodeElement,1024>,
-}
-
-struct PicoVDBLower {
-  baseInsideIndex: u32,
-  _pad1: u32,
-  baseActiveIndex: u32,
-  _pad2: u32,
-  elements: array<PicoVDBNodeElement,128>,
-}
-
-struct PicoVDBLeaf {
-  baseInsideIndex: u32,
-  _pad1: u32,
-  baseActiveIndex: u32,
-  _pad2: u32,
-  elements: array<PicoVDBNodeElement,16>,
-}
+// The structs of the arrays are in gen/gpu.wgsl, which goes before this file.
 
 struct PicoVDBLevelIndex {
   level: u32,  // Level of value found
-  index: u32,  // Index into values (0/1 means no active values/background)
+  index: u32,  // Index of its value. 0 is outside and 1 is inside, which have no stored value.
   isSurface: bool,
 }
 
+// The nodes on the path to the last voxel read, as indices of their arrays.
 struct PicoVDBReadAccessor {
   key: vec3i,
   grid: u32,
@@ -157,42 +89,34 @@ fn picovdbLeafCoordToOffset(ijk: vec3i) -> u32 {
 }
 
 
-// Find root/upper index for coordinate within grid bounds.
-// Returns the grid-relative index (roots are 1:1 with uppers, so it works for
-// both), matching the grid-relative indices cached in the accessor.
+// Find the upper node that holds a coordinate, or PICOVDB_INVALID_INDEX.
 fn picovdbReadAccessorFindUpperIndex(
     ijk: vec3i,
     gridIndex: u32,
-) -> i32 {
-    let coordKey = picovdbCoordToKey(ijk);
-    let startIndex = picovdb_grids[gridIndex].upperStart;
-    // The last grid ends with the uppers. The roots may have a padding entry
-    // after that, which would match the tile at the origin.
-    var endIndex = arrayLength(&picovdb_uppers);
-    if (gridIndex + 1u < arrayLength(&picovdb_grids)) {
-        endIndex = picovdb_grids[gridIndex + 1u].upperStart;
-    }
-    for (var i = startIndex; i < endIndex; i++) {
-        let root = picovdb_roots[i];
-        if (coordKey.x == root.key.x && coordKey.y == root.key.y) {
-            return i32(i - startIndex);
+) -> u32 {
+    let key = picovdbCoordToKey(ijk);
+    let start = picovdb_grids[gridIndex].upperStart;
+    let end = start + picovdb_grids[gridIndex].upperCount;
+    for (var i = start; i < end; i++) {
+        if (all(picovdb_roots[i].key == key)) {
+            return i;
         }
     }
-    return -1; // Not found
+    return PICOVDB_INVALID_INDEX;
 }
 
-// Value index for a bit within a leaf element.
+// Value index for a bit within a mask word of a leaf.
 // Branchless: value -> base + local + preceding, else -> 0 or 1 (state)
 // At leaf level, ALL value voxels (both surface and non-surface) store values,
 // so we count all value bits (not value & ~state).
-fn picovdbLeafElementValueIndex(elem: PicoVDBNodeElement, baseActiveIndex: u32, bit_index: u32) -> u32 {
+fn picovdbLeafWordValueIndex(word: PicoVDBMaskWord, valueBase: u32, bit_index: u32) -> u32 {
     let bit = 1u << bit_index;
-    let is_value = (elem.valueMask & bit) != 0u;
-    let is_state = (elem.stateMask & bit) != 0u;
-    let preceding_mask = elem.valueMask & ((1u << bit_index) - 1u);
+    let is_value = (word.value & bit) != 0u;
+    let is_state = (word.state & bit) != 0u;
+    let preceding_mask = word.value & ((1u << bit_index) - 1u);
     return select(
         u32(is_state),
-        baseActiveIndex + (elem.packedLocalIndicies & 0xFFFFu) + countOneBits(preceding_mask),
+        valueBase + (word.counts & 0xFFFFu) + countOneBits(preceding_mask),
         is_value
     );
 }
@@ -204,14 +128,14 @@ fn picovdbReadAccessorLeafGetLevelIndexAndCache(
     let n = picovdbLeafCoordToOffset(ijk);
     let word_index = n >> 5u;
     let bit_index = n & 31u;
-    let leaf = &picovdb_leaves[picovdb_grids[(*acc).grid].leafStart + (*acc).leaf];
-    let elem = (*leaf).elements[word_index];
+    let leaf = &picovdb_leaves[(*acc).leaf];
+    let word = (*leaf).words[word_index];
 
     let bit = 1u << bit_index;
-    let is_value = (elem.valueMask & bit) != 0u;
-    let is_state = (elem.stateMask & bit) != 0u;
+    let is_value = (word.value & bit) != 0u;
+    let is_state = (word.state & bit) != 0u;
 
-    let index = picovdbLeafElementValueIndex(elem, (*leaf).baseActiveIndex, bit_index);
+    let index = picovdbLeafWordValueIndex(word, (*leaf).valueBase, bit_index);
     (*acc).key = select((*acc).key, ijk, is_value);
     return PicoVDBLevelIndex(0u, index, is_value && is_state);
 }
@@ -223,27 +147,27 @@ fn picovdbReadAccessorLowerGetLevelIndexAndCache(
     let n = picovdbLowerCoordToOffset(ijk);
     let word_index = n >> 5u;
     let bit_index = n & 31u;
-    let lower = &picovdb_lowers[picovdb_grids[(*acc).grid].lowerStart + (*acc).lower];
-    let elem = (*lower).elements[word_index];
+    let lower = &picovdb_lowers[(*acc).lower];
+    let word = (*lower).words[word_index];
 
     let bit = 1u << bit_index;
-    let is_value = (elem.valueMask & bit) != 0u;
-    let is_state = (elem.stateMask & bit) != 0u;
+    let is_value = (word.value & bit) != 0u;
+    let is_state = (word.state & bit) != 0u;
     if (!is_value) {
         return PicoVDBLevelIndex(1u, u32(is_state), false);
     }
     let preceding_mask = (1u << bit_index) - 1u;
     if (!is_state) {
         // Stored value: value & ~state
-        let index = (*lower).baseActiveIndex
-            + (elem.packedLocalIndicies & 0xFFFFu)
-            + countOneBits(elem.valueMask & ~elem.stateMask & preceding_mask);
+        let index = (*lower).tileBase
+            + (word.counts & 0xFFFFu)
+            + countOneBits(word.value & ~word.state & preceding_mask);
         return PicoVDBLevelIndex(1u, index, false);
     }
     // Child reference: value & state
-    (*acc).leaf = (*lower).baseInsideIndex
-        + (elem.packedLocalIndicies >> 16u)
-        + countOneBits(elem.valueMask & elem.stateMask & preceding_mask);
+    (*acc).leaf = (*lower).leafBase
+        + (word.counts >> 16u)
+        + countOneBits(word.value & word.state & preceding_mask);
     (*acc).key = ijk;
     return picovdbReadAccessorLeafGetLevelIndexAndCache(acc, ijk);
 }
@@ -255,27 +179,27 @@ fn picovdbReadAccessorUpperGetLevelIndexAndCache(
     let n = picovdbUpperCoordToOffset(ijk);
     let word_index = n >> 5u;
     let bit_index = n & 31u;
-    let upper = &picovdb_uppers[picovdb_grids[(*acc).grid].upperStart + (*acc).upper];
-    let elem = (*upper).elements[word_index];
+    let upper = &picovdb_uppers[(*acc).upper];
+    let word = (*upper).words[word_index];
 
     let bit = 1u << bit_index;
-    let is_value = (elem.valueMask & bit) != 0u;
-    let is_state = (elem.stateMask & bit) != 0u;
+    let is_value = (word.value & bit) != 0u;
+    let is_state = (word.state & bit) != 0u;
     if (!is_value) {
         return PicoVDBLevelIndex(2u, u32(is_state), false);
     }
     let preceding_mask = (1u << bit_index) - 1u;
     if (!is_state) {
         // Stored value: value & ~state
-        let index = (*upper).baseActiveIndex
-            + (elem.packedLocalIndicies & 0xFFFFu)
-            + countOneBits(elem.valueMask & ~elem.stateMask & preceding_mask);
+        let index = (*upper).tileBase
+            + (word.counts & 0xFFFFu)
+            + countOneBits(word.value & ~word.state & preceding_mask);
         return PicoVDBLevelIndex(2u, index, false);
     }
     // Child reference: value & state
-    (*acc).lower = (*upper).baseInsideIndex
-        + (elem.packedLocalIndicies >> 16u)
-        + countOneBits(elem.valueMask & elem.stateMask & preceding_mask);
+    (*acc).lower = (*upper).lowerBase
+        + (word.counts >> 16u)
+        + countOneBits(word.value & word.state & preceding_mask);
     (*acc).key = ijk;
     return picovdbReadAccessorLowerGetLevelIndexAndCache(acc, ijk);
 }
@@ -285,12 +209,10 @@ fn picovdbReadAccessorRootGetLevelIndexAndCache(
     acc: ptr<function, PicoVDBReadAccessor>,
     ijk: vec3i,
 ) -> PicoVDBLevelIndex {
-    let rootIndex = picovdbReadAccessorFindUpperIndex(ijk, (*acc).grid);
-    if (rootIndex == -1) {
-        // No matching root tile, return background
+    (*acc).upper = picovdbReadAccessorFindUpperIndex(ijk, (*acc).grid);
+    if ((*acc).upper == PICOVDB_INVALID_INDEX) {
         return PicoVDBLevelIndex(3u, 0u, false);
     }
-    (*acc).upper = u32(rootIndex);
     (*acc).key = ijk;
     return picovdbReadAccessorUpperGetLevelIndexAndCache(acc, ijk);
 }
@@ -421,33 +343,41 @@ fn picovdbHDDARayClip(
 // Level 3 (Root) -> 4096 (2^12)
 const picovdbDimForLevel = array(1, 8, 128, 4096);
 
-// Get value from data buffer using grid offset and value index.
-// Dispatches on gridType for f32 or u8 dequantization.
-fn picovdbGetValue(gridIndex: u32, count: u32) -> f32 {
-    let dataStart = picovdb_grids[gridIndex].dataStart;
-    if (picovdb_grids[gridIndex].gridType == GRID_TYPE_SDF_UINT8) {
-        // The dataStart is in 16-byte units. Multiply by 16 (shift by 4) to get the byte offset.
-        let byteOffset = (dataStart << 4u) + count;
-        let u32Index = byteOffset >> 2u;
-        let byteIndex = byteOffset & 3u;
-        let packed = picovdb_buffer[u32Index];
-        let value = unpack4x8unorm(packed)[byteIndex];
-        // Map [0,1] to [-3,3].
-        return fma(value, 6.0, -3.0);
+// A stored value: an integer as it is, or a float.
+fn picovdbGetStored(format: u32, index: u32) -> f32 {
+    switch (format) {
+        case PICOVDB_FORMAT_U8: {
+            return f32((picovdb_buffer[index >> 2u] >> ((index & 3u) * 8u)) & 0xFFu);
+        }
+        case PICOVDB_FORMAT_U16: {
+            return f32((picovdb_buffer[index >> 1u] >> ((index & 1u) * 16u)) & 0xFFFFu);
+        }
+        case PICOVDB_FORMAT_F16: {
+            return unpack2x16float(picovdb_buffer[index >> 1u])[index & 1u];
+        }
+        default: {
+            return bitcast<f32>(picovdb_buffer[index]);
+        }
     }
-    // The dataStart is in 16-byte units. Multiply by 4 (shift by 2) to get u32 index.
-    let u32Index = (dataStart << 2u) + count;
-    return bitcast<f32>(picovdb_buffer[u32Index]);
+}
+
+// The value at an index from picovdbReadAccessorGetLevelIndex.
+fn picovdbGetValue(gridIndex: u32, index: u32) -> f32 {
+    let grid = &picovdb_grids[gridIndex];
+    if (index < 2u) {
+        return select((*grid).outside, (*grid).inside, index == 1u);
+    }
+    return (*grid).valueMin + picovdbGetStored((*grid).format, index) * (*grid).valueScale;
 }
 
 // Check if a voxel at the given coordinate is a surface voxel (value=1, state=1 at leaf level).
 // The accessor's leaf cache must already be set (call after getLevelIndex returns level 0).
 fn picovdbIsSurface(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) -> bool {
     let n = picovdbLeafCoordToOffset(ijk);
-    let leaf = &picovdb_leaves[picovdb_grids[(*acc).grid].leafStart + (*acc).leaf];
-    let elem = (*leaf).elements[n >> 5u];
+    let leaf = &picovdb_leaves[(*acc).leaf];
+    let word = (*leaf).words[n >> 5u];
     let bit = 1u << (n & 31u);
-    return (elem.valueMask & elem.stateMask & bit) != 0u;
+    return (word.value & word.state & bit) != 0u;
 }
 
 // Get the surface/texture index for a surface voxel (value=1, state=1 at leaf level).
@@ -456,11 +386,11 @@ fn picovdbGetSurfaceIndex(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) -
     let n = picovdbLeafCoordToOffset(ijk);
     let word_index = n >> 5u;
     let bit_index = n & 31u;
-    let leaf = &picovdb_leaves[picovdb_grids[(*acc).grid].leafStart + (*acc).leaf];
-    let elem = (*leaf).elements[word_index];
-    let preceding = elem.valueMask & elem.stateMask & ((1u << bit_index) - 1u);
-    return (*leaf).baseInsideIndex
-        + (elem.packedLocalIndicies >> 16u)
+    let leaf = &picovdb_leaves[(*acc).leaf];
+    let word = (*leaf).words[word_index];
+    let preceding = word.value & word.state & ((1u << bit_index) - 1u);
+    return (*leaf).surfaceBase
+        + (word.counts >> 16u)
         + countOneBits(preceding);
 }
 
@@ -480,7 +410,7 @@ fn picovdbHDDAZeroCrossing(
     let direction_inv = 1 / direction;
     var tmin_mut = tmin;
     var tmax_mut = tmax;
-    if (!picovdbHDDARayClip(vec3f(picovdb_grids[gridIndex].indexBoundsMin), vec3f(picovdb_grids[gridIndex].indexBoundsMax + vec3i(1)), origin, &tmin_mut, direction_inv, &tmax_mut)) {
+    if (!picovdbHDDARayClip(vec3f(picovdb_grids[gridIndex].boundsMin), vec3f(picovdb_grids[gridIndex].boundsMax + vec3i(1)), origin, &tmin_mut, direction_inv, &tmax_mut)) {
         *out_iterations = 0u;
         return false;
     }
@@ -548,7 +478,7 @@ fn picovdbHDDAZeroCrossingAnyHit(
     let direction_inv = 1 / direction;
     var tmin_mut = tmin;
     var tmax_mut = tmax;
-    if (!picovdbHDDARayClip(vec3f(picovdb_grids[gridIndex].indexBoundsMin), vec3f(picovdb_grids[gridIndex].indexBoundsMax + vec3i(1)), origin, &tmin_mut, direction_inv, &tmax_mut)) {
+    if (!picovdbHDDARayClip(vec3f(picovdb_grids[gridIndex].boundsMin), vec3f(picovdb_grids[gridIndex].boundsMax + vec3i(1)), origin, &tmin_mut, direction_inv, &tmax_mut)) {
         return false;
     }
 
@@ -592,15 +522,15 @@ struct PicoVDBStencil {
 
 // Values for the corner pair (ijk, ijk+z) within one leaf. Requires both
 // corners in the same leaf: then bit_index = (y&3)<<3 | z <= 30, so the two
-// bits always share an element word and one load serves both corners.
+// bits always share a mask word and one load serves both corners.
 fn picovdbLeafValuePairZ(gridIndex: u32, leafIndex: u32, ijk: vec3i) -> vec2f {
     let n = picovdbLeafCoordToOffset(ijk);
     let bit_index = n & 31u;
-    let elem = picovdb_leaves[leafIndex].elements[n >> 5u];
-    let base = picovdb_leaves[leafIndex].baseActiveIndex;
+    let word = picovdb_leaves[leafIndex].words[n >> 5u];
+    let base = picovdb_leaves[leafIndex].valueBase;
     return vec2f(
-        picovdbGetValue(gridIndex, picovdbLeafElementValueIndex(elem, base, bit_index)),
-        picovdbGetValue(gridIndex, picovdbLeafElementValueIndex(elem, base, bit_index + 1u)),
+        picovdbGetValue(gridIndex, picovdbLeafWordValueIndex(word, base, bit_index)),
+        picovdbGetValue(gridIndex, picovdbLeafWordValueIndex(word, base, bit_index + 1u)),
     );
 }
 
@@ -612,12 +542,12 @@ fn picovdbSampleStencil(
     let gridIndex = (*acc).grid;
     // Fast path: when no corner sits on a leaf max boundary (~67% of voxels),
     // all 8 corners live in the accessor's cached leaf — read them directly,
-    // skipping the per-corner accessor descent (4 element loads for 8 corners).
+    // skipping the per-corner accessor descent (4 mask word loads for 8 corners).
     let dirty = picovdbReadAccessorComputeDirty(acc, ijk);
     if (all((ijk & vec3i(7)) != vec3i(7))
         && (*acc).leaf != PICOVDB_INVALID_INDEX
         && (dirty & ~0x7i) == 0) {
-        let leafIndex = picovdb_grids[gridIndex].leafStart + (*acc).leaf;
+        let leafIndex = (*acc).leaf;
         let v00 = picovdbLeafValuePairZ(gridIndex, leafIndex, ijk);
         let v01 = picovdbLeafValuePairZ(gridIndex, leafIndex, ijk + vec3i(0, 1, 0));
         let v10 = picovdbLeafValuePairZ(gridIndex, leafIndex, ijk + vec3i(1, 0, 0));

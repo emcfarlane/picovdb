@@ -1,9 +1,9 @@
 import { test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { hasWebGPU, requestDevice } from './gpu/device.ts';
-import { checkAnalytic, compareTreeToCpu } from './gpu/test_util.ts';
+import { FORMATS, checkAnalytic, compareTreeToCpu, joinFiles, storedAs } from './gpu/test_util.ts';
 import { Space, box as boxShape, sphere as sphereShape } from './model.ts';
-import { PICOVDB_LEAF_SIZE, PICOVDB_LOWER_SIZE, PICOVDB_MAGIC, PICOVDB_UPPER_SIZE, PicoVDBFile } from './picovdb.ts';
+import { decodePicoVDB } from './picovdb.ts';
 
 const gpu = await hasWebGPU();
 
@@ -64,17 +64,19 @@ test.skipIf(!gpu)('booleans between distant solids rebase and match the SDFs', a
 
   // toPvdb round trips the tree byte for byte.
   const tree = await u.toTree();
-  const file = new PicoVDBFile(await u.toPvdb());
+  const bytes = await u.toPvdb('union');
+  const file = await decodePicoVDB(bytes);
+  if (file.names.join() !== 'union') throw new Error(`names ${file.names}`);
   await compareTreeToCpu(device, tree, file);
   using back = space.fromPvdb(file);
   await checkAnalytic(device, back.grid, (p) => Math.min(sphere(cs, 20)(p), box(cb, [12, 7, 9])(p)), hw, 'fromPvdb(toPvdb)');
-  console.log(`  union: ${u.leafCount} leaves -> tree ${tree.leafCount} leaves / ${tree.upperCount} uppers, ${tree.surfaceVoxels} surface, ${file.getSize()} bytes`);
+  console.log(`  union: ${u.leafCount} leaves -> tree ${tree.leafCount} leaves / ${tree.upperCount} uppers, ${tree.surfaceVoxels} surface, ${bytes.length} bytes`);
 });
 
 test.skipIf(!gpu || !bunny)('bunny grows, hollows, moves, and emits', async () => {
   const device = await requestDevice();
   const space = new Space(device);
-  using bunny_ = space.fromPvdb(new PicoVDBFile(bunny!.buffer));
+  using bunny_ = space.fromPvdb(await decodePicoVDB(bunny!));
   const t0 = performance.now();
   using moved = await bunny_.offset(1.5).subtract(bunny_).translate([1000, 5, -3]);
   const tree = await moved.toTree();
@@ -82,7 +84,7 @@ test.skipIf(!gpu || !bunny)('bunny grows, hollows, moves, and emits', async () =
   const base = await bunny_.toTree();
   // The shell has an inner and an outer surface.
   if (tree.surfaceVoxels < 1.5 * base.surfaceVoxels) throw new Error(`hollow shell should double the surface: ${tree.surfaceVoxels} vs ${base.surfaceVoxels}`);
-  if (tree.indexBoundsMin[0] < base.indexBoundsMin[0] + 990) throw new Error(`translate did not move the bounds: ${tree.indexBoundsMin}`);
+  if (tree.grid.boundsMin[0] < base.grid.boundsMin[0] + 990) throw new Error(`translate did not move the bounds: ${tree.grid.boundsMin}`);
   console.log(`  bunny: ${base.leafCount} leaves -> shell ${tree.leafCount} leaves, ${tree.surfaceVoxels} surface, ${ms.toFixed(0)} ms for offset + subtract + translate + emit`);
 });
 
@@ -124,35 +126,7 @@ test.skipIf(!gpu)('custom shape functions stamp by name and report compile error
   if (!message.includes('broken') || !message.includes('line')) throw new Error(`expected a compile error, got: ${message}`);
 });
 
-/** A two grid file from two single grid files, as a multi-grid writer would lay it out. */
-function stitch(a: PicoVDBFile, b: PicoVDBFile): ArrayBuffer {
-  const ha = a.header;
-  const hb = b.header;
-  const upperCount = ha.upperCount + hb.upperCount;
-  const rootsPadded = Math.ceil(upperCount / 2) * 2;
-  const sections = [
-    [a.rootsBuffer.subarray(0, ha.upperCount * 8), b.rootsBuffer.subarray(0, hb.upperCount * 8), new Uint8Array((rootsPadded - upperCount) * 8)],
-    [a.uppersBuffer, b.uppersBuffer],
-    [a.lowersBuffer, b.lowersBuffer],
-    [a.leavesBuffer, b.leavesBuffer],
-    [a.dataBuffer, b.dataBuffer],
-  ];
-  const bodyBytes = sections.flat().reduce((n, s) => n + s.byteLength, 0);
-  const out = new Uint8Array(32 + 2 * 64 + bodyBytes);
-  new Uint32Array(out.buffer, 0, 8).set([PICOVDB_MAGIC[0], PICOVDB_MAGIC[1], 0, 2, upperCount, ha.lowerCount + hb.lowerCount, ha.leafCount + hb.leafCount, ha.dataCount + hb.dataCount]);
-  out.set(a.gridsBuffer, 32);
-  out.set(b.gridsBuffer, 96);
-  new Uint32Array(out.buffer, 96 + 4, 4).set([ha.upperCount, ha.lowerCount, ha.leafCount, ha.dataCount]);
-  let offset = 160;
-  for (const part of sections.flat()) {
-    out.set(part, offset);
-    offset += part.byteLength;
-  }
-  if (a.uppersBuffer.byteLength !== ha.upperCount * PICOVDB_UPPER_SIZE || a.lowersBuffer.byteLength !== ha.lowerCount * PICOVDB_LOWER_SIZE || a.leavesBuffer.byteLength !== ha.leafCount * PICOVDB_LEAF_SIZE) throw new Error('unexpected node buffer sizes');
-  return out.buffer;
-}
-
-test.skipIf(!gpu)('fromPvdb loads a chosen grid of a multi-grid file', async () => {
+test.skipIf(!gpu)('fromPvdb loads a chosen grid, in any format', async () => {
   const device = await requestDevice();
   const space = new Space(device);
   const hw = space.halfWidth;
@@ -160,11 +134,21 @@ test.skipIf(!gpu)('fromPvdb loads a chosen grid of a multi-grid file', async () 
   const cb: P = [-200, 50, 30];
   using a = await space.solid(sphereShape(cs, 20));
   using b = await space.solid(boxShape(cb, [12, 7, 9]));
-  const file = new PicoVDBFile(stitch(new PicoVDBFile(await a.toPvdb()), new PicoVDBFile(await b.toPvdb())));
-  if (file.header.gridCount !== 2) throw new Error(`stitched file has ${file.header.gridCount} grids`);
-  using g0 = space.fromPvdb(file, 0);
-  await checkAnalytic(device, g0.grid, sphere(cs, 20), hw, 'grid 0');
-  using g1 = space.fromPvdb(file, 1);
-  await checkAnalytic(device, g1.grid, box(cb, [12, 7, 9]), hw, 'grid 1');
-  if (g0.leafCount !== a.leafCount || g1.leafCount !== b.leafCount) throw new Error(`leaf counts ${g0.leafCount}/${g1.leafCount} vs ${a.leafCount}/${b.leafCount}`);
+  const [fa, fb] = [await decodePicoVDB(await a.toPvdb()), await decodePicoVDB(await b.toPvdb())];
+  for (const format of FORMATS) {
+    // The first grid has an odd number of bytes in front of the second's values.
+    const file = joinFiles(storedAs(fa, 'u8'), storedAs(fb, format));
+    const step = { u8: 6 / 255, u16: 1e-3, f16: 2e-3, f32: 1e-3 };
+    using g0 = space.fromPvdb(file, 0);
+    await checkAnalytic(device, g0.grid, sphere(cs, 20), hw, 'grid 0', hw - step.u8, step.u8);
+    using g1 = space.fromPvdb(file, 1);
+    await checkAnalytic(device, g1.grid, box(cb, [12, 7, 9]), hw, `grid 1 as ${format}`, hw - step[format], step[format]);
+    if (g0.leafCount !== a.leafCount || g1.leafCount !== b.leafCount) throw new Error(`leaf counts ${g0.leafCount}/${g1.leafCount} vs ${a.leafCount}/${b.leafCount}`);
+    if (g0.activeVoxels !== a.activeVoxels || g1.activeVoxels !== b.activeVoxels) throw new Error('active voxel counts differ');
+  }
+  // A fog grid has no surface to load.
+  const fog = { ...fa, grids: [{ ...fa.grids[0], kind: 1 }] };
+  let message = '';
+  try { space.fromPvdb(fog); } catch (e) { message = (e as Error).message; }
+  if (!message.includes('density')) throw new Error(`expected a density error, got: ${message}`);
 });

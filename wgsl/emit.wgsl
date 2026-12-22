@@ -1,7 +1,6 @@
 // Builds the picovdb tree of an op layer grid: the leaf, lower, upper,
-// and root node buffers and the value array, in the file layout. Leaves
-// come out in the CPU converter's order, so the output matches it byte
-// for byte.
+// and root node arrays, and the values. Leaves come out in the CPU
+// converter's order, so the nodes match it word for word.
 //
 // The grid binds as cand_keys, cand_leaves, cand_data. classify_mark and
 // classify_apply are the mesh converter's entry: they build an op layer
@@ -308,8 +307,38 @@ fn surface(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) 
     surf_counts[j] = total;
 }
 
-// Writes leaf nodes: the op layer records plus surface bits and final
-// value bases. surf_counts and value_counts hold exclusive scans.
+// The lower that holds leaf j: the last one whose first leaf is not after it.
+fn lowerOf(j: u32) -> u32 {
+    var lo = 0u;
+    var hi = params.lower_count;
+    while (hi - lo > 1u) {
+        let mid = (lo + hi) >> 1u;
+        if (lower_first[mid] <= j) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// The upper that holds lower l.
+fn upperOf(l: u32) -> u32 {
+    var lo = 0u;
+    var hi = params.upper_count;
+    while (hi - lo > 1u) {
+        let mid = (lo + hi) >> 1u;
+        if (upper_first[mid] <= l) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// Writes leaf nodes: the op layer records plus surface bits, parents, and
+// final value bases. surf_counts and value_counts hold exclusive scans.
 @compute @workgroup_size(256)
 fn write_leaves(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let j = globalIndex(wid, lid);
@@ -319,9 +348,10 @@ fn write_leaves(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation
     let c = final_cand[j];
     let base = j * LEAF_U32;
     leaves_out[base] = surf_counts[j]; // running surface count
-    leaves_out[base + 1u] = 0u;
+    leaves_out[base + 1u] = lowerOf(j);
     leaves_out[base + 2u] = 2u + value_counts[j];
-    leaves_out[base + 3u] = 0u;
+    let slot = vec3<u32>((unpack(final_keys[j]) + params.leaf_min) & vec3<i32>(15));
+    leaves_out[base + 3u] = (slot.x << 8u) | (slot.y << 4u) | slot.z;
     var local_state = 0u;
     var local_value = 0u;
     for (var w = 0u; w < 16u; w = w + 1u) {
@@ -337,17 +367,13 @@ fn write_leaves(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation
     }
 }
 
-// Copies each leaf's values to their final slot. The first two slots hold
-// the implicit background values.
+// Copies each leaf's values to their final slot. Indices 0 and 1 stand for
+// outside and inside, so the first two slots stay unused.
 @compute @workgroup_size(256)
 fn write_data(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let j = globalIndex(wid, lid);
     if (j >= params.cand_count) {
         return;
-    }
-    if (j == 0u) {
-        data_out[0] = bitcast<u32>(params.half_width);
-        data_out[1] = bitcast<u32>(-params.half_width);
     }
     let c = final_cand[j];
     let src = cand_leaves[(c * LEAF_U32) + 2u];
@@ -387,9 +413,10 @@ fn write_lowers(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation
     let lower_abs = unpack(lower_keys[l]) + params.lower_min;
     let base = l * LOWER_U32;
     lowers_out[base] = lower_first[l];
-    lowers_out[base + 1u] = 0u;
+    lowers_out[base + 1u] = upperOf(l);
     lowers_out[base + 2u] = 2u + value_counts[lower_first[l]];
-    lowers_out[base + 3u] = 0u;
+    let slot = vec3<u32>(lower_abs & vec3<i32>(31));
+    lowers_out[base + 3u] = (slot.x << 10u) | (slot.y << 5u) | slot.z;
     var local_state = 0u;
     for (var w = 0u; w < 128u; w = w + 1u) {
         var state = 0u;

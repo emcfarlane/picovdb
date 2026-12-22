@@ -1,709 +1,524 @@
+//! Grids as the arrays that shaders bind: building them, and looking up
+//! values. laze/gpu.json declares the arrays, and gen/gpu.zig has the structs.
+//! file.zig reads and writes them as .pvdb files.
+
 const std = @import("std");
 const testing = std.testing;
+const gpu = @import("gen/gpu.zig");
 
-// PicoVDB format structures - matching WGSL and TypeScript definitions
-// All fields are 32-bit for WebGPU compatibility with proper alignment
+pub const Format = gpu.Format;
+pub const Kind = gpu.Kind;
+pub const Grid = gpu.Grid;
+pub const Root = gpu.Root;
+pub const Upper = gpu.Upper;
+pub const Lower = gpu.Lower;
+pub const Leaf = gpu.Leaf;
+pub const MaskWord = gpu.MaskWord;
 
-// "PicoVDB0" in hex little endian
-const PICOVDB_MAGIC: [2]u32 = .{ 0x6f636950, 0x30424456 };
-const PICOVDB_VERSION: u32 = 0;
+/// No node, or no coarser grid.
+pub const NONE = std.math.maxInt(u32);
 
-// Result structure for getValue operations
-pub const AddressAndLevel = struct {
-    address: u32, // Offset into data buffer
-    level: u32, // Tree level (0=leaf, 1=lower, 2=upper, 3=root tile, 4=background)
-};
-
-// File header (32 bytes)
-pub const PicoVDBFileHeader = extern struct {
-    magic: [2]u32, // 'PicoVDB0' little endian (8 bytes)
-    version: u32, // Format version (4 bytes)
-    grid_count: u32, // Number of grids (4 bytes)
-    upper_count: u32, // Total upper nodes (= root count) (4 bytes)
-    lower_count: u32, // Total lower nodes (4 bytes)
-    leaf_count: u32, // Total leaf nodes (4 bytes)
-    data_count: u32, // Total data buffer size in 16-byte units (4 bytes)
-};
-
-// Grid constants
-pub const GRID_TYPE_SDF_FLOAT = 1;
-pub const GRID_TYPE_SDF_UINT8 = 2;
-pub const GRID_TYPE_FOG_FLOAT = 3;
-
-/// Encoding of a level set's values in the data buffer.
-pub const ValueType = enum {
-    f32,
-    u8,
-
-    pub fn elemSize(self: ValueType) usize {
-        return switch (self) {
-            .f32 => 4,
-            .u8 => 1,
-        };
-    }
-
-    pub fn gridType(self: ValueType) u32 {
-        return switch (self) {
-            .f32 => GRID_TYPE_SDF_FLOAT,
-            .u8 => GRID_TYPE_SDF_UINT8,
-        };
-    }
-};
-
-// Grid header (64 bytes)
-pub const PicoVDBGrid = extern struct {
-    grid_index: u32, // This grid's index (4 bytes)
-    upper_start: u32, // Index into uppers array (= root index) (4 bytes)
-    lower_start: u32, // Index into lowers array (4 bytes)
-    leaf_start: u32, // Index into leaves array (4 bytes)
-    data_start: u32, // 16-byte index into data buffer (4 bytes)
-    data_elem_count: u32, // Number of data elements for this grid (4 bytes)
-    grid_type: u32, // GRID_TYPE_* (4 bytes)
-    _pad1: u32,
-    index_bounds_min: [3]i32, // Index space bounding box min (12 bytes)
-    _pad2: u32,
-    index_bounds_max: [3]i32, // Index space bounding box max (12 bytes)
-    _pad3: u32, // Padding to 64 bytes (4 bytes)
-};
-
-// Root tile (8 bytes)
-// Always stored as an even count for alignment to 16 bytes.
-pub const PicoVDBRoot = extern struct {
-    key: [2]u32, // 64-bit coordinate key (8 bytes)
-};
-
-// Node mask structure (12 bytes)
-// Encoding (upper/lower levels):
-//   state=0,value=0 -> outside implicit (background at index 0)
-//   state=0,value=1 -> stored value (explicit tile)
-//   state=1,value=0 -> inside implicit (inside value at index 1)
-//   state=1,value=1 -> child node reference
-// Encoding (leaf level):
-//   state=0,value=0 -> outside implicit (background at index 0)
-//   state=0,value=1 -> narrow-band value (non-surface)
-//   state=1,value=0 -> inside implicit (inside value at index 1)
-//   state=1,value=1 -> surface/cross-over voxel (SDF sign changes at neighbor)
-pub const PicoVDBNodeElement = extern struct {
-    state_mask: u32, // State mask bits (4 bytes) - outside/inside for inactive, child/surface for active
-    value_mask: u32, // Value mask bits (4 bytes) - set if contains a value
-    packed_local_index: u32, // (local_state_u16 << 16) | local_value_u16 (4 bytes)
-
-    pub inline fn isValue(self: PicoVDBNodeElement, index: u5) bool {
-        return (self.value_mask >> index) & 1 != 0;
-    }
-    pub inline fn isState(self: PicoVDBNodeElement, index: u5) bool {
-        return (self.state_mask >> index) & 1 != 0;
-    }
-    pub inline fn localStateIndex(self: PicoVDBNodeElement) u16 {
-        return @intCast(self.packed_local_index >> 16);
-    }
-    pub inline fn localValueIndex(self: PicoVDBNodeElement) u16 {
-        return @intCast(self.packed_local_index & 0xFFFF);
-    }
-    /// Count of (value & state) bits before bit_index in this word
-    pub inline fn childPrecedingCount(self: PicoVDBNodeElement, index: u5) u32 {
-        const child_mask = self.value_mask & self.state_mask;
-        const bit_mask = (@as(u32, 1) << index) - 1;
-        return @popCount(child_mask & bit_mask);
-    }
-    /// Count of (value & ~state) bits before bit_index in this word
-    pub inline fn valuePrecedingCount(self: PicoVDBNodeElement, index: u5) u32 {
-        const vmask = self.value_mask & ~self.state_mask;
-        const bit_mask = (@as(u32, 1) << index) - 1;
-        return @popCount(vmask & bit_mask);
-    }
-    /// Count of ALL value bits before bit_index in this word (leaf-level value indexing)
-    pub inline fn allValuePrecedingCount(self: PicoVDBNodeElement, index: u5) u32 {
-        const bit_mask = (@as(u32, 1) << index) - 1;
-        return @popCount(self.value_mask & bit_mask);
-    }
-};
-
-// Upper internal node (12304 bytes = 16 + 1024 * 12)
-pub const PicoVDBUpper = extern struct {
-    base_inside_index: u64, // low u32 = WGSL baseInsideIndex, high u32 = pad (always 0 in current format)
-    base_active_index: u64, // low u32 = WGSL baseActiveIndex, high u32 = pad (always 0 in current format)
-    elements: [1024]PicoVDBNodeElement,
-};
-
-// Lower internal node (1552 bytes = 16 + 128 * 12)
-pub const PicoVDBLower = extern struct {
-    base_inside_index: u64,
-    base_active_index: u64,
-    elements: [128]PicoVDBNodeElement,
-};
-
-// Leaf node (208 bytes = 16 + 16 * 12)
-pub const PicoVDBLeaf = extern struct {
-    base_inside_index: u64,
-    base_active_index: u64,
-    elements: [16]PicoVDBNodeElement,
-
-    /// Compute the value index for a given word and bit position.
-    /// At leaf level, ALL value voxels (both surface and non-surface) store SDF values,
-    /// so we count all value bits (not just value & ~state).
-    /// @intCast asserts the result fits in u32 (current format constraint).
-    pub inline fn valueIndex(self: *const PicoVDBLeaf, word_index: u32, bit_index: u5) u32 {
-        const mask = &self.elements[word_index];
-        const local_index = mask.localValueIndex();
-        const preceding = mask.allValuePrecedingCount(bit_index);
-        return @intCast(self.base_active_index + local_index + preceding);
-    }
-
-    /// Compute the surface/texture index for a surface voxel (value=1, state=1).
-    /// Returns the index into a per-grid surface attribute array.
-    pub inline fn surfaceIndex(self: *const PicoVDBLeaf, word_index: u32, bit_index: u5) u32 {
-        const mask = &self.elements[word_index];
-        const local_state = mask.localStateIndex();
-        const preceding = mask.childPrecedingCount(bit_index);
-        return @intCast(self.base_inside_index + local_state + preceding);
-    }
-};
-
-// Read accessor (32 bytes)
-pub const PicoVDBReadAccessor = extern struct {
-    key: [3]i32, // Current coordinate key (12 bytes)
-    grid: u32, // Grid index (4 bytes)
-    upper: u32, // Upper node index (4 bytes)
-    lower: u32, // Lower node index (4 bytes)
-    leaf: u32, // Leaf node index (4 bytes)
-    _pad: u32, // Padding to 32 bytes (4 bytes)
-
-    const LevelIndex = struct {
-        // Level of value found.
-        level: u32,
-        // Index into data buffer. 0 = background, 1 = inside implicit.
-        index: u32,
-    };
-
-    pub fn init(grid: u32) PicoVDBReadAccessor {
-        return PicoVDBReadAccessor{
-            .key = [3]i32{ 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF },
-            .grid = grid,
-            .upper = std.math.maxInt(u32),
-            .lower = std.math.maxInt(u32),
-            .leaf = std.math.maxInt(u32),
-            ._pad = 0,
-        };
-    }
-
-    // Check if leaf level is cached (dirty bits for 8^3 = 512 voxels)
-    fn isCachedLeaf(self: *PicoVDBReadAccessor, dirty: i32) bool {
-        const is_cached = (self.leaf != std.math.maxInt(u32)) and ((dirty & ~(@as(i32, (1 << 3) - 1))) == 0);
-        self.leaf = if (is_cached) self.leaf else std.math.maxInt(u32);
-        return is_cached;
-    }
-
-    // Check if lower level is cached (dirty bits for 16^3 = 4096 voxels)
-    fn isCachedLower(self: *PicoVDBReadAccessor, dirty: i32) bool {
-        const is_cached = (self.lower != std.math.maxInt(u32)) and ((dirty & ~(@as(i32, (1 << 7) - 1))) == 0);
-        self.lower = if (is_cached) self.lower else std.math.maxInt(u32);
-        return is_cached;
-    }
-
-    // Check if upper level is cached (dirty bits for 32^3 = 32768 voxels)
-    fn isCachedUpper(self: *PicoVDBReadAccessor, dirty: i32) bool {
-        const is_cached = (self.upper != std.math.maxInt(u32)) and ((dirty & ~(@as(i32, (1 << 12) - 1))) == 0);
-        self.upper = if (is_cached) self.upper else std.math.maxInt(u32);
-        return is_cached;
-    }
-
-    // Compute dirty bits by XOR of coordinates
-    fn computeDirty(self: *const PicoVDBReadAccessor, ijk: [3]i32) i32 {
-        return ((ijk[0] ^ self.key[0]) | (ijk[1] ^ self.key[1]) | (ijk[2] ^ self.key[2]));
-    }
-
-    // Find upper/root index for coordinate within current grid bounds.
-    // Returns the grid-relative index (roots are 1:1 with uppers, so it works
-    // for both), matching the grid-relative indices cached in the accessor.
-    fn findUpperIndex(ijk: [3]i32, grid: *const PicoVDBGrid, picovdb_file: *const PicoVDBFile) ?u32 {
-        const coord_key = coordToKey(ijk);
-
-        // Determine bounds for this grid's root tiles
-        const start_index = grid.upper_start;
-        const end_index = if (grid.grid_index + 1 < picovdb_file.grids.len)
-            picovdb_file.grids[grid.grid_index + 1].upper_start
-        else
-            @as(u32, @intCast(picovdb_file.roots.len));
-
-        // Search within grid's root tile range
-        var i = start_index;
-        while (i < end_index) : (i += 1) {
-            const root = &picovdb_file.roots[i];
-            if (coord_key[0] == root.key[0] and coord_key[1] == root.key[1]) {
-                return i - start_index;
-            }
-        }
-        return null; // No matching root tile found
-    }
-
-    // Get level and count from leaf node and update cache - 1 branch (no children)
-    fn leafGetLevelIndexAndCache(
-        self: *PicoVDBReadAccessor,
-        ijk: [3]i32,
-        grid: *const PicoVDBGrid,
-        picovdb_file: *const PicoVDBFile,
-    ) LevelIndex {
-        const leaf = &picovdb_file.leaves[grid.leaf_start + self.leaf];
-        const n = leafCoordToOffset(ijk);
-        const word_index = n / 32;
-        const bit_index: u5 = @intCast(n % 32);
-        const mask = &leaf.elements[word_index];
-
-        const is_value = mask.isValue(bit_index);
-        const is_state = mask.isState(bit_index);
-
-        if (is_value) {
-            self.key = ijk;
-            return LevelIndex{ .level = 0, .index = leaf.valueIndex(word_index, bit_index) };
-        }
-        return LevelIndex{ .level = 0, .index = @intFromBool(is_state) };
-    }
-
-    // Get value and level from lower node and update cache - 2 branches (child, value)
-    fn lowerGetLevelIndexAndCache(
-        self: *PicoVDBReadAccessor,
-        ijk: [3]i32,
-        grid: *const PicoVDBGrid,
-        picovdb_file: *const PicoVDBFile,
-    ) LevelIndex {
-        const lower = &picovdb_file.lowers[grid.lower_start + self.lower];
-        const n = lowerCoordToOffset(ijk);
-        const word_index = n / 32;
-        const bit_index: u5 = @intCast(n % 32);
-        const mask = &lower.elements[word_index];
-
-        const is_value = mask.isValue(bit_index);
-        const is_state = mask.isState(bit_index);
-
-        if (!is_value) {
-            return LevelIndex{ .level = 1, .index = @intFromBool(is_state) };
-        }
-        if (is_state) {
-            // Child reference: value && state
-            const preceding = mask.childPrecedingCount(bit_index);
-            self.leaf = @intCast(lower.base_inside_index + mask.localStateIndex() + preceding);
-            self.key = ijk;
-            return self.leafGetLevelIndexAndCache(ijk, grid, picovdb_file);
-        }
-        // Stored value: value && !state
-        const preceding = mask.valuePrecedingCount(bit_index);
-        const index: u32 = @intCast(lower.base_active_index + mask.localValueIndex() + preceding);
-        return LevelIndex{ .level = 1, .index = index };
-    }
-
-    // Get level and count from upper node and update cache - 2 branches (child, value)
-    fn upperGetLevelIndexAndCache(
-        self: *PicoVDBReadAccessor,
-        ijk: [3]i32,
-        grid: *const PicoVDBGrid,
-        picovdb_file: *const PicoVDBFile,
-    ) LevelIndex {
-        const upper = &picovdb_file.uppers[grid.upper_start + self.upper];
-        const n = upperCoordToOffset(ijk);
-        const word_index = n / 32;
-        const bit_index: u5 = @intCast(n % 32);
-        const mask = &upper.elements[word_index];
-
-        const is_value = mask.isValue(bit_index);
-        const is_state = mask.isState(bit_index);
-
-        if (!is_value) {
-            return LevelIndex{ .level = 2, .index = @intFromBool(is_state) };
-        }
-        if (is_state) {
-            // Child reference: value && state
-            const preceding = mask.childPrecedingCount(bit_index);
-            self.lower = @intCast(upper.base_inside_index + mask.localStateIndex() + preceding);
-            self.key = ijk;
-            return self.lowerGetLevelIndexAndCache(ijk, grid, picovdb_file);
-        }
-        // Stored value: value && !state
-        const preceding = mask.valuePrecedingCount(bit_index);
-        const index: u32 = @intCast(upper.base_active_index + mask.localValueIndex() + preceding);
-        return LevelIndex{ .level = 2, .index = index };
-    }
-
-    fn rootGetLevelIndexAndCache(
-        self: *PicoVDBReadAccessor,
-        ijk: [3]i32,
-        grid: *const PicoVDBGrid,
-        picovdb_file: *const PicoVDBFile,
-    ) LevelIndex {
-        const upper_index = findUpperIndex(ijk, grid, picovdb_file);
-        if (upper_index == null) {
-            // No matching root tile, return background value
-            return LevelIndex{ .level = 4, .index = 0 };
-        }
-        // Roots are 1:1 with uppers, so upper_index works for both
-        self.upper = upper_index.?;
-        self.key = ijk;
-        return self.upperGetLevelIndexAndCache(ijk, grid, picovdb_file);
-    }
-
-    pub fn getLevelIndex(self: *PicoVDBReadAccessor, ijk: [3]i32, grid: *const PicoVDBGrid, picovdb_file: *const PicoVDBFile) LevelIndex {
-        const dirty = self.computeDirty(ijk);
-        if (self.isCachedLeaf(dirty)) {
-            return self.leafGetLevelIndexAndCache(ijk, grid, picovdb_file);
-        } else if (self.isCachedLower(dirty)) {
-            return self.lowerGetLevelIndexAndCache(ijk, grid, picovdb_file);
-        } else if (self.isCachedUpper(dirty)) {
-            return self.upperGetLevelIndexAndCache(ijk, grid, picovdb_file);
-        } else {
-            return self.rootGetLevelIndexAndCache(ijk, grid, picovdb_file);
-        }
-    }
-};
+/// Where the values of the first grid start, in bytes. Value indices 0 and 1
+/// stand for outside and inside, so no value has them.
+pub const VALUES_START = 8;
 
 pub const LEVEL_SET_HALF_WIDTH: f32 = 3.0;
 
-// Mutable container for building PicoVDB data
-pub const PicoVDBFileMutable = struct {
-    header: PicoVDBFileHeader,
-    grids: std.ArrayList(PicoVDBGrid),
-    roots: std.ArrayList(PicoVDBRoot),
-    uppers: std.ArrayList(PicoVDBUpper),
-    lowers: std.ArrayList(PicoVDBLower),
-    leaves: std.ArrayList(PicoVDBLeaf),
-    data_buffer: std.ArrayList(u8),
+/// One bit per slot of a node. Its masks are the state or value words.
+pub const UpperMask = std.bit_set.Array(u32, 32 * 32 * 32);
+pub const LowerMask = std.bit_set.Array(u32, 16 * 16 * 16);
+pub const LeafMask = std.bit_set.Array(u32, 8 * 8 * 8);
 
-    pub fn init() PicoVDBFileMutable {
-        return PicoVDBFileMutable{
-            .header = std.mem.zeroes(PicoVDBFileHeader),
-            .grids = .empty,
-            .roots = .empty,
-            .uppers = .empty,
-            .lowers = .empty,
-            .leaves = .empty,
-            .data_buffer = .empty,
-        };
-    }
-
-    pub fn deinit(self: *PicoVDBFileMutable, allocator: std.mem.Allocator) void {
-        self.grids.deinit(allocator);
-        self.roots.deinit(allocator);
-        self.uppers.deinit(allocator);
-        self.lowers.deinit(allocator);
-        self.leaves.deinit(allocator);
-        self.data_buffer.deinit(allocator);
-    }
-
-    /// Append one level-set distance (voxel units) or fog density.
-    /// u8 quantizes +-LEVEL_SET_HALF_WIDTH to 0..255.
-    pub fn appendValue(self: *PicoVDBFileMutable, allocator: std.mem.Allocator, value: f32, value_type: ValueType) !void {
-        switch (value_type) {
-            .f32 => try self.data_buffer.appendSlice(allocator, std.mem.asBytes(&value)),
-            .u8 => {
-                const quantized: u8 = @intFromFloat(std.math.clamp(@round((value / LEVEL_SET_HALF_WIDTH + 1.0) * 127.5), 0.0, 255.0));
-                try self.data_buffer.append(allocator, quantized);
-            },
-        }
-    }
-
-    /// Pad the data buffer to 16 bytes, where the next grid's data starts.
-    pub fn padData(self: *PicoVDBFileMutable, allocator: std.mem.Allocator) !void {
-        const size = self.data_buffer.items.len;
-        try self.data_buffer.appendNTimes(allocator, 0, std.mem.alignForward(usize, size, 16) - size);
-    }
-
-    // encode to read-only serialized buffer
-    pub fn encode(self: *const PicoVDBFileMutable, allocator: std.mem.Allocator) ![]align(16) const u8 {
-        // Calculate sizes with padding
-        const root_count = self.roots.items.len;
-        const root_count_padded = if (root_count % 2 == 1) root_count + 1 else root_count;
-        const data_size = self.data_buffer.items.len;
-        const data_size_padded = std.mem.alignForward(usize, data_size, 16);
-
-        const header_size = @sizeOf(PicoVDBFileHeader);
-        const grids_size = self.grids.items.len * @sizeOf(PicoVDBGrid);
-        const roots_size_padded = root_count_padded * @sizeOf(PicoVDBRoot);
-        const uppers_size = self.uppers.items.len * @sizeOf(PicoVDBUpper);
-        const lowers_size = self.lowers.items.len * @sizeOf(PicoVDBLower);
-        const leaves_size = self.leaves.items.len * @sizeOf(PicoVDBLeaf);
-
-        const total_size = header_size + grids_size + roots_size_padded + uppers_size + lowers_size + leaves_size + data_size_padded;
-
-        // Allocate aligned buffer
-        const buffer = try allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(16), total_size);
-        errdefer allocator.free(buffer);
-
-        var offset: usize = 0;
-
-        // Create updated header with final counts
-        var header = self.header;
-        header.magic = PICOVDB_MAGIC;
-        header.version = PICOVDB_VERSION;
-        header.grid_count = @intCast(self.grids.items.len);
-        header.upper_count = @intCast(self.uppers.items.len);
-        header.lower_count = @intCast(self.lowers.items.len);
-        header.leaf_count = @intCast(self.leaves.items.len);
-        header.data_count = @intCast(data_size_padded / 16); // 16-byte units
-
-        // Copy header
-        @memcpy(buffer[offset .. offset + header_size], std.mem.asBytes(&header));
-        offset += header_size;
-
-        // Copy grids
-        @memcpy(buffer[offset .. offset + grids_size], std.mem.sliceAsBytes(self.grids.items));
-        offset += grids_size;
-
-        // Copy roots (with padding for 16-byte alignment)
-        const actual_roots_size = root_count * @sizeOf(PicoVDBRoot);
-        @memcpy(buffer[offset .. offset + actual_roots_size], std.mem.sliceAsBytes(self.roots.items));
-        offset += actual_roots_size;
-        if (root_count % 2 == 1) {
-            const padding_root = PicoVDBRoot{ .key = [2]u32{ 0, 0 } };
-            @memcpy(buffer[offset .. offset + @sizeOf(PicoVDBRoot)], std.mem.asBytes(&padding_root));
-            offset += @sizeOf(PicoVDBRoot);
-        }
-
-        // Copy uppers
-        @memcpy(buffer[offset .. offset + uppers_size], std.mem.sliceAsBytes(self.uppers.items));
-        offset += uppers_size;
-
-        // Copy lowers
-        @memcpy(buffer[offset .. offset + lowers_size], std.mem.sliceAsBytes(self.lowers.items));
-        offset += lowers_size;
-
-        // Copy leaves
-        @memcpy(buffer[offset .. offset + leaves_size], std.mem.sliceAsBytes(self.leaves.items));
-        offset += leaves_size;
-
-        // Copy data buffer (with padding)
-        @memcpy(buffer[offset .. offset + data_size], self.data_buffer.items);
-        offset += data_size;
-        const data_padding = data_size_padded - data_size;
-        if (data_padding > 0) {
-            @memset(buffer[offset .. offset + data_padding], 0);
-        }
-
-        return buffer;
-    }
-};
-
-// Read-only container for accessing PicoVDB data from memory buffer
-pub const PicoVDBFile = struct {
-    header: *const PicoVDBFileHeader,
-    grids: []const PicoVDBGrid,
-    roots: []const PicoVDBRoot,
-    uppers: []const PicoVDBUpper,
-    lowers: []const PicoVDBLower,
-    leaves: []const PicoVDBLeaf,
-    data_buffer: []const u8,
-
-    pub const ParseError = error{ BufferTooSmall, InvalidMagic, UnsupportedVersion };
-
-    // Load PicoVDB file from static buffer
-    pub fn fromBytes(buffer: []align(8) const u8) ParseError!PicoVDBFile {
-        if (buffer.len < @sizeOf(PicoVDBFileHeader)) return error.BufferTooSmall;
-        const header: *const PicoVDBFileHeader = @ptrCast(buffer.ptr);
-        if (!std.mem.eql(u32, &header.magic, &PICOVDB_MAGIC)) return error.InvalidMagic;
-        if (header.version != PICOVDB_VERSION) return error.UnsupportedVersion;
-
-        // Sections follow the header back to back. Roots are 1:1 with uppers
-        // and padded to an even count to keep 16-byte alignment.
-        var offset: usize = @sizeOf(PicoVDBFileHeader);
-        const grids = try takeSection(PicoVDBGrid, buffer, &offset, header.grid_count);
-        const roots = try takeSection(PicoVDBRoot, buffer, &offset, @as(u64, header.upper_count) + header.upper_count % 2);
-        const uppers = try takeSection(PicoVDBUpper, buffer, &offset, header.upper_count);
-        const lowers = try takeSection(PicoVDBLower, buffer, &offset, header.lower_count);
-        const leaves = try takeSection(PicoVDBLeaf, buffer, &offset, header.leaf_count);
-        const data_buffer = try takeSection(u8, buffer, &offset, @as(u64, header.data_count) * 16);
-
-        return PicoVDBFile{
-            .header = header,
-            .grids = grids,
-            .roots = roots[0..header.upper_count],
-            .uppers = uppers,
-            .lowers = lowers,
-            .leaves = leaves,
-            .data_buffer = data_buffer,
-        };
-    }
-
-    fn takeSection(comptime T: type, buffer: []align(8) const u8, offset: *usize, count: u64) ParseError![]const T {
-        // Counts come from the file. A u32 count times a node size always
-        // fits in u64, but not in the usize of a 32-bit target.
-        const size = count * @sizeOf(T);
-        if (size > buffer.len - offset.*) return error.BufferTooSmall;
-        const bytes: []align(@alignOf(T)) const u8 = @alignCast(buffer[offset.*..][0..@intCast(size)]);
-        offset.* += bytes.len;
-        return std.mem.bytesAsSlice(T, bytes);
-    }
-
-    // Get float value from data buffer
-    pub fn getGridFloat(self: *const PicoVDBFile, grid: *const PicoVDBGrid, index: u32) f32 {
-        const data_ptr: [*]const f32 = @ptrCast(@alignCast(self.data_buffer.ptr));
-        // data_start is in 16-byte units, multiply by 4 to get f32 index (16 bytes = 4 f32s)
-        return data_ptr[grid.data_start * 4 + index];
-    }
-
-    // Get u8 quantized value from data buffer (dequantizes to f32)
-    pub fn getGridUint8(self: *const PicoVDBFile, grid: *const PicoVDBGrid, index: u32) f32 {
-        const byte_offset = grid.data_start * 16 + index;
-        const raw = self.data_buffer[byte_offset];
-        return (@as(f32, @floatFromInt(raw)) / 127.5 - 1.0) * LEVEL_SET_HALF_WIDTH;
-    }
-
-    // Get value from data buffer, dispatching on grid_type
-    pub fn getGridValue(self: *const PicoVDBFile, grid: *const PicoVDBGrid, index: u32) f32 {
-        return switch (grid.grid_type) {
-            GRID_TYPE_SDF_FLOAT, GRID_TYPE_FOG_FLOAT => self.getGridFloat(grid, index),
-            GRID_TYPE_SDF_UINT8 => self.getGridUint8(grid, index),
-            else => 0.0,
-        };
-    }
-
-    // Access grid by index
-    pub fn getGrid(self: *const PicoVDBFile, index: u32) ?*const PicoVDBGrid {
-        if (index >= self.grids.len) return null;
-        return &self.grids[index];
-    }
-};
-
-// Rank query implementation
-// Returns the number of set bits preceding the specified bit
-// value: the mask word containing the target bit
-// count: the cumulative count up to the start of this word
-// bit_index: the bit position within the word (0-31)
-pub fn rankQuery(value: u32, count: u32, bit_index: u5) u32 {
-    const bit_mask = (@as(u32, 1) << bit_index) - 1;
-    return count + @popCount(value & bit_mask);
+pub fn formatSize(format: Format) u32 {
+    return switch (format) {
+        .u8 => 1,
+        .u16, .f16 => 2,
+        else => 4,
+    };
 }
 
-// Convert coordinate to 64-bit key (matches WGSL pnanovdb_coord_to_key)
+/// The largest stored value, which stands for the end of a grid's range.
+pub fn formatMax(format: Format) f32 {
+    return switch (format) {
+        .u8 => 255,
+        .u16 => 65535,
+        else => 1,
+    };
+}
+
+/// The grids of a file.
+pub const File = struct {
+    /// The name of each grid of the file.
+    names: std.ArrayList([]const u8) = .empty,
+    /// The grids of the file at full resolution, in the order of names, then
+    /// their coarser levels.
+    grids: std.ArrayList(Grid) = .empty,
+    roots: std.ArrayList(Root) = .empty,
+    uppers: std.ArrayList(Upper) = .empty,
+    lowers: std.ArrayList(Lower) = .empty,
+    leaves: std.ArrayList(Leaf) = .empty,
+    /// The values of every grid, each in its own format.
+    values: std.ArrayListAligned(u8, .@"4") = .empty,
+
+    pub fn deinit(self: *File, gpa: std.mem.Allocator) void {
+        for (self.names.items) |name| gpa.free(name);
+        inline for (comptime std.meta.fieldNames(File)) |name| @field(self, name).deinit(gpa);
+    }
+
+    /// The value at an index from Accessor.get.
+    pub fn getValue(self: *const File, grid: *const Grid, index: u32) f32 {
+        if (index < 2) return if (index == 1) grid.inside else grid.outside;
+        const bytes = self.values.items;
+        const stored: f32 = switch (@as(Format, @fromBackingInt(@intCast(grid.format)))) {
+            .u8 => @floatFromInt(bytes[index]),
+            .u16 => @floatFromInt(std.mem.bytesAsSlice(u16, bytes)[index]),
+            .f16 => std.mem.bytesAsSlice(f16, bytes)[index],
+            else => std.mem.bytesAsSlice(f32, bytes)[index],
+        };
+        return grid.value_min + stored * grid.value_scale;
+    }
+};
+
+/// What the values of a grid mean, and how they are stored.
+pub const Values = struct {
+    kind: Kind,
+    format: Format,
+    /// What a stored 0 stands for, and the largest integer or a stored 1.
+    min: f32,
+    max: f32,
+    outside: f32,
+    inside: f32,
+
+    /// Values from min to max. A float format stores them as they are.
+    pub fn init(kind: Kind, format: Format, min: f32, max: f32, outside: f32, inside: f32) Values {
+        const integer = formatMax(format) > 1;
+        return .{ .kind = kind, .format = format, .min = if (integer) min else 0, .max = if (integer) max else 1, .outside = outside, .inside = inside };
+    }
+
+    /// Distances of a narrow band, in voxels.
+    pub fn distance(format: Format, half_width: f32) Values {
+        return .init(.distance, format, -half_width, half_width, half_width, -half_width);
+    }
+};
+
+/// Adds one grid to a file, depth first: an upper node, then its lower nodes
+/// in slot order, each followed by its leaves in slot order. The values that
+/// a node stores itself follow it, before its children. This order is what
+/// makes a node's children and values one run each.
+pub const Builder = struct {
+    gpa: std.mem.Allocator,
+    file: *File,
+    values: Values,
+    grid: Grid,
+    /// Surface voxels so far.
+    surface: u32 = 0,
+
+    pub const Error = error{ OutOfMemory, GridTooLarge };
+
+    pub fn init(gpa: std.mem.Allocator, file: *File, values: Values, bounds_min: [3]i32, bounds_max: [3]i32) Error!Builder {
+        const used = @max(file.values.items.len, VALUES_START);
+        try file.values.appendNTimes(gpa, 0, std.mem.alignForward(usize, used, 4) - file.values.items.len);
+        return .{
+            .gpa = gpa,
+            .file = file,
+            .values = values,
+            .grid = .{
+                .upper_start = try index(file.uppers.items.len),
+                .upper_count = 0,
+                .coarser = NONE,
+                .format = @backingInt(values.format),
+                .bounds_min = bounds_min,
+                .value_min = values.min,
+                .bounds_max = bounds_max,
+                .value_scale = @floatCast((@as(f64, values.max) - values.min) / formatMax(values.format)),
+                .outside = values.outside,
+                .inside = values.inside,
+                .kind = @backingInt(values.kind),
+            },
+        };
+    }
+
+    /// Adds an upper node. A slot with both bits set is a child, one with only
+    /// the value bit has a value, and one with only the state bit is inside.
+    pub fn upper(self: *Builder, origin: [3]i32, state: *const [1024]u32, value: *const [1024]u32) Error!void {
+        const file = self.file;
+        try file.roots.append(self.gpa, .{ .key = coordToKey(origin) });
+        const node = try file.uppers.addOne(self.gpa);
+        node.* = .{ .lower_base = try index(file.lowers.items.len), .tile_base = try self.nextValue(), .words = undefined };
+        _ = setWords(&node.words, state, value);
+        self.grid.upper_count += 1;
+    }
+
+    /// Adds the child in a slot of the last upper node.
+    pub fn lower(self: *Builder, slot: u32, state: *const [128]u32, value: *const [128]u32) Error!void {
+        const file = self.file;
+        const node = try file.lowers.addOne(self.gpa);
+        node.* = .{ .leaf_base = try index(file.leaves.items.len), .upper = try index(file.uppers.items.len - 1), .tile_base = try self.nextValue(), .slot = slot, .words = undefined };
+        _ = setWords(&node.words, state, value);
+    }
+
+    /// Adds the child in a slot of the last lower node. A voxel with both bits
+    /// set is a surface voxel, and one with only the state bit is inside.
+    pub fn leaf(self: *Builder, slot: u32, state: *const [16]u32, value: *const [16]u32) Error!void {
+        const file = self.file;
+        const node = try file.leaves.addOne(self.gpa);
+        node.* = .{ .surface_base = self.surface, .lower = try index(file.lowers.items.len - 1), .value_base = try self.nextValue(), .slot = slot, .words = undefined };
+        self.surface = std.math.add(u32, self.surface, setWords(&node.words, state, value)) catch return error.GridTooLarge;
+    }
+
+    /// Stores the next value of the last node.
+    pub fn append(self: *Builder, value: f32) Error!void {
+        const values = &self.file.values;
+        const min = self.values.min;
+        const max = formatMax(self.values.format);
+        const stored = (value - min) / (self.values.max - min) * max;
+        // The middle of the range rounds up, so a distance keeps its sign.
+        const integer = std.math.clamp(@round(stored), 0, max);
+        switch (self.values.format) {
+            .u8 => try values.append(self.gpa, @intFromFloat(integer)),
+            .u16 => try values.appendSlice(self.gpa, std.mem.asBytes(&@as(u16, @intFromFloat(integer)))),
+            .f16 => try values.appendSlice(self.gpa, std.mem.asBytes(&@as(f16, @floatCast(stored)))),
+            else => try values.appendSlice(self.gpa, std.mem.asBytes(&stored)),
+        }
+    }
+
+    /// The index of the next value.
+    pub fn nextValue(self: *const Builder) Error!u32 {
+        return index(self.file.values.items.len / formatSize(self.values.format));
+    }
+
+    /// Adds the grid under a name.
+    pub fn finish(self: *Builder, name: []const u8) Error!void {
+        std.debug.assert(self.file.names.items.len == self.file.grids.items.len); // coarser levels come last
+        try self.file.grids.append(self.gpa, self.grid);
+        errdefer _ = self.file.grids.pop();
+        const owned = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(owned);
+        try self.file.names.append(self.gpa, owned);
+    }
+
+    fn index(n: usize) Error!u32 {
+        return std.math.cast(u32, n) orelse error.GridTooLarge;
+    }
+
+    /// Returns the children of a node, or the surface voxels of a leaf.
+    fn setWords(words: []MaskWord, state: []const u32, value: []const u32) u32 {
+        var children: u32 = 0;
+        var stored: u32 = 0;
+        for (words, state, value) |*word, s, v| {
+            word.* = .{ .state = s, .value = v, .counts = (children << 16) | stored };
+            children += @popCount(s & v);
+            stored += @popCount(if (words.len == 16) v else v & ~s);
+        }
+        return children;
+    }
+};
+
+/// The children or surface voxels of a node, and the values it stores itself.
+pub const Counts = struct { children: u32, values: u32 };
+
+pub fn countWords(words: []const MaskWord) Counts {
+    const last = words[words.len - 1];
+    return .{
+        .children = (last.counts >> 16) + @popCount(last.state & last.value),
+        .values = (last.counts & 0xffff) + @popCount(if (words.len == 16) last.value else last.value & ~last.state),
+    };
+}
+
+/// The active voxels of a leaf with the surface in their cell: the values at
+/// its eight corners, from the voxel to its neighbours one up on each axis,
+/// don't all have the same sign. `outside.valueAt` gives the values of voxels
+/// that are not in the leaf.
+pub fn surfaceVoxels(values: *const [512]f32, active: *const LeafMask, origin: [3]i32, outside: anytype) LeafMask {
+    var surface: LeafMask = .empty;
+    var it = active.iterator(.{});
+    while (it.next()) |n| {
+        const value = values[n];
+        const ijk = slotOrigin(origin, @intCast(n), 0, 3);
+        for (1..8) |corner| {
+            const at = slotOrigin(ijk, @intCast(corner), 0, 1);
+            const same_leaf = ((at[0] ^ origin[0]) | (at[1] ^ origin[1]) | (at[2] ^ origin[2])) & ~@as(i32, 7) == 0;
+            const other = if (same_leaf) values[leafCoordToOffset(at)] else outside.valueAt(at);
+            if ((value < 0) != (other < 0) or (value <= 0) != (other <= 0)) {
+                surface.set(n);
+                break;
+            }
+        }
+    }
+    return surface;
+}
+
+/// Looks up voxels, and remembers the nodes on the path to the last one.
+pub const Accessor = struct {
+    file: *const File,
+    grid: *const Grid,
+    key: [3]i32 = @splat(0),
+    // Indices of the nodes that hold key, or NONE.
+    upper: u32 = NONE,
+    lower: u32 = NONE,
+    leaf: u32 = NONE,
+
+    pub const Result = struct {
+        /// Where the value is: 0 leaf, 1 lower node, 2 upper node, 3 no node.
+        level: u32,
+        /// For File.getValue. 0 is outside, 1 is inside.
+        index: u32,
+    };
+
+    pub fn init(file: *const File, grid: *const Grid) Accessor {
+        return .{ .file = file, .grid = grid };
+    }
+
+    pub fn getValue(self: *Accessor, ijk: [3]i32) f32 {
+        return self.file.getValue(self.grid, self.get(ijk).index);
+    }
+
+    pub fn get(self: *Accessor, ijk: [3]i32) Result {
+        const moved = (ijk[0] ^ self.key[0]) | (ijk[1] ^ self.key[1]) | (ijk[2] ^ self.key[2]);
+        if (moved & ~@as(i32, 7) != 0) self.leaf = NONE;
+        if (moved & ~@as(i32, 127) != 0) self.lower = NONE;
+        if (moved & ~@as(i32, 4095) != 0) self.upper = NONE;
+        self.key = ijk;
+
+        if (self.leaf == NONE) {
+            if (self.lower == NONE) {
+                if (self.upper == NONE) self.upper = self.findUpper(ijk) orelse return .{ .level = 3, .index = 0 };
+                const upper = &self.file.uppers.items[self.upper];
+                self.lower = switch (find(&upper.words, upperCoordToOffset(ijk), upper.lower_base, upper.tile_base)) {
+                    .child => |child| child,
+                    .index => |index| return .{ .level = 2, .index = index },
+                };
+            }
+            const lower = &self.file.lowers.items[self.lower];
+            self.leaf = switch (find(&lower.words, lowerCoordToOffset(ijk), lower.leaf_base, lower.tile_base)) {
+                .child => |child| child,
+                .index => |index| return .{ .level = 1, .index = index },
+            };
+        }
+        const leaf = &self.file.leaves.items[self.leaf];
+        const n = leafCoordToOffset(ijk);
+        const word = leaf.words[n >> 5];
+        const bit = @as(u32, 1) << @intCast(n & 31);
+        if (word.value & bit == 0) return .{ .level = 0, .index = @intFromBool(word.state & bit != 0) };
+        return .{ .level = 0, .index = leaf.value_base + (word.counts & 0xffff) + @popCount(word.value & (bit - 1)) };
+    }
+
+    /// The index of the last voxel among the surface voxels of its grid, or
+    /// null if it is not one of them.
+    pub fn surfaceIndex(self: *const Accessor) ?u32 {
+        if (self.leaf == NONE) return null;
+        const leaf = &self.file.leaves.items[self.leaf];
+        const n = leafCoordToOffset(self.key);
+        const word = leaf.words[n >> 5];
+        const bit = @as(u32, 1) << @intCast(n & 31);
+        const surface = word.value & word.state;
+        if (surface & bit == 0) return null;
+        return leaf.surface_base + (word.counts >> 16) + @popCount(surface & (bit - 1));
+    }
+
+    fn findUpper(self: *const Accessor, ijk: [3]i32) ?u32 {
+        const key = coordToKey(ijk);
+        for (self.file.roots.items[self.grid.upper_start..][0..self.grid.upper_count], self.grid.upper_start..) |root, i| {
+            if (std.mem.eql(u32, &root.key, &key)) return @intCast(i);
+        }
+        return null;
+    }
+
+    /// What slot n of an upper or lower node holds.
+    fn find(words: []const MaskWord, n: u32, child_base: u32, tile_base: u32) union(enum) { child: u32, index: u32 } {
+        const word = words[n >> 5];
+        const bit = @as(u32, 1) << @intCast(n & 31);
+        if (word.value & bit == 0) return .{ .index = @intFromBool(word.state & bit != 0) };
+        if (word.state & bit == 0) return .{ .index = tile_base + (word.counts & 0xffff) + @popCount(word.value & ~word.state & (bit - 1)) };
+        return .{ .child = child_base + (word.counts >> 16) + @popCount(word.value & word.state & (bit - 1)) };
+    }
+};
+
+/// The key of the upper node that holds a voxel.
 pub fn coordToKey(ijk: [3]i32) [2]u32 {
     const iu = @as(u32, @bitCast(ijk[0])) >> 12;
     const ju = @as(u32, @bitCast(ijk[1])) >> 12;
     const ku = @as(u32, @bitCast(ijk[2])) >> 12;
-    const key_x = ku | (ju << 21);
-    const key_y = (iu << 10) | (ju >> 11);
-    return [2]u32{ key_x, key_y };
+    return .{ ku | (ju << 21), (iu << 10) | (ju >> 11) };
 }
 
-// Convert 3D coordinate to linear offset within leaf node (8^3 = 512)
-pub fn leafCoordToOffset(ijk: [3]i32) u32 {
-    const x = (@as(u32, @bitCast(ijk[0])) & 7) >> 0;
-    const y = (@as(u32, @bitCast(ijk[1])) & 7) >> 0;
-    const z = (@as(u32, @bitCast(ijk[2])) & 7) >> 0;
-    return (x << 6) | (y << 3) | z; // x*64 + y*8 + z
-}
-
-// Convert 3D coordinate to linear offset within lower node (16^3 = 4096)
-fn lowerCoordToOffset(ijk: [3]i32) u32 {
-    const x = (@as(u32, @bitCast(ijk[0])) & 127) >> 3;
-    const y = (@as(u32, @bitCast(ijk[1])) & 127) >> 3;
-    const z = (@as(u32, @bitCast(ijk[2])) & 127) >> 3;
-    return (x << 8) | (y << 4) | z; // x*256 + y*16 + z
-}
-
-// Convert 3D coordinate to linear offset within upper node (32^3 = 32768)
-fn upperCoordToOffset(ijk: [3]i32) u32 {
-    const x = (@as(u32, @bitCast(ijk[0])) & 4095) >> 7;
-    const y = (@as(u32, @bitCast(ijk[1])) & 4095) >> 7;
-    const z = (@as(u32, @bitCast(ijk[2])) & 4095) >> 7;
-    return (x << 10) | (y << 5) | z; // x*1024 + y*32 + z
-}
-
-test "rank query function" {
-    // Test the rank query function with known values
-    const value: u32 = 0b11010110; // Binary pattern with bits set at: 1, 2, 4, 6, 7
-    const count: u32 = 10; // Base count
-    // Test bit 0: no bits before it, should return count (10)
-    try std.testing.expectEqual(@as(u32, 10), rankQuery(value, count, 0));
-    // Test bit 1: bit 0 is NOT set, should return count + 0 (10)
-    try std.testing.expectEqual(@as(u32, 10), rankQuery(value, count, 1));
-    // Test bit 3: bits 0,1,2 - bit 0 not set, bits 1,2 are set, should return count + 2 (12)
-    try std.testing.expectEqual(@as(u32, 12), rankQuery(value, count, 3));
-    // Test bit 5: bits 0-4 - bits 1,2,4 are set, should return count + 3 (13)
-    try std.testing.expectEqual(@as(u32, 13), rankQuery(value, count, 5));
-}
-
-fn testHeader() PicoVDBFileHeader {
+/// The first voxel of the upper node with a key.
+pub fn keyToCoord(key: [2]u32) [3]i32 {
     return .{
-        .magic = PICOVDB_MAGIC,
-        .version = PICOVDB_VERSION,
-        .grid_count = 0,
-        .upper_count = 0,
-        .lower_count = 0,
-        .leaf_count = 0,
-        .data_count = 0,
+        @bitCast((key[1] >> 10) << 12),
+        @bitCast(((key[0] >> 21) | ((key[1] & 0x3ff) << 11)) << 12),
+        @bitCast((key[0] & 0x1fffff) << 12),
     };
 }
 
-test "fromBytes rejects counts that overflow 32-bit sizes" {
-    var header align(8) = testHeader();
-    const bytes: []align(8) const u8 = std.mem.asBytes(&header);
-    _ = try PicoVDBFile.fromBytes(bytes);
-
-    // Each count wraps to zero bytes when multiplied in u32.
-    header.data_count = 1 << 28;
-    try testing.expectError(error.BufferTooSmall, PicoVDBFile.fromBytes(bytes));
-    header = testHeader();
-    header.leaf_count = 1 << 28;
-    try testing.expectError(error.BufferTooSmall, PicoVDBFile.fromBytes(bytes));
-    header = testHeader();
-    header.upper_count = std.math.maxInt(u32);
-    try testing.expectError(error.BufferTooSmall, PicoVDBFile.fromBytes(bytes));
+/// The offset of a voxel in its leaf.
+pub fn leafCoordToOffset(ijk: [3]i32) u32 {
+    return slotOf(ijk, 0, 3);
 }
 
-test "fromBytes rejects a newer version" {
-    var header align(8) = testHeader();
-    header.version = PICOVDB_VERSION + 1;
-    try testing.expectError(error.UnsupportedVersion, PicoVDBFile.fromBytes(std.mem.asBytes(&header)));
+/// The slot of a voxel in its lower node.
+pub fn lowerCoordToOffset(ijk: [3]i32) u32 {
+    return slotOf(ijk, 3, 4);
 }
 
-test "coordinate to key conversion" {
-    // Test coordinate to key conversion matches expected bit patterns
-    const coord = [3]i32{ 0x12345, 0x67890, 0xABCDE };
-    const key = coordToKey(coord);
-
-    // Verify the key is computed correctly based on the WGSL algorithm
-    const iu = @as(u32, @bitCast(coord[0])) >> 12;
-    const ju = @as(u32, @bitCast(coord[1])) >> 12;
-    const ku = @as(u32, @bitCast(coord[2])) >> 12;
-
-    const expected_key_x = ku | (ju << 21);
-    const expected_key_y = (iu << 10) | (ju >> 11);
-
-    try std.testing.expectEqual(expected_key_x, key[0]);
-    try std.testing.expectEqual(expected_key_y, key[1]);
+/// The slot of a voxel in its upper node.
+pub fn upperCoordToOffset(ijk: [3]i32) u32 {
+    return slotOf(ijk, 7, 5);
 }
 
-test "upperCoordToOffset with negative coords" {
-    // Positive coordinates
-    try testing.expectEqual(@as(u32, 0), upperCoordToOffset(.{ 0, 0, 0 }));
+/// z counts fastest, then y, then x.
+fn slotOf(ijk: [3]i32, comptime child_bits: u5, comptime bits: u5) u32 {
+    var slot: u32 = 0;
+    for (ijk) |v| slot = (slot << bits) | ((@as(u32, @bitCast(v)) >> child_bits) & ((1 << bits) - 1));
+    return slot;
+}
+
+/// The first voxel of a slot, from the first voxel of its node.
+pub fn slotOrigin(origin: [3]i32, slot: u32, comptime child_bits: u5, comptime bits: u5) [3]i32 {
+    const mask = (1 << bits) - 1;
+    return .{
+        origin[0] + @as(i32, @intCast(((slot >> (2 * bits)) & mask) << child_bits)),
+        origin[1] + @as(i32, @intCast(((slot >> bits) & mask) << child_bits)),
+        origin[2] + @as(i32, @intCast((slot & mask) << child_bits)),
+    };
+}
+
+test "keys and slots hold any coordinate" {
+    for ([_][3]i32{ .{ 0, 0, 0 }, .{ -4096, 4096, -8192 }, .{ std.math.minInt(i32), std.math.maxInt(i32) - 4095, 1 << 30 } }) |origin| {
+        try testing.expectEqual(origin, keyToCoord(coordToKey(origin)));
+        const ijk = [3]i32{ origin[0] + 4000, origin[1] + 300, origin[2] + 77 };
+        try testing.expectEqual(coordToKey(origin), coordToKey(ijk));
+        const lower = slotOrigin(origin, upperCoordToOffset(ijk), 7, 5);
+        const leaf = slotOrigin(lower, lowerCoordToOffset(ijk), 3, 4);
+        try testing.expectEqual(ijk, slotOrigin(leaf, leafCoordToOffset(ijk), 0, 3));
+    }
     try testing.expectEqual(@as(u32, 1), upperCoordToOffset(.{ 0, 0, 128 }));
-
-    // Negative coordinates (should wrap correctly)
-    const neg_result = upperCoordToOffset(.{ -100, 50, 200 });
-    // Should not panic and produce valid offset
-    try testing.expect(neg_result < 32768); // Within 32^3 range
+    try testing.expectEqual(@as(u32, 32767), upperCoordToOffset(.{ -1, -1, -1 }));
 }
 
-test "coordinate wrapping behavior" {
-    // Test that negative coords wrap like C
-    const coord: i32 = -1;
-    const as_u32 = @as(u32, @bitCast(coord));
-    try testing.expectEqual(@as(u32, 0xFFFFFFFF), as_u32);
-
-    const masked = as_u32 & 4095;
-    try testing.expectEqual(@as(u32, 4095), masked);
+/// A grid with a value of its own in every kind of place. The value at a
+/// voxel is a function of where it is stored.
+fn testGrid(gpa: std.mem.Allocator, file: *File, format: Format, origin: [3]i32) !void {
+    var builder: Builder = try .init(gpa, file, .distance(format, 3), .{ 0, 0, 0 }, .{ 4095, 4095, 4095 });
+    // Slots 0 and 2 of the upper are constant, 1 and 40 are lowers, and 3 is inside.
+    var upper_state: [1024]u32 = @splat(0);
+    var upper_value: [1024]u32 = @splat(0);
+    upper_state[0] = 0b1010;
+    upper_value[0] = 0b0111;
+    upper_state[1] = 1 << 8;
+    upper_value[1] = 1 << 8;
+    try builder.upper(origin, &upper_state, &upper_value);
+    try builder.append(0.25);
+    try builder.append(0.5);
+    for ([_]u32{ 1, 40 }) |slot| {
+        // Slots 5 and 200 are constant, 4 and 6 are leaves, and 7 is inside.
+        var state: [128]u32 = @splat(0);
+        var value: [128]u32 = @splat(0);
+        state[0] = 0b1101 << 4;
+        value[0] = 0b0111 << 4;
+        value[6] = 1 << 8;
+        try builder.lower(slot, &state, &value);
+        try builder.append(1);
+        try builder.append(1.25);
+        for ([_]u32{ 4, 6 }) |leaf_slot| {
+            // Voxels 0 and 33 are stored, 33 is on the surface, and 1 is inside.
+            var leaf_state: [16]u32 = @splat(0);
+            var leaf_value: [16]u32 = @splat(0);
+            leaf_state[0] = 0b10;
+            leaf_value[0] = 0b01;
+            leaf_state[1] = 0b10;
+            leaf_value[1] = 0b10;
+            try builder.leaf(leaf_slot, &leaf_state, &leaf_value);
+            try builder.append(-1.5);
+            try builder.append(if (slot == 40 and leaf_slot == 6) -2 else -1.75);
+        }
+    }
+    try builder.finish("test");
 }
 
-test "struct alignments" {
-    // Verify all structs are properly sized/aligned for the file format
-    std.debug.print("PicoVDBFileHeader: size={} align={}\n", .{ @sizeOf(PicoVDBFileHeader), @alignOf(PicoVDBFileHeader) });
-    std.debug.print("PicoVDBGrid: size={} align={}\n", .{ @sizeOf(PicoVDBGrid), @alignOf(PicoVDBGrid) });
-    std.debug.print("PicoVDBRoot: size={} align={}\n", .{ @sizeOf(PicoVDBRoot), @alignOf(PicoVDBRoot) });
-    std.debug.print("PicoVDBUpper: size={} align={}\n", .{ @sizeOf(PicoVDBUpper), @alignOf(PicoVDBUpper) });
-    std.debug.print("PicoVDBLower: size={} align={}\n", .{ @sizeOf(PicoVDBLower), @alignOf(PicoVDBLower) });
-    std.debug.print("PicoVDBLeaf: size={} align={}\n", .{ @sizeOf(PicoVDBLeaf), @alignOf(PicoVDBLeaf) });
+test "constant slots, leaves, and implicit voxels each read their own value" {
+    const gpa = testing.allocator;
+    var file: File = .{};
+    defer file.deinit(gpa);
+    // The second grid starts where the first one ends, in another format.
+    const origin = [3]i32{ -4096, 0, 4096 };
+    for ([_]Format{ .u8, .f32, .f16, .u16 }) |format| try testGrid(gpa, &file, format, origin);
 
-    // Check that sizes are multiples of alignments (no padding at end)
-    try testing.expect(@sizeOf(PicoVDBGrid) % @alignOf(PicoVDBGrid) == 0);
-    try testing.expect(@sizeOf(PicoVDBRoot) % @alignOf(PicoVDBRoot) == 0);
-    try testing.expect(@sizeOf(PicoVDBUpper) % @alignOf(PicoVDBUpper) == 0);
-    try testing.expect(@sizeOf(PicoVDBLower) % @alignOf(PicoVDBLower) == 0);
-    try testing.expect(@sizeOf(PicoVDBLeaf) % @alignOf(PicoVDBLeaf) == 0);
+    const lower = slotOrigin(origin, 40, 7, 5);
+    const leaf = slotOrigin(lower, 6, 3, 4);
+    for (file.grids.items, 0..) |*grid, i| {
+        var accessor: Accessor = .init(&file, grid);
+        const tolerance: f32 = if (i == 0) 3.01 / 255.0 else 1e-4; // half a u8 step
+        for ([_]struct { [3]i32, u32, f32 }{
+            .{ origin, 2, 0.25 },
+            .{ slotOrigin(origin, 2, 7, 5), 2, 0.5 },
+            .{ slotOrigin(origin, 3, 7, 5), 2, -3 },
+            .{ slotOrigin(origin, 4, 7, 5), 2, 3 },
+            .{ slotOrigin(lower, 5, 3, 4), 1, 1 },
+            .{ slotOrigin(lower, 200, 3, 4), 1, 1.25 },
+            .{ slotOrigin(lower, 7, 3, 4), 1, -3 },
+            .{ slotOrigin(slotOrigin(lower, 4, 3, 4), 33, 0, 3), 0, -1.75 },
+            .{ slotOrigin(leaf, 0, 0, 3), 0, -1.5 },
+            .{ slotOrigin(leaf, 33, 0, 3), 0, -2 },
+            .{ slotOrigin(leaf, 1, 0, 3), 0, -3 },
+            .{ slotOrigin(leaf, 2, 0, 3), 0, 3 },
+            .{ .{ 5000, 5000, 5000 }, 3, 3 },
+        }) |case| {
+            const ijk, const level, const value = case;
+            try testing.expectEqual(level, accessor.get(ijk).level);
+            try testing.expectApproxEqAbs(value, accessor.getValue(ijk), tolerance);
+        }
+        // Surface voxels count per grid.
+        try testing.expectEqual(@as(?u32, null), accessor.surfaceIndex());
+        _ = accessor.get(slotOrigin(leaf, 33, 0, 3));
+        try testing.expectEqual(@as(?u32, 3), accessor.surfaceIndex());
+        _ = accessor.get(slotOrigin(leaf, 0, 0, 3));
+        try testing.expectEqual(@as(?u32, null), accessor.surfaceIndex());
+    }
+}
+
+test "surface voxels are the cells that the surface passes through" {
+    // A tilted plane, near enough to the leaf to cut it and its neighbours.
+    const Plane = struct {
+        offset: f32,
+        pub fn valueAt(self: @This(), ijk: [3]i32) f32 {
+            return @as(f32, @floatFromInt(ijk[0])) + 0.5 * @as(f32, @floatFromInt(ijk[1])) - 0.25 * @as(f32, @floatFromInt(ijk[2])) - self.offset;
+        }
+    };
+    // The leaves on both sides of zero have neighbours with the other sign.
+    for ([_][3]i32{ .{ 0, 0, 0 }, .{ -8, -8, -8 }, .{ -8, 0, 16 }, .{ 4088, -4096, -8 } }) |origin| {
+        for ([_][3]i32{ .{ 4, 4, 4 }, .{ 7, 7, 7 }, .{ 0, 0, 0 } }) |through| {
+            var plane: Plane = .{ .offset = 0 };
+            plane.offset = plane.valueAt(.{ origin[0] + through[0], origin[1] + through[1], origin[2] + through[2] }) + 0.1;
+            var values: [512]f32 = undefined;
+            for (&values, 0..) |*value, n| value.* = plane.valueAt(slotOrigin(origin, @intCast(n), 0, 3));
+            const surface = surfaceVoxels(&values, &.full, origin, plane);
+            for (0..512) |n| {
+                const ijk = slotOrigin(origin, @intCast(n), 0, 3);
+                var inside: u32 = 0;
+                for (0..8) |corner| inside += @intFromBool(plane.valueAt(slotOrigin(ijk, @intCast(corner), 0, 1)) < 0);
+                try testing.expectEqual(inside != 0 and inside != 8, surface.isSet(n));
+            }
+        }
+    }
+}
+
+test "integer formats keep the sign of a distance" {
+    const gpa = testing.allocator;
+    for ([_]Format{ .u8, .u16 }) |format| {
+        for ([_]f32{ 3, 2.7, 5, 0.1 }) |half_width| {
+            var file: File = .{};
+            defer file.deinit(gpa);
+            var builder: Builder = try .init(gpa, &file, .distance(format, half_width), .{ 0, 0, 0 }, .{ 0, 0, 0 });
+            const first = try builder.nextValue();
+            const step = 2 * half_width / formatMax(format);
+            for ([_]f32{ 0, 0.01 * step, -0.01 * step, half_width, -half_width, 2 * half_width }) |value| try builder.append(value);
+            try testing.expect(file.getValue(&builder.grid, first) > 0);
+            try testing.expect(file.getValue(&builder.grid, first + 1) > 0);
+            try testing.expect(file.getValue(&builder.grid, first + 2) < 0);
+            try testing.expectApproxEqRel(half_width, file.getValue(&builder.grid, first + 3), 1e-6);
+            try testing.expectApproxEqRel(-half_width, file.getValue(&builder.grid, first + 4), 1e-6);
+            try testing.expectApproxEqRel(half_width, file.getValue(&builder.grid, first + 5), 1e-6);
+        }
+    }
 }

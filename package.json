@@ -14,8 +14,9 @@
     "build": "bun build --target browser --minify --outfile dist/picovdb.js ts/picovdb.ts",
     "build:demo": "bun build --target browser --outfile demo/index.js demo/index.ts",
     "watch:demo": "bun build --watch --target browser --outfile demo/index.js demo/index.ts",
+    "gen": "scripts/gen.sh",
     "serve": "bun scripts/serve.ts demo 8000",
-    "dev": "mkdir -p demo/models && cp data/*.pvdb.gz demo/models/ && (bun run watch:demo & bun run serve)"
+    "dev": "mkdir -p demo/models && cp data/*.pvdb demo/models/ && (bun run watch:demo & bun run serve)"
   },
   "devDependencies": {
     "@types/bun": "^1.5.0",

@@ -30,8 +30,8 @@ test.skipIf(!gpu)('brush stamps sculpt from an empty grid', async () => {
   // The sculpted grid emits into a tree.
   const tree = await emitter.reEmit(carved, { halfWidth });
   if (tree.surfaceVoxels === 0) throw new Error('no surface voxels in sculpted tree');
-  const spanOk = tree.indexBoundsMax.every((v, axis) => v - tree.indexBoundsMin[axis] > 40);
-  if (!spanOk) throw new Error(`implausible bounds: ${tree.indexBoundsMin} .. ${tree.indexBoundsMax}`);
+  const spanOk = tree.grid.boundsMax.every((v, axis) => v - tree.grid.boundsMin[axis] > 40);
+  if (!spanOk) throw new Error(`implausible bounds: ${tree.grid.boundsMin} .. ${tree.grid.boundsMax}`);
   console.log(
     `  sculpt: add band=${a.band}, shell band=${c.band}; tree ${tree.leafCount} leaves, ` +
     `${tree.activeVoxels} active, ${tree.surfaceVoxels} surface`

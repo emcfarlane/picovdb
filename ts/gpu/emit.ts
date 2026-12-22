@@ -3,37 +3,33 @@
 // grid.
 
 import emitWgsl from '../../wgsl/emit.wgsl' with { type: 'text' };
-import { PICOVDB_LOWER_SIZE, PICOVDB_UPPER_SIZE } from '../picovdb.ts';
+import { LEAF_U32, LOWER_U32, UPPER_U32, distanceGrid, type PicoVDBGrid } from '../picovdb.ts';
 import { Scratch, createStorage, readBackTotals, readBackU32 } from './device.ts';
 import { Kernels, submitCopies, submitPass, type Bindings } from './kernels.ts';
 import type { BinResult } from './mesh_to_grid.ts';
-import { LEAF_U32, destroyOpGrid, preludeWgsl, readerWgsl, writeOpGrid, type OpGrid } from './opgrid.ts';
+import { destroyOpGrid, preludeWgsl, readerWgsl, writeOpGrid, type OpGrid } from './opgrid.ts';
 import { Sorter } from './radix_sort.ts';
 import type { SignResult } from './sign.ts';
-
-export const LOWER_U32 = PICOVDB_LOWER_SIZE / 4;
-export const UPPER_U32 = PICOVDB_UPPER_SIZE / 4;
 
 export interface EmitOptions {
   /** Narrow band half width in voxels. Must match the earlier stages. */
   halfWidth: number;
 }
 
+/** The arrays of a PicoVDBFile with one grid, on the GPU. */
 export interface EmitResult {
-  roots: GPUBuffer; // two u32 key words per upper, unpadded
+  grid: PicoVDBGrid;
+  roots: GPUBuffer;
   uppers: GPUBuffer;
   lowers: GPUBuffer;
   leaves: GPUBuffer;
-  data: GPUBuffer; // f32 values, two implicit background slots then per voxel values
+  /** f32 values. The first two are unused. */
+  values: GPUBuffer;
   leafCount: number;
   lowerCount: number;
   upperCount: number;
-  /** Total value slots including the two implicit entries. */
-  dataElemCount: number;
   activeVoxels: number;
   surfaceVoxels: number;
-  indexBoundsMin: [number, number, number];
-  indexBoundsMax: [number, number, number];
 }
 
 export class Emitter {
@@ -138,38 +134,35 @@ export class Emitter {
     const upperFirst = words(upperCount, 'upper first lowers');
     const surfMasks = words(cand * 16, 'surface masks');
     const surfCounts = words(cand + 1, 'surface counts');
-    const dataElemCount = 2 + activeVoxels;
     const roots = createStorage(device, upperCount * 2 * 4, 'tree roots');
     const uppers = createStorage(device, upperCount * UPPER_U32 * 4, 'tree uppers');
     const lowers = createStorage(device, lowerCount * LOWER_U32 * 4, 'tree lowers');
     const leaves = createStorage(device, cand * LEAF_U32 * 4, 'tree leaves');
-    const data = createStorage(device, Math.ceil(dataElemCount / 4) * 16, 'tree values');
+    const values = createStorage(device, (2 + activeVoxels) * 4, 'tree values');
     submitPass(device, (pass) => {
       run(pass, 'compact_upper', lowerCount, { 7: flags, 17: lowerKeys, 20: upperKeys, 21: upperFirst });
       run(pass, 'surface', cand + 1, { ...reader, 9: finalCand, 13: surfMasks, 14: surfCounts });
       scanner.plan(scratch, surfCounts, cand + 1).encode(pass);
-      run(pass, 'write_leaves', cand, { 2: grid.leaves, 9: finalCand, 10: valueCounts, 13: surfMasks, 14: surfCounts, 15: leaves });
-      run(pass, 'write_data', cand, { 2: grid.leaves, 3: grid.data, 5: bandCounts, 9: finalCand, 10: valueCounts, 16: data });
-      run(pass, 'write_lowers', lowerCount, { ...reader, 10: valueCounts, 17: lowerKeys, 18: lowerFirst, 19: lowers });
+      run(pass, 'write_leaves', cand, { 2: grid.leaves, 8: finalKeys, 9: finalCand, 10: valueCounts, 13: surfMasks, 14: surfCounts, 15: leaves, 18: lowerFirst });
+      run(pass, 'write_data', cand, { 2: grid.leaves, 3: grid.data, 5: bandCounts, 9: finalCand, 10: valueCounts, 16: values });
+      run(pass, 'write_lowers', lowerCount, { ...reader, 10: valueCounts, 17: lowerKeys, 18: lowerFirst, 19: lowers, 21: upperFirst });
       run(pass, 'write_uppers', upperCount, { ...reader, 19: lowers, 20: upperKeys, 21: upperFirst, 22: uppers, 28: flatLower });
       run(pass, 'write_roots', upperCount, { 20: upperKeys, 23: roots });
     });
     const [surfaceVoxels] = await readBackTotals(device, [{ buffer: surfCounts, index: cand }]);
     const box = new Int32Array((await readBackU32(device, bounds, 6)).buffer);
     return {
+      grid: distanceGrid(opts.halfWidth, upperCount, [...box.subarray(0, 3)], [...box.subarray(3)]),
       roots,
       uppers,
       lowers,
       leaves,
-      data,
+      values,
       leafCount: cand,
       lowerCount,
       upperCount,
-      dataElemCount,
       activeVoxels,
       surfaceVoxels,
-      indexBoundsMin: [box[0], box[1], box[2]],
-      indexBoundsMax: [box[3], box[4], box[5]],
     };
   }
 
@@ -186,5 +179,5 @@ export class Emitter {
 }
 
 export function destroyTree(tree: EmitResult): void {
-  for (const b of [tree.roots, tree.uppers, tree.lowers, tree.leaves, tree.data]) b.destroy();
+  for (const b of [tree.roots, tree.uppers, tree.lowers, tree.leaves, tree.values]) b.destroy();
 }

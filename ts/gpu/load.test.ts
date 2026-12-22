@@ -3,9 +3,9 @@ import { readFileSync } from 'node:fs';
 import { hasWebGPU, requestDevice, readBackU32 } from './device.ts';
 import { compareTreeToCpu } from './test_util.ts';
 import { Emitter } from './emit.ts';
-import { Loader, leafOrigins } from './load.ts';
+import { Loader, leafCoords } from './load.ts';
 import { initSTL, importSTL } from '../stl.ts';
-import { PicoVDBFile } from '../picovdb.ts';
+import { LEAF_U32, decodePicoVDB } from '../picovdb.ts';
 
 const gpu = await hasWebGPU();
 
@@ -25,9 +25,7 @@ try {
   // skip
 }
 try {
-  const gz = readFileSync(new URL('../../data/bunny.u8.pvdb.gz', import.meta.url));
-  const raw = await new Response(new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
-  bunnyU8 = new Uint8Array(raw);
+  bunnyU8 = readFileSync(new URL('../../data/bunny.u8.pvdb', import.meta.url));
 } catch {
   // skip
 }
@@ -43,45 +41,38 @@ test.skipIf(!gpu || !stl || !wasm)('load then emit reproduces the CPU tree', asy
   console.log(`  load round trip: ${tree.leafCount} leaves, ${tree.activeVoxels} active, max |Δv| ${maxAbs.toExponential(2)}`);
 });
 
-test.skipIf(!bunny)('leaf origins recover the leaf order of a converted file', () => {
-  const file = new PicoVDBFile(bunny!.buffer);
-  const origins = leafOrigins(file);
-  const grid = file.getGrid(0);
-  // Every origin sits inside the grid's index bounds and on a leaf boundary.
-  for (let i = 0; i < file.header.leafCount; i++) {
-    for (let a = 0; a < 3; a++) {
-      const o = origins[i * 3 + a];
-      if (o & 7) throw new Error(`leaf ${i} origin ${o} not leaf aligned`);
-      if (o + 7 < grid.indexBoundsMin[a] || o > grid.indexBoundsMax[a]) throw new Error(`leaf ${i} origin ${o} outside bounds on axis ${a}`);
-    }
+test.skipIf(!bunny)('every leaf of a converted file is inside the bounds of its grid', async () => {
+  const file = await decodePicoVDB(bunny!);
+  const leafCount = file.leaves.length / LEAF_U32;
+  const coords = leafCoords(file, 0, leafCount);
+  const { boundsMin, boundsMax } = file.grids[0];
+  const seen = new Set<string>();
+  for (let i = 0; i < leafCount; i++) {
+    const place = coords.subarray(i * 3, i * 3 + 3);
+    seen.add(place.join());
+    place.forEach((c, a) => {
+      if (c * 8 + 7 < boundsMin[a] || c * 8 > boundsMax[a]) throw new Error(`leaf ${i} at ${place} is outside the bounds on axis ${a}`);
+    });
   }
+  if (seen.size !== leafCount) throw new Error(`${leafCount - seen.size} leaves share a place`);
 });
 
 test.skipIf(!gpu || !bunny)('bunny loads and re-emits with the same topology', async () => {
   const device = await requestDevice();
-  const file = new PicoVDBFile(bunny!.buffer);
+  const file = await decodePicoVDB(bunny!);
   const grid = new Loader(device).load(file, { halfWidth: 3 });
   const tree = await new Emitter(device).reEmit(grid, { halfWidth: 3 });
-  const h = file.header;
-  if (tree.leafCount !== h.leafCount || tree.lowerCount !== h.lowerCount || tree.upperCount !== h.upperCount) {
-    throw new Error(`counts: gpu ${tree.leafCount}/${tree.lowerCount}/${tree.upperCount} != file ${h.leafCount}/${h.lowerCount}/${h.upperCount}`);
-  }
-  if (tree.dataElemCount !== file.getGrid(0).dataElemCount) throw new Error('active voxel count differs');
-  // Values scaled from the file's background to the half width.
-  const data = new Float32Array((await readBackU32(device, tree.data, tree.dataElemCount)).buffer);
-  const src = new Float32Array(file.dataBuffer.buffer, file.dataBuffer.byteOffset, tree.dataElemCount);
-  const scale = 3 / src[0];
-  let maxAbs = 0;
-  for (let i = 2; i < tree.dataElemCount; i++) maxAbs = Math.max(maxAbs, Math.abs(data[i] - src[i] * scale));
-  if (maxAbs > 1e-4) throw new Error(`value divergence ${maxAbs}`);
+  // The band of the file is a little over 3 voxels wide, and loading scales it to 3.
+  const scaled = { ...file, grids: [{ ...file.grids[0], outside: 3, inside: -3 }] };
+  const maxAbs = await compareTreeToCpu(device, tree, scaled);
   console.log(`  bunny: ${tree.leafCount} leaves, ${tree.activeVoxels} active, ${tree.surfaceVoxels} surface, max |Δv| ${maxAbs.toExponential(2)}`);
 });
 
 test.skipIf(!gpu || !bunny || !bunnyU8)('u8 bunny loads to the f32 bunny within quantization', async () => {
   const device = await requestDevice();
   const loader = new Loader(device);
-  const f32 = loader.load(new PicoVDBFile(bunny!.buffer), { halfWidth: 3 });
-  const u8 = loader.load(new PicoVDBFile(bunnyU8!.buffer), { halfWidth: 3 });
+  const f32 = loader.load(await decodePicoVDB(bunny!), { halfWidth: 3 });
+  const u8 = loader.load(await decodePicoVDB(bunnyU8!), { halfWidth: 3 });
   if (u8.leafCount !== f32.leafCount) throw new Error(`leaf counts ${u8.leafCount} != ${f32.leafCount}`);
   const keysA = await readBackU32(device, f32.leafKeys, f32.leafCount);
   const keysB = await readBackU32(device, u8.leafKeys, u8.leafCount);
@@ -91,7 +82,7 @@ test.skipIf(!gpu || !bunny || !bunnyU8)('u8 bunny loads to the f32 bunny within 
   const b = new Float32Array((await readBackU32(device, u8.data, 2 + u8.activeVoxels)).buffer);
   let maxAbs = 0;
   for (let i = 0; i < a.length; i++) maxAbs = Math.max(maxAbs, Math.abs(a[i] - b[i]));
-  // One u8 step is 6 / 255 voxels; the f32 file is 3 / 0.15 = 20x rescaled.
+  // One u8 step is 6 / 255 voxels.
   if (maxAbs > 6 / 255) throw new Error(`u8 values off by ${maxAbs}`);
   console.log(`  u8 bunny: ${u8.leafCount} leaves, max |Δv| ${maxAbs.toExponential(2)}`);
 });

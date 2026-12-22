@@ -4,6 +4,7 @@ import { expect, test } from 'bun:test';
 import { hasWebGPU, requestDevice } from './gpu/device.ts';
 import { checkAnalytic } from './gpu/test_util.ts';
 import { Space, box, capsule, cylinder, sphere } from './model.ts';
+import { decodePicoVDB } from './picovdb.ts';
 
 const gpu = await hasWebGPU();
 
@@ -131,8 +132,7 @@ test.skipIf(!gpu)('operations free every buffer but their results', async () => 
     using a = await space.solid(sphere(c, 20)).union(box([140, 97, 88], [12, 7, 9])).offset(3).translate([3, -5, 8]);
     using mesh = await space.fromMesh(points, triangles, 1);
     using both = await a.subtract(sphere(c, 9)).union(mesh).offset(-60);
-    const file = await a.toPvdb();
-    using loaded = space.fromPvdb(file);
+    using loaded = space.fromPvdb(await decodePicoVDB(await a.toPvdb()));
     // Failures clean up too.
     await expect(a.union({ fn: 'missing', bounds: { min: c, max: c } }).then()).rejects.toThrow('missing');
     await expect(a.union(box([20000, 0, 0], [8, 8, 8])).then()).rejects.toThrow('extent');

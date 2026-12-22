@@ -12,9 +12,13 @@
 // Web Worker for large inputs. Each call instantiates a fresh wasm instance so
 // linear memory (which never shrinks) is released afterwards.
 
-import { PicoVDBFile } from './picovdb.ts';
+import { decodePicoVDB, type Format, type PicoVDBFile } from './picovdb.ts';
 
 export const LEVEL_SET_HALF_WIDTH = 3.0;
+
+const ABI_VERSION = 2;
+/** picovdb_value_type, in order. */
+const VALUE_TYPES: Format[] = ['f32', 'u8', 'u16', 'f16'];
 
 export interface STLInfo {
   triangleCount: number;
@@ -27,7 +31,8 @@ export interface STLImportOptions {
   voxelsPerUnit: number;
   /** Narrow band half-width in voxels (default 3). */
   halfWidth?: number;
-  valueType?: 'f32' | 'u8';
+  /** How distances are stored (default f32). */
+  valueType?: Format;
   /** Rotations in degrees, applied about x, then y, then z. */
   rotateDeg?: [number, number, number];
   /**
@@ -54,7 +59,7 @@ export interface STLImportStats {
 
 export interface STLImportResult {
   file: PicoVDBFile;
-  /** The encoded .pvdb, ready for WebGPU upload or saving. */
+  /** The encoded .pvdb, ready for saving. */
   bytes: Uint8Array<ArrayBuffer>;
   stats: STLImportStats;
 }
@@ -108,7 +113,7 @@ async function instantiate(): Promise<StlWasmExports> {
   const instance = await WebAssembly.instantiate(module, {});
   const ex = instance.exports as unknown as StlWasmExports;
   const abi = ex.picovdb_abi_version();
-  if (abi !== 1) throw new Error(`STL importer ABI version ${abi}, expected 1`);
+  if (abi !== ABI_VERSION) throw new Error(`STL importer ABI version ${abi}, expected ${ABI_VERSION}`);
   return ex;
 }
 
@@ -166,7 +171,7 @@ export async function importSTL(stl: Uint8Array, options: STLImportOptions): Pro
     view.setBigUint64(optsPtr + 0, BigInt(Number.isFinite(maxVoxels) ? Math.floor(maxVoxels) : 0), true);
     view.setFloat32(optsPtr + 8, voxelsPerUnit, true);
     view.setFloat32(optsPtr + 12, halfWidth, true);
-    view.setUint32(optsPtr + 16, options.valueType === 'u8' ? 1 : 0, true);
+    view.setUint32(optsPtr + 16, VALUE_TYPES.indexOf(options.valueType ?? 'f32'), true);
     for (let axis = 0; axis < 3; axis++) view.setFloat32(optsPtr + 20 + axis * 4, rotateDeg[axis], true);
   }
 
@@ -202,5 +207,5 @@ export async function importSTL(stl: Uint8Array, options: STLImportOptions): Pro
   };
 
   const bytes = new Uint8Array(ex.memory.buffer, dataPtr, dataLen).slice();
-  return { file: new PicoVDBFile(bytes.buffer), bytes, stats };
+  return { file: await decodePicoVDB(bytes), bytes, stats };
 }

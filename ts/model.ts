@@ -19,36 +19,29 @@
 //     .subtract(box([0, 0, 0], [30, 4, 4]));
 //
 //   // Edit a file: grow the bunny by two voxels, hollow it, and move it.
-//   using bunny = space.fromPvdb(bytes);
+//   using bunny = space.fromPvdb(await fetchPicoVDB('bunny.pvdb'));
 //   using shell = await bunny.offset(2).subtract(bunny).translate([0, 0, -10]);
 //
 //   // Outputs: file bytes, or the picovdb tree left on the GPU for a renderer.
 //   await Bun.write('shell.pvdb', await shell.toPvdb());
-//   const tree = await shell.toTree(); // roots, uppers, lowers, leaves, data
+//   const tree = await shell.toTree(); // grid, roots, uppers, lowers, leaves, values
 //
 // Solids carry their own key origin, so position is unbounded. The extent
 // of one solid, or of the two operands of a boolean, is limited to 1024
 // leaves (8192 voxels) per axis.
 
-import { Scratch, checkGridLimits, gridLimits } from './gpu/device.ts';
-import { Emitter, LOWER_U32, UPPER_U32, destroyTree, type EmitResult } from './gpu/emit.ts';
+import { Scratch, checkGridLimits, gridLimits, readBackU32 } from './gpu/device.ts';
+import { Emitter, destroyTree, type EmitResult } from './gpu/emit.ts';
 import { Loader } from './gpu/load.ts';
 import { Merger, type CsgOp } from './gpu/merge.ts';
 import { Binner } from './gpu/mesh_to_grid.ts';
-import { LEAF_U32, copyOpGrid, destroyOpGrid, emptyOpGrid, type OpGrid } from './gpu/opgrid.ts';
+import { copyOpGrid, destroyOpGrid, emptyOpGrid, type OpGrid } from './gpu/opgrid.ts';
 import { Sorter } from './gpu/radix_sort.ts';
 import { Rasterizer } from './gpu/rasterize.ts';
 import { Remapper } from './gpu/remap.ts';
 import { Signer } from './gpu/sign.ts';
 import { Stamper, box, capsule, cylinder, sphere, type Shape, type Vec3 } from './gpu/stamp.ts';
-import {
-  GRID_TYPE_SDF_FLOAT,
-  PICOVDB_FILE_HEADER_SIZE,
-  PICOVDB_GRID_SIZE,
-  PICOVDB_MAGIC,
-  PICOVDB_ROOT_SIZE,
-  PicoVDBFile,
-} from './picovdb.ts';
+import { LEAF_U32, LOWER_U32, UPPER_U32, encodePicoVDB, type PicoVDBFile } from './picovdb.ts';
 
 export type { Shape, Vec3, OpGrid };
 
@@ -61,7 +54,7 @@ export { box, capsule, cylinder, sphere };
 // The limits to request for a device that a Space can use.
 export { gridLimits };
 
-/** The picovdb node buffers of a solid, GPU resident in the file layout. */
+/** The picovdb arrays of a solid, on the GPU. */
 export type PicoVDBTree = EmitResult;
 
 /** Inclusive leaf coordinates that contain the solid, or null for an empty solid. They may be loose: a carve keeps the bounds it started with. */
@@ -166,9 +159,9 @@ export class Space {
     });
   }
 
-  /** One grid of an f32 or u8 SDF picovdb file. Values rescale to this half width. */
-  fromPvdb(file: PicoVDBFile | ArrayBuffer, grid = 0): Solid {
-    const loaded = this.loader.load(file instanceof PicoVDBFile ? file : new PicoVDBFile(file), { halfWidth: this.halfWidth, grid });
+  /** One distance grid of a file from fetchPicoVDB or decodePicoVDB. Values rescale to this half width. */
+  fromPvdb(file: PicoVDBFile, grid = 0): Solid {
+    const loaded = this.loader.load(file, { halfWidth: this.halfWidth, grid });
     return new Solid(this, loaded, { min: loaded.leafMin, max: loaded.leafMax });
   }
 
@@ -236,11 +229,11 @@ export class Solid {
     return this.space.emitter.reEmit(this.grid, { halfWidth: this.space.halfWidth });
   }
 
-  /** The solid as a single grid .pvdb file. */
-  async toPvdb(): Promise<ArrayBuffer> {
+  /** The solid as the bytes of a .pvdb file with one grid. */
+  async toPvdb(name = ''): Promise<Uint8Array<ArrayBuffer>> {
     const tree = await this.toTree();
     try {
-      return await writePvdb(this.space.device, tree);
+      return await encodePicoVDB(await readTree(this.space.device, tree, name));
     } finally {
       destroyTree(tree);
     }
@@ -377,36 +370,14 @@ function copy(self: Solid): Solid {
   return new Solid(self.space, copyOpGrid(self.space.device, self.grid), self.bounds);
 }
 
-/** Reads a tree back into .pvdb bytes: header, one grid record, then the node buffers. */
-async function writePvdb(device: GPUDevice, tree: PicoVDBTree): Promise<ArrayBuffer> {
-  const rootsPadded = Math.ceil(tree.upperCount / 2) * 2;
-  const dataCount = Math.ceil((tree.dataElemCount * 4) / 16);
-  const sections: [GPUBuffer, number, number][] = [
-    [tree.roots, tree.upperCount * PICOVDB_ROOT_SIZE, rootsPadded * PICOVDB_ROOT_SIZE],
-    [tree.uppers, tree.upperCount * UPPER_U32 * 4, tree.upperCount * UPPER_U32 * 4],
-    [tree.lowers, tree.lowerCount * LOWER_U32 * 4, tree.lowerCount * LOWER_U32 * 4],
-    [tree.leaves, tree.leafCount * LEAF_U32 * 4, tree.leafCount * LEAF_U32 * 4],
-    [tree.data, tree.dataElemCount * 4, dataCount * 16],
-  ];
-  const headSize = PICOVDB_FILE_HEADER_SIZE + PICOVDB_GRID_SIZE;
-  const head = new ArrayBuffer(headSize);
-  new Uint32Array(head, 0, 8).set([PICOVDB_MAGIC[0], PICOVDB_MAGIC[1], 0, 1, tree.upperCount, tree.lowerCount, tree.leafCount, dataCount]);
-  new Uint32Array(head, PICOVDB_FILE_HEADER_SIZE, 8).set([0, 0, 0, 0, 0, tree.dataElemCount, GRID_TYPE_SDF_FLOAT, 0]);
-  new Int32Array(head, PICOVDB_FILE_HEADER_SIZE + 32, 3).set(tree.indexBoundsMin);
-  new Int32Array(head, PICOVDB_FILE_HEADER_SIZE + 48, 3).set(tree.indexBoundsMax);
-
-  const size = headSize + sections.reduce((n, [, , padded]) => n + padded, 0);
-  const staging = device.createBuffer({ size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-  device.queue.writeBuffer(staging, 0, head);
-  const encoder = device.createCommandEncoder();
-  let offset = headSize;
-  for (const [src, bytes, padded] of sections) {
-    if (bytes > 0) encoder.copyBufferToBuffer(src, 0, staging, offset, bytes);
-    offset += padded;
-  }
-  device.queue.submit([encoder.finish()]);
-  await staging.mapAsync(GPUMapMode.READ);
-  const out = staging.getMappedRange().slice(0);
-  staging.destroy();
-  return out;
+/** A tree as a file in memory. */
+async function readTree(device: GPUDevice, tree: PicoVDBTree, name: string): Promise<PicoVDBFile> {
+  const [roots, uppers, lowers, leaves, values] = await Promise.all([
+    readBackU32(device, tree.roots, tree.upperCount * 2),
+    readBackU32(device, tree.uppers, tree.upperCount * UPPER_U32),
+    readBackU32(device, tree.lowers, tree.lowerCount * LOWER_U32),
+    readBackU32(device, tree.leaves, tree.leafCount * LEAF_U32),
+    readBackU32(device, tree.values, 2 + tree.activeVoxels),
+  ]);
+  return { names: [name], grids: [tree.grid], roots, uppers, lowers, leaves, values: new Uint8Array(values.buffer) };
 }

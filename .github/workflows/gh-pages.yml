@@ -32,7 +32,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p _stage/demo/models
-          gh release download 0.0.1 --pattern '*.pvdb.gz' --dir _stage/demo/models
+          gh release download 0.0.2 --pattern '*.pvdb' --dir _stage/demo/models
       - uses: actions/configure-pages@v6
       - uses: actions/jekyll-build-pages@v1
         with:

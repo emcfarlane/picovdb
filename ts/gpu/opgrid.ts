@@ -2,12 +2,12 @@
 // the picovdb leaf level, so files load and emit without conversion.
 //
 //   leafKeys  sorted leaf keys
-//   leaves    leaf records in the file layout: inside and band masks, per
-//             word value prefixes, and the absolute value index
+//   leaves    leaf nodes: inside and band masks, per word value prefixes,
+//             and the index of the first value
 //   data      +hw, -hw, then the band values only
 //
-// Surface bits and surface bases stay zero until emission. Every leaf
-// holds at least one band voxel.
+// Surface bits, surface bases, parents, and slots are not kept. Emission
+// works them out. Every leaf holds at least one band voxel.
 //
 // Kernels read voxels through the shared reader (readerWgsl) and write
 // grids through the shared writer. A mark pass folds each candidate leaf's
@@ -15,12 +15,10 @@
 // opgrid_compact drops band-empty leaves and assigns value bases. An apply
 // pass writes the band values into their slots.
 
-import { PICOVDB_LEAF_SIZE } from '../picovdb.ts';
+import { LEAF_U32 } from '../picovdb.ts';
 import { Scratch, createStorage, readBackTotals } from './device.ts';
 import { indexWgsl, submitCopies, submitPass, type Bindings, type Kernels } from './kernels.ts';
 import type { Scanner } from './scan.ts';
-
-export const LEAF_U32 = PICOVDB_LEAF_SIZE / 4;
 
 export interface OpGrid {
   /** Sorted leaf keys, 10 bits per axis relative to leafMin. */

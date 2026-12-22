@@ -1,12 +1,12 @@
-// Host side of wgsl/load.wgsl: a picovdb file as an op layer grid. The
-// CPU walks the tree for the leaf origins; the GPU reorders the leaves
-// and rescales the values.
+// Host side of wgsl/load.wgsl: a grid of a picovdb file as an op layer
+// grid. The CPU sorts the leaves by place. The GPU reorders them and
+// rescales the values.
 
 import loadWgsl from '../../wgsl/load.wgsl' with { type: 'text' };
-import { GRID_TYPE_SDF_FLOAT, GRID_TYPE_SDF_UINT8, PICOVDB_LOWER_SIZE, PICOVDB_UPPER_SIZE, type PicoVDBFile } from '../picovdb.ts';
+import { LEAF_U32, LOWER_U32, gridLeaves, gridType, rootOrigin, type PicoVDBFile } from '../picovdb.ts';
 import { Scratch, createStorage, createU32Buffer } from './device.ts';
 import { Kernels, indexWgsl, submitPass } from './kernels.ts';
-import { LEAF_U32, type OpGrid } from './opgrid.ts';
+import type { OpGrid } from './opgrid.ts';
 
 export interface LoadOptions {
   /** Narrow band half width in voxels of the op layer. */
@@ -15,60 +15,22 @@ export interface LoadOptions {
   grid?: number;
 }
 
-/**
- * Leaf origins in voxels for every leaf of one grid, in leaf index order.
- * Walks roots, uppers, and lowers using the child counts packed per mask
- * word.
- */
-export function leafOrigins(file: PicoVDBFile, gridIndex = 0): Int32Array {
-  const u32 = (bytes: Uint8Array) => new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
-  const roots = u32(file.rootsBuffer);
-  const uppers = u32(file.uppersBuffer);
-  const lowers = u32(file.lowersBuffer);
-  const range = file.getGridRange(gridIndex);
-  const lowerOrigins = new Int32Array(range.lowerCount * 3);
-  const origins = new Int32Array(range.leafCount * 3);
-  // Child indices in a node are relative to the grid's first child node.
-  const walk = (
-    node: Uint32Array,
-    base: number,
-    words: number,
-    bits: number,
-    origin: [number, number, number],
-    childSize: number,
-    out: Int32Array
-  ) => {
-    const first = node[base];
-    for (let w = 0; w < words; w++) {
-      const children = node[base + 4 + w * 3] & node[base + 5 + w * 3];
-      if (children === 0) continue;
-      let index = first + (node[base + 6 + w * 3] >>> 16);
-      for (let b = 0; b < 32; b++) {
-        if (((children >>> b) & 1) === 0) continue;
-        const n = w * 32 + b;
-        const mask = (1 << bits) - 1;
-        out[index * 3] = origin[0] + ((n >>> (2 * bits)) & mask) * childSize;
-        out[index * 3 + 1] = origin[1] + ((n >>> bits) & mask) * childSize;
-        out[index * 3 + 2] = origin[2] + (n & mask) * childSize;
-        index++;
-      }
-    }
-  };
-  for (let u = 0; u < range.upperCount; u++) {
-    // Mirrors picovdb coordToKey.
-    const w0 = roots[(range.upperStart + u) * 2];
-    const w1 = roots[(range.upperStart + u) * 2 + 1];
-    const iu = w1 >>> 10;
-    const ju = (w0 >>> 21) | ((w1 & 0x3ff) << 11);
-    const ku = w0 & 0x1fffff;
-    const origin: [number, number, number] = [(iu << 12) | 0, (ju << 12) | 0, (ku << 12) | 0];
-    walk(uppers, (range.upperStart + u) * (PICOVDB_UPPER_SIZE / 4), 1024, 5, origin, 128, lowerOrigins);
+/** The place of each of count leaves from first, in leaves. */
+export function leafCoords(file: PicoVDBFile, first: number, count: number): Int32Array<ArrayBuffer> {
+  const { roots, lowers, leaves } = file;
+  const coords = new Int32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    const leaf = (first + i) * LEAF_U32;
+    const lower = leaves[leaf + 1] * LOWER_U32;
+    const upper = lowers[lower + 1];
+    const a = leaves[leaf + 3];
+    const b = lowers[lower + 3];
+    const [x, y, z] = rootOrigin(roots[upper * 2], roots[upper * 2 + 1]);
+    coords[i * 3] = (x >> 3) + (b >> 10) * 16 + (a >> 8);
+    coords[i * 3 + 1] = (y >> 3) + ((b >> 5) & 31) * 16 + ((a >> 4) & 15);
+    coords[i * 3 + 2] = (z >> 3) + (b & 31) * 16 + (a & 15);
   }
-  for (let l = 0; l < range.lowerCount; l++) {
-    const origin: [number, number, number] = [lowerOrigins[l * 3], lowerOrigins[l * 3 + 1], lowerOrigins[l * 3 + 2]];
-    walk(lowers, (range.lowerStart + l) * (PICOVDB_LOWER_SIZE / 4), 128, 4, origin, 8, origins);
-  }
-  return origins;
+  return coords;
 }
 
 export class Loader {
@@ -77,72 +39,58 @@ export class Loader {
 
   constructor(device: GPUDevice) {
     this.device = device;
-    this.kernels = new Kernels(device, 'load', `${indexWgsl}const LEAF_U32: u32 = ${LEAF_U32}u;\n${loadWgsl}`, ['gather_leaves', 'convert_data']);
+    this.kernels = new Kernels(device, 'load', `${indexWgsl}const LEAF_U32: u32 = ${LEAF_U32}u;\n${loadWgsl}`, ['gather_leaves', 'convert_values']);
   }
 
-  /**
-   * Loads one grid of an f32 or u8 SDF file. Values scale so the file's
-   * background equals the half width. That also brings world unit files
-   * into voxel units. u8 values map to [-3, 3], as the renderer reads
-   * them.
-   */
+  /** Loads one distance grid of a file. Its values scale so that the file's band is as wide as this one. */
   load(file: PicoVDBFile, opts: LoadOptions): OpGrid {
     const device = this.device;
-    const gridIndex = opts.grid ?? 0;
-    const grid = file.getGrid(gridIndex);
-    if (grid.gridType !== GRID_TYPE_SDF_FLOAT && grid.gridType !== GRID_TYPE_SDF_UINT8) {
-      throw new Error(`grid type ${grid.gridType} is not an SDF`);
-    }
-    const range = file.getGridRange(gridIndex);
-    const leafCount = range.leafCount;
+    const index = opts.grid ?? 0;
+    const { leafStart, leafCount, valueStart, valueEnd } = gridLeaves(file, index);
+    const grid = file.grids[index];
+    const { format, kind } = gridType(grid);
+    if (kind !== 'distance') throw new Error(`grid ${index} has ${kind} values, not distances`);
     if (leafCount === 0) throw new Error('empty tree');
-    const u8 = grid.gridType === GRID_TYPE_SDF_UINT8;
-    // The grid's records and values. dataStart counts 16 byte units.
-    const leafBytes = file.leavesBuffer.subarray(range.leafStart * LEAF_U32 * 4, (range.leafStart + leafCount) * LEAF_U32 * 4);
-    const dataBytes = file.dataBuffer.subarray(range.dataStart * 16, range.dataStart * 16 + Math.ceil((grid.dataElemCount * (u8 ? 1 : 4)) / 4) * 4);
-    const background = u8 ? (dataBytes[0] / 127.5 - 1) * 3 : new Float32Array(dataBytes.buffer, dataBytes.byteOffset, 1)[0];
-    if (!(background > 0)) throw new Error(`background ${background} is not positive`);
+    if (!(grid.outside > 0 && grid.inside === -grid.outside)) throw new Error(`a band from ${grid.inside} to ${grid.outside} is not symmetric`);
 
-    const origins = leafOrigins(file, gridIndex);
+    const coords = leafCoords(file, leafStart, leafCount);
     const leafMin: [number, number, number] = [Infinity, Infinity, Infinity];
     const leafMax: [number, number, number] = [-Infinity, -Infinity, -Infinity];
-    for (let i = 0; i < leafCount; i++) {
-      for (let a = 0; a < 3; a++) {
-        const c = origins[i * 3 + a] >> 3;
-        if (c < leafMin[a]) leafMin[a] = c;
-        if (c > leafMax[a]) leafMax[a] = c;
-      }
+    for (let i = 0; i < coords.length; i++) {
+      leafMin[i % 3] = Math.min(leafMin[i % 3], coords[i]);
+      leafMax[i % 3] = Math.max(leafMax[i % 3], coords[i]);
     }
     for (let a = 0; a < 3; a++) {
       if (leafMax[a] - leafMin[a] >= 1024) throw new Error(`tree exceeds 1024 leaves on axis ${a}`);
     }
     const keys = new Uint32Array(leafCount);
     for (let i = 0; i < leafCount; i++) {
-      keys[i] =
-        (((origins[i * 3] >> 3) - leafMin[0]) << 20) |
-        (((origins[i * 3 + 1] >> 3) - leafMin[1]) << 10) |
-        ((origins[i * 3 + 2] >> 3) - leafMin[2]);
+      keys[i] = ((coords[i * 3] - leafMin[0]) << 20) | ((coords[i * 3 + 1] - leafMin[1]) << 10) | (coords[i * 3 + 2] - leafMin[2]);
     }
-    const order = Array.from(keys.keys()).sort((a, b) => keys[a] - keys[b]);
-    const sortedKeys = new Uint32Array(leafCount);
-    for (let j = 0; j < leafCount; j++) sortedKeys[j] = keys[order[j]];
+    const order = Uint32Array.from(keys.keys()).sort((a, b) => keys[a] - keys[b]);
 
-    const dataCount = grid.dataElemCount;
+    // The words that hold the grid's values, and the index of the first in them.
+    const perWord = { u8: 4, u16: 2, f16: 2, f32: 1 }[format];
+    const firstWord = Math.floor(valueStart / perWord);
+    const words = new Uint32Array(file.values.buffer, file.values.byteOffset + firstWord * 4, Math.ceil(valueEnd / perWord) - firstWord);
+    const valueCount = valueEnd - valueStart;
+
     using scratch = new Scratch(device);
-    const params = scratch.uniform(16);
-    device.queue.writeBuffer(params, 0, new Uint32Array([leafCount, dataCount]));
-    device.queue.writeBuffer(params, 8, new Float32Array([opts.halfWidth / background]));
-    device.queue.writeBuffer(params, 12, new Uint32Array([grid.gridType]));
-    const orderBuffer = scratch.own(createU32Buffer(device, Uint32Array.from(order), 'leaf order'));
-    const fileLeaves = scratch.own(createU32Buffer(device, new Uint32Array(leafBytes.buffer, leafBytes.byteOffset, leafCount * LEAF_U32), 'file leaves'));
-    const fileData = scratch.own(createU32Buffer(device, new Uint32Array(dataBytes.buffer, dataBytes.byteOffset, dataBytes.byteLength / 4), 'file values'));
+    const params = scratch.uniform(32);
+    const scale = opts.halfWidth / grid.outside;
+    device.queue.writeBuffer(params, 0, new Uint32Array([leafCount, valueCount, grid.format, valueStart, firstWord * perWord]));
+    device.queue.writeBuffer(params, 20, new Float32Array([grid.valueMin * scale, grid.valueScale * scale]));
+    const orderBuffer = scratch.own(createU32Buffer(device, order, 'leaf order'));
+    const fileLeaves = scratch.own(createU32Buffer(device, file.leaves.subarray(leafStart * LEAF_U32, (leafStart + leafCount) * LEAF_U32), 'file leaves'));
+    const fileValues = scratch.own(createU32Buffer(device, words, 'file values'));
     const leaves = createStorage(device, leafCount * LEAF_U32 * 4, 'leaves');
-    const data = createStorage(device, dataCount * 4, 'values');
-    const leafKeys = createU32Buffer(device, sortedKeys, 'leaf keys');
+    const data = createStorage(device, (2 + valueCount) * 4, 'values');
+    device.queue.writeBuffer(data, 0, new Float32Array([opts.halfWidth, -opts.halfWidth]));
+    const leafKeys = createU32Buffer(device, order.map((i) => keys[i]), 'leaf keys');
     submitPass(device, (pass) => {
       this.kernels.run(pass, 'gather_leaves', leafCount, { 0: params, 1: orderBuffer, 2: fileLeaves, 4: leaves });
-      this.kernels.run(pass, 'convert_data', dataCount, { 0: params, 3: fileData, 5: data });
+      this.kernels.run(pass, 'convert_values', valueCount, { 0: params, 3: fileValues, 5: data });
     });
-    return { leafKeys, leaves, data, leafCount, activeVoxels: dataCount - 2, leafMin, leafMax };
+    return { leafKeys, leaves, data, leafCount, activeVoxels: valueCount, leafMin, leafMax };
   }
 }

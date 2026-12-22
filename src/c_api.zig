@@ -21,7 +21,7 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 // Error codes: 0 is success, negatives map to strings via picovdb_error_string.
 pub const ERROR_PARSE: i32 = -1;
@@ -31,6 +31,8 @@ pub const ERROR_NON_FINITE: i32 = -4;
 pub const ERROR_BAD_OPTIONS: i32 = -5;
 pub const ERROR_TOO_MANY_VOXELS: i32 = -6;
 pub const ERROR_BAD_GEOMETRY: i32 = -7;
+
+pub const ValueType = enum(u32) { f32, u8, u16, f16, _ };
 
 pub const MeshInfo = extern struct {
     triangle_count: u32,
@@ -47,8 +49,8 @@ pub const MeshToGridOptions = extern struct {
     voxels_per_unit: f32,
     /// Narrow band half-width in voxels; 0 selects the default (3.0).
     half_width: f32,
-    /// 0 = f32, 1 = u8.
-    value_type: u32,
+    /// How distances are stored.
+    value_type: ValueType,
     /// Rotations in degrees applied to the input points about x, then y, then
     /// z; zeros = none.
     rotate_deg: [3]f32,
@@ -100,8 +102,7 @@ export fn picovdb_free(ptr: [*]u8, len: usize) void {
 
 export fn picovdb_buffer_free(buf: *Buffer) void {
     if (buf.data) |data| {
-        const slice: []align(16) const u8 = @alignCast(data[0..buf.len]);
-        gpa.free(slice);
+        gpa.free(data[0..buf.len]);
         buf.data = null;
         buf.len = 0;
     }
@@ -115,7 +116,7 @@ export fn picovdb_error_string(code: i32) [*:0]const u8 {
         ERROR_EMPTY_MESH => "mesh has no triangles or no active voxels",
         ERROR_NON_FINITE => "mesh contains non-finite vertices",
         ERROR_BAD_OPTIONS => "invalid options",
-        ERROR_TOO_MANY_VOXELS => "estimated voxel count exceeds max_voxels",
+        ERROR_TOO_MANY_VOXELS => "too many voxels",
         ERROR_BAD_GEOMETRY => "vertex or triangle index out of range",
         else => "unknown error",
     };
@@ -177,7 +178,7 @@ fn validOptions(opts: *const MeshToGridOptions) bool {
     }
     return voxel_size > 0 and std.math.isFinite(voxel_size) and
         opts.half_width >= 0 and opts.half_width <= picovdb.mesh_to_grid.MAX_HALF_WIDTH and
-        opts.value_type <= 1;
+        std.enums.tagName(ValueType, opts.value_type) != null;
 }
 
 fn rotate(vertices: []f32, rotate_deg: [3]f32) void {
@@ -202,21 +203,30 @@ fn meshToGrid(vertices: []const f32, triangles: []const u32, opts: *const MeshTo
         if (estimate > @as(f64, @floatFromInt(opts.max_voxels))) return ERROR_TOO_MANY_VOXELS;
     }
 
-    var file = picovdb.PicoVDBFileMutable.init();
+    var file: picovdb.File = .{};
     defer file.deinit(gpa);
 
     const stats = picovdb.mesh_to_grid.meshToGrid(gpa, &file, vertices, triangles, .{
         .voxel_size = 1.0 / opts.voxels_per_unit,
         .half_width = hw,
-        .value_type = if (opts.value_type == 1) .u8 else .f32,
+        .format = switch (opts.value_type) {
+            .u8 => .u8,
+            .u16 => .u16,
+            .f16 => .f16,
+            else => .f32,
+        },
     }) catch |err| return switch (err) {
         error.EmptyMesh, error.NoActiveVoxels => ERROR_EMPTY_MESH,
         error.NonFiniteVertex => ERROR_NON_FINITE,
         error.VertexOutOfRange, error.TriangleIndexOutOfRange => ERROR_BAD_GEOMETRY,
+        error.GridTooLarge => ERROR_TOO_MANY_VOXELS,
         error.OutOfMemory => ERROR_OOM,
     };
 
-    const encoded = file.encode(gpa) catch return ERROR_OOM;
+    const encoded = picovdb.encode(gpa, &file, .gzip) catch |err| return switch (err) {
+        error.FileTooLarge => ERROR_TOO_MANY_VOXELS,
+        error.OutOfMemory => ERROR_OOM,
+    };
     out.* = .{
         .data = encoded.ptr,
         .len = encoded.len,
@@ -259,7 +269,7 @@ const test_options = MeshToGridOptions{
     .max_voxels = 0,
     .voxels_per_unit = 4,
     .half_width = 0,
-    .value_type = 0,
+    .value_type = .f32,
     .rotate_deg = .{ 0, 0, 0 },
 };
 
@@ -277,9 +287,9 @@ test "info and convert roundtrip" {
     defer picovdb_buffer_free(&out);
 
     try std.testing.expect(out.stats.active_voxels > 0);
-    const data = out.data.?;
-    try std.testing.expectEqual(@as(u32, 0x6f636950), std.mem.readInt(u32, data[0..4], .little));
-    try std.testing.expectEqual(@as(u32, 0x30424456), std.mem.readInt(u32, data[4..8], .little));
+    var file = try picovdb.decode(std.testing.allocator, out.data.?[0..out.len]);
+    defer file.deinit(std.testing.allocator);
+    try std.testing.expectEqual(out.stats.leaf_count, file.leaves.items.len);
 }
 
 test "mesh_to_grid matches stl_to_grid" {
@@ -315,6 +325,10 @@ test "error codes" {
     }
     opts = test_options;
     opts.half_width = std.math.nan(f32);
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stl_to_grid(&stl_buf, stl_buf.len, &opts, &out));
+
+    opts = test_options;
+    opts.value_type = @fromBackingInt(@intCast(4));
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stl_to_grid(&stl_buf, stl_buf.len, &opts, &out));
 
     const points = [9]f32{ 0, 0, 0, 1, 0, 0, 0, 1, 0 };

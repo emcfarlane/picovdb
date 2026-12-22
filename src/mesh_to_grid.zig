@@ -9,12 +9,10 @@
 //!      mesh; a flood-fill based sign pass is a possible future alternative for
 //!      open meshes.
 //!   3. Sign the narrow band, classify empty regions, and emit the picovdb
-//!      tree (roots/uppers/lowers/leaves + value buffer).
+//!      arrays (roots, uppers, lowers, leaves, and values).
 
 const std = @import("std");
 const picovdb = @import("picovdb.zig");
-
-pub const ValueType = picovdb.ValueType;
 
 /// Widest supported narrow band, in voxels.
 pub const MAX_HALF_WIDTH: f32 = 1024;
@@ -24,7 +22,9 @@ pub const Options = struct {
     voxel_size: f32,
     /// Narrow band half-width in voxels.
     half_width: f32 = picovdb.LEVEL_SET_HALF_WIDTH,
-    value_type: ValueType = .f32,
+    format: picovdb.Format = .f32,
+    /// The name of the grid in its file.
+    name: []const u8 = "",
 };
 
 pub const Stats = struct {
@@ -45,7 +45,7 @@ pub const Error = error{
     VertexOutOfRange,
     /// A triangle references a vertex that does not exist.
     TriangleIndexOutOfRange,
-} || std.mem.Allocator.Error;
+} || picovdb.Builder.Error;
 
 /// Largest vertex coordinate in voxels: well inside i32 once dilated by the
 /// band, and still sub-voxel precise in f32.
@@ -312,232 +312,66 @@ const ColumnGrid = struct {
     }
 };
 
-// Emits the picovdb tree for one grid from the signed leaf map, mirroring the
-// encoding produced by the NanoVDB converter in main.zig.
-const Builder = struct {
-    allocator: std.mem.Allocator,
-    out: *picovdb.PicoVDBFileMutable,
-    grid: *picovdb.PicoVDBGrid,
+/// Emits the tree of one grid from the signed leaf map.
+const Emitter = struct {
+    builder: picovdb.Builder,
     map: *const LeafMap,
     columns: *const ColumnGrid,
     lower_set: *const OriginSet,
     hw: f32,
-    value_type: ValueType,
-    surface_count: u64 = 0,
 
-    fn dataElems(self: *const Builder) u32 {
-        const grid_bytes = self.out.data_buffer.items.len - @as(usize, self.grid.data_start) * 16;
-        return @intCast(grid_bytes / self.value_type.elemSize());
-    }
-
-    fn appendValue(self: *Builder, value: f32) !void {
-        try self.out.appendValue(self.allocator, value, self.value_type);
-    }
-
-    /// Signed value at any coordinate: stored narrow-band/leaf value, or the
+    /// Signed value at any coordinate: the value of a leaf in the map, or the
     /// implicit +-hw classified by column parity.
-    fn valueAt(self: *const Builder, ijk: [3]i32) f32 {
+    pub fn valueAt(self: *const Emitter, ijk: [3]i32) f32 {
         if (self.map.get(leafOrigin(ijk))) |leaf| {
             return leaf.values[picovdb.leafCoordToOffset(ijk)];
         }
         return if (self.columns.isInside(ijk)) -self.hw else self.hw;
     }
 
-    fn emitUpper(self: *Builder, origin: [3]i32) !void {
-        var elements: [1024]picovdb.PicoVDBNodeElement = undefined;
-        const base_lower: u32 = @intCast(self.out.lowers.items.len - self.grid.lower_start);
-        const base_value: u32 = self.dataElems();
-
-        var local_state_count: u32 = 0;
-        var local_value_count: u32 = 0;
-        for (0..1024) |word| {
-            var state_word: u32 = 0;
-            var value_word: u32 = 0;
-            for (0..32) |bit_index| {
-                const bit: u5 = @intCast(bit_index);
-                const n: u32 = @intCast(word * 32 + bit_index);
-                const child_origin = [3]i32{
-                    origin[0] + @as(i32, @intCast((n >> 10) & 31)) * 128,
-                    origin[1] + @as(i32, @intCast((n >> 5) & 31)) * 128,
-                    origin[2] + @as(i32, @intCast(n & 31)) * 128,
-                };
-                if (self.lower_set.contains(child_origin)) {
-                    state_word |= @as(u32, 1) << bit;
-                    value_word |= @as(u32, 1) << bit;
-                } else {
-                    // Empty 128^3 region: inside-implicit if its center is
-                    // inside the mesh (uniform sign for watertight meshes).
-                    const center = [3]i32{ child_origin[0] + 64, child_origin[1] + 64, child_origin[2] + 64 };
-                    if (self.columns.isInside(center)) {
-                        state_word |= @as(u32, 1) << bit;
-                    }
-                }
-            }
-            elements[word] = .{
-                .state_mask = state_word,
-                .value_mask = value_word,
-                .packed_local_index = (local_state_count << 16) | local_value_count,
-            };
-            local_state_count += @popCount(value_word & state_word);
-            local_value_count += @popCount(value_word & ~state_word);
+    fn emitUpper(self: *Emitter, origin: [3]i32) !void {
+        var children: picovdb.UpperMask = .empty;
+        var state: picovdb.UpperMask = .empty;
+        for (0..picovdb.UpperMask.bit_length) |slot| {
+            const child_origin = picovdb.slotOrigin(origin, @intCast(slot), 7, 5);
+            const is_child = self.lower_set.contains(child_origin);
+            children.setValue(slot, is_child);
+            // An empty 128^3 region is inside if its center is inside the mesh
+            // (uniform sign for watertight meshes).
+            state.setValue(slot, is_child or self.columns.isInside(.{ child_origin[0] + 64, child_origin[1] + 64, child_origin[2] + 64 }));
         }
-
-        // Children in slot order so child index = base + preceding count.
-        for (0..32768) |n| {
-            const child_origin = [3]i32{
-                origin[0] + @as(i32, @intCast((n >> 10) & 31)) * 128,
-                origin[1] + @as(i32, @intCast((n >> 5) & 31)) * 128,
-                origin[2] + @as(i32, @intCast(n & 31)) * 128,
-            };
-            if (self.lower_set.contains(child_origin)) {
-                try self.emitLower(child_origin);
-            }
-        }
-
-        try self.out.uppers.append(self.allocator, .{
-            .base_inside_index = base_lower,
-            .base_active_index = base_value,
-            .elements = elements,
-        });
+        try self.builder.upper(origin, &state.masks, &children.masks);
+        var it = children.iterator(.{});
+        while (it.next()) |slot| try self.emitLower(@intCast(slot), picovdb.slotOrigin(origin, @intCast(slot), 7, 5));
     }
 
-    fn emitLower(self: *Builder, origin: [3]i32) !void {
-        var elements: [128]picovdb.PicoVDBNodeElement = undefined;
-        const base_leaf: u32 = @intCast(self.out.leaves.items.len - self.grid.leaf_start);
-        const base_value: u32 = self.dataElems();
-
-        var local_state_count: u32 = 0;
-        var local_value_count: u32 = 0;
-        for (0..128) |word| {
-            var state_word: u32 = 0;
-            var value_word: u32 = 0;
-            for (0..32) |bit_index| {
-                const bit: u5 = @intCast(bit_index);
-                const n: u32 = @intCast(word * 32 + bit_index);
-                const child_origin = [3]i32{
-                    origin[0] + @as(i32, @intCast((n >> 8) & 15)) * 8,
-                    origin[1] + @as(i32, @intCast((n >> 4) & 15)) * 8,
-                    origin[2] + @as(i32, @intCast(n & 15)) * 8,
-                };
-                if (self.isBandLeaf(child_origin)) {
-                    state_word |= @as(u32, 1) << bit;
-                    value_word |= @as(u32, 1) << bit;
-                } else {
-                    const center = [3]i32{ child_origin[0] + 4, child_origin[1] + 4, child_origin[2] + 4 };
-                    if (self.columns.isInside(center)) {
-                        state_word |= @as(u32, 1) << bit;
-                    }
-                }
-            }
-            elements[word] = .{
-                .state_mask = state_word,
-                .value_mask = value_word,
-                .packed_local_index = (local_state_count << 16) | local_value_count,
-            };
-            local_state_count += @popCount(value_word & state_word);
-            local_value_count += @popCount(value_word & ~state_word);
+    fn emitLower(self: *Emitter, slot: u32, origin: [3]i32) !void {
+        var children: picovdb.LowerMask = .empty;
+        var state: picovdb.LowerMask = .empty;
+        for (0..picovdb.LowerMask.bit_length) |leaf_slot| {
+            const child_origin = picovdb.slotOrigin(origin, @intCast(leaf_slot), 3, 4);
+            const is_child = if (self.map.get(child_origin)) |leaf| leaf.band_count > 0 else false;
+            children.setValue(leaf_slot, is_child);
+            state.setValue(leaf_slot, is_child or self.columns.isInside(.{ child_origin[0] + 4, child_origin[1] + 4, child_origin[2] + 4 }));
         }
-
-        for (0..4096) |n| {
-            const child_origin = [3]i32{
-                origin[0] + @as(i32, @intCast((n >> 8) & 15)) * 8,
-                origin[1] + @as(i32, @intCast((n >> 4) & 15)) * 8,
-                origin[2] + @as(i32, @intCast(n & 15)) * 8,
-            };
-            if (self.map.get(child_origin)) |leaf| {
-                if (leaf.band_count > 0) {
-                    try self.emitLeaf(child_origin, leaf);
-                }
-            }
+        try self.builder.lower(slot, &state.masks, &children.masks);
+        var it = children.iterator(.{});
+        while (it.next()) |leaf_slot| {
+            const child_origin = picovdb.slotOrigin(origin, @intCast(leaf_slot), 3, 4);
+            try self.emitLeaf(@intCast(leaf_slot), child_origin, self.map.get(child_origin).?);
         }
-
-        try self.out.lowers.append(self.allocator, .{
-            .base_inside_index = base_leaf,
-            .base_active_index = base_value,
-            .elements = elements,
-        });
     }
 
-    fn isBandLeaf(self: *const Builder, origin: [3]i32) bool {
-        const leaf = self.map.get(origin) orelse return false;
-        return leaf.band_count > 0;
-    }
-
-    fn emitLeaf(self: *Builder, origin: [3]i32, leaf: *const Leaf) !void {
-        var elements: [16]picovdb.PicoVDBNodeElement = undefined;
-        const base_value: u32 = self.dataElems();
-
-        const neighbor_offsets = [7][3]i32{
-            .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 },
-            .{ 1, 1, 0 }, .{ 1, 0, 1 }, .{ 0, 1, 1 },
-            .{ 1, 1, 1 },
-        };
-
-        var local_state_count: u32 = 0;
-        var local_value_count: u32 = 0;
-        var leaf_surface_count: u64 = 0;
-        for (0..16) |word| {
-            const value_word = leaf.band[word];
-            var state_word: u32 = 0;
-            for (0..32) |bit_index| {
-                const bit: u5 = @intCast(bit_index);
-                const n: u32 = @intCast(word * 32 + bit_index);
-                const value = leaf.values[n];
-
-                if ((value_word >> bit) & 1 == 0) {
-                    // Inactive voxel: inside-implicit if negative.
-                    if (value < 0) state_word |= @as(u32, 1) << bit;
-                    continue;
-                }
-
-                // Active voxel: mark as surface if the SDF sign changes toward
-                // any +1 neighbor (same rule as the NanoVDB converter).
-                const lx: i32 = @intCast(n >> 6);
-                const ly: i32 = @intCast((n >> 3) & 7);
-                const lz: i32 = @intCast(n & 7);
-                for (neighbor_offsets) |off| {
-                    const nx = lx + off[0];
-                    const ny = ly + off[1];
-                    const nz = lz + off[2];
-                    var neighbor: f32 = undefined;
-                    if (nx < 8 and ny < 8 and nz < 8) {
-                        neighbor = leaf.values[@intCast(nx * 64 + ny * 8 + nz)];
-                    } else {
-                        neighbor = self.valueAt(.{ origin[0] + nx, origin[1] + ny, origin[2] + nz });
-                    }
-                    const sign_strict = (value < 0) != (neighbor < 0);
-                    const sign_nonstrict = (value <= 0) != (neighbor <= 0);
-                    if (sign_strict or sign_nonstrict) {
-                        state_word |= @as(u32, 1) << bit;
-                        break;
-                    }
-                }
-            }
-
-            elements[word] = .{
-                .state_mask = state_word,
-                .value_mask = value_word,
-                .packed_local_index = (local_state_count << 16) | local_value_count,
-            };
-            local_value_count += @popCount(value_word);
-            local_state_count += @popCount(value_word & state_word);
-            leaf_surface_count += @popCount(value_word & state_word);
-
-            // Append SDF values for all active voxels in bit order.
-            for (0..32) |append_bit| {
-                const abit: u5 = @intCast(append_bit);
-                if ((value_word >> abit) & 1 != 0) {
-                    try self.appendValue(leaf.values[word * 32 + append_bit]);
-                }
-            }
+    fn emitLeaf(self: *Emitter, slot: u32, origin: [3]i32, leaf: *const Leaf) !void {
+        const band: picovdb.LeafMask = .{ .masks = leaf.band };
+        // Voxels outside the band are inside or outside by their sign.
+        var state = picovdb.surfaceVoxels(&leaf.values, &band, origin, self);
+        for (leaf.values, 0..) |value, n| {
+            if (!band.isSet(n) and value < 0) state.set(n);
         }
-
-        try self.out.leaves.append(self.allocator, .{
-            .base_inside_index = self.surface_count,
-            .base_active_index = base_value,
-            .elements = elements,
-        });
-        self.surface_count += leaf_surface_count;
+        try self.builder.leaf(slot, &state.masks, &band.masks);
+        var it = band.iterator(.{});
+        while (it.next()) |n| try self.builder.append(leaf.values[n]);
     }
 };
 
@@ -552,7 +386,7 @@ fn lessThanOrigin(_: void, a: [3]i32, b: [3]i32) bool {
 /// index triples.
 pub fn meshToGrid(
     allocator: std.mem.Allocator,
-    out: *picovdb.PicoVDBFileMutable,
+    out: *picovdb.File,
     vertices: []const f32,
     triangles: []const u32,
     opts: Options,
@@ -671,60 +505,27 @@ pub fn meshToGrid(
     }
 
     // Pass 3: emit the grid.
-    const data_start_bytes = out.data_buffer.items.len;
-    std.debug.assert(data_start_bytes % 16 == 0);
-
-    var grid = picovdb.PicoVDBGrid{
-        .grid_index = @intCast(out.grids.items.len),
-        .upper_start = @intCast(out.uppers.items.len),
-        .lower_start = @intCast(out.lowers.items.len),
-        .leaf_start = @intCast(out.leaves.items.len),
-        .data_start = @intCast(data_start_bytes / 16),
-        .data_elem_count = 0,
-        .grid_type = opts.value_type.gridType(),
-        ._pad1 = 0,
-        .index_bounds_min = active_min,
-        ._pad2 = 0,
-        .index_bounds_max = active_max,
-        ._pad3 = 0,
-    };
-
-    var builder = Builder{
-        .allocator = allocator,
-        .out = out,
-        .grid = &grid,
+    const first_lower = out.lowers.items.len;
+    const first_leaf = out.leaves.items.len;
+    var emitter: Emitter = .{
+        .builder = try .init(allocator, out, .distance(opts.format, hw), active_min, active_max),
         .map = &map,
         .columns = &columns,
         .lower_set = &lower_set,
         .hw = hw,
-        .value_type = opts.value_type,
     };
+    for (upper_origins) |origin| try emitter.emitUpper(origin);
+    try emitter.builder.finish(opts.name);
 
-    // Data indices 0 and 1 hold the implicit background/inside values.
-    try builder.appendValue(hw);
-    try builder.appendValue(-hw);
-
-    for (upper_origins) |origin| {
-        try out.roots.append(allocator, .{ .key = picovdb.coordToKey(origin) });
-        try builder.emitUpper(origin);
-    }
-
-    grid.data_elem_count = builder.dataElems();
-
-    try out.padData(allocator);
-
-    const stats = Stats{
+    return .{
         .active_voxels = active_voxels,
-        .surface_voxels = builder.surface_count,
-        .leaf_count = @intCast(out.leaves.items.len - grid.leaf_start),
-        .lower_count = @intCast(out.lowers.items.len - grid.lower_start),
-        .upper_count = @intCast(out.uppers.items.len - grid.upper_start),
+        .surface_voxels = emitter.builder.surface,
+        .leaf_count = @intCast(out.leaves.items.len - first_leaf),
+        .lower_count = @intCast(out.lowers.items.len - first_lower),
+        .upper_count = emitter.builder.grid.upper_count,
         .index_bounds_min = active_min,
         .index_bounds_max = active_max,
     };
-
-    try out.grids.append(allocator, grid);
-    return stats;
 }
 
 const TestMesh = struct {
@@ -797,10 +598,10 @@ test "sphere mesh to picovdb matches analytic SDF" {
     defer allocator.free(mesh.vertices);
     defer allocator.free(mesh.triangles);
 
-    var file_mutable = picovdb.PicoVDBFileMutable.init();
-    defer file_mutable.deinit(allocator);
+    var file: picovdb.File = .{};
+    defer file.deinit(allocator);
 
-    const stats = try meshToGrid(allocator, &file_mutable, mesh.vertices, mesh.triangles, .{
+    const stats = try meshToGrid(allocator, &file, mesh.vertices, mesh.triangles, .{
         .voxel_size = voxel_size,
     });
 
@@ -812,11 +613,8 @@ test "sphere mesh to picovdb matches analytic SDF" {
     try std.testing.expect(stats.surface_voxels > 0);
     try std.testing.expect(stats.upper_count >= 1);
 
-    const buffer = try file_mutable.encode(allocator);
-    defer allocator.free(buffer);
-    const file = try picovdb.PicoVDBFile.fromBytes(buffer);
-    try std.testing.expectEqual(@as(u32, 1), file.header.grid_count);
-    const grid = &file.grids[0];
+    try std.testing.expectEqual(@as(usize, 1), file.grids.items.len);
+    const grid = &file.grids.items[0];
 
     // Compare against the analytic sphere SDF over a 3D sample lattice.
     const hw = picovdb.LEVEL_SET_HALF_WIDTH;
@@ -825,7 +623,7 @@ test "sphere mesh to picovdb matches analytic SDF" {
         center[1] / voxel_size,
         center[2] / voxel_size,
     };
-    var accessor = picovdb.PicoVDBReadAccessor.init(0);
+    var accessor: picovdb.Accessor = .init(&file, grid);
     var tested: u32 = 0;
     var x: i32 = -32;
     while (x <= 32) : (x += 1) {
@@ -835,8 +633,8 @@ test "sphere mesh to picovdb matches analytic SDF" {
             while (z <= 32) : (z += 1) {
                 const p = V3{ @floatFromInt(x), @floatFromInt(y), @floatFromInt(z) };
                 const analytic = @sqrt(dot2(p - index_center)) - index_radius;
-                const result = accessor.getLevelIndex(.{ x, y, z }, grid, &file);
-                const value = file.getGridFloat(grid, result.index);
+                const result = accessor.get(.{ x, y, z });
+                const value = file.getValue(grid, result.index);
 
                 // Margins skip voxels near the band boundary, where activation
                 // differs by rasterization epsilon, and near the surface facets.
@@ -857,10 +655,7 @@ test "sphere mesh to picovdb matches analytic SDF" {
     try std.testing.expect(tested > 0);
 
     // Far away from the mesh there is no root tile: background.
-    var far_accessor = picovdb.PicoVDBReadAccessor.init(0);
-    const far = far_accessor.getLevelIndex(.{ 5000, 5000, 5000 }, grid, &file);
-    try std.testing.expectEqual(@as(u32, 0), far.index);
-    try std.testing.expectEqual(@as(u32, 4), far.level);
+    try std.testing.expectEqual(picovdb.Accessor.Result{ .level = 3, .index = 0 }, accessor.get(.{ 5000, 5000, 5000 }));
 }
 
 test "degenerate triangle distance falls back to edges" {
@@ -873,21 +668,21 @@ test "degenerate triangle distance falls back to edges" {
 
 test "empty mesh is rejected" {
     const allocator = std.testing.allocator;
-    var file_mutable = picovdb.PicoVDBFileMutable.init();
-    defer file_mutable.deinit(allocator);
-    try std.testing.expectError(error.EmptyMesh, meshToGrid(allocator, &file_mutable, &.{}, &.{}, .{ .voxel_size = 1 }));
+    var file: picovdb.File = .{};
+    defer file.deinit(allocator);
+    try std.testing.expectError(error.EmptyMesh, meshToGrid(allocator, &file, &.{}, &.{}, .{ .voxel_size = 1 }));
 }
 
 test "invalid geometry is rejected" {
     const allocator = std.testing.allocator;
-    var file_mutable = picovdb.PicoVDBFileMutable.init();
-    defer file_mutable.deinit(allocator);
+    var file: picovdb.File = .{};
+    defer file.deinit(allocator);
     const triangle = [9]f32{ 0, 0, 0, 1, 0, 0, 0, 1, 0 };
 
-    try std.testing.expectError(error.TriangleIndexOutOfRange, meshToGrid(allocator, &file_mutable, &triangle, &.{ 0, 1, 3 }, .{ .voxel_size = 1 }));
+    try std.testing.expectError(error.TriangleIndexOutOfRange, meshToGrid(allocator, &file, &triangle, &.{ 0, 1, 3 }, .{ .voxel_size = 1 }));
 
     // Finite in world units, but past the i32 voxel range once scaled.
     var far = triangle;
     far[0] = 1e9;
-    try std.testing.expectError(error.VertexOutOfRange, meshToGrid(allocator, &file_mutable, &far, &.{ 0, 1, 2 }, .{ .voxel_size = 0.01 }));
+    try std.testing.expectError(error.VertexOutOfRange, meshToGrid(allocator, &file, &far, &.{ 0, 1, 2 }, .{ .voxel_size = 0.01 }));
 }

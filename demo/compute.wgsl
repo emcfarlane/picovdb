@@ -79,8 +79,8 @@ fn intersect_picovdb(
     // Only probe when the origin is within grid bounds — outside them the
     // origin can't be inside the surface, and the probe would pay 8 root
     // lookups for nothing. A single voxel's sign is enough; no trilinear.
-    if (all(ray.origin >= vec3f(picovdb_grids[grid_index].indexBoundsMin))
-        && all(ray.origin < vec3f(picovdb_grids[grid_index].indexBoundsMax + vec3i(1)))) {
+    if (all(ray.origin >= vec3f(picovdb_grids[grid_index].boundsMin))
+        && all(ray.origin < vec3f(picovdb_grids[grid_index].boundsMax + vec3i(1)))) {
         let res = picovdbReadAccessorGetLevelIndex(&accessor, vec3i(floor(ray.origin)));
         if (picovdbGetValue(grid_index, res.index) < 0.0) {
             *hit_distance = tmin;
@@ -134,7 +134,7 @@ fn intersect_scene(world_ray: Ray, iterations: ptr<function, u32>) -> Intersecti
         switch obj.object_type {
             case OBJECT_TYPE_VDB: {
                 // Skip fog grids during surface intersection — they use volumetric marching instead
-                if (picovdb_grids[obj.type_index].gridType != GRID_TYPE_FOG_FLOAT) {
+                if (picovdb_grids[obj.type_index].kind == PICOVDB_KIND_DISTANCE) {
                     hit = intersect_picovdb(index_ray, obj.type_index, &hit_distance, &hit_normal, &hit_iterations);
                 }
             }
@@ -175,7 +175,7 @@ fn intersect_scene_shadow(world_ray: Ray) -> bool {
 
         switch obj.object_type {
             case OBJECT_TYPE_VDB: {
-                if (picovdb_grids[obj.type_index].gridType != GRID_TYPE_FOG_FLOAT) {
+                if (picovdb_grids[obj.type_index].kind == PICOVDB_KIND_DISTANCE) {
                     var accessor: PicoVDBReadAccessor;
                     picovdbReadAccessorInit(&accessor, obj.type_index);
                     if (picovdbHDDAZeroCrossingAnyHit(&accessor, index_ray.origin, 0.0, index_ray.direction, 10000.0)) {
@@ -356,7 +356,7 @@ fn computeMain(@builtin(global_invocation_id) global_id: vec3u) {
     //    let obj = objects[i];
     //    if (obj.object_type != OBJECT_TYPE_VDB) { continue; }
     //    let fog_grid = picovdb_grids[obj.type_index];
-    //    if (fog_grid.gridType != GRID_TYPE_FOG_FLOAT) { continue; }
+    //    if (fog_grid.kind != PICOVDB_KIND_DENSITY) { continue; }
 
     //    let idx_origin     = (obj.transform * vec4f(ray.origin, 1.0)).xyz;
     //    let idx_dir_unnorm = (obj.transform * vec4f(ray.direction, 0.0)).xyz;

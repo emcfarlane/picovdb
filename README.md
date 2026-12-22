@@ -11,7 +11,8 @@ Compact sparse volumetric data format optimized for WebGPU real-time rendering.
 
 ## Overview
 
-- **50%+ smaller volumes** than NanoVDB ([bunny](http://graphics.stanford.edu/data/3Dscanrep/): 64MB → 28MB)
+- **Small files.** The [bunny](http://graphics.stanford.edu/data/3Dscanrep/) is 67 MB as NanoVDB, 13.7 MB with
+  `f32` distances, and 4.0 MB with `u8` distances
 - **WebGPU-native** data layout with WGSL shader library
 - **32-bit addressing** for better GPU compatibility
 - **Fast traversal** with hierarchical raymarching (HDDA)
@@ -21,16 +22,46 @@ API, converter from NanoVDB and STL files.
 
 ## How It Works
 
-PicoVDB compresses NanoVDB files through:
-- **Rank query compression**: Bit masks + counts eliminate inactive voxel storage
-- **32-bit offsets**: WebGPU compatible with 64-bit extensions
-- **GPU-aligned structs**: Minimize padding, maximize cache efficiency
+A volume is a tree of nodes with 32³, 16³, and 8³ slots. Each node has two
+bits per slot, and only active voxels have a value. There are two layouts
+of the same tree:
+
+- **On the GPU**, the nodes and values are arrays of fixed size structs. A
+  count next to every mask word finds a voxel's value with one bit count.
+  Values are `u8`, `u16`, `f16`, or `f32`.
+- **In a file**, there are only masks and values. Integers are stored as
+  differences and every 128³ region is compressed on its own, so that a
+  reader can fetch only the parts in view (the library loads whole files for
+  now). Counts and offsets are worked out on loading.
+
+Distances count in voxels. A file has no voxel size or world transform: the
+scale and place of a volume belong to the scene that shows it.
+
+[`laze/file.json`](laze/file.json) declares the file and
+[`laze/gpu.json`](laze/gpu.json) declares the arrays, in
+[laze](https://github.com/lazebuild/laze). The Zig, TypeScript, and WGSL structs are
+generated from them.
 
 ## Usage
 
+Load a file and make a buffer of each array:
+
+```ts
+import { fetchPicoVDB, gridBytes } from '@emcfarlane/picovdb';
+
+const file = await fetchPicoVDB('bunny.pvdb');
+const arrays = [gridBytes(file.grids), file.roots, file.uppers, file.lowers, file.leaves, file.values];
+const buffers = arrays.map((array) => {
+  const buffer = device.createBuffer({ size: array.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(buffer, 0, array);
+  return buffer;
+});
+```
+
+Then trace rays in a shader:
+
 ```wgsl
-// Include the library in your compute shader
-// (concatenate picovdb.wgsl with your shader code)
+// Put `picovdbWgsl` from '@emcfarlane/picovdb/shaders' before your shader code.
 
 @group(0) @binding(2) var<storage> picovdb_grids: array<PicoVDBGrid>;
 @group(0) @binding(3) var<storage> picovdb_roots: array<PicoVDBRoot>;
@@ -66,6 +97,7 @@ primitives, then union, intersect, subtract, or offset them. See
 `ts/model.ts` for the API.
 
 ```ts
+import { fetchPicoVDB } from '@emcfarlane/picovdb';
 import { Space, box, cylinder, gridLimits, sphere } from '@emcfarlane/picovdb/model';
 
 // The kernels need more than the default device limits.
@@ -79,10 +111,10 @@ using bolt = await space.solid(sphere([0, 0, 0], 20))
   .subtract(box([0, 0, 0], [30, 4, 4]));
 
 // A hollow bunny: grow by two voxels, subtract the original, and move it.
-using bunny = space.fromPvdb(await (await fetch('bunny.pvdb')).arrayBuffer());
+using bunny = space.fromPvdb(await fetchPicoVDB('bunny.pvdb'));
 using shell = await bunny.offset(2).subtract(bunny).translate([0, 0, -10]);
 
-const bytes = await shell.toPvdb();
+const bytes = await shell.toPvdb('shell'); // a .pvdb file
 ```
 
 Shapes are WGSL distance functions. `sphere`, `box`, `capsule`, and
@@ -126,8 +158,9 @@ scene.solid = scene.solid.offset(2)
 # Build converter (Zig 0.17.1)
 zig build
 
-# Convert NanoVDB to PicoVDB
-./zig-out/bin/picovdb convert input.nvdb output.pvdb
+# Convert NanoVDB to PicoVDB. --type is how values are stored: u8, u16, f16, or
+# f32 (the default).
+./zig-out/bin/picovdb convert --type u8 input.nvdb output.pvdb
 
 # Voxelize an STL mesh directly to a PicoVDB level set (no OpenVDB required).
 # --voxel is the voxel size in mesh units; repeatable --rotate-x|y|z flags
@@ -145,7 +178,10 @@ bun run check      # type check
 bun test           # GPU tests (WebGPU via Dawn; skipped without an adapter)
 bun run build      # bundle the library to dist/
 bun run dev        # build the demo, watch, and serve at http://localhost:8000
+bun run gen        # generate the structs again after a change in laze/
 ```
+
+The generated code is in the repository, so only `bun run gen` needs `laze`.
 
 Some tests compare against the CPU converter and need `zig build wasm`
 first (for `zig-out/wasm/picovdb.wasm`) and the fixtures in `data/`; they skip

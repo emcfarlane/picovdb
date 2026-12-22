@@ -1,63 +1,189 @@
-// The .pvdb reader, and fetching files.
+// The .pvdb file: what is written reads back the same, and broken files are
+// rejected.
 import { expect, test } from 'bun:test';
-import { PICOVDB_FILE_HEADER_SIZE, PICOVDB_GRID_SIZE, PICOVDB_LEAF_SIZE, PICOVDB_LOWER_SIZE, PICOVDB_MAGIC, PICOVDB_ROOT_SIZE, PICOVDB_UPPER_SIZE, PICOVDB_VERSION, PicoVDBFile, fetchPicoVDB } from './picovdb.ts';
+import * as gpu from './gen/gpu.ts';
+import { mulberry32 } from './gpu/test_util.ts';
+import { LEAF_U32, LOWER_U32, UPPER_U32, VALUES_START, decodePicoVDB, encodePicoVDB, fetchPicoVDB, gridBytes, gridLeaves, popcount, rootKey, rootOrigin, type Format, type PicoVDBFile, type PicoVDBGrid } from './picovdb.ts';
 
-/** A file with one grid and one node per level. Each node's base index is its level. */
-function tinyFile(version = PICOVDB_VERSION): ArrayBuffer {
-  const roots = PICOVDB_FILE_HEADER_SIZE + PICOVDB_GRID_SIZE;
-  const upper = roots + 2 * PICOVDB_ROOT_SIZE;
-  const lower = upper + PICOVDB_UPPER_SIZE;
-  const leaf = lower + PICOVDB_LOWER_SIZE;
-  const buffer = new ArrayBuffer(leaf + PICOVDB_LEAF_SIZE + 16);
-  const words = new Uint32Array(buffer);
-  words.set([PICOVDB_MAGIC[0], PICOVDB_MAGIC[1], version, 1, 1, 1, 1, 1]);
-  words[roots / 4] = 7;
-  [upper, lower, leaf].forEach((offset, level) => {
-    words[offset / 4] = level;
-    words[offset / 4 + 2] = 10 + level;
-    words.set([1, 2, 3], offset / 4 + 4 + 3); // second element
-  });
-  return buffer;
+const SIZE: Record<Format, number> = { u8: 1, u16: 2, f16: 2, f32: 4 };
+
+/** Builds the arrays of a file node by node, with random masks and values. */
+class Builder {
+  readonly file = { names: [] as string[], grids: [] as PicoVDBGrid[], roots: [] as number[], uppers: [] as number[], lowers: [] as number[], leaves: [] as number[], values: Array<number>(VALUES_START).fill(0) };
+  private readonly random: () => number;
+  private surface = 0;
+  private size = 1;
+
+  constructor(seed: number) {
+    this.random = mulberry32(seed);
+  }
+
+  private node(out: number[], head: number[], words: number, children: number[], fill: number): void {
+    const leaf = words === 16;
+    out.push(...head);
+    let before = [0, 0];
+    for (let w = 0; w < words; w++) {
+      let state = this.random() < fill ? Math.floor(this.random() * 2 ** 32) : 0;
+      let value = this.random() < fill ? Math.floor(this.random() * 2 ** 32) : 0;
+      if (!leaf) {
+        value = (value & ~state) >>> 0; // no children but the listed ones
+        for (const slot of children) if (slot >> 5 === w) [state, value] = [(state | (1 << (slot & 31))) >>> 0, (value | (1 << (slot & 31))) >>> 0];
+      }
+      out.push(state, value, ((before[0] << 16) | before[1]) >>> 0);
+      before = [before[0] + popcount(state & value), before[1] + popcount(leaf ? value : value & ~state)];
+    }
+    if (leaf) this.surface += before[0];
+    for (let i = 0; i < before[1] * this.size; i++) this.file.values.push(Math.floor(this.random() * 256));
+  }
+
+  /** One level of a grid: per upper node, the slots of its lowers, and per lower the slots of its leaves. */
+  grid(format: Format, kind: number, coarser: number, uppers: { origin: number[]; lowers: [number, number[]][] }[]): void {
+    const { file } = this;
+    this.size = SIZE[format];
+    this.surface = 0;
+    while (file.values.length % 4) file.values.push(0);
+    const value = () => file.values.length / this.size;
+    const max = { u8: 255, u16: 65535, f16: 1, f32: 1 }[format];
+    file.grids.push({ upperStart: file.roots.length / 2, upperCount: uppers.length, coarser, format: gpu.Format.cases.indexOf(format), boundsMin: [-9, 0, 7], valueMin: -3, boundsMax: [100, 200, 300], valueScale: Math.fround(6 / max), outside: 3, inside: -3, kind });
+    for (const { origin, lowers } of uppers) {
+      const upper = file.roots.length / 2;
+      file.roots.push(...rootKey(origin));
+      this.node(file.uppers, [file.lowers.length / LOWER_U32, 0, value(), 0], 1024, lowers.map(([slot]) => slot), 0.01);
+      for (const [slot, leaves] of lowers) {
+        const lower = file.lowers.length / LOWER_U32;
+        this.node(file.lowers, [file.leaves.length / LEAF_U32, upper, value(), slot], 128, leaves, 0.05);
+        for (const leafSlot of leaves) this.node(file.leaves, [this.surface, lower, value(), leafSlot], 16, [], 0.7);
+      }
+    }
+  }
+
+  done(names: string[]): PicoVDBFile {
+    const { file } = this;
+    while (file.values.length % 16) file.values.push(0);
+    return { names, grids: file.grids, roots: new Uint32Array(file.roots), uppers: new Uint32Array(file.uppers), lowers: new Uint32Array(file.lowers), leaves: new Uint32Array(file.leaves), values: new Uint8Array(file.values) };
+  }
 }
 
-test('nodes and roots read back', () => {
-  const file = new PicoVDBFile(tinyFile());
-  expect(file.getRoot(0).key).toEqual([7, 0]);
-  [file.getUpper(0), file.getLower(0), file.getLeaf(0)].forEach((node, level) => {
-    expect([node.baseInsideIndex, node.baseActiveIndex, node.elements.length]).toEqual([level, 10 + level, [1024, 128, 16][level]]);
-    expect(node.elements[1]).toEqual({ stateMask: 1, valueMask: 2, packedLocalIndex: 3 });
+const twoUppers = [
+  { origin: [-4096, 0, 8192], lowers: [[0, [0, 31, 32, 4095]], [33, []], [32767, [7]]] as [number, number[]][] },
+  { origin: [0, -8192, 0], lowers: [[1000, [5, 6]]] as [number, number[]][] },
+];
+
+for (const format of ['u8', 'u16', 'f16', 'f32'] as const) {
+  test(`${format} values, constant slots, and empty nodes read back as written`, async () => {
+    const builder = new Builder(1);
+    builder.grid(format, 1, 0xffffffff, twoUppers);
+    const file = builder.done(['fog']);
+    for (const compression of ['gzip', 'none'] as const) expect(await decodePicoVDB(await encodePicoVDB(file, { compression }))).toEqual(file);
   });
-  expect(() => file.getLeaf(1)).toThrow('Leaf index 1 out of bounds');
+}
+
+/** Three grids of different formats. The second has three levels, the third has two. */
+function levelsFile(): PicoVDBFile {
+  const builder = new Builder(2);
+  const one = [{ origin: [0, 0, 0], lowers: [[3, [1, 2]]] as [number, number[]][] }];
+  builder.grid('f32', 0, 0xffffffff, twoUppers);
+  builder.grid('u8', 0, 3, twoUppers);
+  builder.grid('u16', 1, 4, one);
+  builder.grid('u8', 0, 5, one);
+  builder.grid('u16', 1, 0xffffffff, [{ origin: [0, 0, 0], lowers: [] }]);
+  builder.grid('u8', 0, 0xffffffff, one);
+  return builder.done(['a', 'b', 'grün']);
+}
+
+test('grids keep their names and levels', async () => {
+  const file = levelsFile();
+  const bytes = await encodePicoVDB(file);
+  expect(await decodePicoVDB(bytes)).toEqual(file);
+  // A file is the same whichever way round it was read.
+  expect(await encodePicoVDB(await decodePicoVDB(bytes))).toEqual(bytes);
 });
 
-test('broken files are rejected', () => {
-  const buffer = tinyFile();
-  expect(() => new PicoVDBFile(buffer.slice(0, 16))).toThrow('Truncated');
-  expect(() => new PicoVDBFile(buffer.slice(0, buffer.byteLength - 1))).toThrow('Truncated');
-  expect(() => new PicoVDBFile(new ArrayBuffer(64))).toThrow('magic');
-  expect(() => new PicoVDBFile(tinyFile(PICOVDB_VERSION + 1))).toThrow('version');
+test('levels of one grid share a value range', async () => {
+  const file = levelsFile();
+  file.grids[3].valueMin = 0;
+  await expect(encodePicoVDB(file)).rejects.toThrow('the levels of grid 1 differ in valueMin');
 });
 
-test('fetch inflates gzip by content and keeps the caller\'s headers', async () => {
-  const plain = new Uint8Array(tinyFile());
+test('gridLeaves splits the arrays by grid', () => {
+  const file = levelsFile();
+  const ranges = file.grids.map((_, i) => gridLeaves(file, i));
+  expect(ranges.map((r) => [r.leafStart, r.leafCount])).toEqual([[0, 7], [7, 7], [14, 2], [16, 2], [18, 0], [18, 2]]);
+  // Each value of a leaf is in its grid's range.
+  for (const { leafStart, leafCount, valueStart, valueEnd } of ranges) {
+    for (let i = leafStart; i < leafStart + leafCount; i++) {
+      expect(file.leaves[i * LEAF_U32 + 2]).toBeGreaterThanOrEqual(valueStart);
+      expect(file.leaves[i * LEAF_U32 + 2]).toBeLessThanOrEqual(valueEnd);
+    }
+  }
+  expect(() => gridLeaves(file, 6)).toThrow('grid 6 of a file with 6');
+});
+
+test('root keys hold any origin', () => {
+  for (const origin of [[0, 0, 0], [-4096, 4096, -8192], [-(2 ** 31), 2 ** 31 - 4096, 1 << 30]] as [number, number, number][]) {
+    expect(rootOrigin(...rootKey(origin))).toEqual(origin);
+  }
+});
+
+test('gridBytes lays grids out for a storage buffer', () => {
+  const { grids } = levelsFile();
+  const bytes = gridBytes(grids);
+  expect(bytes.length).toBe(grids.length * 64);
+  const view = new DataView(bytes.buffer);
+  expect([view.getUint32(64, true), view.getInt32(64 + 16, true), view.getFloat32(64 + 48, true)]).toEqual([grids[1].upperStart, -9, 3]);
+});
+
+test('broken files are rejected', async () => {
+  const bytes = await encodePicoVDB(levelsFile(), { compression: 'none' });
+  const patched = (at: number, value: number) => {
+    const copy = bytes.slice();
+    copy[at] = value;
+    return decodePicoVDB(copy);
+  };
+  await expect(decodePicoVDB(bytes.slice(0, 12))).rejects.toThrow('not a PicoVDB file');
+  await expect(patched(0, 0)).rejects.toThrow('not a PicoVDB file');
+  await expect(patched(4, 2)).rejects.toThrow('version 2');
+  await expect(decodePicoVDB(bytes.slice(0, 200))).rejects.toThrow('truncated');
+  await expect(decodePicoVDB(bytes.slice(0, bytes.length - 1))).rejects.toThrow();
+
+  // Any one byte of the head may be wrong. Reading then fails cleanly, or gives a file of the same size.
+  const headSize = new DataView(bytes.buffer).getUint32(8, true);
+  let failed = 0;
+  for (let at = 0; at < headSize; at++) {
+    try {
+      await patched(at, bytes[at] ^ 0xff);
+    } catch (error) {
+      expect(error).toBeInstanceOf(Error);
+      failed++;
+    }
+  }
+  expect(failed).toBeGreaterThan(headSize / 2);
+});
+
+test('a small file can\'t stand for a large one', async () => {
+  // Two levels that share one list of uppers.
+  const bytes = await encodePicoVDB(levelsFile());
+  const view = new DataView(bytes.buffer);
+  const grid = view.getUint32(16, true) + 32;
+  const levels = view.getUint32(grid + 24, true);
+  bytes.copyWithin(levels + 32, levels, levels + 32);
+  bytes.copyWithin(levels + 64, levels, levels + 32);
+  view.setUint32(levels + 28, 9, true);
+  await expect(decodePicoVDB(bytes)).rejects.toThrow();
+});
+
+test('fetch reads a file and keeps the caller\'s headers', async () => {
+  const file = levelsFile();
+  const bytes = await encodePicoVDB(file);
   const seen: (string | null)[] = [];
   using server = Bun.serve({
     port: 0,
     fetch(req) {
       seen.push(req.headers.get('X-Test'), req.headers.get('Accept'));
-      const { pathname } = new URL(req.url);
-      if (pathname === '/missing') return new Response('no', { status: 404 });
-      // Neither file is named or typed as what it is.
-      if (pathname === '/zipped') return new Response(Bun.gzipSync(plain));
-      if (pathname === '/encoded.gz') return new Response(Bun.gzipSync(plain), { headers: { 'Content-Encoding': 'gzip' } });
-      return new Response(plain);
+      return new URL(req.url).pathname === '/missing' ? new Response('no', { status: 404 }) : new Response(bytes);
     },
   });
-  const url = (path: string) => new URL(path, server.url).href;
-  for (const path of ['/zipped?v=1', '/plain.gz', '/encoded.gz']) {
-    const file = await fetchPicoVDB(url(path), { headers: new Headers({ 'X-Test': 'yes' }) });
-    expect(file.getSize()).toBe(plain.byteLength);
-  }
-  expect(seen).toEqual(Array(3).fill(['yes', 'application/octet-stream']).flat());
-  await expect(fetchPicoVDB(url('/missing'))).rejects.toThrow('404');
+  expect(await fetchPicoVDB(new URL('/a.pvdb', server.url).href, { headers: new Headers({ 'X-Test': 'yes' }) })).toEqual(file);
+  expect(seen).toEqual(['yes', 'application/octet-stream']);
+  await expect(fetchPicoVDB(new URL('/missing', server.url).href)).rejects.toThrow('404');
 });
