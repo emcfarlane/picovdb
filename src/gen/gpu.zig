@@ -34,7 +34,8 @@ pub const Grid = extern struct {
     inside: f32,
     /// What its values mean.
     kind: u32,
-    pad: u32 = 0,
+    /// The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each.
+    colors: u32,
 
     comptime {
         std.debug.assert(@sizeOf(@This()) == 64);
@@ -49,7 +50,7 @@ pub const Grid = extern struct {
         std.debug.assert(@offsetOf(@This(), "outside") == 48);
         std.debug.assert(@offsetOf(@This(), "inside") == 52);
         std.debug.assert(@offsetOf(@This(), "kind") == 56);
-        std.debug.assert(@offsetOf(@This(), "pad") == 60);
+        std.debug.assert(@offsetOf(@This(), "colors") == 60);
     }
 };
 

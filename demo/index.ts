@@ -5,7 +5,7 @@ import { picovdbWgsl as PicoVDBShader } from "../ts/shaders.ts";
 import { fetchPicoVDB, gridBytes, gridLeaves, type PicoVDBFile, type PicoVDBGrid } from '../ts/picovdb.ts';
 import { gridLimits } from '../ts/gpu/device.ts';
 import { destroyTree } from '../ts/gpu/emit.ts';
-import { Space, Op, box, capsule, cylinder, sphere, type Solid, type PicoVDBTree } from '../ts/model.ts';
+import { Space, Op, box, capsule, color, cylinder, sphere, triplanar, type Solid, type PicoVDBTree } from '../ts/model.ts';
 import { createOrbitCamera } from './lib/camera.ts';
 import { createInputHandler } from "./lib/input.ts";
 import { initGUI } from './lib/gui.ts';
@@ -553,7 +553,7 @@ await loadModel(initialModel);
 // limits that modelling needs.
 let consoleSpace: Space | null = null;
 Object.defineProperty(globalThis, 'space', { get: () => (consoleSpace ??= new Space(device)) });
-Object.assign(globalThis, { sphere, box, capsule, cylinder });
+Object.assign(globalThis, { sphere, box, capsule, cylinder, color, triplanar });
 globalThis.scene = {
   /** The rendered model as a solid, loaded from the current file on first read. */
   get solid(): Solid {
@@ -582,6 +582,8 @@ globalThis.scene = {
 declare global {
   var space: Space;
   var scene: { solid: Solid | Op };
+  var color: typeof import('../ts/model.ts').color;
+  var triplanar: typeof import('../ts/model.ts').triplanar;
   var sphere: typeof import('../ts/model.ts').sphere;
   var box: typeof import('../ts/model.ts').box;
   var capsule: typeof import('../ts/model.ts').capsule;

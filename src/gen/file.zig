@@ -5,7 +5,7 @@ const laze = @import("../laze.zig");
 const gpu = @import("gpu.zig");
 
 pub const Channel = extern struct {
-    /// What the values mean: distance or density for a shape. Readers skip a name they don't know.
+    /// What the values mean. distance or density for a shape. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. Readers skip a name they don't know.
     name: laze.List(u8),
     /// Which voxels have a value.
     on: Voxels,
@@ -34,7 +34,7 @@ pub const Channel = extern struct {
     }
 };
 
-/// Delta stores each integer as its difference from the one before it in the leaf, or in the run of constant slots. The first counts from the middle of the range. For u16 the low bytes of a block come first, then the high bytes.
+/// Delta stores each integer as its difference from the one before it in the leaf, or in the run of constant slots. Each component has the same component before it. The first counts from the middle of the range. For u16 the low bytes of a block come first, then the high bytes.
 pub const Coding = enum(u8) {
     raw,
     delta,
@@ -52,7 +52,7 @@ pub const Grid = extern struct {
     name: laze.List(u8),
     /// Log2 of the slots per axis of each node, top first. Readers accept 5, 4, 3.
     tree: laze.List(u8),
-    /// The first one is the shape: it says which voxels are active.
+    /// The first one is the shape: it says which voxels are active. The others describe the same voxels.
     channels: laze.List(Channel),
     /// Level 0 is full resolution. Each one after it has half the resolution of the one before.
     levels: laze.List(Level),

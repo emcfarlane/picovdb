@@ -28,7 +28,8 @@ struct PicoVDBGrid {
     inside: f32,
     // What its values mean.
     kind: u32,
-    pad: u32,
+    // The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each.
+    colors: u32,
 }
 
 // What a grid's values mean. Distances are in voxels, negative inside.

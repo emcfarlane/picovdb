@@ -19,7 +19,7 @@ struct StampParams {
     box_lo: vec3<i32>, // candidate box, relative leaf coords
     pad0: u32,
     box_dims: vec3<i32>,
-    pad1: u32,
+    old_colors: u32, // index of the first color in old_data
 }
 
 @group(0) @binding(0) var<uniform> params: StampParams;
@@ -119,4 +119,28 @@ fn apply(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) li
             k = k + 1u;
         }
     }
+}
+
+// The surface is that of the old grid or of the shape, and a shape is bare.
+// A cell with both takes after the one that gave the voxel its value.
+fn newColor(j: u32, n: u32) -> u32 {
+    let key = w_keys[j];
+    let leaf = unpack(key);
+    let old = old_find(key);
+    if (!old_onSurface(params.old_colors, old, n)) {
+        return 0u;
+    }
+    if (newValue(leaf, old, n) != old_leafValue(old, n) && shapeIsSurface((leaf << vec3<u32>(3u)) + voxelLocal(n))) {
+        return 0u;
+    }
+    return old_color(params.old_colors, old, n);
+}
+
+fn shapeIsSurface(ijk: vec3<i32>) -> bool {
+    var inside = 0u;
+    for (var k = 0u; k < 8u; k = k + 1u) {
+        let corner = ijk + vec3<i32>(vec3<u32>(k >> 2u, (k >> 1u) & 1u, k & 1u));
+        inside = inside + select(0u, 1u, shapeDistance(vec3<f32>(corner)) < 0.0);
+    }
+    return inside != 0u && inside != 8u;
 }

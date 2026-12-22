@@ -15,11 +15,11 @@ struct EmitParams {
     upper_count: u32,
     half_width: f32,
     leaf_min: vec3<i32>,
-    pad0: u32,
+    colors_in: u32, // index of the first color in cand_data, or 0 when the grid is bare
     lower_min: vec3<i32>,
-    pad1: u32,
+    colors_out: u32, // the same in data_out
     upper_min: vec3<i32>,
-    pad2: u32,
+    pad: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: EmitParams;
@@ -254,14 +254,7 @@ fn leafInside(ijk: vec3<i32>) -> bool {
     return cand_valueAt(ijk - (params.leaf_min << vec3<u32>(3u))) < 0.0;
 }
 
-const NEIGHBORS = array<vec3<i32>, 7>(
-    vec3<i32>(1, 0, 0), vec3<i32>(0, 1, 0), vec3<i32>(0, 0, 1),
-    vec3<i32>(1, 1, 0), vec3<i32>(1, 0, 1), vec3<i32>(0, 1, 1),
-    vec3<i32>(1, 1, 1),
-);
-
-// A voxel is surface when its sign differs from any positive neighbor.
-// Mirrors Builder.emitLeaf.
+// Finds the surface voxels. A painted grid has them already.
 @compute @workgroup_size(256)
 fn surface(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let j = globalIndex(wid, lid);
@@ -273,33 +266,14 @@ fn surface(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) 
         return;
     }
     let c = final_cand[j];
-    let origin = unpack(cand_keys[c]) << vec3<u32>(3u);
     var total = 0u;
     for (var w = 0u; w < 16u; w = w + 1u) {
-        let band = cand_leaves[(c * LEAF_U32) + 5u + (w * 3u)];
-        var surf = 0u;
-        for (var b = 0u; b < 32u; b = b + 1u) {
-            if (((band >> b) & 1u) == 0u) {
-                continue;
-            }
-            let n = (w * 32u) + b;
-            let v = cand_leafValue(c, n);
-            let local = voxelLocal(n);
-            for (var k = 0u; k < 7u; k = k + 1u) {
-                let nl = local + NEIGHBORS[k];
-                var nv: f32;
-                if (all(nl < vec3<i32>(8))) {
-                    nv = cand_leafValue(c, voxelOffset(nl));
-                } else {
-                    nv = cand_valueAt(origin + nl);
-                }
-                let strict = (v < 0.0) != (nv < 0.0);
-                let nonstrict = (v <= 0.0) != (nv <= 0.0);
-                if (strict || nonstrict) {
-                    surf = surf | (1u << b);
-                    break;
-                }
-            }
+        var surf: u32;
+        if (params.colors_in != 0u) {
+            let e = (c * LEAF_U32) + 4u + (w * 3u);
+            surf = cand_leaves[e] & cand_leaves[e + 1u];
+        } else {
+            surf = cand_surfaceWord(c, w);
         }
         surf_masks[(j * 16u) + w] = surf;
         total = total + countOneBits(surf);
@@ -379,6 +353,21 @@ fn write_data(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_i
     let src = cand_leaves[(c * LEAF_U32) + 2u];
     let dst = 2u + value_counts[j];
     let count = band_counts[c];
+    for (var k = 0u; k < count; k = k + 1u) {
+        data_out[dst + k] = cand_data[src + k];
+    }
+}
+
+// Copies each leaf's colors to their final slot, after the values.
+@compute @workgroup_size(256)
+fn write_colors(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let j = globalIndex(wid, lid);
+    if (j >= params.cand_count) {
+        return;
+    }
+    let src = params.colors_in + cand_leaves[final_cand[j] * LEAF_U32];
+    let dst = params.colors_out + surf_counts[j];
+    let count = surf_counts[j + 1u] - surf_counts[j];
     for (var k = 0u; k < count; k = k + 1u) {
         data_out[dst + k] = cand_data[src + k];
     }

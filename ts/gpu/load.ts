@@ -3,7 +3,7 @@
 // rescales the values.
 
 import loadWgsl from '../../wgsl/load.wgsl' with { type: 'text' };
-import { LEAF_U32, LOWER_U32, gridLeaves, gridType, rootOrigin, type PicoVDBFile } from '../picovdb.ts';
+import { LEAF_U32, LOWER_U32, NONE, gridLeaves, gridType, rootOrigin, type PicoVDBFile } from '../picovdb.ts';
 import { Scratch, createStorage, createU32Buffer } from './device.ts';
 import { Kernels, indexWgsl, submitPass } from './kernels.ts';
 import type { OpGrid } from './opgrid.ts';
@@ -39,14 +39,14 @@ export class Loader {
 
   constructor(device: GPUDevice) {
     this.device = device;
-    this.kernels = new Kernels(device, 'load', `${indexWgsl}const LEAF_U32: u32 = ${LEAF_U32}u;\n${loadWgsl}`, ['gather_leaves', 'convert_values']);
+    this.kernels = new Kernels(device, 'load', `${indexWgsl}const LEAF_U32: u32 = ${LEAF_U32}u;\n${loadWgsl}`);
   }
 
   /** Loads one distance grid of a file. Its values scale so that the file's band is as wide as this one. */
   load(file: PicoVDBFile, opts: LoadOptions): OpGrid {
     const device = this.device;
     const index = opts.grid ?? 0;
-    const { leafStart, leafCount, valueStart, valueEnd } = gridLeaves(file, index);
+    const { leafStart, leafCount, valueStart, valueEnd, surfaceVoxels } = gridLeaves(file, index);
     const grid = file.grids[index];
     const { format, kind } = gridType(grid);
     if (kind !== 'distance') throw new Error(`grid ${index} has ${kind} values, not distances`);
@@ -74,6 +74,7 @@ export class Loader {
     const firstWord = Math.floor(valueStart / perWord);
     const words = new Uint32Array(file.values.buffer, file.values.byteOffset + firstWord * 4, Math.ceil(valueEnd / perWord) - firstWord);
     const valueCount = valueEnd - valueStart;
+    const colorCount = grid.colors === NONE ? 0 : surfaceVoxels;
 
     using scratch = new Scratch(device);
     const params = scratch.uniform(32);
@@ -84,13 +85,14 @@ export class Loader {
     const fileLeaves = scratch.own(createU32Buffer(device, file.leaves.subarray(leafStart * LEAF_U32, (leafStart + leafCount) * LEAF_U32), 'file leaves'));
     const fileValues = scratch.own(createU32Buffer(device, words, 'file values'));
     const leaves = createStorage(device, leafCount * LEAF_U32 * 4, 'leaves');
-    const data = createStorage(device, (2 + valueCount) * 4, 'values');
+    const data = createStorage(device, (2 + valueCount + colorCount) * 4, 'values');
     device.queue.writeBuffer(data, 0, new Float32Array([opts.halfWidth, -opts.halfWidth]));
+    if (colorCount > 0) device.queue.writeBuffer(data, (2 + valueCount) * 4, file.values, grid.colors * 4, colorCount * 4);
     const leafKeys = createU32Buffer(device, order.map((i) => keys[i]), 'leaf keys');
     submitPass(device, (pass) => {
       this.kernels.run(pass, 'gather_leaves', leafCount, { 0: params, 1: orderBuffer, 2: fileLeaves, 4: leaves });
       this.kernels.run(pass, 'convert_values', valueCount, { 0: params, 3: fileValues, 5: data });
     });
-    return { leafKeys, leaves, data, leafCount, activeVoxels: valueCount, leafMin, leafMax };
+    return { leafKeys, leaves, data, leafCount, activeVoxels: valueCount, colorCount, leafMin, leafMax };
   }
 }

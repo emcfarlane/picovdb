@@ -15,7 +15,7 @@ pub const Lower = gpu.Lower;
 pub const Leaf = gpu.Leaf;
 pub const MaskWord = gpu.MaskWord;
 
-/// No node, or no coarser grid.
+/// No node, no coarser grid, or no colors.
 pub const NONE = std.math.maxInt(u32);
 
 /// Where the values of the first grid start, in bytes. Value indices 0 and 1
@@ -23,6 +23,10 @@ pub const NONE = std.math.maxInt(u32);
 pub const VALUES_START = 8;
 
 pub const LEVEL_SET_HALF_WIDTH: f32 = 3.0;
+
+/// The paint of a surface voxel: red, green and blue as sRGB, then alpha, which
+/// says how much paint covers the voxel.
+pub const Color = [4]u8;
 
 /// One bit per slot of a node. Its masks are the state or value words.
 pub const UpperMask = std.bit_set.Array(u32, 32 * 32 * 32);
@@ -57,7 +61,8 @@ pub const File = struct {
     uppers: std.ArrayList(Upper) = .empty,
     lowers: std.ArrayList(Lower) = .empty,
     leaves: std.ArrayList(Leaf) = .empty,
-    /// The values of every grid, each in its own format.
+    /// The values of every grid, each in its own format. The colors of a painted
+    /// grid follow its values.
     values: std.ArrayListAligned(u8, .@"4") = .empty,
 
     pub fn deinit(self: *File, gpa: std.mem.Allocator) void {
@@ -76,6 +81,12 @@ pub const File = struct {
             else => std.mem.bytesAsSlice(f32, bytes)[index],
         };
         return grid.value_min + stored * grid.value_scale;
+    }
+
+    /// The colors of a painted grid from an index of Accessor.surfaceIndex on.
+    pub fn colorsFrom(self: *const File, grid: *const Grid, index: u32) []const Color {
+        std.debug.assert(grid.colors != NONE);
+        return std.mem.bytesAsSlice(Color, self.values.items)[grid.colors + index ..];
     }
 };
 
@@ -141,6 +152,7 @@ pub const Builder = struct {
                 .outside = values.outside,
                 .inside = values.inside,
                 .kind = @backingInt(values.kind),
+                .colors = NONE,
             },
         };
     }
@@ -187,6 +199,15 @@ pub const Builder = struct {
             .f16 => try values.appendSlice(self.gpa, std.mem.asBytes(&@as(f16, @floatCast(stored)))),
             else => try values.appendSlice(self.gpa, std.mem.asBytes(&stored)),
         }
+    }
+
+    /// Paints the surface voxels, once all values are stored. Returns room for
+    /// their colors, in the order of the leaves and then of the voxels.
+    pub fn paint(self: *Builder) Error![]Color {
+        const values = &self.file.values;
+        try values.appendNTimes(self.gpa, 0, std.mem.alignForward(usize, values.items.len, 4) - values.items.len);
+        self.grid.colors = try index(values.items.len / 4);
+        return std.mem.bytesAsSlice(Color, try values.addManyAsSlice(self.gpa, @as(usize, self.surface) * 4));
     }
 
     /// The index of the next value.

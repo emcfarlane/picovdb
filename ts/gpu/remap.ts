@@ -6,7 +6,7 @@ import { Scratch } from './device.ts';
 import { Extractor } from './extract.ts';
 import { Kernels, submitPass } from './kernels.ts';
 import { Binner } from './mesh_to_grid.ts';
-import { destroyOpGrid, emptyOpGrid, preludeWgsl, readerWgsl, writeOpGrid, type OpGrid } from './opgrid.ts';
+import { colorStart, colorsWgsl, destroyOpGrid, emptyOpGrid, preludeWgsl, readerWgsl, writeOpGrid, type OpGrid } from './opgrid.ts';
 import { Sorter } from './radix_sort.ts';
 import { Rasterizer } from './rasterize.ts';
 
@@ -27,9 +27,7 @@ export class Remapper {
     this.binner = binner;
     this.rasterizer = rasterizer;
     this.extractor = new Extractor(device, sorter.scanner);
-    this.kernels = new Kernels(device, 'remap', preludeWgsl + readerWgsl('old', 'params.old_count') + remapWgsl, [
-      'rebase', 'generate_candidates', 'mark', 'apply', 'opgrid_compact',
-    ]);
+    this.kernels = new Kernels(device, 'remap', preludeWgsl + readerWgsl('old', 'params.old_count') + remapWgsl + colorsWgsl);
   }
 
   /**
@@ -91,7 +89,7 @@ export class Remapper {
     const dist = this.rasterizer.rasterize(scratch, bin, { halfWidth: reach });
     // The large buffers go early.
     for (const b of [mesh.points, mesh.triangles, bin.pointsIndex, bin.pairKeys, bin.pairTris]) b.destroy();
-    const params = this.params(scratch, { oldCount: grid.leafCount, newCount: bin.leafCount, mode: OFFSET, halfWidth, amount });
+    const params = this.params(scratch, { oldCount: grid.leafCount, newCount: bin.leafCount, mode: OFFSET, halfWidth, amount, oldColors: colorStart(grid) });
     const bindings = { 0: params, 1: grid.leafKeys, 2: grid.leaves, 5: bin.leafKeys, 6: grid.data, 9: dist };
     return await this.write(grid, halfWidth, bin.leafKeys, bin.leafCount, bindings, grid.leafMax);
   }
@@ -112,7 +110,7 @@ export class Remapper {
     const nbLo = shift.map((s) => Math.floor(s / 8));
     const nbDims = shift.map((s, a) => Math.floor((s + 7) / 8) - nbLo[a] + 1);
     const candCount = grid.leafCount * nbDims[0] * nbDims[1] * nbDims[2];
-    const params = this.params(scratch, { oldCount: grid.leafCount, mode: TRANSLATE, halfWidth, shift, nbLo, nbDims });
+    const params = this.params(scratch, { oldCount: grid.leafCount, mode: TRANSLATE, halfWidth, shift, nbLo, nbDims, oldColors: colorStart(grid) });
     const cand = scratch.storage(candCount * 4, 'translate candidates');
     submitPass(this.device, (pass) => this.kernels.run(pass, 'generate_candidates', candCount, { 0: params, 1: grid.leafKeys, 3: cand }));
     const { keys, count } = await this.sorter.unique(cand, candCount);
@@ -133,6 +131,7 @@ export class Remapper {
       leafMax,
       mark: { name: 'mark', bindings },
       apply: { name: 'apply', bindings },
+      colors: grid.colorCount > 0 ? { 0: bindings[0], 1: grid.leafKeys, 2: grid.leaves, 6: grid.data } : undefined,
     });
   }
 
@@ -148,6 +147,7 @@ export class Remapper {
       halfWidth?: number;
       nbDims?: number[];
       delta?: number[];
+      oldColors?: number;
     }
   ): GPUBuffer {
     const buffer = scratch.uniform(80);
@@ -159,6 +159,7 @@ export class Remapper {
     q.writeBuffer(buffer, 32, new Int32Array(p.nbLo ?? [0, 0, 0]));
     q.writeBuffer(buffer, 48, new Int32Array(p.nbDims ?? [1, 1, 1]));
     q.writeBuffer(buffer, 64, new Int32Array(p.delta ?? [0, 0, 0]));
+    q.writeBuffer(buffer, 76, new Uint32Array([p.oldColors ?? 0]));
     return buffer;
   }
 }

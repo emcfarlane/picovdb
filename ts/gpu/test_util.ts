@@ -6,7 +6,7 @@ import type { EmitResult } from './emit.ts';
 import { emptyOpGrid, type OpGrid } from './opgrid.ts';
 import { createU32Buffer } from './device.ts';
 import * as gpu from '../gen/gpu.ts';
-import { LEAF_U32, LOWER_U32, UPPER_U32, VALUES_START, gridLeaves, type Format, type PicoVDBFile } from '../picovdb.ts';
+import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, gridLeaves, type Format, type PicoVDBFile } from '../picovdb.ts';
 
 /** Fast equality for large typed arrays. assert.deepEqual takes minutes at this size. */
 export function assertU32ArrayEqual(got: Uint32Array, expected: Uint32Array, label: string): void {
@@ -72,17 +72,22 @@ function shiftNodes(nodes: Uint32Array, words: number, by: [number, number, numb
 
 /** A file with one f32 grid of half width 3, with its values in another format. */
 export function storedAs(file: PicoVDBFile, format: Format): PicoVDBFile {
-  const distances = new Float32Array(file.values.buffer).slice(2);
+  const { colors } = file.grids[0];
+  const painted = colors !== NONE;
+  const distances = new Float32Array(file.values.buffer).slice(2, painted ? colors : undefined);
   const max = { u8: 255, u16: 65535, f16: 1, f32: 1 }[format];
   const integer = max > 1;
   const first = VALUES_START / FORMAT_SIZE[format];
-  const values = new Uint8Array(Math.ceil((VALUES_START + distances.length * FORMAT_SIZE[format]) / 16) * 16);
+  const end = Math.ceil((VALUES_START + distances.length * FORMAT_SIZE[format]) / 4) * 4;
+  const paint = file.values.subarray(painted ? colors * 4 : file.values.length);
+  const values = new Uint8Array(Math.ceil((end + paint.length) / 16) * 16);
+  values.set(paint, end);
   const stored = { u8: Uint8Array, u16: Uint16Array, f16: Float16Array, f32: Float32Array }[format];
   new stored(values.buffer).set(integer ? distances.map((v) => Math.round(((v + 3) / 6) * max)) : distances, first);
   const range = integer ? { valueMin: -3, valueScale: Math.fround(6 / max) } : { valueMin: 0, valueScale: 1 };
   return {
     names: file.names,
-    grids: [{ ...file.grids[0], ...range, format: FORMATS.indexOf(format) }],
+    grids: [{ ...file.grids[0], ...range, format: FORMATS.indexOf(format), colors: painted ? end / 4 : NONE }],
     roots: file.roots,
     uppers: shiftNodes(file.uppers, UPPER_U32, [0, 0, first - 2]),
     lowers: shiftNodes(file.lowers, LOWER_U32, [0, 0, first - 2]),
@@ -95,13 +100,15 @@ export function storedAs(file: PicoVDBFile, format: Format): PicoVDBFile {
 export function joinFiles(a: PicoVDBFile, b: PicoVDBFile): PicoVDBFile {
   const join = (x: Uint32Array, y: Uint32Array) => new Uint32Array([...x, ...y]);
   // The second file's values follow the first's, without the bytes that no value uses.
-  const values = (a.values.length - VALUES_START) / FORMAT_SIZE[FORMATS[b.grids[0].format]];
+  const bytes = a.values.length - VALUES_START;
+  const values = bytes / FORMAT_SIZE[FORMATS[b.grids[0].format]];
+  const { colors } = b.grids[0];
   const upper = a.uppers.length / UPPER_U32;
   const lower = a.lowers.length / LOWER_U32;
   const leaf = a.leaves.length / LEAF_U32;
   return {
     names: [...a.names, ...b.names],
-    grids: [...a.grids, { ...b.grids[0], upperStart: upper }],
+    grids: [...a.grids, { ...b.grids[0], upperStart: upper, colors: colors === NONE ? NONE : colors + bytes / 4 }],
     roots: join(a.roots, b.roots),
     uppers: join(a.uppers, shiftNodes(b.uppers, UPPER_U32, [lower, 0, values])),
     lowers: join(a.lowers, shiftNodes(b.lowers, LOWER_U32, [leaf, upper, values])),
@@ -201,6 +208,7 @@ export function packGrid(device: GPUDevice, keys: Uint32Array, values: Float32Ar
     leaves: createU32Buffer(device, new Uint32Array(leaves)),
     data: createU32Buffer(device, new Uint32Array(f32.buffer)),
     leafCount: outKeys.length,
+    colorCount: 0,
     activeVoxels: data.length - 2,
     leafMin: [0, 0, 0],
     leafMax: [1023, 1023, 1023],

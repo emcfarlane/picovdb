@@ -28,6 +28,8 @@ export interface Grid {
   inside: number;
   /** What its values mean. */
   kind: number;
+  /** The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each. */
+  colors: number;
 }
 export const Grid: $.Type<Grid> = $.record(64, 4, () => ({
   upperStart: [0, $.u32],
@@ -41,6 +43,7 @@ export const Grid: $.Type<Grid> = $.record(64, 4, () => ({
   outside: [48, $.f32],
   inside: [52, $.f32],
   kind: [56, $.u32],
+  colors: [60, $.u32],
 }));
 
 /** What a grid's values mean. Distances are in voxels, negative inside. */

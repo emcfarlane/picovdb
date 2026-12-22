@@ -21,7 +21,7 @@ export class Signer {
   constructor(device: GPUDevice, sorter: Sorter = new Sorter(device)) {
     this.device = device;
     this.sorter = sorter;
-    this.kernels = new Kernels(device, 'sign', indexWgsl + signWgsl, ['count_crossings', 'emit_crossings', 'sign_leaves']);
+    this.kernels = new Kernels(device, 'sign', indexWgsl + signWgsl);
   }
 
   /** Inside masks of the binned leaves. The result's buffer belongs to scratch. */

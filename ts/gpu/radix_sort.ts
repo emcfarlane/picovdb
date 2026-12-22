@@ -26,7 +26,7 @@ export class Sorter {
   constructor(device: GPUDevice, scanner: Scanner = new Scanner(device)) {
     this.device = device;
     this.scanner = scanner;
-    this.kernels = new Kernels(device, 'unique', indexWgsl + uniqueWgsl, ['mark', 'compact']);
+    this.kernels = new Kernels(device, 'unique', indexWgsl + uniqueWgsl);
     this.layout = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },

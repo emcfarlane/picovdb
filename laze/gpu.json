@@ -20,7 +20,7 @@
     "outside": { "$type": "f32", "$doc": "The value at index 0." },
     "inside": { "$type": "f32", "$doc": "The value at index 1." },
     "kind": { "$type": "u32", "$doc": "What its values mean." },
-    "pad": "u32" },
+    "colors": { "$type": "u32", "$doc": "The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each." } },
   "vec3i": { "$type": "list", "of": "s32", "len": 3 },
 
   "root": { "$type": "record",

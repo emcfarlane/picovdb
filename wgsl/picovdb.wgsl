@@ -6,7 +6,8 @@
 //@group(0) @binding(4) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
 //@group(0) @binding(5) var<storage> picovdb_buffer: array<u32>;
 
-// The structs of the arrays are in gen/gpu.wgsl, which goes before this file.
+// The structs of the arrays are in gen/gpu.wgsl and the color functions in
+// color.wgsl. Both go before this file.
 
 struct PicoVDBLevelIndex {
   level: u32,  // Level of value found
@@ -411,6 +412,40 @@ fn picovdbGetSurfaceIndex(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) -
     return (*leaf).surfaceBase
         + (word.counts >> 16u)
         + countOneBits(preceding);
+}
+
+// The paint of a surface voxel, by its index from picovdbGetSurfaceIndex: a
+// linear color, and in alpha how much of the voxel it covers. All zeros in a
+// grid without paint.
+fn picovdbGetColor(gridIndex: u32, surfaceIndex: u32) -> vec4f {
+    let first = picovdb_grids[gridIndex].colors;
+    if (first == PICOVDB_INVALID_INDEX) { return vec4f(0.0); }
+    let color = unpack4x8unorm(picovdb_buffer[first + surfaceIndex]);
+    return vec4f(picovdbLinearFromSrgb(color.rgb), color.a);
+}
+
+// The paint at a point on the surface, such as a ray's hit: a blend of the
+// surface voxels around it, by how near their centers are.
+fn picovdbSampleColor(acc: ptr<function, PicoVDBReadAccessor>, pos: vec3f) -> vec4f {
+    if (picovdb_grids[(*acc).grid].colors == PICOVDB_INVALID_INDEX) { return vec4f(0.0); }
+    let corner = floor(pos - 0.5);
+    let f = pos - 0.5 - corner;
+    var light = vec3f(0.0);
+    var paint = 0.0;
+    var total = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        let at = vec3u(i >> 2u, (i >> 1u) & 1u, i & 1u);
+        let ijk = vec3i(corner) + vec3i(at);
+        if (!picovdbReadAccessorGetLevelIndex(acc, ijk).isSurface) { continue; }
+        let along = select(1.0 - f, f, at == vec3u(1u));
+        let weight = along.x * along.y * along.z;
+        let color = picovdbGetColor((*acc).grid, picovdbGetSurfaceIndex(acc, ijk));
+        light += color.rgb * color.a * weight;
+        paint += color.a * weight;
+        total += weight;
+    }
+    if (paint == 0.0) { return vec4f(0.0); }
+    return vec4f(light / paint, paint / total);
 }
 
 // Zero-crossing detection for level set raymarching.

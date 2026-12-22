@@ -1,7 +1,8 @@
 // Loads a grid of a picovdb file into the op layer. The host orders the
 // leaves by key. gather_leaves copies the leaf nodes in that order.
 // convert_values turns the values into f32 and scales them to the op layer's
-// half width. They stay in file order, after the two background values.
+// half width. They stay in file order, after the two background values, and
+// so do the colors that the host copies.
 
 struct LoadParams {
     leaf_count: u32,
@@ -28,6 +29,7 @@ fn gather_leaves(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocatio
     }
     let src = order[j] * LEAF_U32;
     let dst = j * LEAF_U32;
+    out_leaves[dst] = leaves[src];
     out_leaves[dst + 2u] = 2u + leaves[src + 2u] - params.value_start;
     for (var k = 4u; k < LEAF_U32; k = k + 1u) {
         out_leaves[dst + k] = leaves[src + k];

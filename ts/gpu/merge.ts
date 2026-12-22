@@ -4,7 +4,7 @@
 import mergeWgsl from '../../wgsl/merge.wgsl' with { type: 'text' };
 import { Scratch, createStorage } from './device.ts';
 import { Kernels, submitCopies, submitPass } from './kernels.ts';
-import { preludeWgsl, readerWgsl, writeOpGrid, type OpGrid } from './opgrid.ts';
+import { colorStart, colorsWgsl, preludeWgsl, readerWgsl, writeOpGrid, type OpGrid } from './opgrid.ts';
 import { Sorter } from './radix_sort.ts';
 
 export interface MergeInput {
@@ -35,8 +35,8 @@ export class Merger {
   constructor(device: GPUDevice, sorter: Sorter = new Sorter(device)) {
     this.device = device;
     this.sorter = sorter;
-    const code = preludeWgsl + readerWgsl('a', 'params.a_count') + readerWgsl('b', 'params.b_count') + mergeWgsl;
-    this.kernels = new Kernels(device, 'merge', code, ['merge_masks', 'csg_mark', 'csg_apply', 'opgrid_compact']);
+    const code = preludeWgsl + readerWgsl('a', 'params.a_count') + readerWgsl('b', 'params.b_count') + mergeWgsl + colorsWgsl;
+    this.kernels = new Kernels(device, 'merge', code);
   }
 
   /** Topology merge: the union of the leaf tables with ORed masks. */
@@ -58,6 +58,7 @@ export class Merger {
     const { keys, count } = await this.unionKeys(a, b);
     scratch.own(keys);
     const params = this.params(scratch, a.leafCount, b.leafCount, count, opts.halfWidth, CSG_OPS[opts.op ?? 'union']);
+    this.device.queue.writeBuffer(params, 20, new Uint32Array([colorStart(a), colorStart(b)]));
     const bindings = { 0: params, 4: a.leafKeys, 10: a.leaves, 11: a.data, 6: b.leafKeys, 12: b.leaves, 13: b.data };
     return await writeOpGrid(this.kernels, this.sorter.scanner, {
       candKeys: keys,
@@ -67,6 +68,7 @@ export class Merger {
       leafMax: a.leafMax.map((v, i) => Math.max(v, b.leafMax[i])) as [number, number, number],
       mark: { name: 'csg_mark', bindings: { ...bindings, 3: keys } },
       apply: { name: 'csg_apply', bindings },
+      colors: a.colorCount + b.colorCount > 0 ? bindings : undefined,
     });
   }
 

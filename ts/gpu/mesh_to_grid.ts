@@ -46,7 +46,7 @@ export class Binner {
   constructor(device: GPUDevice, sorter: Sorter = new Sorter(device)) {
     this.device = device;
     this.sorter = sorter;
-    this.kernels = new Kernels(device, 'mesh_to_grid', indexWgsl + binWgsl, ['transform_points', 'count_pairs', 'emit_pairs']);
+    this.kernels = new Kernels(device, 'mesh_to_grid', indexWgsl + binWgsl);
   }
 
   /** Bins a mesh. The result's buffers belong to scratch. */

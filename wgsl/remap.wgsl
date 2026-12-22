@@ -26,7 +26,7 @@ struct RemapParams {
     nb_dims: vec3<i32>,
     pad1: u32,
     delta: vec3<i32>, // rebase, leaf units
-    pad2: u32,
+    old_colors: u32, // index of the first color in old_data
 }
 
 @group(0) @binding(0) var<uniform> params: RemapParams;
@@ -149,4 +149,55 @@ fn apply(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) li
             k = k + 1u;
         }
     }
+}
+
+// Index in old_data of the color of an old voxel, or NOT_FOUND when it is
+// not a surface voxel.
+fn oldColorIndex(ijk: vec3<i32>) -> u32 {
+    let leaf = ijk >> vec3<u32>(3u);
+    if (any(leaf < vec3<i32>(0)) || any(leaf > vec3<i32>(1023))) {
+        return NOT_FOUND;
+    }
+    return old_colorIndex(params.old_colors, old_find(pack(leaf)), voxelOffset(ijk));
+}
+
+// A translation moves the surface voxels as they are. After an offset, the
+// old surface is amount away along the normal, and the color comes from the
+// surface voxel nearest to that point.
+fn newColor(j: u32, n: u32) -> u32 {
+    if (params.mode == 1u) {
+        let index = oldColorIndex((unpack(w_keys[j]) << vec3<u32>(3u)) + voxelLocal(n) - params.shift);
+        if (index == NOT_FOUND) {
+            return 0u;
+        }
+        return old_data[index];
+    }
+    let point = surfacePoint(j, n);
+    let old_point = point.position - (point.normal * params.amount);
+    let center = vec3<i32>(floor(old_point));
+    // The normal is less exact at creases, so look further out if need be.
+    let reach = i32(ceil(abs(params.amount))) + 2;
+    for (var r = 0; r <= reach; r = r + 1) {
+        var nearest = NOT_FOUND;
+        var nearest_d = 1e9;
+        for (var x = -r; x <= r; x = x + 1) {
+            for (var y = -r; y <= r; y = y + 1) {
+                // Inside the cube only its two z faces are new.
+                let on_side = abs(x) == r || abs(y) == r;
+                for (var z = -r; z <= r; z = z + select(2 * r, 1, on_side)) {
+                    let ijk = center + vec3<i32>(x, y, z);
+                    let index = oldColorIndex(ijk);
+                    let d = distance(vec3<f32>(ijk) + 0.5, old_point);
+                    if (index != NOT_FOUND && d < nearest_d) {
+                        nearest = index;
+                        nearest_d = d;
+                    }
+                }
+            }
+        }
+        if (nearest != NOT_FOUND) {
+            return old_data[nearest];
+        }
+    }
+    return 0u;
 }

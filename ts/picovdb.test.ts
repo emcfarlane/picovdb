@@ -3,7 +3,7 @@
 import { expect, test } from 'bun:test';
 import * as gpu from './gen/gpu.ts';
 import { mulberry32 } from './gpu/test_util.ts';
-import { LEAF_U32, LOWER_U32, UPPER_U32, VALUES_START, decodePicoVDB, encodePicoVDB, fetchPicoVDB, gridBytes, gridLeaves, popcount, rootKey, rootOrigin, type Format, type PicoVDBFile, type PicoVDBGrid } from './picovdb.ts';
+import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, decodePicoVDB, encodePicoVDB, fetchPicoVDB, gridBytes, gridLeaves, popcount, rootKey, rootOrigin, type Format, type PicoVDBFile, type PicoVDBGrid } from './picovdb.ts';
 
 const SIZE: Record<Format, number> = { u8: 1, u16: 2, f16: 2, f32: 4 };
 
@@ -37,14 +37,14 @@ class Builder {
   }
 
   /** One level of a grid: per upper node, the slots of its lowers, and per lower the slots of its leaves. */
-  grid(format: Format, kind: number, coarser: number, uppers: { origin: number[]; lowers: [number, number[]][] }[]): void {
+  grid(format: Format, kind: number, coarser: number, uppers: { origin: number[]; lowers: [number, number[]][] }[], painted = false): void {
     const { file } = this;
     this.size = SIZE[format];
     this.surface = 0;
     while (file.values.length % 4) file.values.push(0);
     const value = () => file.values.length / this.size;
     const max = { u8: 255, u16: 65535, f16: 1, f32: 1 }[format];
-    file.grids.push({ upperStart: file.roots.length / 2, upperCount: uppers.length, coarser, format: gpu.Format.cases.indexOf(format), boundsMin: [-9, 0, 7], valueMin: -3, boundsMax: [100, 200, 300], valueScale: Math.fround(6 / max), outside: 3, inside: -3, kind });
+    file.grids.push({ upperStart: file.roots.length / 2, upperCount: uppers.length, coarser, format: gpu.Format.cases.indexOf(format), boundsMin: [-9, 0, 7], valueMin: -3, boundsMax: [100, 200, 300], valueScale: Math.fround(6 / max), outside: 3, inside: -3, kind, colors: NONE });
     for (const { origin, lowers } of uppers) {
       const upper = file.roots.length / 2;
       file.roots.push(...rootKey(origin));
@@ -55,6 +55,10 @@ class Builder {
         for (const leafSlot of leaves) this.node(file.leaves, [this.surface, lower, value(), leafSlot], 16, [], 0.7);
       }
     }
+    if (!painted) return;
+    while (file.values.length % 4) file.values.push(0);
+    file.grids[file.grids.length - 1].colors = file.values.length / 4;
+    for (let i = 0; i < this.surface * 4; i++) file.values.push(Math.floor(this.random() * 256));
   }
 
   done(names: string[]): PicoVDBFile {
@@ -72,26 +76,26 @@ const twoUppers = [
 for (const format of ['u8', 'u16', 'f16', 'f32'] as const) {
   test(`${format} values, constant slots, and empty nodes read back as written`, async () => {
     const builder = new Builder(1);
-    builder.grid(format, 1, 0xffffffff, twoUppers);
+    builder.grid(format, 1, NONE, twoUppers);
     const file = builder.done(['fog']);
     for (const compression of ['gzip', 'none'] as const) expect(await decodePicoVDB(await encodePicoVDB(file, { compression }))).toEqual(file);
   });
 }
 
-/** Three grids of different formats. The second has three levels, the third has two. */
+/** Three grids of different formats. The second is painted and has three levels, the third has two. */
 function levelsFile(): PicoVDBFile {
   const builder = new Builder(2);
   const one = [{ origin: [0, 0, 0], lowers: [[3, [1, 2]]] as [number, number[]][] }];
-  builder.grid('f32', 0, 0xffffffff, twoUppers);
-  builder.grid('u8', 0, 3, twoUppers);
+  builder.grid('f32', 0, NONE, twoUppers);
+  builder.grid('u8', 0, 3, twoUppers, true);
   builder.grid('u16', 1, 4, one);
-  builder.grid('u8', 0, 5, one);
-  builder.grid('u16', 1, 0xffffffff, [{ origin: [0, 0, 0], lowers: [] }]);
-  builder.grid('u8', 0, 0xffffffff, one);
+  builder.grid('u8', 0, 5, one, true);
+  builder.grid('u16', 1, NONE, [{ origin: [0, 0, 0], lowers: [] }]);
+  builder.grid('u8', 0, NONE, one, true);
   return builder.done(['a', 'b', 'grün']);
 }
 
-test('grids keep their names and levels', async () => {
+test('grids keep their names, levels and paint', async () => {
   const file = levelsFile();
   const bytes = await encodePicoVDB(file);
   expect(await decodePicoVDB(bytes)).toEqual(file);
@@ -103,6 +107,9 @@ test('levels of one grid share a value range', async () => {
   const file = levelsFile();
   file.grids[3].valueMin = 0;
   await expect(encodePicoVDB(file)).rejects.toThrow('the levels of grid 1 differ in valueMin');
+  file.grids[3].valueMin = file.grids[1].valueMin;
+  file.grids[3].colors = NONE;
+  await expect(encodePicoVDB(file)).rejects.toThrow('only some levels of grid 1 have paint');
 });
 
 test('gridLeaves splits the arrays by grid', () => {
@@ -110,12 +117,17 @@ test('gridLeaves splits the arrays by grid', () => {
   const ranges = file.grids.map((_, i) => gridLeaves(file, i));
   expect(ranges.map((r) => [r.leafStart, r.leafCount])).toEqual([[0, 7], [7, 7], [14, 2], [16, 2], [18, 0], [18, 2]]);
   // Each value of a leaf is in its grid's range.
-  for (const { leafStart, leafCount, valueStart, valueEnd } of ranges) {
+  for (const { leafStart, leafCount, valueStart, valueEnd, surfaceVoxels } of ranges) {
     for (let i = leafStart; i < leafStart + leafCount; i++) {
       expect(file.leaves[i * LEAF_U32 + 2]).toBeGreaterThanOrEqual(valueStart);
       expect(file.leaves[i * LEAF_U32 + 2]).toBeLessThanOrEqual(valueEnd);
+      expect(file.leaves[i * LEAF_U32]).toBeLessThanOrEqual(surfaceVoxels);
     }
   }
+  // The colors of a u8 grid lie between its last value and the first of the u16 grid after it.
+  const { colors } = file.grids[1];
+  expect(colors * 4).toBeGreaterThanOrEqual(ranges[1].valueEnd);
+  expect((colors + ranges[1].surfaceVoxels) * 4).toBe(file.uppers[file.grids[2].upperStart * UPPER_U32 + 2] * 2);
   expect(() => gridLeaves(file, 6)).toThrow('grid 6 of a file with 6');
 });
 

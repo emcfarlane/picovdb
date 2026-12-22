@@ -18,7 +18,7 @@ export class Rasterizer {
 
   constructor(device: GPUDevice) {
     this.device = device;
-    this.kernels = new Kernels(device, 'rasterize', indexWgsl + rasterWgsl, ['rasterize']);
+    this.kernels = new Kernels(device, 'rasterize', indexWgsl + rasterWgsl);
   }
 
   /** One slab of 512 squared distances per leaf as f32 bits. The result belongs to scratch. */

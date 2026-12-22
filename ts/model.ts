@@ -7,7 +7,7 @@
 // intermediates, so only the solids you keep need destroying. All
 // coordinates are voxels.
 //
-//   import { Space, box, cylinder, sphere } from '@emcfarlane/picovdb/model';
+//   import { Space, box, color, cylinder, sphere } from '@emcfarlane/picovdb/model';
 //
 //   // const device = await adapter.requestDevice({ requiredLimits: gridLimits(adapter) });
 //   const space = new Space(device, { halfWidth: 3 });
@@ -22,6 +22,10 @@
 //   using bunny = space.fromPvdb(await fetchPicoVDB('bunny.pvdb'));
 //   using shell = await bunny.offset(2).subtract(bunny).translate([0, 0, -10]);
 //
+//   // Paint the surface. Each voxel keeps its color through later edits, and
+//   // what an edit adds or cuts has the paint of the solid that did it.
+//   using red = await bolt.paint(color([0.8, 0.1, 0.1]));
+//
 //   // Outputs: file bytes, or the picovdb tree left on the GPU for a renderer.
 //   await Bun.write('shell.pvdb', await shell.toPvdb());
 //   const tree = await shell.toTree(); // grid, roots, uppers, lowers, leaves, values
@@ -34,6 +38,7 @@ import { Scratch, checkGridLimits, gridLimits, readBackU32 } from './gpu/device.
 import { Emitter, destroyTree, type EmitResult } from './gpu/emit.ts';
 import { Loader } from './gpu/load.ts';
 import { Merger, type CsgOp } from './gpu/merge.ts';
+import { Painter, color, triplanar, type Paint } from './gpu/paint.ts';
 import { Binner } from './gpu/mesh_to_grid.ts';
 import { copyOpGrid, destroyOpGrid, emptyOpGrid, type OpGrid } from './gpu/opgrid.ts';
 import { Sorter } from './gpu/radix_sort.ts';
@@ -41,15 +46,19 @@ import { Rasterizer } from './gpu/rasterize.ts';
 import { Remapper } from './gpu/remap.ts';
 import { Signer } from './gpu/sign.ts';
 import { Stamper, box, capsule, cylinder, sphere, type Shape, type Vec3 } from './gpu/stamp.ts';
-import { LEAF_U32, LOWER_U32, UPPER_U32, encodePicoVDB, type PicoVDBFile } from './picovdb.ts';
+import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, encodePicoVDB, type PicoVDBFile } from './picovdb.ts';
 
-export type { Shape, Vec3, OpGrid };
+export type { Paint, Shape, Vec3, OpGrid };
 
 // Shapes are plain values: a WGSL distance function by name, its
 // arguments, and its bounds. They stamp straight into a solid as
 // operands, or become a solid with space.solid(shape). These make the
 // built-in shapes; SpaceOptions.shapes adds your own functions.
 export { box, capsule, cylinder, sphere };
+
+// Paints work the same way: these make the built-in ones, and
+// SpaceOptions.paints adds your own functions.
+export { color, triplanar };
 
 // The limits to request for a device that a Space can use.
 export { gridLimits };
@@ -73,6 +82,13 @@ export interface SpaceOptions {
    * distance in voxels.
    */
   shapes?: string;
+  /**
+   * WGSL functions of the form `fn name(p: vec3f, n: vec3f) -> vec4f` to
+   * use as paints by name. See Paint. They can call
+   * `picovdbTriplanar(p, n, size)`, which projects the paint's image, and
+   * `picovdbLinearFromSrgb(color)`.
+   */
+  paints?: string;
 }
 
 const KEY_RANGE = 1024;
@@ -121,6 +137,7 @@ export class Space {
   readonly stamper: Stamper;
   readonly remapper: Remapper;
   readonly loader: Loader;
+  readonly painter: Painter;
   private readonly binner: Binner;
   private readonly rasterizer: Rasterizer;
   private readonly signer: Signer;
@@ -140,6 +157,7 @@ export class Space {
     this.stamper = new Stamper(device, sorter, opts.shapes);
     this.remapper = new Remapper(device, sorter, this.binner, this.rasterizer);
     this.loader = new Loader(device);
+    this.painter = new Painter(device, sorter, opts.paints);
   }
 
   /** A solid with no leaves. */
@@ -219,6 +237,15 @@ export class Solid {
     return new Op(this.space, () => offset(this, amount));
   }
 
+  /**
+   * Paints the surface, over the colors it has. Edits keep the colors.
+   * A shape that adds or cuts leaves its part bare. For a painted cut,
+   * paint it as a solid first: `space.solid(shape).paint(...)`.
+   */
+  paint(paint: Paint): Op {
+    return new Op(this.space, () => paintSolid(this, paint));
+  }
+
   /** Translates by whole voxels. */
   translate(shift: Vec3): Op {
     return new Op(this.space, () => translate(this, shift));
@@ -281,6 +308,10 @@ export class Op implements PromiseLike<Solid> {
 
   translate(shift: Vec3): Op {
     return this.then_((s) => translate(s, shift));
+  }
+
+  paint(paint: Paint): Op {
+    return this.then_((s) => paintSolid(s, paint));
   }
 
   then<R1 = Solid, R2 = never>(
@@ -360,6 +391,12 @@ async function translate(self: Solid, shift: Vec3): Promise<Solid> {
   return new Solid(space, out, bounds);
 }
 
+async function paintSolid(self: Solid, paint: Paint): Promise<Solid> {
+  if (self.leafCount === 0) return copy(self);
+  const { space } = self;
+  return new Solid(space, await space.painter.paint(self.grid, paint, space.halfWidth), self.bounds);
+}
+
 /** The solid's grid keyed from an origin that fits bounds. It shares the solid's leaves and values, and scratch owns any new keys. */
 function rebased(scratch: Scratch, self: Solid, bounds: Bounds): OpGrid {
   const origin = originFor(bounds);
@@ -377,7 +414,7 @@ async function readTree(device: GPUDevice, tree: PicoVDBTree, name: string): Pro
     readBackU32(device, tree.uppers, tree.upperCount * UPPER_U32),
     readBackU32(device, tree.lowers, tree.lowerCount * LOWER_U32),
     readBackU32(device, tree.leaves, tree.leafCount * LEAF_U32),
-    readBackU32(device, tree.values, 2 + tree.activeVoxels),
+    readBackU32(device, tree.values, 2 + tree.activeVoxels + (tree.grid.colors === NONE ? 0 : tree.surfaceVoxels)),
   ]);
   return { names: [name], grids: [tree.grid], roots, uppers, lowers, leaves, values: new Uint8Array(values.buffer) };
 }

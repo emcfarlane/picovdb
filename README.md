@@ -16,6 +16,7 @@ Compact sparse volumetric data format optimized for WebGPU real-time rendering.
 - **WebGPU-native** data layout with WGSL shader library
 - **32-bit addressing** for better GPU compatibility
 - **Fast traversal** with hierarchical raymarching (HDDA)
+- **Paint.** A surface can have a color per voxel, which edits carry along
 
 This repository includes, WGSL shader library, Typescript loader, GPU Modelling
 API, converter from NanoVDB and STL files.
@@ -33,6 +34,9 @@ of the same tree:
   differences and every 128³ region is compressed on its own, so that a
   reader can fetch only the parts in view (the library loads whole files for
   now). Counts and offsets are worked out on loading.
+
+A painted grid also has an RGBA color for each surface voxel, one whose cell
+the surface passes through. The colors come after the grid's values.
 
 Distances count in voxels. A file has no voxel size or world transform: the
 scale and place of a volume belong to the scene that shows it.
@@ -103,6 +107,16 @@ let hit = picovdbHDDAZeroCrossing(
 distance *= level.scale;
 ```
 
+On a painted grid, read the color at the hit. It is linear, and alpha is how
+much paint covers the material: 0 where the surface is bare.
+
+```wgsl
+// The position is in voxels of the grid that the accessor reads, so before
+// distance is scaled.
+let paint = picovdbSampleColor(&accessor, ray_origin / level.scale + ray_direction * distance);
+let albedo = mix(material.color, paint.rgb, paint.a);
+```
+
 ## Modelling
 
 Grids can be edited with Constructive Solid Geometry (CSG). Modelling
@@ -156,8 +170,43 @@ A function takes absolute voxel coordinates, reads its arguments from
 `args`, an `array<vec4f, 8>`, and returns the signed distance in voxels.
 Adding needs bounds. Carving does not, but bounds make it faster.
 
+### Paint
+
+`paint` gives each voxel of the surface a color. The color stays with the
+surface through later edits, and what an edit adds or cuts has the paint of
+the solid that did it:
+
+```ts
+import { Space, color, sphere, triplanar } from '@emcfarlane/picovdb/model';
+
+using stone = await bunny.paint(triplanar(texture, 200)); // an image, repeated every 200 voxels
+using cutter = await space.solid(sphere([0, 300, 200], 80)).paint(color([0.8, 0.1, 0.1]));
+using bitten = await stone.subtract(cutter); // the bite is red
+```
+
+`triplanar` projects an image along each axis, so a volume needs no texture
+coordinates. Give the texture mip levels when it has more texels than the
+surface has voxels. A shape that is not made into a solid first is bare.
+
+A paint is a WGSL function as well. It gets a point on the surface and the
+normal there, and returns a linear color, with how much it covers in alpha:
+
+```ts
+const space = new Space(device, {
+  paints: /* wgsl */ `
+    fn snow(p: vec3f, n: vec3f) -> vec4f {
+      return vec4f(1.0, 1.0, 1.0, smoothstep(args[0].x, 1.0, n.y));
+    }
+  `,
+});
+using winter = await space.solid(sphere([0, 0, 0], 40)).paint(color([0.3, 0.25, 0.2])).paint({ fn: 'snow', args: [0.5] });
+```
+
+It reads its arguments from `args` and its image from `image`. See `Paint` in
+[`ts/gpu/paint.ts`](ts/gpu/paint.ts).
+
 **Try it in the demo.** The [live demo](https://emcfarlane.github.io/picovdb/demo/)
-exposes `space`, `scene.solid`, and the shape functions in the browser
+exposes `space`, `scene.solid`, and the shape and paint functions in the browser
 console. `scene.solid` is the loaded model. Assign a solid or an op to render it. The following
 makes a half shell out of the model:
 
@@ -185,7 +234,13 @@ zig build
 Both commands add coarser levels until one is at most 128 voxels across.
 `--levels <n>` sets how many to add at most, and `--levels 0` adds none.
 Parts of a surface that are thinner than a voxel of a level are missing
-from it. Files saved with `toPvdb` have no coarser levels yet.
+from it. A painted level has the mean color of the voxels it covers.
+
+Files saved with `toPvdb` have only the full resolution. Add the levels with:
+
+```bash
+./zig-out/bin/picovdb levels input.pvdb output.pvdb
+```
 
 ## Development
 

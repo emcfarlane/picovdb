@@ -3,11 +3,11 @@
 // grid.
 
 import emitWgsl from '../../wgsl/emit.wgsl' with { type: 'text' };
-import { LEAF_U32, LOWER_U32, UPPER_U32, distanceGrid, type PicoVDBGrid } from '../picovdb.ts';
+import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, distanceGrid, type PicoVDBGrid } from '../picovdb.ts';
 import { Scratch, createStorage, readBackTotals, readBackU32 } from './device.ts';
 import { Kernels, submitCopies, submitPass, type Bindings } from './kernels.ts';
 import type { BinResult } from './mesh_to_grid.ts';
-import { destroyOpGrid, preludeWgsl, readerWgsl, writeOpGrid, type OpGrid } from './opgrid.ts';
+import { colorStart, destroyOpGrid, preludeWgsl, readerWgsl, writeOpGrid, type OpGrid } from './opgrid.ts';
 import { Sorter } from './radix_sort.ts';
 import type { SignResult } from './sign.ts';
 
@@ -23,7 +23,7 @@ export interface EmitResult {
   uppers: GPUBuffer;
   lowers: GPUBuffer;
   leaves: GPUBuffer;
-  /** f32 values. The first two are unused. */
+  /** f32 values. The first two are unused. The colors of a painted grid follow them. */
   values: GPUBuffer;
   leafCount: number;
   lowerCount: number;
@@ -41,11 +41,7 @@ export class Emitter {
     this.device = device;
     this.sorter = sorter;
     const nodeSizes = `const LOWER_U32: u32 = ${LOWER_U32}u;\nconst UPPER_U32: u32 = ${UPPER_U32}u;\n`;
-    this.kernels = new Kernels(device, 'emit', preludeWgsl + readerWgsl('cand', 'params.cand_count') + nodeSizes + emitWgsl, [
-      'classify_mark', 'classify_apply', 'opgrid_compact', 'leaf_stats', 'hier_lo', 'hier_hi', 'reorder_final',
-      'leaf_value_counts', 'mark_lower', 'compact_lower', 'mark_upper', 'compact_upper',
-      'surface', 'write_leaves', 'write_data', 'write_lowers', 'write_uppers', 'write_roots',
-    ]);
+    this.kernels = new Kernels(device, 'emit', preludeWgsl + readerWgsl('cand', 'params.cand_count') + nodeSizes + emitWgsl);
   }
 
   /** The tree of a converted mesh. The caller owns the result. */
@@ -138,13 +134,17 @@ export class Emitter {
     const uppers = createStorage(device, upperCount * UPPER_U32 * 4, 'tree uppers');
     const lowers = createStorage(device, lowerCount * LOWER_U32 * 4, 'tree lowers');
     const leaves = createStorage(device, cand * LEAF_U32 * 4, 'tree leaves');
-    const values = createStorage(device, (2 + activeVoxels) * 4, 'tree values');
+    const colors = 2 + activeVoxels;
+    const values = createStorage(device, (colors + grid.colorCount) * 4, 'tree values');
+    device.queue.writeBuffer(params, 28, new Uint32Array([colorStart(grid)]));
+    device.queue.writeBuffer(params, 44, new Uint32Array([colors]));
     submitPass(device, (pass) => {
       run(pass, 'compact_upper', lowerCount, { 7: flags, 17: lowerKeys, 20: upperKeys, 21: upperFirst });
       run(pass, 'surface', cand + 1, { ...reader, 9: finalCand, 13: surfMasks, 14: surfCounts });
       scanner.plan(scratch, surfCounts, cand + 1).encode(pass);
       run(pass, 'write_leaves', cand, { 2: grid.leaves, 8: finalKeys, 9: finalCand, 10: valueCounts, 13: surfMasks, 14: surfCounts, 15: leaves, 18: lowerFirst });
       run(pass, 'write_data', cand, { 2: grid.leaves, 3: grid.data, 5: bandCounts, 9: finalCand, 10: valueCounts, 16: values });
+      if (grid.colorCount > 0) run(pass, 'write_colors', cand, { 2: grid.leaves, 3: grid.data, 9: finalCand, 14: surfCounts, 16: values });
       run(pass, 'write_lowers', lowerCount, { ...reader, 10: valueCounts, 17: lowerKeys, 18: lowerFirst, 19: lowers, 21: upperFirst });
       run(pass, 'write_uppers', upperCount, { ...reader, 19: lowers, 20: upperKeys, 21: upperFirst, 22: uppers, 28: flatLower });
       run(pass, 'write_roots', upperCount, { 20: upperKeys, 23: roots });
@@ -152,7 +152,7 @@ export class Emitter {
     const [surfaceVoxels] = await readBackTotals(device, [{ buffer: surfCounts, index: cand }]);
     const box = new Int32Array((await readBackU32(device, bounds, 6)).buffer);
     return {
-      grid: distanceGrid(opts.halfWidth, upperCount, [...box.subarray(0, 3)], [...box.subarray(3)]),
+      grid: { ...distanceGrid(opts.halfWidth, upperCount, [...box.subarray(0, 3)], [...box.subarray(3)]), colors: grid.colorCount > 0 ? colors : NONE },
       roots,
       uppers,
       lowers,

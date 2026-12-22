@@ -5,7 +5,7 @@
 import stampWgsl from '../../wgsl/stamp.wgsl' with { type: 'text' };
 import { Scratch } from './device.ts';
 import { Kernels, submitCopies, submitPass } from './kernels.ts';
-import { emptyOpGrid, preludeWgsl, readerWgsl, writeOpGrid, type OpGrid } from './opgrid.ts';
+import { colorStart, colorsWgsl, emptyOpGrid, preludeWgsl, readerWgsl, writeOpGrid, type OpGrid } from './opgrid.ts';
 import { MAX_SORT_KEYS, Sorter } from './radix_sort.ts';
 
 export type Vec3 = [number, number, number];
@@ -96,6 +96,21 @@ export function cylinder(a: Vec3, b: Vec3, radius: number): Shape {
   return { fn: 'picovdb_cylinder', args: [...a, radius, ...b, 0], bounds: aabb([a, b], radius) };
 }
 
+/** Throws when fn can't be the name of a WGSL function. what says whose it is. */
+export function checkFunctionName(what: string, fn: string): void {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(fn)) throw new Error(`${what} function name ${JSON.stringify(fn)} is not an identifier`);
+}
+
+/** The arguments of a caller's WGSL function, as the uniform `args`. */
+export function packArgs(scratch: Scratch, what: string, args: number[] = []): GPUBuffer {
+  if (args.length > 32) throw new Error(`${what} has more than 32 arguments`);
+  const packed = new Float32Array(32);
+  packed.set(args);
+  const buffer = scratch.uniform(packed.byteLength);
+  scratch.device.queue.writeBuffer(buffer, 0, packed);
+  return buffer;
+}
+
 export interface StampOptions {
   shape: Shape;
   mode: 'add' | 'carve';
@@ -119,9 +134,9 @@ export class Stamper {
   private kernelsFor(fn: string): Promise<Kernels> {
     let kernels = this.kernels.get(fn);
     if (!kernels) {
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(fn)) throw new Error(`shape function name ${JSON.stringify(fn)} is not an identifier`);
-      const code = preludeWgsl + readerWgsl('old', 'params.old_count') + this.shapes + `fn sdf(p: vec3<f32>) -> f32 { return ${fn}(p); }\n` + stampWgsl;
-      kernels = Kernels.compile(this.device, `shape ${fn}`, code, ['generate_candidates', 'mark', 'apply', 'opgrid_compact']);
+      checkFunctionName('shape', fn);
+      const code = preludeWgsl + readerWgsl('old', 'params.old_count') + this.shapes + `fn sdf(p: vec3<f32>) -> f32 { return ${fn}(p); }\n` + stampWgsl + colorsWgsl;
+      kernels = Kernels.compile(this.device, `shape ${fn}`, code);
       this.kernels.set(fn, kernels);
     }
     return kernels;
@@ -130,7 +145,6 @@ export class Stamper {
   async stamp(grid: OpGrid, opts: StampOptions): Promise<OpGrid> {
     const { device } = this;
     const { shape, mode, halfWidth } = opts;
-    if ((shape.args?.length ?? 0) > 32) throw new Error(`shape ${shape.fn} has more than 32 arguments`);
     const kernels = await this.kernelsFor(shape.fn);
     if (mode === 'carve' && grid.leafCount === 0) return emptyOpGrid(device);
     // The box of leaves the shape's band can touch. A carve only changes
@@ -164,10 +178,8 @@ export class Stamper {
     device.queue.writeBuffer(params, 16, new Float32Array([...grid.leafMin.map((v) => v * 8), halfWidth]));
     device.queue.writeBuffer(params, 32, new Int32Array(lo));
     device.queue.writeBuffer(params, 48, new Int32Array(dims));
-    const args = scratch.uniform(128);
-    const packed = new Float32Array(32);
-    packed.set(shape.args ?? []);
-    device.queue.writeBuffer(args, 0, packed);
+    device.queue.writeBuffer(params, 60, new Uint32Array([colorStart(grid)]));
+    const args = packArgs(scratch, `shape ${shape.fn}`, shape.args);
 
     const concat = scratch.storage(concatCount * 4, 'stamp candidates');
     submitCopies(device, [[grid.leafKeys, concat, 0, grid.leafCount * 4]]);
@@ -185,6 +197,7 @@ export class Stamper {
       leafMax: grid.leafMax.map((v, a) => (mode === 'add' ? Math.max(v, hi[a] + grid.leafMin[a]) : v)) as Vec3,
       mark: { name: 'mark', bindings: { ...bindings, 5: keys } },
       apply: { name: 'apply', bindings },
+      colors: grid.colorCount > 0 ? bindings : undefined,
     });
   }
 }

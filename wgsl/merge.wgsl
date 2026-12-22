@@ -12,6 +12,8 @@ struct MergeParams {
     out_count: u32,
     op: u32, // 0 union, 1 intersect, 2 subtract
     half_width: f32,
+    a_colors: u32, // index of the first color in a_data, or 0 when a is bare
+    b_colors: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: MergeParams;
@@ -111,4 +113,19 @@ fn csg_apply(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id
             k = k + 1u;
         }
     }
+}
+
+// The surface of a boolean is that of either input. So the color comes from
+// the one with a surface in this cell. If both have one, it comes from the
+// one that gave the voxel its value.
+fn newColor(j: u32, n: u32) -> u32 {
+    let key = w_keys[j];
+    let a = a_find(key);
+    let b = b_find(key);
+    if (a_onSurface(params.a_colors, a, n)) {
+        if (!b_onSurface(params.b_colors, b, n) || csgValue(unpack(key), a, b, n) == a_leafValue(a, n)) {
+            return a_color(params.a_colors, a, n);
+        }
+    }
+    return b_color(params.b_colors, b, n);
 }

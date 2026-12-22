@@ -20,7 +20,7 @@ export class Pruner {
   constructor(device: GPUDevice, scanner = new Scanner(device)) {
     this.device = device;
     this.scanner = scanner;
-    this.kernels = new Kernels(device, 'prune', indexWgsl + pruneWgsl, ['mark', 'compact']);
+    this.kernels = new Kernels(device, 'prune', indexWgsl + pruneWgsl);
   }
 
   /** The caller owns the result. */

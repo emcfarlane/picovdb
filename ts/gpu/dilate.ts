@@ -23,7 +23,7 @@ export class Dilator {
   constructor(device: GPUDevice, sorter: Sorter = new Sorter(device)) {
     this.device = device;
     this.sorter = sorter;
-    this.kernels = new Kernels(device, 'dilate', indexWgsl + dilateWgsl, ['count_spawn', 'emit_spawn', 'dilate_masks']);
+    this.kernels = new Kernels(device, 'dilate', indexWgsl + dilateWgsl);
   }
 
   /** The caller owns the result. */

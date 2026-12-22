@@ -13,11 +13,11 @@
   "grid": { "$type": "record",
     "name": { "$type": "string", "$doc": "Picks the grid in a file that holds several." },
     "tree": { "$type": "list", "of": "u8", "$doc": "Log2 of the slots per axis of each node, top first. Readers accept 5, 4, 3." },
-    "channels": { "$type": "list", "of": "channel", "$doc": "The first one is the shape: it says which voxels are active." },
+    "channels": { "$type": "list", "of": "channel", "$doc": "The first one is the shape: it says which voxels are active. The others describe the same voxels." },
     "levels": { "$type": "list", "of": "level", "$doc": "Level 0 is full resolution. Each one after it has half the resolution of the one before." } },
 
   "channel": { "$type": "record",
-    "name": { "$type": "string", "$doc": "What the values mean: distance or density for a shape. Readers skip a name they don't know." },
+    "name": { "$type": "string", "$doc": "What the values mean. distance or density for a shape. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. Readers skip a name they don't know." },
     "on": { "$type": "voxels", "$doc": "Which voxels have a value." },
     "format": "gpu.format",
     "components": { "$type": "u8", "$doc": "Numbers per value." },
@@ -28,7 +28,7 @@
     "inside": "f32" },
   "voxels": { "$type": "enum", "cases": ["active", "surface"] },
   "coding": { "$type": "enum", "cases": ["raw", "delta"],
-    "$doc": "Delta stores each integer as its difference from the one before it in the leaf, or in the run of constant slots. The first counts from the middle of the range. For u16 the low bytes of a block come first, then the high bytes." },
+    "$doc": "Delta stores each integer as its difference from the one before it in the leaf, or in the run of constant slots. Each component has the same component before it. The first counts from the middle of the range. For u16 the low bytes of a block come first, then the high bytes." },
 
   "level": { "$type": "record",
     "boundsMin": "coord",

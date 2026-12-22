@@ -2,7 +2,7 @@
 // files, as a renderer binds them.
 import { expect, test } from 'bun:test';
 import { createU32Buffer, hasWebGPU, readBackU32, requestDevice } from './gpu/device.ts';
-import { Space, sphere, type Solid } from './model.ts';
+import { Space, color, sphere, type Solid } from './model.ts';
 import { FORMATS, joinFiles, storedAs } from './gpu/test_util.ts';
 import { decodePicoVDB, encodePicoVDB, gridBytes, type PicoVDBFile } from './picovdb.ts';
 import { picovdbWgsl } from './shaders.ts';
@@ -20,7 +20,7 @@ const harness = /* wgsl */ `
 @group(0) @binding(4) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
 @group(0) @binding(5) var<storage> picovdb_buffer: array<u32>;
 @group(0) @binding(6) var<storage> rays: array<array<vec4f, 3>>; // origin tmin, direction tmax, grid and pixel width
-@group(0) @binding(7) var<storage, read_write> results: array<vec4f>; // value at origin, hit distance or -1, any hit, grid that was read
+@group(0) @binding(7) var<storage, read_write> results: array<array<vec4f, 2>>; // value at origin, hit distance or -1, any hit, grid that was read; paint at the hit
 
 @compute @workgroup_size(1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -36,15 +36,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         distance = -1.0 / level.scale;
     }
     let any_hit = picovdbHDDAZeroCrossingAnyHit(&acc, ray[0].xyz, ray[0].w, ray[1].xyz, ray[1].w);
-    results[id.x] = vec4f(value, distance * level.scale, select(0.0, 1.0, any_hit), f32(level.grid));
+    results[id.x][0] = vec4f(value, distance * level.scale, select(0.0, 1.0, any_hit), f32(level.grid));
+    results[id.x][1] = picovdbSampleColor(&acc, ray[0].xyz + ray[1].xyz * distance);
 }
 `;
 
 /** Traces rays through the grids of a file, and looks up the value at each origin. */
-async function trace(device: GPUDevice, file: PicoVDBFile, rays: Ray[]): Promise<{ value: number; distance: number; anyHit: boolean; grid: number }[]> {
+async function trace(device: GPUDevice, file: PicoVDBFile, rays: Ray[]): Promise<{ value: number; distance: number; anyHit: boolean; grid: number; paint: number[] }[]> {
   const upload = (b: Uint8Array<ArrayBuffer> | Uint32Array<ArrayBuffer>) => createU32Buffer(device, new Uint32Array(b.buffer, b.byteOffset, b.byteLength / 4));
   const rayData = new Float32Array(rays.flatMap((r) => [...r.origin, r.tmin, ...r.dir, r.tmax, r.grid ?? 0, r.pixelWidth ?? 0, 0, 0]));
-  const results = createU32Buffer(device, new Uint32Array(rays.length * 4));
+  const results = createU32Buffer(device, new Uint32Array(rays.length * 8));
   const module = device.createShaderModule({ code: harness + picovdbWgsl });
   const pipeline = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'main' } });
   const buffers = [
@@ -59,8 +60,8 @@ async function trace(device: GPUDevice, file: PicoVDBFile, rays: Ray[]): Promise
   pass.dispatchWorkgroups(rays.length);
   pass.end();
   device.queue.submit([encoder.finish()]);
-  const out = new Float32Array((await readBackU32(device, results, rays.length * 4)).buffer);
-  return rays.map((_, i) => ({ value: out[i * 4], distance: out[i * 4 + 1], anyHit: out[i * 4 + 2] === 1, grid: out[i * 4 + 3] }));
+  const out = new Float32Array((await readBackU32(device, results, rays.length * 8)).buffer);
+  return rays.map((_, i) => ({ value: out[i * 8], distance: out[i * 8 + 1], anyHit: out[i * 8 + 2] === 1, grid: out[i * 8 + 3], paint: [...out.subarray(i * 8 + 4, i * 8 + 8)] }));
 }
 
 const X: P = [1, 0, 0];
@@ -137,4 +138,26 @@ test.skipIf(!gpu)('a pixel reads the coarsest level whose voxels fit in it', asy
     expect(Math.abs(h.distance - 40)).toBeLessThan(0.05);
     expect(h.anyHit).toBe(true);
   }
+});
+
+test.skipIf(!gpu)('a hit reads the paint around it', async () => {
+  // Red below x = 100 and green above, with the light of 0.2 and 0.6.
+  const paints = `fn halves(p: vec3f, n: vec3f) -> vec4f { return select(vec4f(0.0, 0.6, 0.0, 1.0), vec4f(0.2, 0.0, 0.0, 0.5), floor(p.x) < 100.0); }`;
+  const space = new Space(await requestDevice(), { paints });
+  using ball = await space.solid(sphere([100, 100, 100], 40));
+  using halves = await ball.paint({ fn: 'halves' });
+  using white = await space.solid(sphere([100, 100, 100], 30)).paint(color([1, 1, 1]));
+  // Painted and bare grids in one file, so that each finds its own colors.
+  const file = await decodePicoVDB(await encodePicoVDB(joinFiles(joinFiles(await fileOf(white), await fileOf(ball)), storedAs(await fileOf(halves), 'u8'))));
+  const down = (x: number, grid: number): Ray => ({ origin: [x, 200, 100.5], dir: [0, -1, 0], tmin: 0, tmax: 1000, grid });
+  const [whiteHit, bareHit, red, green, middle, near] = await trace(space.device, file, [down(90, 0), down(90, 1), down(80, 2), down(120, 2), down(100, 2), down(100.25, 2)]);
+  const close = (a: number[], b: number[]) => a.forEach((v, i) => expect(Math.abs(v - b[i])).toBeLessThan(0.01));
+  expect(whiteHit.anyHit && bareHit.anyHit && red.anyHit).toBe(true);
+  close(whiteHit.paint, [1, 1, 1, 1]);
+  expect(bareHit.paint).toEqual([0, 0, 0, 0]);
+  close(red.paint, [0.2, 0, 0, 0.5]);
+  close(green.paint, [0, 0.6, 0, 1]);
+  // Between two voxels the light blends. The thinner paint counts for less.
+  close(middle.paint, [(0.2 * 0.5) / 1.5, 0.6 / 1.5, 0, 0.75]);
+  close(near.paint, [(0.2 * 0.5 * 0.25) / 0.875, (0.6 * 0.75) / 0.875, 0, 0.875]);
 });

@@ -51,10 +51,11 @@ struct Intersection {
     object_index: i32,
     iterations: u32,
     normal: vec3f,
+    paint: vec4f, // all zeros when bare
 }
 
 fn no_intersection() -> Intersection {
-    return Intersection(MAX_DIST, -1, 0, vec3f(0));
+    return Intersection(MAX_DIST, -1, 0, vec3f(0), vec4f(0));
 }
 
 struct Ray {
@@ -67,6 +68,7 @@ fn intersect_picovdb(
     grid_index: u32,
     hit_distance: ptr<function, f32>,
     hit_normal: ptr<function, vec3f>,
+    hit_paint: ptr<function, vec4f>,
     hit_iterations: ptr<function, u32>,
 ) -> bool {
     var t_enter = 0.0;
@@ -91,6 +93,7 @@ fn intersect_picovdb(
         if (picovdbGetValue(level.grid, res.index) < 0.0) {
             *hit_distance = 0.0;
             *hit_normal = -ray.direction;
+            *hit_paint = vec4f(0);
             return true;
         }
     }
@@ -98,6 +101,9 @@ fn intersect_picovdb(
     let hit = picovdbHDDAZeroCrossing(
         &accessor, origin, 0.0, ray.direction, MAX_DIST, input.pixel_radius, hit_distance, hit_normal, hit_iterations,
     );
+    if (hit) {
+        *hit_paint = picovdbSampleColor(&accessor, origin + ray.direction * *hit_distance);
+    }
     *hit_distance *= level.scale;
     return hit;
 }
@@ -138,12 +144,13 @@ fn intersect_scene(world_ray: Ray, iterations: ptr<function, u32>) -> Intersecti
         var hit = false;
         var hit_distance = MAX_DIST;
         var hit_normal = vec3f(0);
+        var hit_paint = vec4f(0);
         var hit_iterations = 0u;
         switch obj.object_type {
             case OBJECT_TYPE_VDB: {
                 // Skip fog grids during surface intersection — they use volumetric marching instead
                 if (picovdb_grids[obj.type_index].kind == PICOVDB_KIND_DISTANCE) {
-                    hit = intersect_picovdb(index_ray, obj.type_index, &hit_distance, &hit_normal, &hit_iterations);
+                    hit = intersect_picovdb(index_ray, obj.type_index, &hit_distance, &hit_normal, &hit_paint, &hit_iterations);
                 }
             }
             case OBJECT_TYPE_SDF: {
@@ -166,6 +173,7 @@ fn intersect_scene(world_ray: Ray, iterations: ptr<function, u32>) -> Intersecti
 
         min_hit.distance = world_distance;
         min_hit.object_index = i;
+        min_hit.paint = hit_paint;
         min_hit.normal = (obj.transform_inverse * vec4f(hit_normal, 0.0)).xyz;
     }
     min_hit.normal = normalize(min_hit.normal);
@@ -271,7 +279,7 @@ fn computeColor(ray: Ray, hit: Intersection) -> vec3f {
     let material = get_material(hit, obj);
     let hitPoint = ray.origin + ray.direction * hit.distance;
 
-    let albedo = material.color;
+    let albedo = mix(material.color, hit.paint.rgb, hit.paint.a);
     let metallic = material.metallic;
     let roughness = max(material.roughness, 0.04);  // Clamp to avoid division issues
     let ao = 1.0;  // Could come from material or SSAO later

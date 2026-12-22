@@ -60,6 +60,7 @@ fn coarsen(gpa: std.mem.Allocator, file: *picovdb.File, fine: *const picovdb.Gri
     }
     var builder = try level.map.write(gpa, file, values, &level) orelse return null;
     builder.grid.value_scale = fine.value_scale; // not rounded again
+    if (fine.colors != picovdb.NONE) try level.paint(&builder);
     return builder.grid;
 }
 
@@ -203,6 +204,49 @@ const Level = struct {
         return any_inside;
     }
 
+    /// Gives each surface voxel the mean color of the eight voxels that it
+    /// covers. At least one of them is on the surface too, as the corners of
+    /// the cell are samples of the finer grid.
+    fn paint(self: *Level, builder: *picovdb.Builder) !void {
+        const file = builder.file;
+        const colors = try builder.paint();
+        var next: usize = 0;
+        const start = builder.grid.upper_start;
+        for (file.roots.items[start..], file.uppers.items[start..]) |root, *upper| {
+            for (file.lowers.items[upper.lower_base..][0..picovdb.countWords(&upper.words).children]) |*lower| {
+                const lower_origin = picovdb.slotOrigin(picovdb.keyToCoord(root.key), lower.slot, 7, 5);
+                for (file.leaves.items[lower.leaf_base..][0..picovdb.countWords(&lower.words).children]) |*leaf| {
+                    const origin = picovdb.slotOrigin(lower_origin, leaf.slot, 3, 4);
+                    var surface: picovdb.LeafMask = undefined;
+                    for (&surface.masks, leaf.words) |*mask, word| mask.* = word.state & word.value;
+                    var it = surface.iterator(.{});
+                    while (it.next()) |n| : (next += 1) colors[next] = self.colorAt(picovdb.slotOrigin(origin, @intCast(n), 0, 3));
+                }
+            }
+        }
+        std.debug.assert(next == colors.len);
+    }
+
+    fn colorAt(self: *Level, ijk: [3]i32) picovdb.Color {
+        const fine = self.fine.grid;
+        // Light adds up, so the mean is of linear colors. Bare voxels don't
+        // darken it, they make the paint thinner.
+        var light: @Vector(3, f32) = @splat(0);
+        var paint_sum: f32 = 0;
+        var count: f32 = 0;
+        for (0..8) |corner| {
+            _ = self.fine.get(picovdb.slotOrigin(.{ ijk[0] * 2, ijk[1] * 2, ijk[2] * 2 }, @intCast(corner), 0, 1));
+            const r, const g, const b, const a = self.fine.file.colorsFrom(fine, self.fine.surfaceIndex() orelse continue)[0];
+            const alpha = @as(f32, @floatFromInt(a)) / 255;
+            light += @Vector(3, f32){ LINEAR[r], LINEAR[g], LINEAR[b] } * @as(@Vector(3, f32), @splat(alpha));
+            paint_sum += alpha;
+            count += 1;
+        }
+        if (paint_sum == 0) return @splat(0);
+        light /= @splat(paint_sum);
+        return .{ toSrgb(light[0]), toSrgb(light[1]), toSrgb(light[2]), @intFromFloat(@round(paint_sum / count * 255)) };
+    }
+
     /// Averages each sample with its neighbors, which count half as much per
     /// axis. This keeps the total density of the grid.
     fn addDensities(self: *Level, origin: [3]i32, values: *const [512]f32, active: picovdb.LeafMask) !void {
@@ -239,6 +283,23 @@ const Level = struct {
         }
     }
 };
+
+/// The light that each stored red, green or blue stands for.
+const LINEAR = blk: {
+    @setEvalBranchQuota(100_000);
+    var table: [256]f32 = undefined;
+    for (&table, 0..) |*linear, i| {
+        const srgb = @as(f64, i) / 255;
+        linear.* = @floatCast(if (srgb <= 0.04045) srgb / 12.92 else std.math.pow(f64, (srgb + 0.055) / 1.055, 2.4));
+    }
+    break :blk table;
+};
+
+/// The inverse of LINEAR.
+fn toSrgb(linear: f32) u8 {
+    const srgb = if (linear <= 0.0031308) linear * 12.92 else 1.055 * std.math.pow(f32, linear, 1.0 / 2.4) - 0.055;
+    return @intFromFloat(@round(std.math.clamp(srgb, 0, 1) * 255));
+}
 
 fn half(ijk: [3]i32) [3]i32 {
     return .{ ijk[0] >> 1, ijk[1] >> 1, ijk[2] >> 1 };
@@ -451,6 +512,67 @@ test "levels of fog keep the total density, and its constant slots" {
         try testing.expect(constants > 10);
     }
     try testing.expectApproxEqRel(totals[0], totals[1] * 8, 1e-5);
+}
+
+test "a level has the mean color of the voxels it covers" {
+    const gpa = testing.allocator;
+    for (0..256) |i| try testing.expectEqual(i, toSrgb(LINEAR[i]));
+
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    const ball: Ball = .{ .center = .{ 0.3, 0.2, 0.1 }, .radius = 40 };
+    try ball.add(&file, .distance(.f32, 3));
+    // Red where x is negative, checkered black and white elsewhere, and bare
+    // above y = 0. Colors follow the last values of the grid.
+    var fine: picovdb.Accessor = .init(&file, &file.grids.items[0]);
+    var builder: picovdb.Builder = .{ .gpa = gpa, .file = &file, .values = .of(fine.grid), .grid = fine.grid.*, .surface = 0 };
+    const last = file.leaves.lastPtr().?;
+    builder.surface = last.surface_base + picovdb.countWords(&last.words).children;
+    const colors = try builder.paint();
+    file.grids.items[0].colors = builder.grid.colors;
+    var painted: usize = 0;
+    var x = fine.grid.bounds_min[0];
+    while (x <= fine.grid.bounds_max[0]) : (x += 1) {
+        var y = fine.grid.bounds_min[1];
+        while (y <= fine.grid.bounds_max[1]) : (y += 1) {
+            var z = fine.grid.bounds_min[2];
+            while (z <= fine.grid.bounds_max[2]) : (z += 1) {
+                _ = fine.get(.{ x, y, z });
+                const index = fine.surfaceIndex() orelse continue;
+                colors[index] = if (y >= 0) @splat(0) else if (x < 0) .{ 200, 10, 0, 255 } else if ((x ^ y ^ z) & 1 == 0) .{ 0, 0, 0, 255 } else .{ 255, 255, 255, 255 };
+                painted += 1;
+            }
+        }
+    }
+    try testing.expectEqual(colors.len, painted);
+
+    try addLevelsAbove(gpa, &file, 1, 32);
+    var level: picovdb.Accessor = .init(&file, &file.grids.items[1]);
+    var gray: f64 = 0;
+    var grays: f64 = 0;
+    x = level.grid.bounds_min[0];
+    while (x <= level.grid.bounds_max[0]) : (x += 1) {
+        var y = level.grid.bounds_min[1];
+        while (y <= level.grid.bounds_max[1]) : (y += 1) {
+            var z = level.grid.bounds_min[2];
+            while (z <= level.grid.bounds_max[2]) : (z += 1) {
+                _ = level.get(.{ x, y, z });
+                const color = file.colorsFrom(level.grid, level.surfaceIndex() orelse continue)[0];
+                if (y >= 0) {
+                    try testing.expectEqual(picovdb.Color{ 0, 0, 0, 0 }, color);
+                } else if (x < 0) {
+                    try testing.expectEqual(picovdb.Color{ 200, 10, 0, 255 }, color);
+                } else {
+                    try testing.expectEqual(255, color[3]);
+                    gray += LINEAR[color[0]];
+                    grays += 1;
+                }
+            }
+        }
+    }
+    // Half black and half white is half the light.
+    try testing.expect(grays > 500);
+    try testing.expectApproxEqAbs(0.5, gray / grays, 0.02);
 }
 
 test "a file with levels reads back, and keeps the levels that it has" {

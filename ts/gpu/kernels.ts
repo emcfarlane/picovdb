@@ -30,23 +30,24 @@ fn voxelLocal(n: u32) -> vec3<i32> {
 }
 `;
 
-/** Buffers by binding number. An entry point takes exactly the bindings it uses. */
-export type Bindings = Record<number, GPUBuffer>;
+/** Buffers, textures, and samplers by binding number. An entry point takes exactly the bindings it uses. */
+export type Bindings = Record<number, GPUBuffer | GPUTextureView | GPUSampler>;
 
 export class Kernels {
   readonly device: GPUDevice;
+  private readonly label: string;
+  private readonly module: GPUShaderModule;
+  /** By entry point. Each is made on its first use. */
   private readonly pipelines = new Map<string, GPUComputePipeline>();
 
-  constructor(device: GPUDevice, label: string, module: string | GPUShaderModule, entryPoints: readonly string[]) {
+  constructor(device: GPUDevice, label: string, module: string | GPUShaderModule) {
     this.device = device;
-    const shader = typeof module === 'string' ? device.createShaderModule({ label, code: module }) : module;
-    for (const entryPoint of entryPoints) {
-      this.pipelines.set(entryPoint, device.createComputePipeline({ label: `${label} ${entryPoint}`, layout: 'auto', compute: { module: shader, entryPoint } }));
-    }
+    this.label = label;
+    this.module = typeof module === 'string' ? device.createShaderModule({ label, code: module }) : module;
   }
 
   /** Compiles code from the caller, and throws its WGSL errors. */
-  static async compile(device: GPUDevice, label: string, code: string, entryPoints: readonly string[]): Promise<Kernels> {
+  static async compile(device: GPUDevice, label: string, code: string): Promise<Kernels> {
     device.pushErrorScope('validation');
     const module = device.createShaderModule({ label, code });
     const [info] = await Promise.all([module.getCompilationInfo(), device.popErrorScope()]);
@@ -54,7 +55,16 @@ export class Kernels {
     if (errors.length > 0) {
       throw new Error(`${label} does not compile:\n` + errors.map((m) => `  line ${m.lineNum}: ${m.message}`).join('\n'));
     }
-    return new Kernels(device, label, module, entryPoints);
+    return new Kernels(device, label, module);
+  }
+
+  private pipeline(entryPoint: string): GPUComputePipeline {
+    let pipeline = this.pipelines.get(entryPoint);
+    if (!pipeline) {
+      pipeline = this.device.createComputePipeline({ label: `${this.label} ${entryPoint}`, layout: 'auto', compute: { module: this.module, entryPoint } });
+      this.pipelines.set(entryPoint, pipeline);
+    }
+    return pipeline;
   }
 
   /** Dispatches one thread per item. */
@@ -65,14 +75,14 @@ export class Kernels {
   /** Dispatches whole workgroups. */
   dispatch(pass: GPUComputePassEncoder, name: string, groups: number, bindings: Bindings): void {
     if (groups === 0) return;
-    const pipeline = this.pipelines.get(name)!;
+    const pipeline = this.pipeline(name);
     pass.setPipeline(pipeline);
     pass.setBindGroup(
       0,
       this.device.createBindGroup({
         label: name,
         layout: pipeline.getBindGroupLayout(0),
-        entries: Object.entries(bindings).map(([binding, buffer]) => ({ binding: Number(binding), resource: { buffer } })),
+        entries: Object.entries(bindings).map(([binding, resource]) => ({ binding: Number(binding), resource: resource instanceof GPUBuffer ? { buffer: resource } : resource })),
       })
     );
     dispatch2D(pass, groups);

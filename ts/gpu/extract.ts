@@ -25,7 +25,7 @@ export class Extractor {
   constructor(device: GPUDevice, scanner = new Scanner(device)) {
     this.device = device;
     this.scanner = scanner;
-    this.kernels = new Kernels(device, 'extract', preludeWgsl + readerWgsl('old', 'params.leaf_count') + extractWgsl, ['count', 'emit']);
+    this.kernels = new Kernels(device, 'extract', preludeWgsl + readerWgsl('old', 'params.leaf_count') + extractWgsl);
     const table = new Int32Array(MC_TRI_TABLE.length + MC_TRI_COUNT.length);
     table.set(MC_TRI_TABLE);
     table.set(MC_TRI_COUNT, MC_TRI_TABLE.length);

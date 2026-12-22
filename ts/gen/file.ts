@@ -4,7 +4,7 @@ import * as $ from "../laze.ts";
 import * as gpu from "./gpu.ts";
 
 export interface Channel {
-  /** What the values mean: distance or density for a shape. Readers skip a name they don't know. */
+  /** What the values mean. distance or density for a shape. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. Readers skip a name they don't know. */
   name: string;
   /** Which voxels have a value. */
   on: Voxels;
@@ -31,7 +31,7 @@ export const Channel: $.Type<Channel> = $.record(28, 4, () => ({
   inside: [24, $.f32],
 }));
 
-/** Delta stores each integer as its difference from the one before it in the leaf, or in the run of constant slots. The first counts from the middle of the range. For u16 the low bytes of a block come first, then the high bytes. */
+/** Delta stores each integer as its difference from the one before it in the leaf, or in the run of constant slots. Each component has the same component before it. The first counts from the middle of the range. For u16 the low bytes of a block come first, then the high bytes. */
 export type Coding = "raw" | "delta";
 export const Coding = $.enumOf(["raw", "delta"] as const);
 
@@ -43,7 +43,7 @@ export interface Grid {
   name: string;
   /** Log2 of the slots per axis of each node, top first. Readers accept 5, 4, 3. */
   tree: Uint8Array;
-  /** The first one is the shape: it says which voxels are active. */
+  /** The first one is the shape: it says which voxels are active. The others describe the same voxels. */
   channels: Channel[];
   /** Level 0 is full resolution. Each one after it has half the resolution of the one before. */
   levels: Level[];

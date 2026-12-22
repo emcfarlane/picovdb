@@ -4,16 +4,21 @@
 //   leafKeys  sorted leaf keys
 //   leaves    leaf nodes: inside and band masks, per word value prefixes,
 //             and the index of the first value
-//   data      +hw, -hw, then the band values only
+//   data      +hw, -hw, then the band values only, then the colors of a
+//             painted solid, one per surface voxel
 //
-// Surface bits, surface bases, parents, and slots are not kept. Emission
-// works them out. Every leaf holds at least one band voxel.
+// Parents and slots are not kept. Emission works them out. Surface bits,
+// their counts, and surface bases are kept only for a painted solid, which
+// finds its colors by them. Working them out takes as long as a small edit,
+// so other solids leave it to emission. Every leaf holds at least one band
+// voxel.
 //
 // Kernels read voxels through the shared reader (readerWgsl) and write
 // grids through the shared writer. A mark pass folds each candidate leaf's
 // values into a record and a band count. The host scans the counts.
 // opgrid_compact drops band-empty leaves and assigns value bases. An apply
-// pass writes the band values into their slots.
+// pass writes the band values into their slots. When an input is painted, a
+// colors pass then gives each surface voxel its color.
 
 import { LEAF_U32 } from '../picovdb.ts';
 import { Scratch, createStorage, readBackTotals } from './device.ts';
@@ -25,23 +30,34 @@ export interface OpGrid {
   leafKeys: GPUBuffer;
   /** Leaf records in the picovdb leaf layout, in key order. */
   leaves: GPUBuffer;
-  /** f32 bits: +half width, -half width, then the band values by leaf and bit order. */
+  /** f32 bits: +half width, -half width, then the band values by leaf and bit order. Then the colors. */
   data: GPUBuffer;
   leafCount: number;
   activeVoxels: number;
+  /** The surface voxels of a painted solid, or 0 when it is bare. */
+  colorCount: number;
   leafMin: [number, number, number];
   /** Maximum leaf coordinate inclusive. */
   leafMax: [number, number, number];
 }
 
+/** The index of the first color in the data, or 0 when the grid is bare. */
+export function colorStart(grid: OpGrid): number {
+  return grid.colorCount > 0 ? 2 + grid.activeVoxels : 0;
+}
+
+function dataBytes(grid: OpGrid): number {
+  return (2 + grid.activeVoxels + grid.colorCount) * 4;
+}
+
 export function emptyOpGrid(device: GPUDevice, leafMin: [number, number, number] = [0, 0, 0], leafMax: [number, number, number] = [0, 0, 0]): OpGrid {
   const placeholder = (label: string) => createStorage(device, 0, label);
-  return { leafKeys: placeholder('empty keys'), leaves: placeholder('empty leaves'), data: placeholder('empty data'), leafCount: 0, activeVoxels: 0, leafMin, leafMax };
+  return { leafKeys: placeholder('empty keys'), leaves: placeholder('empty leaves'), data: placeholder('empty data'), leafCount: 0, activeVoxels: 0, colorCount: 0, leafMin, leafMax };
 }
 
 export function copyOpGrid(device: GPUDevice, grid: OpGrid): OpGrid {
   if (grid.leafCount === 0) return emptyOpGrid(device, grid.leafMin, grid.leafMax);
-  const sizes = { leafKeys: grid.leafCount * 4, leaves: grid.leafCount * LEAF_U32 * 4, data: (2 + grid.activeVoxels) * 4 };
+  const sizes = { leafKeys: grid.leafCount * 4, leaves: grid.leafCount * LEAF_U32 * 4, data: dataBytes(grid) };
   const leafKeys = createStorage(device, sizes.leafKeys, 'leaf keys');
   const leaves = createStorage(device, sizes.leaves, 'leaves');
   const data = createStorage(device, sizes.data, 'values');
@@ -59,8 +75,7 @@ export function destroyOpGrid(grid: OpGrid): void {
   grid.data.destroy();
 }
 
-/** Prelude of the op grid kernels: indexing, the leaf layout, and the writer. Kernels must declare params.half_width. */
-export const preludeWgsl = indexWgsl + /* wgsl */ `
+const writerWgsl = /* wgsl */ `
 const NOT_FOUND: u32 = 0xffffffffu;
 const LEAF_U32: u32 = ${LEAF_U32}u;
 
@@ -73,6 +88,9 @@ const LEAF_U32: u32 = ${LEAF_U32}u;
 @group(0) @binding(44) var<storage, read_write> w_keys: array<u32>;
 @group(0) @binding(45) var<storage, read_write> w_leaves: array<u32>;
 @group(0) @binding(46) var<storage, read_write> w_data: array<u32>;
+@group(0) @binding(47) var<storage, read_write> w_surface: array<u32>; // 16 words per leaf
+@group(0) @binding(48) var<storage, read_write> w_surface_counts: array<u32>; // with an extra entry too
+@group(0) @binding(49) var<uniform> w_color_start: u32;
 
 // Writes the extra entries. Returns true when i is past the candidates.
 fn markSentinel(i: u32, cand: u32) -> bool {
@@ -140,6 +158,93 @@ fn opgrid_compact(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocati
         w_leaves[(j * LEAF_U32) + k] = w_cand_leaves[(i * LEAF_U32) + k];
     }
     w_leaves[(j * LEAF_U32) + 2u] = 2u + w_counts[i];
+}
+
+// Finds the surface voxels of the output.
+@compute @workgroup_size(256)
+fn opgrid_surface(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = globalIndex(wid, lid);
+    let count = arrayLength(&w_surface_counts) - 1u;
+    if (i == count) {
+        w_surface_counts[i] = 0u;
+    }
+    if (i >= count) {
+        return;
+    }
+    var total = 0u;
+    for (var w = 0u; w < 16u; w = w + 1u) {
+        let surface = w_surfaceWord(i, w);
+        w_surface[(i * 16u) + w] = surface;
+        total = total + countOneBits(surface);
+    }
+    w_surface_counts[i] = total;
+}
+
+// Puts the surface voxels in the leaves. w_surface_counts is a scan by now.
+@compute @workgroup_size(256)
+fn opgrid_index(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = globalIndex(wid, lid);
+    if (i >= arrayLength(&w_surface_counts) - 1u) {
+        return;
+    }
+    w_leaves[i * LEAF_U32] = w_surface_counts[i];
+    var local = 0u;
+    for (var w = 0u; w < 16u; w = w + 1u) {
+        let e = (i * LEAF_U32) + 4u + (w * 3u);
+        let surface = w_surface[(i * 16u) + w];
+        w_leaves[e] = (w_leaves[e] & ~w_leaves[e + 1u]) | surface;
+        w_leaves[e + 2u] = (local << 16u) | (w_leaves[e + 2u] & 0xffffu);
+        local = local + countOneBits(surface);
+    }
+}
+`;
+
+/**
+ * The colors pass of a module: a color for each surface voxel of the
+ * output. The module defines newColor(j, n), the sRGB bytes of voxel n of
+ * output leaf j.
+ */
+export const colorsWgsl = /* wgsl */ `
+@compute @workgroup_size(256)
+fn colors(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let j = globalIndex(wid, lid);
+    if (j >= arrayLength(&w_keys)) {
+        return;
+    }
+    var k = w_color_start + w_leaves[j * LEAF_U32];
+    for (var w = 0u; w < 16u; w = w + 1u) {
+        let e = (j * LEAF_U32) + 4u + (w * 3u);
+        for (var bits = w_leaves[e] & w_leaves[e + 1u]; bits != 0u; bits = bits & (bits - 1u)) {
+            w_data[k] = newColor(j, (w * 32u) + firstTrailingBit(bits));
+            k = k + 1u;
+        }
+    }
+}
+
+struct SurfacePoint {
+    position: vec3<f32>, // in relative voxels
+    normal: vec3<f32>, // out of the solid
+}
+
+// The point of the surface nearest to the center of an output voxel's cell.
+fn surfacePoint(j: u32, n: u32) -> SurfacePoint {
+    let ijk = (unpack(w_keys[j]) << vec3<u32>(3u)) + voxelLocal(n);
+    var mean = 0.0;
+    var gradient = vec3<f32>(0.0);
+    for (var k = 0u; k < 8u; k = k + 1u) {
+        let corner = vec3<i32>(vec3<u32>(k >> 2u, (k >> 1u) & 1u, k & 1u));
+        let v = w_valueAt(ijk + corner);
+        mean = mean + (v / 8.0);
+        gradient = gradient + ((vec3<f32>(corner) - 0.5) * v / 2.0);
+    }
+    let center = vec3<f32>(ijk) + 0.5;
+    let slope = length(gradient);
+    if (slope < 1e-6) {
+        return SurfacePoint(center, vec3<f32>(0.0, 1.0, 0.0)); // no normal, so any will do
+    }
+    let normal = gradient / slope;
+    // No point of the cell is further from its center than half a diagonal.
+    return SurfacePoint(center - (normal * clamp(mean / slope, -0.87, 0.87)), normal);
 }
 `;
 
@@ -221,8 +326,87 @@ fn ${p}_valueAt(ijk: vec3<i32>) -> f32 {
     let zloc = select(0u, 7u, i32(${p}_keys[best] & 0x3ffu) < leaf.z);
     return select(params.half_width, -params.half_width, ${p}_leafValue(best, (n & 0x1f8u) | zloc) < 0.0);
 }
+
+// Whether voxel n of leaf i is a surface voxel: a band voxel whose value
+// and those at the other corners of its cell, one up on each axis, don't
+// all have the same sign. Mirrors surfaceVoxels of picovdb.zig.
+fn ${p}_isSurface(i: u32, n: u32) -> bool {
+    if (((${p}_leaves[(i * LEAF_U32) + 5u + ((n >> 5u) * 3u)] >> (n & 31u)) & 1u) == 0u) {
+        return false;
+    }
+    let v = ${p}_leafValue(i, n);
+    let local = voxelLocal(n);
+    for (var k = 1u; k < 8u; k = k + 1u) {
+        let corner = local + vec3<i32>(vec3<u32>(k >> 2u, (k >> 1u) & 1u, k & 1u));
+        var other: f32;
+        if (all(corner < vec3<i32>(8))) {
+            other = ${p}_leafValue(i, voxelOffset(corner));
+        } else {
+            other = ${p}_valueAt((unpack(${p}_keys[i]) << vec3<u32>(3u)) + corner);
+        }
+        if ((v < 0.0) != (other < 0.0) || (v <= 0.0) != (other <= 0.0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The surface voxels of word w of leaf i.
+fn ${p}_surfaceWord(i: u32, w: u32) -> u32 {
+    var surface = 0u;
+    for (var band = ${p}_leaves[(i * LEAF_U32) + 5u + (w * 3u)]; band != 0u; band = band & (band - 1u)) {
+        let b = firstTrailingBit(band);
+        if (${p}_isSurface(i, (w * 32u) + b)) {
+            surface = surface | (1u << b);
+        }
+    }
+    return surface;
+}
+
+// Where the color of voxel n of leaf i is in the data, or NOT_FOUND when it
+// is not a surface voxel. start is that of the first color. Only a painted
+// grid has colors.
+fn ${p}_colorIndex(start: u32, i: u32, n: u32) -> u32 {
+    if (i == NOT_FOUND) {
+        return NOT_FOUND;
+    }
+    let e = (i * LEAF_U32) + 4u + ((n >> 5u) * 3u);
+    let surface = ${p}_leaves[e] & ${p}_leaves[e + 1u];
+    let bit = 1u << (n & 31u);
+    if ((surface & bit) == 0u) {
+        return NOT_FOUND;
+    }
+    return start + ${p}_leaves[i * LEAF_U32] + (${p}_leaves[e + 2u] >> 16u) + countOneBits(surface & (bit - 1u));
+}
+
+// isSurface for a grid that may be painted, and for a leaf that may be
+// missing. A painted grid has the answer.
+fn ${p}_onSurface(start: u32, i: u32, n: u32) -> bool {
+    if (i == NOT_FOUND) {
+        return false;
+    }
+    if (start == 0u) {
+        return ${p}_isSurface(i, n);
+    }
+    return ${p}_colorIndex(start, i, n) != NOT_FOUND;
+}
+
+// The color of voxel n of leaf i. 0 is bare: start is 0 for a bare grid.
+fn ${p}_color(start: u32, i: u32, n: u32) -> u32 {
+    if (start == 0u) {
+        return 0u;
+    }
+    let index = ${p}_colorIndex(start, i, n);
+    if (index == NOT_FOUND) {
+        return 0u;
+    }
+    return ${p}_data[index];
+}
 `;
 }
+
+/** Prelude of the op grid kernels: indexing, the leaf layout, and the writer. Kernels must declare params.half_width in binding 0. */
+export const preludeWgsl = indexWgsl + writerWgsl + readerWgsl('w', 'arrayLength(&w_keys)');
 
 /** A writer pass: its entry point, and the bindings besides the writer's own. */
 export interface WriterPass {
@@ -246,6 +430,8 @@ export async function writeOpGrid(
     leafMax: [number, number, number];
     mark: WriterPass;
     apply: WriterPass;
+    /** The bindings of the colors pass. Set when an input is painted. */
+    colors?: Bindings;
   }
 ): Promise<OpGrid> {
   const { device } = kernels;
@@ -272,5 +458,38 @@ export async function writeOpGrid(
     kernels.run(pass, 'opgrid_compact', candCount, { 40: candKeys, 41: candLeaves, 42: counts, 43: kept, 44: leafKeys, 45: leaves });
     kernels.run(pass, apply.name, leafCount, { ...apply.bindings, 44: leafKeys, 45: leaves, 46: data });
   });
-  return { leafKeys, leaves, data, leafCount, activeVoxels, leafMin, leafMax };
+  const grid = { leafKeys, leaves, data, leafCount, activeVoxels, colorCount: 0, leafMin, leafMax };
+  return opts.colors ? await paintOpGrid(kernels, scanner, grid, opts.colors) : grid;
+}
+
+/**
+ * Runs the colors pass over a grid that nothing else uses yet. A bare one
+ * first gets its surface voxels, and data with room for their colors.
+ * bindings are those of the pass besides the writer's own. Returns the grid
+ * in place of the one it got.
+ */
+export async function paintOpGrid(kernels: Kernels, scanner: Scanner, grid: OpGrid, bindings: Bindings): Promise<OpGrid> {
+  const { device } = kernels;
+  using scratch = new Scratch(device);
+  const writer = { 44: grid.leafKeys, 45: grid.leaves };
+  let painted = grid;
+  if (grid.colorCount === 0) {
+    const surface = scratch.storage(grid.leafCount * 16 * 4, 'surface voxels');
+    const counts = scratch.storage((grid.leafCount + 1) * 4, 'surface counts');
+    submitPass(device, (pass) => {
+      kernels.run(pass, 'opgrid_surface', grid.leafCount + 1, { 0: bindings[0], ...writer, 46: grid.data, 47: surface, 48: counts });
+      scanner.plan(scratch, counts, grid.leafCount + 1).encode(pass);
+      kernels.run(pass, 'opgrid_index', grid.leafCount, { 45: grid.leaves, 47: surface, 48: counts });
+    });
+    const [colorCount] = await readBackTotals(device, [{ buffer: counts, index: grid.leafCount }]);
+    if (colorCount === 0) return grid;
+    painted = { ...grid, colorCount };
+    painted.data = createStorage(device, dataBytes(painted), 'values and colors');
+    submitCopies(device, [[grid.data, painted.data, 0, dataBytes(grid)]]);
+    grid.data.destroy();
+  }
+  const start = scratch.uniform(16);
+  device.queue.writeBuffer(start, 0, new Uint32Array([colorStart(painted)]));
+  submitPass(device, (pass) => kernels.run(pass, 'colors', grid.leafCount, { ...bindings, ...writer, 46: painted.data, 49: start }));
+  return painted;
 }

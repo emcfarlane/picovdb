@@ -60,6 +60,8 @@ pub fn main(init: std.process.Init) !void {
         try convertCommand(init.io, init.gpa, args[2..]);
     } else if (std.mem.eql(u8, command, "mesh")) {
         try meshCommand(init.io, init.gpa, args[2..]);
+    } else if (std.mem.eql(u8, command, "levels")) {
+        try levelsCommand(init.io, init.gpa, args[2..]);
     } else {
         printUsage();
         fatal("unknown command '{s}'", .{command});
@@ -74,6 +76,7 @@ fn printUsage() void {
     std.debug.print("  mesh --voxel <size> [--width <hw>] [--rotate-x|y|z <deg>]... [--type <type>] [--levels <n>] <src>.stl <dst>.pvdb\n", .{});
     std.debug.print("                                                   Voxelize an STL mesh to a PicoVDB level set\n", .{});
     std.debug.print("                                                   (rotations apply in command-line order)\n", .{});
+    std.debug.print("  levels [--levels <n>] <src>.pvdb <dst>.pvdb      Add coarser levels to the grids that have none\n", .{});
     std.debug.print("\nThe type is how values are stored: " ++ FORMATS ++ ". The default is f32.\n", .{});
     std.debug.print("Levels is how many coarser versions of each grid to add at most, each at half the resolution\nof the one before. The default is to add them until one is at most 128 voxels across.\n", .{});
 }
@@ -129,6 +132,30 @@ fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []cons
     var file: picovdb.File = .{};
     defer file.deinit(allocator);
     convertNanoVDB(allocator, buffer, &file, format) catch |err| fatal("could not convert '{s}': {t}", .{ src_path, err });
+    picovdb.addLevels(allocator, &file, max_levels) catch |err| fatal("could not add levels to '{s}': {t}", .{ src_path, err });
+    try writeFile(io, allocator, dst_path, &file);
+}
+
+fn levelsCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !void {
+    var max_levels: u32 = std.math.maxInt(u32);
+    var paths: Paths = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--levels")) {
+            i += 1;
+            if (i >= args.len) fatal("--levels requires a value", .{});
+            max_levels = parseLevels(args[i]);
+        } else {
+            paths.add(args[i]);
+        }
+    }
+    paths.check(".pvdb");
+    const src_path, const dst_path = paths.args;
+
+    const buffer = readFile(io, allocator, src_path) catch |err| fatal("could not read '{s}': {t}", .{ src_path, err });
+    defer allocator.free(buffer);
+    var file = picovdb.decode(allocator, buffer) catch |err| fatal("could not read '{s}': {t}", .{ src_path, err });
+    defer file.deinit(allocator);
     picovdb.addLevels(allocator, &file, max_levels) catch |err| fatal("could not add levels to '{s}': {t}", .{ src_path, err });
     try writeFile(io, allocator, dst_path, &file);
 }
