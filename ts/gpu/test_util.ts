@@ -5,15 +5,42 @@ import { existsSync } from 'node:fs';
 import { Editor, type Model, type Vec3 } from '../edit.ts';
 import * as gpu from '../gen/gpu.ts';
 import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, gridBytes, decodePicoVDB, gridLeaves, gridType, rootOrigin, type Format, type PicoVDBFile } from '../picovdb.ts';
-import { readTree } from '../model.ts';
 import { picovdbWgsl } from '../shaders.ts';
-import { createU32Buffer, readBackU32 } from './device.ts';
-import type { EmitResult } from './emit.ts';
-import { Kernels, submitPass } from './kernels.ts';
-import { emptyOpGrid, type OpGrid } from './opgrid.ts';
+import { createU32Buffer } from './device.ts';
+import { Kernels } from './kernels.ts';
 
 /** The sRGB value of an amount of light, as paint has it. */
 export const srgb = (v: number): number => (v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055);
+
+/** Whether a GPU adapter is available. */
+export async function hasWebGPU(): Promise<boolean> {
+  return ((await navigator.gpu?.requestAdapter()) ?? null) !== null;
+}
+
+/** A device with the default limits. */
+export async function requestDevice(): Promise<GPUDevice> {
+  return (await navigator.gpu.requestAdapter())!.requestDevice();
+}
+
+export async function readBackU32(device: GPUDevice, buffer: GPUBuffer, count: number): Promise<Uint32Array<ArrayBuffer>> {
+  const staging = device.createBuffer({ size: count * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  const encoder = device.createCommandEncoder();
+  encoder.copyBufferToBuffer(buffer, 0, staging, 0, count * 4);
+  device.queue.submit([encoder.finish()]);
+  await staging.mapAsync(GPUMapMode.READ);
+  const words = new Uint32Array(staging.getMappedRange().slice(0));
+  staging.destroy();
+  return words;
+}
+
+/** Records one compute pass and submits it. */
+function submitPass(device: GPUDevice, record: (pass: GPUComputePassEncoder) => void): void {
+  const encoder = device.createCommandEncoder();
+  const pass = encoder.beginComputePass();
+  record(pass);
+  pass.end();
+  device.queue.submit([encoder.finish()]);
+}
 
 /** Whether `zig build wasm` has run. Tests make their models with the library. */
 export const wasm = existsSync(new URL('../../zig-out/wasm/picovdb.wasm', import.meta.url));
@@ -83,16 +110,6 @@ export async function checkField(editor: Editor, model: Model, field: Field, box
   return voxels;
 }
 
-/** Fast equality for large typed arrays. assert.deepEqual takes minutes at this size. */
-export function assertU32ArrayEqual(got: Uint32Array, expected: Uint32Array, label: string): void {
-  assert.equal(got.length, expected.length, `${label}: length`);
-  for (let i = 0; i < got.length; i++) {
-    if (got[i] !== expected[i]) {
-      assert.fail(`${label}: first mismatch at [${i}]: got ${got[i]}, expected ${expected[i]}`);
-    }
-  }
-}
-
 /** Deterministic PRNG so failures reproduce. */
 export function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -103,36 +120,6 @@ export function mulberry32(seed: number): () => number {
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-}
-
-/**
- * Compares an emitted tree with the first grid of an f32 file from the CPU
- * converter, without its coarser levels. Grids and nodes must be equal. Values
- * must have the same sign and be within tolerance. Returns the largest value
- * difference.
- */
-export async function compareTreeToCpu(device: GPUDevice, tree: EmitResult, cpu: PicoVDBFile): Promise<number> {
-  assert.deepEqual(tree.grid, { ...cpu.grids[0], coarser: 0xffffffff });
-  const { leafCount, valueEnd } = gridLeaves(cpu, 0);
-  assert.equal(tree.leafCount, leafCount, 'leaves');
-  // Its nodes come before those of the levels.
-  const compare = async (label: string, buffer: GPUBuffer, words: number, expected: Uint32Array) =>
-    assertU32ArrayEqual(await readBackU32(device, buffer, words), expected.subarray(0, words), label);
-  await compare('roots', tree.roots, tree.upperCount * 2, cpu.roots);
-  await compare('uppers', tree.uppers, tree.upperCount * UPPER_U32, cpu.uppers);
-  await compare('lowers', tree.lowers, tree.lowerCount * LOWER_U32, cpu.lowers);
-  await compare('leaves', tree.leaves, tree.leafCount * LEAF_U32, cpu.leaves);
-
-  assert.equal(2 + tree.activeVoxels, valueEnd, 'values');
-  const gpuValues = new Float32Array((await readBackU32(device, tree.values, valueEnd)).buffer);
-  const cpuValues = new Float32Array(cpu.values.buffer, 0, valueEnd);
-  let maxAbs = 0;
-  for (let i = 2; i < valueEnd; i++) {
-    if ((gpuValues[i] < 0) !== (cpuValues[i] < 0)) throw new Error(`value sign mismatch at ${i}: ${gpuValues[i]} vs ${cpuValues[i]}`);
-    maxAbs = Math.max(maxAbs, Math.abs(gpuValues[i] - cpuValues[i]));
-  }
-  if (maxAbs > 1e-3) throw new Error(`value divergence ${maxAbs}`);
-  return maxAbs;
 }
 
 export type Voxel = { value: number; surface: boolean; color: number };
@@ -179,55 +166,6 @@ export function voxelsOf(file: PicoVDBFile): Map<string, Voxel> {
     }
   }
   return voxels;
-}
-
-/**
- * Compares the voxels of an edit by the GPU kernels with those of the same edit
- * by the library, both f32 with half width 3. Returns how many have another
- * color: cells that the two don't agree on.
- */
-export function compareEdits(expected: Map<string, Voxel>, actual: Map<string, Voxel>): number {
-  // They may round to different sides of a limit: the end of the band, or zero
-  // at a corner of a cell.
-  const isNear = (voxel: Voxel | undefined, limit: number) => voxel !== undefined && Math.abs(Math.abs(voxel.value) - limit) < 1e-4;
-  let recolored = 0;
-  for (const place of new Set([...expected.keys(), ...actual.keys()])) {
-    const [a, b] = [expected.get(place), actual.get(place)];
-    if (!a || !b) {
-      assert.ok(isNear(a ?? b, 3), `only one has a value at ${place}`);
-      continue;
-    }
-    assert.ok(Math.abs(a.value - b.value) < 1e-4, `${b.value} instead of ${a.value} at ${place}`);
-    if (a.surface !== b.surface) {
-      const [x, y, z] = place.split(',').map(Number);
-      assert.ok([0, 1, 2, 3, 4, 5, 6, 7].some((k) => isNear(expected.get([x + (k >> 2), y + ((k >> 1) & 1), z + (k & 1)].join()), 0)), `only one has surface at ${place}`);
-    } else if (a.color !== b.color) {
-      recolored++;
-    }
-  }
-  return recolored;
-}
-
-/**
- * Compares a tree of the GPU mesh import with a file of the CPU import, both f32
- * with half width 3. The GPU measures all distances. The CPU does so up to a
- * voxel, and further out it can take a triangle that isn't the nearest one.
- * Returns the largest difference.
- */
-export async function compareImports(device: GPUDevice, tree: EmitResult, cpu: PicoVDBFile): Promise<number> {
-  const exact = voxelsOf(await readTree(device, tree, ''));
-  const other = voxelsOf(cpu);
-  for (const place of other.keys()) assert.ok(exact.has(place), `only the CPU has a value at ${place}`);
-  let largest = 0;
-  for (const [place, { value, surface }] of exact) {
-    const own = other.get(place) ?? { value: Math.sign(value) * 3, surface: false };
-    const further = Math.abs(own.value) - Math.abs(value);
-    const allowed = Math.abs(value) <= 1 ? 1e-3 : 0.3;
-    assert.ok((own.value < 0) === (value < 0) && own.surface === surface, `side or surface at ${place}: ${value}, ${own.value}`);
-    assert.ok(further > -1e-3 && further < allowed, `value at ${place}: ${value}, ${own.value}`);
-    largest = Math.max(largest, further);
-  }
-  return largest;
 }
 
 export const FORMATS = gpu.Format.cases;
@@ -310,144 +248,7 @@ export function asFog(file: PicoVDBFile): PicoVDBFile {
   return { ...file, grids };
 }
 
-export function emptyGrid(device: GPUDevice): OpGrid {
-  return emptyOpGrid(device, [0, 0, 0], [1023, 1023, 1023]);
-}
-
-export interface GridView {
-  keys: Uint32Array;
-  leaves: Uint32Array;
-  data: Float32Array;
-  /** Value of voxel n of leaf i, mirroring the WGSL reader. */
-  value(i: number, n: number): number;
-  band(i: number, n: number): boolean;
-}
-
-/** Reads an op layer grid back with a voxel accessor. */
-export async function readGrid(device: GPUDevice, grid: OpGrid, halfWidth: number): Promise<GridView> {
-  const keys = await readBackU32(device, grid.leafKeys, grid.leafCount);
-  const leaves = await readBackU32(device, grid.leaves, grid.leafCount * LEAF_U32);
-  const data = new Float32Array((await readBackU32(device, grid.data, 2 + grid.activeVoxels)).buffer);
-  const popcount = (v: number) => {
-    v = v - ((v >>> 1) & 0x55555555);
-    v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
-    return (((v + (v >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
-  };
-  const band = (i: number, n: number) => ((leaves[i * LEAF_U32 + 5 + (n >> 5) * 3] >>> (n & 31)) & 1) === 1;
-  const value = (i: number, n: number) => {
-    const e = i * LEAF_U32 + 4 + (n >> 5) * 3;
-    const bit = n & 31;
-    if (band(i, n)) {
-      const below = bit === 0 ? 0 : (leaves[e + 1] & ((1 << bit) - 1)) >>> 0;
-      return data[leaves[i * LEAF_U32 + 2] + (leaves[e + 2] & 0xffff) + popcount(below)];
-    }
-    return ((leaves[e] >>> bit) & 1) === 1 ? -halfWidth : halfWidth;
-  };
-  return { keys, leaves, data, value, band };
-}
-
-/** Dense view of a grid: a 512 value slab and 16 band mask words per leaf. */
-export async function unpackGrid(device: GPUDevice, grid: OpGrid, halfWidth: number): Promise<{ keys: Uint32Array; masks: Uint32Array; values: Float32Array }> {
-  const view = await readGrid(device, grid, halfWidth);
-  const values = new Float32Array(grid.leafCount * 512);
-  const masks = new Uint32Array(grid.leafCount * 16);
-  for (let i = 0; i < grid.leafCount; i++) {
-    for (let n = 0; n < 512; n++) {
-      values[i * 512 + n] = view.value(i, n);
-      if (view.band(i, n)) masks[i * 16 + (n >> 5)] |= 1 << (n & 31);
-    }
-  }
-  return { keys: view.keys, masks, values };
-}
-
-/** Uploads a dense grid of sorted keys and 512 value slabs as an op layer grid, dropping leaves without band voxels. */
-export function packGrid(device: GPUDevice, keys: Uint32Array, values: Float32Array, halfWidth: number): OpGrid {
-  const outKeys: number[] = [];
-  const leaves: number[] = [];
-  const data: number[] = [halfWidth, -halfWidth];
-  for (let i = 0; i < keys.length; i++) {
-    const record = [0, 0, data.length, 0];
-    const slab: number[] = [];
-    for (let w = 0; w < 16; w++) {
-      let band = 0;
-      let inside = 0;
-      for (let b = 0; b < 32; b++) {
-        const v = values[i * 512 + w * 32 + b];
-        if (Math.abs(v) < halfWidth) {
-          band |= 1 << b;
-          slab.push(v);
-        }
-        if (v < 0) inside |= 1 << b;
-      }
-      record.push((inside & ~band) >>> 0, band >>> 0, 0);
-    }
-    if (slab.length === 0) continue;
-    // Recompute the per word prefixes from the band words.
-    let prefix = 0;
-    for (let w = 0; w < 16; w++) {
-      record[4 + w * 3 + 2] = prefix;
-      let m = record[4 + w * 3 + 1];
-      let c = 0;
-      while (m) { m &= m - 1; c++; }
-      prefix += c;
-    }
-    outKeys.push(keys[i]);
-    leaves.push(...record);
-    data.push(...slab);
-  }
-  const f32 = new Float32Array(data);
-  return {
-    leafKeys: createU32Buffer(device, new Uint32Array(outKeys)),
-    leaves: createU32Buffer(device, new Uint32Array(leaves)),
-    data: createU32Buffer(device, new Uint32Array(f32.buffer)),
-    leafCount: outKeys.length,
-    colorCount: 0,
-    activeVoxels: data.length - 2,
-    leafMin: [0, 0, 0],
-    leafMax: [1023, 1023, 1023],
-  };
-}
-
-// Every stored voxel must match the expected SDF within tolerance, and
-// its band bit must match away from the band edge. With exactBelow,
-// values only need to match where |expected| is below it. Elsewhere the
-// sign must agree.
-export async function checkAnalytic(
-  device: GPUDevice,
-  grid: OpGrid,
-  expected: (p: [number, number, number]) => number,
-  halfWidth: number,
-  label: string,
-  exactBelow = Infinity,
-  tolerance = 1e-3
-): Promise<{ band: number }> {
-  const view = await readGrid(device, grid, halfWidth);
-  const TOL = tolerance;
-  let band = 0;
-  for (let i = 0; i < grid.leafCount; i++) {
-    const ox = (((view.keys[i] >>> 20) & 0x3ff) + grid.leafMin[0]) * 8;
-    const oy = (((view.keys[i] >>> 10) & 0x3ff) + grid.leafMin[1]) * 8;
-    const oz = ((view.keys[i] & 0x3ff) + grid.leafMin[2]) * 8;
-    for (let n = 0; n < 512; n++) {
-      const p: [number, number, number] = [ox + (n >> 6), oy + ((n >> 3) & 7), oz + (n & 7)];
-      const e = Math.max(-halfWidth, Math.min(halfWidth, expected(p)));
-      const v = view.value(i, n);
-      const exact = Math.abs(e) < exactBelow;
-      if (exact ? Math.abs(v - e) > TOL : (v < 0) !== (e < 0) && Math.abs(e) > TOL) {
-        throw new Error(`${label}: value at ${p}: got ${v}, expected ${e}`);
-      }
-      const bit = view.band(i, n) ? 1 : 0;
-      if (bit) band++;
-      if (exact && Math.abs(Math.abs(e) - halfWidth) > 2 * TOL && bit !== (Math.abs(e) < halfWidth ? 1 : 0)) {
-        throw new Error(`${label}: band bit at ${p}: got ${bit}, |v|=${Math.abs(v)}`);
-      }
-    }
-  }
-  return { band };
-}
-
-type P = [number, number, number];
-export type Ray = { origin: P; dir: P; tmin: number; tmax: number; grid?: number; width?: number; spread?: number };
+export type Ray = { origin: Vec3; dir: Vec3; tmin: number; tmax: number; grid?: number; width?: number; spread?: number };
 export type Hit = { value: number; distance: number; grid: number; steps: number; paint: number[]; normal: number[]; smooth: number[] };
 
 const raysWgsl = /* wgsl */ `
@@ -553,7 +354,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 `;
 
 /** How far each ray goes in a cell of its own before it meets the surface, or -1. The values at the corners are in the order of PicoVDBStencil. */
-export async function intersectCells(device: GPUDevice, cells: { origin: P; dir: P; tmax: number; corners: number[] }[]): Promise<Float32Array> {
+export async function intersectCells(device: GPUDevice, cells: { origin: Vec3; dir: Vec3; tmax: number; corners: number[] }[]): Promise<Float32Array> {
   const floats = (values: number[]) => createU32Buffer(device, new Uint32Array(new Float32Array(values).buffer));
   const results = createU32Buffer(device, new Uint32Array(cells.length));
   const kernels = new Kernels(device, 'cells', raysWgsl + cellWgsl + picovdbWgsl);

@@ -9,7 +9,6 @@
     "./edit": "./ts/edit.ts",
     "./kernels": "./ts/gpu/fill.ts",
     "./wasm": "./ts/wasm.ts",
-    "./model": "./ts/model.ts",
     "./shaders": "./ts/shaders.ts",
     "./stream": "./ts/stream.ts"
   },

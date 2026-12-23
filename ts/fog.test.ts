@@ -2,8 +2,7 @@
 // against the integral of a ball of fog.
 import { expect, test } from 'bun:test';
 import { sphere } from './edit.ts';
-import { hasWebGPU, requestDevice } from './gpu/device.ts';
-import { FORMATS, asFog, joinLevels, makeFile, marchRays, mulberry32, storedAs, uploadFile, wasm, type Ray } from './gpu/test_util.ts';
+import { FORMATS, asFog, hasWebGPU, joinLevels, makeFile, marchRays, mulberry32, requestDevice, storedAs, uploadFile, wasm, type Ray } from './gpu/test_util.ts';
 import { NONE, decodePicoVDB, encodePicoVDB, memoryRange, type PicoVDBFile } from './picovdb.ts';
 import { PicoVDBStream } from './stream.ts';
 

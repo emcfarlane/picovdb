@@ -6,8 +6,7 @@
 //@group(0) @binding(4) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
 //@group(0) @binding(5) var<storage> picovdb_buffer: array<u32>;
 
-// The structs of the arrays are in gen/gpu.wgsl and the color functions in
-// color.wgsl. Both go before this file.
+// The structs of the arrays are in gen/gpu.wgsl, which goes before this file.
 
 struct PicoVDBLevelIndex {
   level: u32,  // Level of value found
@@ -422,6 +421,12 @@ fn picovdbGetSurfaceIndex(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) -
     return (*leaf).surfaceBase
         + (word.counts >> 16u)
         + countOneBits(preceding);
+}
+
+// Paint is stored as sRGB, but light adds up in linear colors. So shaders blend
+// and return those.
+fn picovdbLinearFromSrgb(c: vec3f) -> vec3f {
+    return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
 }
 
 // The paint of a surface voxel, by its index from picovdbGetSurfaceIndex: a

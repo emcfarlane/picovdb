@@ -2,9 +2,8 @@
 import { expect, test } from 'bun:test';
 import { Editor, box, capsule, sphere, type Color, type Placement } from '../edit.ts';
 import { importSTL } from '../stl.ts';
-import { hasWebGPU, requestDevice } from './device.ts';
 import { FillKernels } from './fill.ts';
-import { readModel, voxelsOf, wasm, writeBinarySTL, type Voxel } from './test_util.ts';
+import { hasWebGPU, readModel, requestDevice, voxelsOf, wasm, writeBinarySTL, type Voxel } from './test_util.ts';
 
 const gpu = await hasWebGPU();
 

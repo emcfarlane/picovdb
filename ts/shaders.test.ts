@@ -2,8 +2,7 @@
 // files, as a renderer binds them.
 import { expect, test } from 'bun:test';
 import { box, color, sphere } from './edit.ts';
-import { hasWebGPU, requestDevice } from './gpu/device.ts';
-import { FORMATS, intersectCells, joinFiles, joinLevels, makeFile, mulberry32, storedAs, srgb, traceRays, uploadFile, wasm, type Ray } from './gpu/test_util.ts';
+import { FORMATS, hasWebGPU, intersectCells, joinFiles, joinLevels, makeFile, mulberry32, requestDevice, srgb, storedAs, traceRays, uploadFile, wasm, type Ray } from './gpu/test_util.ts';
 import { LOWER_U32, NONE, decodePicoVDB, encodePicoVDB, type PicoVDBFile } from './picovdb.ts';
 
 const gpu = wasm && (await hasWebGPU());

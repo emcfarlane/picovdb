@@ -2,8 +2,7 @@
 // they are edited.
 import { expect, test } from 'bun:test';
 import { ARRAYS, Editor, type Dab, type Model, type Vec3 } from './edit.ts';
-import { hasWebGPU, requestDevice } from './gpu/device.ts';
-import { around, ballField, capsuleField, checkField, mulberry32, traceRays, uploadFile, wasm, type Field, type Ray } from './gpu/test_util.ts';
+import { around, ballField, capsuleField, checkField, hasWebGPU, mulberry32, requestDevice, traceRays, uploadFile, wasm, type Field, type Ray } from './gpu/test_util.ts';
 import { decodePicoVDB, gridType } from './picovdb.ts';
 
 const gpu = await hasWebGPU();

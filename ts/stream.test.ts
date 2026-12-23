@@ -3,8 +3,7 @@
 import { expect, test } from 'bun:test';
 import { mat4 } from 'wgpu-matrix';
 import { Editor, sphere } from './edit.ts';
-import { hasWebGPU, readBackU32, requestDevice } from './gpu/device.ts';
-import { FORMATS, joinFiles, makeFile, mulberry32, srgb, storedAs, traceRays, uploadFile, wasm, type Hit, type Ray } from './gpu/test_util.ts';
+import { FORMATS, hasWebGPU, joinFiles, makeFile, mulberry32, readBackU32, requestDevice, srgb, storedAs, traceRays, uploadFile, wasm, type Hit, type Ray } from './gpu/test_util.ts';
 import { LOWER_U32, NONE, VALUES_START, decodePicoVDB, encodePicoVDB, memoryRange, urlRange } from './picovdb.ts';
 import { PicoVDBStream, Pool, frustumPlanes, type StreamOptions, type View } from './stream.ts';
 

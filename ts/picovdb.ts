@@ -59,24 +59,6 @@ export function gridBytes(grids: PicoVDBGrid[]): Uint8Array<ArrayBuffer> {
   return write(fixed(gpu.Grid, grids.length), grids).slice(ROOT);
 }
 
-/** A grid of f32 distances in voxels, the background halfWidth away. */
-export function distanceGrid(halfWidth: number, upperCount: number, boundsMin: number[], boundsMax: number[]): PicoVDBGrid {
-  return {
-    upperStart: 0,
-    upperCount,
-    coarser: NONE,
-    format: gpu.Format.cases.indexOf('f32'),
-    boundsMin,
-    valueMin: 0,
-    boundsMax,
-    valueScale: 1,
-    outside: halfWidth,
-    inside: -halfWidth,
-    kind: gpu.Kind.cases.indexOf('distance'),
-    colors: NONE,
-  };
-}
-
 export function rootKey(origin: ArrayLike<number>): [number, number] {
   const [x, y, z] = [origin[0] >>> 12, origin[1] >>> 12, origin[2] >>> 12];
   return [(z | (y << 21)) >>> 0, ((x << 10) | (y >>> 11)) >>> 0];
