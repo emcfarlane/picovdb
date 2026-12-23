@@ -48,6 +48,18 @@ export interface Dab {
   radius: number;
 }
 
+/** Where a ray meets the surface of a model. */
+export interface Hit {
+  /** Along the ray, in voxels. */
+  distance: number;
+  /** The voxel whose cell the surface passes through there. */
+  voxel: Vec3;
+  /** Its index among the surface voxels, for the colors and the channels. */
+  surface: number;
+  /** Out of the surface, with a length of 1. */
+  normal: Vec3;
+}
+
 /** Part of an array that changed. */
 export interface Change {
   /** Its number, as in ARRAYS. */
@@ -144,6 +156,22 @@ export class Model {
 
   endStroke(): void {
     this.ex.picovdb_stroke_end(this.ptr);
+  }
+
+  /**
+   * Finds the first surface along a ray, such as what is under the pointer, or
+   * null. The direction can have any length but 0. A brush that adds should
+   * follow the surface from before its stroke, or it climbs up what it adds. A
+   * ray that starts behind the surface hits where it comes to it.
+   */
+  trace(origin: Vec3, direction: Vec3, { maxDistance = Infinity, beforeStroke = false }: { maxDistance?: number; beforeStroke?: boolean } = {}): Hit | null {
+    using memory = new Staged(this.ex);
+    const ray = memory.bytes(new Uint8Array(new Float32Array([...origin, ...direction]).buffer));
+    const out = memory.words(new Array(8).fill(0));
+    if (check(this.ex, 'trace', this.ex.picovdb_trace(this.ptr, ray, ray + 12, maxDistance, beforeStroke ? 1 : 0, out)) === 0) return null;
+    const floats = new Float32Array(this.ex.memory.buffer, out, 8);
+    const [, x, y, z, surface] = new Int32Array(this.ex.memory.buffer, out, 8);
+    return { distance: floats[0], voxel: [x, y, z], surface: surface >>> 0, normal: [...floats.subarray(5)] as Vec3 };
   }
 
   /** Returns false if there is nothing to undo. */

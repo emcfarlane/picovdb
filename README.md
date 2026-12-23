@@ -298,6 +298,13 @@ const file = editor.save({ model }); // with coarser levels
 
 The `strength` of the last two, from 0 to 1, can follow the pressure of a pen.
 
+`trace` finds what is under the pointer. Let a stroke follow the surface from
+before it began, or a brush that adds climbs up its own clay:
+
+```ts
+const hit = model.trace(eye, direction, { beforeStroke: true }); // distance, voxel, surface index, normal
+```
+
 The model is in the same arrays as a loaded file, with free room between the
 nodes, so the shaders draw it as it is. Copy what changed to the GPU before each
 frame:

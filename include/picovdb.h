@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 5
+#define PICOVDB_ABI_VERSION 6
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -160,6 +160,27 @@ typedef struct {
 int32_t picovdb_stroke(picovdb_model *model, const picovdb_brush *brush,
                        const picovdb_dab *dabs, uint32_t count);
 void picovdb_stroke_end(picovdb_model *model);
+
+typedef enum {
+    PICOVDB_NOW = 0,
+    PICOVDB_BEFORE_STROKE = 1 /* the same as now if no stroke is open */
+} picovdb_when;
+
+typedef struct {
+    float distance;    /* along the ray, in voxels */
+    int32_t voxel[3];  /* whose cell the surface passes through there */
+    uint32_t surface;  /* its index, for the colors and the channels */
+    float normal[3];   /* out of the surface, with a length of 1 */
+} picovdb_hit;
+
+/* Finds the first surface along a ray, no further than so many voxels, such as
+ * what is under the pointer. The direction can have any length but 0. A brush
+ * that adds should follow the surface from before its stroke (picovdb_when), or
+ * it climbs up what it adds. A ray that starts behind the surface hits where it
+ * comes to it. Returns 1, or 0 if there is nothing, or an error. */
+int32_t picovdb_trace(const picovdb_model *model, const float origin[3],
+                      const float direction[3], float max_distance,
+                      uint32_t when, picovdb_hit *out);
 
 /* Return 1, or 0 if there is nothing to undo or redo, or an error. Both end the
  * stroke. */

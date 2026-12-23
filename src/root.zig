@@ -33,6 +33,7 @@ pub const copyGrid = picovdb.copyGrid;
 
 pub const model = @import("model.zig");
 pub const Model = model.Model;
+pub const ray = @import("ray.zig");
 
 pub const addLevels = @import("levels.zig").addLevels;
 

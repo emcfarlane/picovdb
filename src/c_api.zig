@@ -22,7 +22,7 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 
 // Error codes: 0 is success, negatives map to strings via picovdb_error_string.
 pub const ERROR_PARSE: i32 = -1;
@@ -101,6 +101,8 @@ pub const Buffer = extern struct {
 
 pub const BrushKind = enum(u32) { add, carve, paint, smooth, move, _ };
 
+pub const TraceWhen = enum(u32) { now, before_stroke, _ };
+
 pub const Brush = extern struct {
     kind: BrushKind,
     color: picovdb.Color,
@@ -110,6 +112,7 @@ pub const Brush = extern struct {
 comptime {
     std.debug.assert(@sizeOf(Brush) == 12);
     std.debug.assert(@sizeOf(picovdb.model.Dab) == 28);
+    std.debug.assert(@sizeOf(picovdb.ray.Hit) == 32);
     std.debug.assert(@sizeOf(MeshInfo) == 28);
     std.debug.assert(@sizeOf(MeshToGridOptions) == 40);
     std.debug.assert(@offsetOf(MeshToGridOptions, "voxels_per_unit") == 8);
@@ -285,13 +288,13 @@ fn mapStlError(err: picovdb.stl.Error) i32 {
     };
 }
 
-fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel }) i32 {
+fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay }) i32 {
     return switch (err) {
         error.OutOfMemory => ERROR_OOM,
         error.GridTooLarge, error.FileTooLarge => ERROR_TOO_MANY_VOXELS,
         error.NotPicoVDB, error.InvalidData => ERROR_BAD_FILE,
         error.UnsupportedVersion, error.UnsupportedGrid => ERROR_UNSUPPORTED,
-        error.BadDab, error.BadBrush, error.BadChannel => ERROR_BAD_OPTIONS,
+        error.BadDab, error.BadBrush, error.BadChannel, error.BadRay => ERROR_BAD_OPTIONS,
     };
 }
 
@@ -374,6 +377,17 @@ export fn picovdb_undo(model: *picovdb.Model) i32 {
 
 export fn picovdb_redo(model: *picovdb.Model) i32 {
     return @intFromBool(model.redo() catch |err| return mapError(err));
+}
+
+/// Returns 1 for a hit, 0 for none, or an error.
+export fn picovdb_trace(model: *const picovdb.Model, origin: *const [3]f32, direction: *const [3]f32, furthest: f32, when: TraceWhen, out: *picovdb.ray.Hit) i32 {
+    const hit = model.trace(origin.*, direction.*, furthest, switch (when) {
+        .now => .now,
+        .before_stroke => .before_stroke,
+        _ => return ERROR_BAD_OPTIONS,
+    }) catch |err| return mapError(err);
+    out.* = hit orelse return 0;
+    return 1;
 }
 
 export fn picovdb_set_undo_limit(model: *picovdb.Model, bytes: usize) void {
@@ -529,6 +543,18 @@ test "models are edited and saved through C" {
     const add: Brush = .{ .kind = .add, .color = .{ 255, 0, 0, 255 }, .strength = 0 };
     try std.testing.expectEqual(0, picovdb_stroke(arms.?, &add, &dabs, 1));
     try std.testing.expectEqual(0, picovdb_stroke(body.?, &add, &dabs, 1));
+    // From above onto the arm, and past it.
+    var hit: picovdb.ray.Hit = undefined;
+    try std.testing.expectEqual(1, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -2 }, 100, .now, &hit));
+    try std.testing.expectApproxEqAbs(40, hit.distance, 0.01);
+    try std.testing.expectApproxEqAbs(1, hit.normal[2], 0.01);
+    try std.testing.expectEqual(0, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -2 }, 100, .before_stroke, &hit));
+    try std.testing.expectEqual(0, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -2 }, 39, .now, &hit));
+    try std.testing.expectEqual(0, picovdb_trace(arms.?, &.{ 5, 11, 50 }, &.{ 0, 0, -2 }, std.math.inf(f32), .now, &hit));
+    const nan = std.math.nan(f32);
+    for ([_][3]f32{ .{ 0, 0, 0 }, .{ 0, nan, 1 }, .{ std.math.inf(f32), 0, 0 } }) |bad| try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &bad, 100, .now, &hit));
+    for ([_]f32{ -1, nan }) |bad| try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -1 }, bad, .now, &hit));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -1 }, 100, @fromBackingInt(@intCast(2)), &hit));
     picovdb_stroke_end(arms.?);
     try std.testing.expectEqual(1, picovdb_undo(arms.?));
     try std.testing.expectEqual(0, picovdb_undo(arms.?));

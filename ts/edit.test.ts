@@ -142,6 +142,18 @@ test.skipIf(!gpu || !wasm)('shaders draw a model while it is edited', async () =
       const drawn = await traceRays(device, mirror.follow(model), rays);
       const saved = await traceRays(device, uploadFile(device, await decodePicoVDB(editor.save({ '': model }, { maxLevels: 0 }))), rays);
       expect(drawn).toEqual(saved);
+      let others = 0;
+      for (const [i, hit] of drawn.entries()) {
+        // A ray that only just touches the surface may miss it in one of them.
+        const found = model.trace(rays[i].origin, rays[i].dir, { maxDistance: rays[i].tmax });
+        if (found === null || hit.distance <= 0 || Math.abs(found.distance - hit.distance) > 0.01) {
+          if (found !== null || hit.distance > 0) others++;
+          continue;
+        }
+        const length = Math.hypot(...hit.normal);
+        expect(hit.normal.reduce((sum, v, axis) => sum + (v / length) * found.normal[axis], 0)).toBeGreaterThan(0.99);
+      }
+      expect(others).toBeLessThan(5);
       hits += drawn.filter((hit) => hit.distance > 0).length;
       if (kind === 'undo') {
         // The leaves are written again. The values never went away.

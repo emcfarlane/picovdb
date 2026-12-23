@@ -17,6 +17,7 @@ const color = @import("color.zig");
 const room = @import("room.zig");
 const smooth = @import("smooth.zig");
 const move = @import("move.zig");
+const ray = @import("ray.zig");
 const Room = room.Room;
 const Format = picovdb.Format;
 const Stored = picovdb.Stored;
@@ -340,6 +341,89 @@ pub const Model = struct {
         for (out, 0..) |*origin, i| origin.* = (self.changed_regions.pop() orelse return i).key;
         return out.len;
     }
+
+    /// The surface that a model has now, or had when the stroke that hasn't
+    /// ended began.
+    pub const When = enum { now, before_stroke };
+
+    /// Finds the first surface along a ray, no further than so many voxels. A
+    /// ray that starts behind the surface hits where it comes to it. What a
+    /// surface index stands for stays in the arrays until the stroke ends.
+    pub fn trace(self: *const Model, origin: [3]f32, direction: [3]f32, furthest: f32, when: When) error{BadRay}!?ray.Hit {
+        var from: [3]f64 = undefined;
+        var along: [3]f64 = undefined;
+        for (origin, direction, &from, &along) |o, d, *a, *b| {
+            if (!std.math.isFinite(o) or !std.math.isFinite(d)) return error.BadRay;
+            a.* = o;
+            b.* = d;
+        }
+        const length = ray.lengthOf(along);
+        if (length == 0 or !(furthest >= 0)) return error.BadRay;
+        // The surface was never outside of the bounds, as they only grow in a stroke.
+        var first: f64 = 0;
+        var end: f64 = furthest;
+        for (from, &along, self.grid().bounds_min, self.grid().bounds_max) |o, *d, min, max| {
+            d.* /= length;
+            const a = @as(f64, @floatFromInt(min)) - o;
+            const b = @as(f64, @floatFromInt(max)) + 1 - o;
+            if (d.* != 0) {
+                first = @max(first, @min(a / d.*, b / d.*));
+                end = @min(end, @max(a / d.*, b / d.*));
+            } else if (a > 0 or b < 0) return null;
+        }
+        if (first > end) return null;
+        var view: View = .{ .model = self, .first = if (when == .now) self.done else self.strokeStart() };
+        return ray.trace(&view, from, along, first, end);
+    }
+
+    /// The first step of the stroke that hasn't ended, or the next one.
+    fn strokeStart(self: *const Model) usize {
+        if (!self.in_stroke and !self.splits) return self.done;
+        var first = self.done - 1;
+        while (self.steps.items[first].goes_on) first -= 1;
+        return first;
+    }
+
+    /// The voxels before a step, for ray.trace.
+    const View = struct {
+        model: *const Model,
+        first: usize,
+        /// The last leaf that was looked at.
+        origin: [3]i32 = @splat(1), // none
+        slot: SlotOf(*const Leaf) = undefined,
+
+        fn slotAt(self: *View, ijk: [3]i32) SlotOf(*const Leaf) {
+            const origin = [3]i32{ ijk[0] & ~@as(i32, 7), ijk[1] & ~@as(i32, 7), ijk[2] & ~@as(i32, 7) };
+            if (!std.mem.eql(i32, &origin, &self.origin)) {
+                self.origin = origin;
+                self.slot = self.model.leafBefore(self.first, origin);
+            }
+            return self.slot;
+        }
+
+        pub fn sizeAt(self: *View, ijk: [3]i32) i32 {
+            if (self.slotAt(ijk).node() != null) return 1;
+            // A region that a step changed has a node.
+            if (self.model.regionAt(regionOf(ijk)).node() != null) return 8;
+            return if (self.model.upperAt(ijk) != null) 128 else 4096;
+        }
+
+        pub fn surfaceAt(self: *View, ijk: [3]i32) ?u32 {
+            return indexIn(self.slotAt(ijk).node().?, ijk, .surface);
+        }
+
+        pub fn valueAt(self: *View, ijk: [3]i32) f32 {
+            const own = self.model.grid();
+            const leaf = switch (self.slotAt(ijk)) {
+                .outside => return own.outside,
+                .inside => return own.inside,
+                .child => |leaf| leaf,
+            };
+            if (indexIn(leaf, ijk, .active)) |index| return self.model.file.getValue(own, index);
+            const n = picovdb.leafCoordToOffset(ijk);
+            return if (leaf.words[n >> 5].state >> @intCast(n & 31) & 1 != 0) own.inside else own.outside;
+        }
+    };
 
     // The arrays
 
@@ -1156,10 +1240,15 @@ pub const Model = struct {
 
     /// What was at a leaf before the path.
     fn pastLeaf(self: *const Model, leaf: [3]i32) SlotOf(*const Leaf) {
+        return self.leafBefore(self.done - @intFromBool(self.in_stroke), leaf);
+    }
+
+    /// What was at a leaf before a step that is done, or now for the next one.
+    fn leafBefore(self: *const Model, first: usize, leaf: [3]i32) SlotOf(*const Leaf) {
         const region = regionOf(leaf);
         const slot = picovdb.lowerCoordToOffset(leaf);
-        if (self.in_stroke) {
-            if (self.steps.items[self.done - 1].regions.getPtr(region)) |kept| if (kept.find(slot)) |found| return found;
+        for (self.steps.items[first..self.done]) |*step| {
+            if (step.regions.getPtr(region)) |kept| if (kept.find(slot)) |found| return found;
         }
         return switch (self.leafIn(self.regionAt(region), slot)) {
             .outside => .outside,
@@ -1174,13 +1263,7 @@ pub const Model = struct {
 
         pub fn indexAt(self: PastData, ijk: [3]i32, on: picovdb.Voxels) ?u32 {
             const leaf = self.model.pastLeaf(.{ ijk[0] & ~@as(i32, 7), ijk[1] & ~@as(i32, 7), ijk[2] & ~@as(i32, 7) }).node() orelse return null;
-            const n = picovdb.leafCoordToOffset(ijk);
-            const word = leaf.words[n >> 5];
-            const bit = @as(u32, 1) << @intCast(n & 31);
-            const own = if (on == .surface) word.value & word.state else word.value;
-            if (own & bit == 0) return null;
-            const before = if (on == .surface) leaf.surface_base + (word.counts >> 16) else leaf.value_base + (word.counts & 0xffff);
-            return before + @popCount(own & (bit - 1));
+            return indexIn(leaf, ijk, on);
         }
     };
 
@@ -1909,6 +1992,18 @@ fn slotIn(words: []const picovdb.MaskWord, base: u32, slot: u32) Slot {
     return .{ .child = base + (word.counts >> 16) + @popCount(word.value & word.state & (bit - 1)) };
 }
 
+/// The index of a voxel of a leaf among those with a value or on the surface,
+/// or null if it is not one of them.
+fn indexIn(leaf: *const Leaf, ijk: [3]i32, on: picovdb.Voxels) ?u32 {
+    const n = picovdb.leafCoordToOffset(ijk);
+    const word = leaf.words[n >> 5];
+    const bit = @as(u32, 1) << @intCast(n & 31);
+    const own = if (on == .surface) word.value & word.state else word.value;
+    if (own & bit == 0) return null;
+    const before = if (on == .surface) leaf.surface_base + (word.counts >> 16) else leaf.value_base + (word.counts & 0xffff);
+    return before + @popCount(own & (bit - 1));
+}
+
 fn childCount(lower: *const Lower) u32 {
     return picovdb.countWords(&lower.words).children;
 }
@@ -2292,6 +2387,91 @@ const Slow = struct {
 
     fn deinit(self: Slow) void {
         testing.allocator.free(self.voxels);
+    }
+
+    /// Compares rays with a search of every cell that the surface passes
+    /// through.
+    fn checkRays(self: Slow, model: *const Model, when: Model.When, random: std.Random) !void {
+        var cells: std.ArrayList(usize) = .empty;
+        defer cells.deinit(testing.allocator);
+        for (self.voxels, 0..) |voxel, n| if (voxel.surface) try cells.append(testing.allocator, n);
+        for (0..4) |_| {
+            // From around the box to a point in it. Some are along an axis or a
+            // plane, and on the faces between voxels.
+            var origin: [3]f32 = undefined;
+            var direction: [3]f32 = undefined;
+            const is_even = random.boolean();
+            for (&origin, &direction, self.middle) |*from, *along, m| {
+                const at = @as(f32, @floatFromInt(m)) + (random.float(f32) - 0.5) * SIDE;
+                from.* = at + (random.float(f32) - 0.5) * 3 * SIDE;
+                along.* = at - from.*;
+                if (random.uintLessThan(u32, 4) == 0) along.* = 0;
+                if (is_even) {
+                    from.* = @round(from.*);
+                    along.* = @round(along.* / 32);
+                }
+                if (along.* == 0) from.* = if (is_even) @round(at) else at;
+            }
+            if (std.mem.eql(f32, &direction, &.{ 0, 0, 0 })) direction[random.uintLessThan(usize, 3)] = -2;
+            const furthest = if (random.boolean()) std.math.inf(f32) else 4 * SIDE * random.float(f32);
+            const actual = try model.trace(origin, direction, furthest, when);
+
+            var unit: [3]f64 = undefined;
+            for (&unit, direction) |*to, v| to.* = v / ray.lengthOf(.{ direction[0], direction[1], direction[2] });
+            var expected: f64 = std.math.inf(f64);
+            for (cells.items) |n| {
+                const voxel = self.position(n);
+                var first: f64 = 0;
+                var last: f64 = @min(furthest, expected);
+                for (voxel, origin, unit) |v, from, along| {
+                    const low = @as(f64, @floatFromInt(v)) - from;
+                    if (along != 0) {
+                        first = @max(first, @min(low / along, (low + 1) / along));
+                        last = @min(last, @max(low / along, (low + 1) / along));
+                    } else if (low > 0 or low <= -1) last = -1;
+                }
+                if (first > last) continue;
+                for (0..33) |i| {
+                    const t = first + (last - first) * @as(f64, @floatFromInt(i)) / 32;
+                    if (self.distanceAt(n, origin, unit, t) >= 0) continue;
+                    expected = t;
+                    break;
+                }
+            }
+            const hit = actual orelse {
+                try testing.expectEqual(std.math.inf(f64), expected);
+                continue;
+            };
+            // The search takes steps, so it comes a little late.
+            try testing.expect(hit.distance <= expected + 1e-3 and hit.distance <= furthest);
+            if (hit.distance > 1e-2) try testing.expectEqual(null, try model.trace(origin, direction, hit.distance - 1e-2, when));
+            var n: usize = 0;
+            for (hit.voxel, self.middle) |v, m| n = n * SIDE + @as(usize, @intCast(v - m + SIDE / 2));
+            const voxel = self.voxels[n];
+            try testing.expect(voxel.surface);
+            if (model.grid().colors != NONE) try testing.expectEqual(voxel.color, model.colorsAt(hit.surface, 1)[0]);
+            const value = self.distanceAt(n, origin, unit, hit.distance);
+            // Behind the surface it is where the ray comes into the cell.
+            if (value < -1e-3) {
+                try testing.expectApproxEqAbs(expected, hit.distance, 1e-3);
+            } else try testing.expect(value < 1e-3);
+            try testing.expectApproxEqAbs(1, ray.lengthOf(.{ hit.normal[0], hit.normal[1], hit.normal[2] }), 1e-5);
+        }
+    }
+
+    /// The distance at a point of a ray, between the voxels of a cell.
+    fn distanceAt(self: Slow, n: usize, origin: [3]f32, direction: [3]f64, t: f64) f64 {
+        var sum: f64 = 0;
+        for (0..8) |corner| {
+            const away = [3]usize{ corner >> 2, corner >> 1 & 1, corner & 1 };
+            var weight: f64 = 1;
+            for (away, origin, direction, self.position(n)) |is_far, from, along, v| {
+                const part = std.math.clamp(from + along * t - @as(f64, @floatFromInt(v)), 0, 1);
+                weight *= if (is_far == 1) part else 1 - part;
+            }
+            sum += weight * self.voxels[n + (away[0] * SIDE + away[1]) * SIDE + away[2]].value;
+        }
+        return sum;
     }
 
     fn position(self: Slow, n: usize) [3]i32 {
@@ -2807,6 +2987,8 @@ fn testEdits(format: Format, seed: u64) !void {
         try states.items[now].expectEqual(actual);
         try checkModel(&model);
         try mirror.follow(&model);
+        try actual.checkRays(&model, .now, random);
+        try states.items[now - @intFromBool(in_stroke)].checkRays(&model, .before_stroke, random);
 
         // Each region with another shape is reported.
         var changed: std.AutoHashMapUnmanaged([3]i32, void) = .empty;
