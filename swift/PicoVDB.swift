@@ -353,6 +353,17 @@ extension PicoVDB {
             try withExtendedLifetime(shape) { _ = try check(picovdb_combine_shape(model, &own, [color.x, color.y, color.z, color.w], op.rawValue)) }
         }
 
+        /// Moves all of the surface out by so many voxels, or in if it is below
+        /// zero. Edges get round where they move away from. Each part of the
+        /// surface takes the paint and the channels that are nearest to where it
+        /// came from. To hollow a model, take a smaller copy off it.
+        ///
+        /// It ends the stroke, and is one step to undo. More than 8 voxels take
+        /// several rounds.
+        public func offset(_ amount: Float) throws {
+            try check(picovdb_offset(model, amount))
+        }
+
         /// Paints all of the surface.
         public func paint(_ paint: Paint) throws {
             switch paint {

@@ -245,6 +245,54 @@ test.skipIf(!wasm)('a paint gets points on the surface and their normals', async
   for (const voxel of (await read(editor, model)).values()) expect(voxel.color).toBe(0);
 });
 
+test.skipIf(!wasm)('an offset moves the surface, and is one step to undo', async () => {
+  const editor = await Editor.load();
+  const c: Vec3 = [100.3, 97.2, 88.9];
+  for (const amount of [0.4, 2, -2, 5, -5, 12]) {
+    using model = editor.create({ format: 'f32' }).union(sphere(c, 20)).offset(amount);
+    await checkField(editor, model, ballField(c, 20 + amount), [around(c, 24 + amount)], 0.04);
+    expect(model.history().newest).toBe(2);
+    expect(model.undo()).toBe(true);
+    await checkField(editor, model, ballField(c, 20), [around(c, 24)]);
+  }
+  // A hollow box: the walls are two voxels thick on the inside.
+  using model = editor.create({ format: 'f32' }).union(box(c, [20, 16, 12]));
+  using core = model.copy().offset(-2);
+  model.subtract(core);
+  const [outer, inner] = [boxField(c, [20, 16, 12]), boxField(c, [18, 14, 10])];
+  await checkField(editor, model, (p) => Math.max(outer(p), -inner(p)), [around(c, 26)], 0.45);
+
+  using ball = editor.create().union(sphere(c, 9));
+  expect(ball.offset(0).history().newest).toBe(1);
+  for (const amount of [NaN, Infinity, -Infinity]) expect(() => ball.offset(amount)).toThrow('invalid options');
+  expect(() => ball.offset(1e9)).toThrow('too many voxels');
+  await checkField(editor, ball, ballField(c, 9), [around(c, 14)]);
+  expect((await read(editor, ball.offset(-30))).size).toBe(0);
+  using empty = editor.create().offset(3);
+  expect((await read(editor, empty)).size).toBe(0);
+});
+
+test.skipIf(!wasm)('an offset takes the nearest color', async () => {
+  const editor = await Editor.load();
+  // Each side of a box, and each half of a ball, has a color of its own.
+  const c: Vec3 = [40, 40, 40];
+  for (const solid of [box(c, [16, 16, 16]), sphere(c, 18)]) {
+    for (const amount of [0.4, 2, -2, 5, -5.5]) {
+      using model = editor.create().union(solid).paint(([x, y, z]) => [+(x > c[0]), +(y > c[1]), +(z > c[2]), 1]).offset(amount);
+      let count = 0;
+      for (const [place, voxel] of await read(editor, model)) {
+        if (!voxel.surface) continue;
+        count++;
+        expect(voxel.color >>> 24).toBe(255);
+        const q = place.split(',').map((v, a) => Number(v) + 0.5 - c[a]);
+        // The voxels where two colors meet can have either.
+        for (let a = 0; a < 3; a++) if (Math.abs(q[a]) > 1.5) expect((voxel.color >>> (8 * a)) & 255).toBe(q[a] > 0 ? 255 : 0);
+      }
+      expect(count).toBeGreaterThan(1500);
+    }
+  }
+});
+
 /** Four by four texels: red goes up to the right, green goes up to the bottom. */
 const texels = new Uint8Array(4 * 4 * 4);
 for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) texels.set([x * 60, y * 60, 100, 255], (y * 4 + x) * 4);
@@ -311,6 +359,29 @@ test.skipIf(!gpu || !wasm)('edits of whole models match the GPU kernels', async 
     expect(actual.size).toBeGreaterThan(4000);
   }
   solid.destroy();
+});
+
+test.skipIf(!gpu || !wasm)('an offset is that of the GPU kernel where it is round', async () => {
+  // The kernel cuts edges off by up to a voxel, and the library doesn't.
+  const space = new gpuModel.Space(await requestDevice(), { paints: 'fn halves(p: vec3f, n: vec3f) -> vec4f { return vec4f(f32(p.x > 1.3), 0.0, 1.0, 1.0); }' });
+  const editor = await Editor.load();
+  const [from, to]: [Vec3, Vec3] = [[-20.3, 7, 2], [25.7, -4.2, 16]];
+  using model = editor.create({ format: 'f32' }).union(capsule(from, to, 13)).paint(([x]) => [+(x > 1.3), 0, 1, 1]);
+  using solid = await space.solid(gpuModel.capsule(from, to, 13)).paint({ fn: 'halves' });
+  for (const amount of [0.6, 2, -2, 5, -5]) {
+    using own = model.copy().offset(amount);
+    using other = await solid.offset(amount);
+    const [expected, actual] = [voxelsOf(await decodePicoVDB(await other.toPvdb())), await read(editor, own)];
+    let recolored = 0;
+    for (const place of new Set([...expected.keys(), ...actual.keys()])) {
+      const [a, b] = [expected.get(place), actual.get(place)];
+      const off = Math.abs((a?.value ?? Math.sign(b!.value) * 3) - (b?.value ?? Math.sign(a!.value) * 3));
+      if (off > 0.12) throw new Error(`${b?.value} instead of ${a?.value} at ${place}`);
+      if (a?.surface && b?.surface && a.color !== b.color) recolored++;
+    }
+    expect(actual.size).toBeGreaterThan(15000);
+    expect(recolored).toBeLessThan(150); // where the two colors meet
+  }
 });
 
 const bunny = new URL('../data/bunny.pvdb', import.meta.url);

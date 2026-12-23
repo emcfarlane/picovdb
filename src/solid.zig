@@ -1,6 +1,6 @@
-//! A second solid for an edit of a whole model: a shape, or a grid that is
-//! scaled, turned and moved. It gives its distances at the voxels of the model,
-//! one region at a time, so that regions can be made side by side.
+//! A second solid for an edit of a whole model: a shape, a grid that is scaled,
+//! turned and moved, or one that is grown. It gives its distances at the voxels of
+//! the model, one region at a time, so that regions can be made side by side.
 
 const std = @import("std");
 const testing = std.testing;
@@ -10,6 +10,8 @@ const areas = @import("area.zig");
 const bands = @import("band.zig");
 const codecs = @import("codec.zig");
 const levels = @import("levels.zig");
+const Grown = @import("grown.zig").Grown;
+const nearest = @import("nearest.zig");
 const windows = @import("window.zig");
 const Dab = @import("model.zig").Dab;
 const Jobs = @import("jobs.zig").Jobs;
@@ -29,12 +31,12 @@ pub const Regions = std.AutoArrayHashMapUnmanaged([3]i32, void);
 
 /// From the middle of a voxel to its corners, and from the middle of a leaf to
 /// its furthest voxels and a little more.
-const HALF_VOXEL = @sqrt(3.0) / 2.0;
+pub const HALF_VOXEL = @sqrt(3.0) / 2.0;
 const HALF_LEAF = 3.5 * @sqrt(3.0) + 0.01;
 /// No place of a voxel is further out, so that none overflows.
-const FURTHEST = 1 << 30;
+pub const FURTHEST = 1 << 30;
 /// A solid that reaches more regions takes too long.
-const MOST_REGIONS = 1 << 20;
+pub const MOST_REGIONS = 1 << 20;
 
 /// A solid as a function that gives distances. Threads call it side by side.
 pub const Shape = extern struct {
@@ -376,25 +378,13 @@ pub const Placed = struct {
         const last = voxelOf(high, .up);
         var regions = picovdb.nodesOf(first, last, 7);
         while (regions.next()) |region| {
-            _ = accessor.get(region);
-            if (accessor.lower == NONE) continue;
-            const lower = &self.file.lowers.items[accessor.lower];
-            var next = lower.leaf_base;
-            for (&lower.words, 0..) |word, w| {
-                var bits = word.value & word.state;
-                while (bits != 0) : (bits &= bits - 1) {
-                    const leaf = &self.file.leaves.items[next];
-                    next += 1;
-                    const origin = picovdb.slotOrigin(region, @intCast(w * 32 + @ctz(bits)), 3, 4);
-                    const is_near = for (origin, first, last) |v, a, b| {
-                        if (v + 7 < a or v > b) break false;
-                    } else true;
-                    if (!is_near) continue;
-                    var voxel_box: picovdb.Box = .empty;
-                    voxel_box.addLeaf(origin, leaf);
-                    const from, const to = self.boxHere(voxel_box, reach);
-                    lane.markNear(from, to);
-                }
+            var leaves: LeavesOf = .init(accessor, region);
+            while (leaves.next()) |own| {
+                if (!own.isIn(first, last)) continue;
+                var voxel_box: picovdb.Box = .empty;
+                voxel_box.addLeaf(own.origin, own.leaf);
+                const from, const to = self.boxHere(voxel_box, reach);
+                lane.markNear(from, to);
             }
         }
         // Of a grid that gets larger, most of the band is past the one here.
@@ -490,26 +480,11 @@ pub const Placed = struct {
         is_known.* = @floatFromInt(@intFromBool(is_near));
     }
 
-    /// The paint of a surface voxel. The grid has to have some.
-    pub fn colorAt(self: *const Placed, index: u32) picovdb.Color {
-        return self.file.values.items[(@as(usize, self.grid.colors) + index) * 4 ..][0..4].*;
-    }
-
-    /// The channel of the grid with the same kind of data as another one, if any.
-    pub fn channelLike(self: *const Placed, other: *const picovdb.Channel) ?*const picovdb.Channel {
-        for (self.file.channels.items) |*own| {
-            if (own.grid != self.index or own.on != other.on or own.format != other.format or own.components != other.components) continue;
-            if (std.mem.eql(u8, own.name, other.name)) return own;
-        }
-        return null;
-    }
-
     /// Finds the voxel whose data one of the model gets, or null if there is
     /// none near. It is the nearest one. The data of surface voxels is in the
     /// middle of their cells.
     pub fn sourceOf(self: *const Placed, accessor: *picovdb.Accessor, ijk: [3]i32, on: picovdb.Voxels) ?u32 {
-        const middle: f64 = if (on == .surface) 0.5 else 0;
-        const point = self.there(pointOf(ijk, middle));
+        const point = self.there(pointOf(ijk, middleOf(on)));
         // All cells that the one of the voxel is in, or the voxels around the point.
         var reach: [3]f64 = @splat(0.5 + 1e-6);
         for (&reach, 0..) |*to, b| {
@@ -517,38 +492,135 @@ pub const Placed = struct {
                 for (self.axes) |row| to.* += @abs(row[b]) / self.scale / 2;
             } else to.* += 0.5;
         }
-        for (0..4) |_| {
-            var low: [3]f64 = undefined;
-            var high: [3]f64 = undefined;
-            for (&low, &high, point, reach) |*a, *b, v, r| {
-                a.* = v - middle - r;
-                b.* = v - middle + r;
-            }
-            var source: ?u32 = null;
-            var least = std.math.inf(f64);
-            var walk: picovdb.Walk = .init(voxelOf(low, .up), voxelOf(high, .down), null, 0, 1);
-            while (walk.next()) |at| {
-                var away: f64 = 0;
-                for (pointOf(at, middle), point) |v, to| away += (v - to) * (v - to);
-                if (away >= least) continue;
-                const index = accessor.get(at).index;
-                source = (if (on == .surface) accessor.surfaceIndex() else if (index > 1) index else null) orelse continue;
-                least = away;
-            }
-            // Between voxels a wall that is thinner than one of them can end up in
-            // a cell that it isn't in, so the paint is a little further off.
-            if (source != null or on != .surface) return source;
-            for (&reach) |*r| r.* += 1;
+        // Between voxels a wall that is thinner than one of them can end up in a
+        // cell that it isn't in, so the paint is a little further off.
+        return nearestTo(accessor, point, reach, on, if (on == .surface) 4 else 1);
+    }
+};
+
+/// The grid that a solid is made from, for what its voxels have besides values.
+pub const Source = struct {
+    file: *const picovdb.File,
+    index: usize,
+
+    pub fn grid(self: Source) *const picovdb.Grid {
+        return &self.file.grids.items[self.index];
+    }
+
+    /// The paint of a surface voxel. The grid has to have some.
+    pub fn colorAt(self: Source, index: u32) picovdb.Color {
+        return self.file.values.items[(@as(usize, self.grid().colors) + index) * 4 ..][0..4].*;
+    }
+
+    /// The channel of the grid with the same kind of data as another one, if any.
+    pub fn channelLike(self: Source, other: *const picovdb.Channel) ?*const picovdb.Channel {
+        for (self.file.channels.items) |*own| {
+            if (own.grid != self.index or own.on != other.on or own.format != other.format or own.components != other.components) continue;
+            if (std.mem.eql(u8, own.name, other.name)) return own;
         }
         return null;
     }
 };
 
-fn pointOf(ijk: [3]i32, off: f64) [3]f64 {
+/// How far a voxel's data is up from its first corner: that of surface voxels is
+/// in the middle of their cells.
+fn middleOf(on: picovdb.Voxels) f64 {
+    return if (on == .surface) 0.5 else 0;
+}
+
+fn dataAt(accessor: *picovdb.Accessor, ijk: [3]i32, on: picovdb.Voxels) ?u32 {
+    const index = accessor.get(ijk).index;
+    return if (on == .surface) accessor.surfaceIndex() else if (index > 1) index else null;
+}
+
+/// The voxel with data that is nearest to a point, of those at most this far from
+/// it on each axis. If there is none it looks a voxel further, so many times.
+pub fn nearestTo(accessor: *picovdb.Accessor, point: [3]f64, first_reach: [3]f64, on: picovdb.Voxels, times: usize) ?u32 {
+    const middle = middleOf(on);
+    // No other one can be nearer than this. Of two as near the lower one counts.
+    var closest: [3]f64 = undefined;
+    for (&closest, point) |*to, v| to.* = v - middle - 0.5;
+    if (dataAt(accessor, voxelOf(closest, .up), on)) |source| return source;
+    var reach = first_reach;
+    for (0..times) |_| {
+        var low: [3]f64 = undefined;
+        var high: [3]f64 = undefined;
+        for (&low, &high, point, reach) |*a, *b, v, r| {
+            a.* = v - middle - r;
+            b.* = v - middle + r;
+        }
+        var source: ?u32 = null;
+        var least = std.math.inf(f64);
+        var walk: picovdb.Walk = .init(voxelOf(low, .up), voxelOf(high, .down), null, 0, 1);
+        while (walk.next()) |at| {
+            var away: f64 = 0;
+            for (pointOf(at, middle), point) |v, to| away += (v - to) * (v - to);
+            if (away >= least) continue;
+            source = dataAt(accessor, at, on) orelse continue;
+            least = away;
+        }
+        if (source != null) return source;
+        for (&reach) |*r| r.* += 1;
+    }
+    return null;
+}
+
+/// Goes through the leaves of a region of a grid.
+pub const LeavesOf = struct {
+    file: *const picovdb.File,
+    region: [3]i32,
+    lower: ?*const picovdb.Lower,
+    word: usize = 0,
+    bits: u32 = 0,
+    index: u32 = 0,
+
+    pub const Own = struct {
+        origin: [3]i32,
+        leaf: *const picovdb.Leaf,
+
+        /// If it has voxels in a box.
+        pub fn isIn(self: Own, first: [3]i32, last: [3]i32) bool {
+            for (self.origin, first, last) |v, a, b| if (v + 7 < a or v > b) return false;
+            return true;
+        }
+    };
+
+    pub fn init(accessor: *picovdb.Accessor, region: [3]i32) LeavesOf {
+        _ = accessor.get(region);
+        const lower = if (accessor.lower != NONE) &accessor.file.lowers.items[accessor.lower] else null;
+        var self: LeavesOf = .{ .file = accessor.file, .region = region, .lower = lower };
+        if (lower) |node| {
+            self.bits = node.words[0].value & node.words[0].state;
+            self.index = node.leaf_base;
+        }
+        return self;
+    }
+
+    pub fn next(self: *LeavesOf) ?Own {
+        const lower = self.lower orelse return null;
+        while (self.bits == 0) {
+            self.word += 1;
+            if (self.word == lower.words.len) {
+                self.lower = null;
+                return null;
+            }
+            self.bits = lower.words[self.word].value & lower.words[self.word].state;
+        }
+        const own: Own = .{
+            .origin = picovdb.slotOrigin(self.region, @intCast(self.word * 32 + @ctz(self.bits)), 3, 4),
+            .leaf = &self.file.leaves.items[self.index],
+        };
+        self.bits &= self.bits - 1;
+        self.index += 1;
+        return own;
+    }
+};
+
+pub fn pointOf(ijk: [3]i32, off: f64) [3]f64 {
     return .{ @as(f64, @floatFromInt(ijk[0])) + off, @as(f64, @floatFromInt(ijk[1])) + off, @as(f64, @floatFromInt(ijk[2])) + off };
 }
 
-fn voxelOf(point: [3]f64, way: enum { down, up }) [3]i32 {
+pub fn voxelOf(point: [3]f64, way: enum { down, up }) [3]i32 {
     var ijk: [3]i32 = undefined;
     for (&ijk, point) |*to, v| to.* = @intFromFloat(std.math.clamp(if (way == .down) @floor(v) else @ceil(v), -FURTHEST, FURTHEST));
     return ijk;
@@ -566,6 +638,9 @@ pub const Lane = struct {
     crossed: std.ArrayList([8]u64),
 
     planes: std.ArrayList(Planes),
+    /// The surface of a grid that grows, and which voxels know a disk of it.
+    disks: std.ArrayList(Grown.Disk),
+    marks: std.ArrayList(nearest.Marks),
     /// The region and the leaves around it that it needs: the first voxel, how
     /// many leaves there are along an axis, and what is known about each.
     first: [3]i32,
@@ -581,15 +656,19 @@ pub const Lane = struct {
         self.area = .{};
         self.crossed = .empty;
         self.planes = .empty;
+        self.disks = .empty;
+        self.marks = .empty;
         self.states = .empty;
         self.window.init();
-        if (solid.what == .grid) self.leaves.init(solid.what.grid.file, solid.what.grid.grid);
+        if (solid.what.source()) |source| self.leaves.init(source.file, source.grid());
     }
 
     pub fn deinit(self: *Lane, gpa: Allocator) void {
         self.area.deinit(gpa);
         self.crossed.deinit(gpa);
         self.planes.deinit(gpa);
+        self.disks.deinit(gpa);
+        self.marks.deinit(gpa);
         self.states.deinit(gpa);
     }
 
@@ -612,7 +691,7 @@ pub const Lane = struct {
     }
 
     /// Marks the leaves that have voxels in a box.
-    fn markNear(self: *Lane, low: [3]f64, high: [3]f64) void {
+    pub fn markNear(self: *Lane, low: [3]f64, high: [3]f64) void {
         const end: i32 = @intCast(8 * self.side - 1);
         var from = voxelOf(low, .up);
         var to = voxelOf(high, .down);
@@ -633,24 +712,38 @@ pub const Solid = struct {
     limit: f32,
     /// If the lanes have to say where the surface is.
     has_surface: bool,
-    passes: i32,
+    /// How many voxels away the values of one can come from.
+    margin: i32,
 
-    pub const What = union(enum) { shape: *const Shape, grid: *const Placed };
+    pub const What = union(enum) {
+        shape: *const Shape,
+        grid: *const Placed,
+        grown: *const Grown,
+
+        pub fn source(self: What) ?Source {
+            return switch (self) {
+                .shape => null,
+                inline .grid, .grown => |own| .{ .file = own.file, .index = own.index },
+            };
+        }
+    };
 
     pub fn init(what: What, limit: f32, has_surface: bool) Error!Solid {
         switch (what) {
             .shape => |shape| for (shape.min, shape.max) |low, high| if (!(low <= high)) return error.BadShape,
-            .grid => {},
+            .grid, .grown => {},
         }
-        return .{ .what = what, .limit = limit, .has_surface = has_surface, .passes = switch (what) {
+        return .{ .what = what, .limit = limit, .has_surface = has_surface, .margin = switch (what) {
             .shape => 0,
             .grid => |grid| try grid.passes(limit),
+            .grown => |grown| grown.margin(limit),
         } };
     }
 
     /// The box in the model that has all voxels in the band.
     fn box(self: *const Solid) [2][3]f64 {
         switch (self.what) {
+            .grown => unreachable, // it takes the place of the model
             .grid => |grid| return grid.box(grid.around(self.limit)),
             .shape => |shape| {
                 var corners: [2][3]f64 = undefined;
@@ -673,7 +766,7 @@ pub const Solid = struct {
     /// Lists the regions that it reaches.
     pub fn addRegions(self: *const Solid, gpa: Allocator, found: *Regions) Error!void {
         switch (self.what) {
-            .grid => |grid| try grid.addRegions(gpa, self.limit, found),
+            inline .grid, .grown => |own| try own.addRegions(gpa, self.limit, found),
             .shape => {
                 const low, const high = self.box();
                 var count: f64 = 1;
@@ -695,17 +788,17 @@ pub const Solid = struct {
         lane.inside = .empty;
         lane.area.clearRetainingCapacity();
         if (wanted.findFirstSet() == null) return;
-        // The passes take values from all around. A cell has its corners one up.
-        const down: usize = @intCast(@divFloor(self.passes + 7, 8));
+        // Passes take values from all around. A cell has its corners one up.
+        const down: usize = @intCast(@divFloor(self.margin + 7, 8));
         const up = @max(down, @intFromBool(self.has_surface));
         lane.side = 16 + down + up;
         for (&lane.first, region) |*to, v| to.* = v - 8 * @as(i32, @intCast(down));
         try lane.states.resize(gpa, lane.side * lane.side * lane.side);
         switch (self.what) {
             .shape => |shape| try self.findLeaves(shape, lane),
-            .grid => |grid| {
+            inline .grid, .grown => |own| {
                 @memset(lane.states.items, .unknown);
-                grid.findLeaves(lane, self.limit);
+                own.findLeaves(lane, self.limit);
             },
         }
         var slots = wanted.iterator(.{});
@@ -730,14 +823,14 @@ pub const Solid = struct {
             };
         }
         try area.reserve(gpa);
-        for (area.leaves.items, area.values.items, area.rest.items) |*place, *values, *is_known| switch (self.what) {
-            .shape => |shape| try shape.fill(floatsOf(place.leaf, 0), 1, values),
-            .grid => |grid| grid.fill(lane, place.leaf, self.limit, values, is_known),
-        };
-        const sides: Sides = .{ .solid = self, .lane = lane };
-        if (self.passes > 0) {
-            for (area.leaves.items) |*place| area.findAround(place, sides);
-            try bands.widen(gpa, area, self.limit, self.passes);
+        if (self.margin > 0) for (area.leaves.items) |*place| area.findAround(place, Sides{ .solid = self, .lane = lane });
+        switch (self.what) {
+            .shape => |shape| for (area.leaves.items, area.values.items) |*place, *values| try shape.fill(floatsOf(place.leaf, 0), 1, values),
+            .grid => |grid| {
+                for (area.leaves.items, area.values.items, area.rest.items) |*place, *values, *is_known| grid.fill(lane, place.leaf, self.limit, values, is_known);
+                if (self.margin > 0) try bands.widen(gpa, area, self.limit, self.margin);
+            },
+            .grown => |grown| try grown.fill(gpa, lane, region, self.limit),
         }
         if (self.has_surface) try self.findSurface(gpa, lane, region);
     }
@@ -763,7 +856,10 @@ pub const Solid = struct {
 
     fn stateOf(self: *const Solid, lane: *Lane, leaf: [3]i32) Lane.State {
         const state = lane.stateAt(leaf);
-        if (state.* == .unknown) state.* = if (self.what.grid.isInside(lane, leaf)) .inside else .outside;
+        if (state.* == .unknown) state.* = switch (self.what) {
+            .shape => unreachable,
+            inline .grid, .grown => |own| if (own.isInside(lane, leaf)) .inside else .outside,
+        };
         return state.*;
     }
 
@@ -773,7 +869,7 @@ pub const Solid = struct {
         lane: *Lane,
 
         pub fn isInside(self: Sides, ijk: [3]i32) bool {
-            const leaf: [3]i32 = .{ ijk[0] & ~@as(i32, 7), ijk[1] & ~@as(i32, 7), ijk[2] & ~@as(i32, 7) };
+            const leaf = picovdb.leafOrigin(ijk);
             // Others are too far from the region for their values to matter.
             return self.lane.has(leaf) and self.solid.stateOf(self.lane, leaf) == .inside;
         }
@@ -806,6 +902,6 @@ inline fn splat(v: f32) Four {
     return @splat(v);
 }
 
-fn floatsOf(ijk: [3]i32, off: f32) [3]f32 {
+pub fn floatsOf(ijk: [3]i32, off: f32) [3]f32 {
     return .{ @as(f32, @floatFromInt(ijk[0])) + off, @as(f32, @floatFromInt(ijk[1])) + off, @as(f32, @floatFromInt(ijk[2])) + off };
 }

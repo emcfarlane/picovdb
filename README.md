@@ -315,6 +315,9 @@ using bolt = editor.create().union(sphere([0, 0, 0], 20)).subtract(box([0, 0, 0]
 model.union(bolt, { scale: 0.5, rotation: [0, 0, 0.7071, 0.7071], move: [0, 40, 0] });
 model.intersect(shape((x, y, z) => Math.hypot(x, z) - 60, { min: [-60, -Infinity, -60], max: [60, Infinity, 60] }));
 model.paint(triplanar(image, 64)); // or color([0.8, 0.1, 0.1]), or a function of the point and the normal
+
+using core = model.copy().offset(-2); // the same, but two voxels smaller on every side
+model.subtract(core); // so what is left is a shell
 ```
 
 A voxel keeps the paint of the one that its surface comes from, so a cut shows
@@ -322,6 +325,11 @@ the paint of what it was cut with. A model that only moves by whole voxels, or
 turns by quarters, keeps its exact distances. Otherwise they are taken from
 between its voxels, which rounds off details of a voxel or two each time. So
 keep the original, and place that again: `copy` makes another model.
+
+`offset` moves all of the surface out by some voxels, or in. Out makes edges
+round and closes gaps, and in removes what is thin. New surface takes the paint
+nearest to it. Round shapes stay right within a few hundredths of a voxel. Where
+sides meet it can be off by about half of one, and by more at a sharp rim.
 
 The model is in the same arrays as a loaded file, with free room between the
 nodes, so the shaders draw it as it is. Copy what changed to the GPU before each

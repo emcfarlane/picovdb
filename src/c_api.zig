@@ -23,7 +23,7 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
-pub const ABI_VERSION: u32 = 12;
+pub const ABI_VERSION: u32 = 13;
 
 /// For savers and imports. They take and give back many large blocks. The malloc
 /// of macOS keeps those, so a program would grow by 50 MB with each save of a
@@ -306,13 +306,13 @@ fn mapStlError(err: picovdb.stl.Error) i32 {
     };
 }
 
-fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadShape, BadPlacement, BadImage, Stopped }) i32 {
+fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadShape, BadPlacement, BadAmount, BadImage, Stopped }) i32 {
     return switch (err) {
         error.OutOfMemory => ERROR_OOM,
         error.GridTooLarge, error.FileTooLarge => ERROR_TOO_MANY_VOXELS,
         error.NotPicoVDB, error.InvalidData => ERROR_BAD_FILE,
         error.UnsupportedVersion, error.UnsupportedGrid => ERROR_UNSUPPORTED,
-        error.BadDab, error.BadBrush, error.BadChannel, error.BadRay, error.BadShape, error.BadPlacement, error.BadImage => ERROR_BAD_OPTIONS,
+        error.BadDab, error.BadBrush, error.BadChannel, error.BadRay, error.BadShape, error.BadPlacement, error.BadAmount, error.BadImage => ERROR_BAD_OPTIONS,
         error.Stopped => ERROR_STOPPED,
     };
 }
@@ -446,6 +446,11 @@ export fn picovdb_combine(model: *picovdb.Model, other: *const picovdb.Model, pl
 
 export fn picovdb_combine_shape(model: *picovdb.Model, shape: *const picovdb.Shape, color: *const picovdb.Color, op: u32) i32 {
     model.combineShape(shape, color.*, std.enums.fromInt(Op, op) orelse return ERROR_BAD_OPTIONS) catch |err| return mapError(err);
+    return 0;
+}
+
+export fn picovdb_offset(model: *picovdb.Model, amount: f32) i32 {
+    model.offset(amount) catch |err| return mapError(err);
     return 0;
 }
 
@@ -854,6 +859,13 @@ test "whole models are joined, copied and painted through C" {
     try std.testing.expectEqual(1, picovdb_trace(other.?, &.{ 24, 50, 0 }, &.{ 0, -1, 0 }, 100, .now, &hit));
     try std.testing.expectEqual(picovdb.Color{ 9, 9, 9, 255 }, file.colorsOf(&file.grids.items[0], hit.surface, 1)[0]);
 
+    try std.testing.expectEqual(0, picovdb_offset(other.?, 1.5));
+    try std.testing.expectEqual(1, picovdb_trace(other.?, &.{ 20, 50, 0 }, &.{ 0, -1, 0 }, 100, .now, &hit));
+    try std.testing.expectApproxEqAbs(39.5, hit.distance, 0.02);
+    try std.testing.expectEqual(picovdb.Color{ 9, 9, 9, 255 }, file.colorsOf(&file.grids.items[0], hit.surface, 1)[0]);
+
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_offset(other.?, std.math.inf(f32)));
+    try std.testing.expectEqual(ERROR_TOO_MANY_VOXELS, picovdb_offset(other.?, 1e9));
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_paint_image(other.?, &.{red}, 1, 1, 0));
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine(body.?, other.?, null, 3));
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine(body.?, other.?, &.{ .scale = 0 }, join));

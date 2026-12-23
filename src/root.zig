@@ -59,6 +59,8 @@ test {
     _ = @import("room.zig");
     _ = @import("smooth.zig");
     _ = @import("move.zig");
+    _ = @import("nearest.zig");
+    _ = @import("grown.zig");
     _ = @import("solid.zig");
     _ = @import("paint.zig");
     _ = model;

@@ -486,7 +486,7 @@ fn Spread(comptime f: picovdb.Format) type {
 
         fn blockOf(self: @This(), ijk: [3]i32) Allocator.Error!u32 {
             const area = self.area;
-            const leaf: [3]i32 = .{ ijk[0] & ~@as(i32, 7), ijk[1] & ~@as(i32, 7), ijk[2] & ~@as(i32, 7) };
+            const leaf = picovdb.leafOrigin(ijk);
             const known = area.blockAt(leaf);
             if (known != Area.NOTHING) return known;
             try area.add(self.gpa, leaf, true);

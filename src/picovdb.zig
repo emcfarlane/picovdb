@@ -758,6 +758,11 @@ fn slotOf(ijk: [3]i32, comptime child_bits: u5, comptime bits: u5) u32 {
     return slot;
 }
 
+/// The first voxel of the leaf that a voxel is in.
+pub fn leafOrigin(ijk: [3]i32) [3]i32 {
+    return .{ ijk[0] & ~@as(i32, 7), ijk[1] & ~@as(i32, 7), ijk[2] & ~@as(i32, 7) };
+}
+
 /// The first voxel of a slot, from the first voxel of its node.
 pub fn slotOrigin(origin: [3]i32, slot: u32, comptime child_bits: u5, comptime bits: u5) [3]i32 {
     const mask = (1 << bits) - 1;

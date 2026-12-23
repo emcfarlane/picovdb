@@ -24,6 +24,7 @@ const Block = areas.Block;
 const codecs = @import("codec.zig");
 const windows = @import("window.zig");
 const solids = @import("solid.zig");
+const Grown = @import("grown.zig").Grown;
 const paints = @import("paint.zig");
 const Codec = codecs.Codec;
 const Planes = codecs.Planes;
@@ -112,13 +113,13 @@ pub const Op = enum(u32) {
     intersect,
 
     /// If it has a use for a part of the model that is all on one side.
-    fn wants(self: Op, side: std.meta.Tag(Slot)) bool {
-        return side != @as(std.meta.Tag(Slot), if (self == .@"union") .inside else .outside);
+    fn wants(self: Op, side: Side) bool {
+        return side != @as(Side, if (self == .@"union") .inside else .outside);
     }
 
     /// What the other solid makes of all that is on one side of it, or null if
     /// that stays as it is.
-    fn sideOf(self: Op, is_inside: bool) ?enum { outside, inside } {
+    fn sideOf(self: Op, is_inside: bool) ?Side {
         return switch (self) {
             .@"union" => if (is_inside) .inside else null,
             .subtract => if (is_inside) .outside else null,
@@ -311,6 +312,36 @@ pub const Model = struct {
     pub fn combineShape(self: *Model, shape: *const Shape, with: picovdb.Color, op: Op) solids.Error!void {
         self.endStroke();
         try self.combineWith(.{ .shape = shape }, if (with[3] == 0) @splat(0) else with, op);
+    }
+
+    /// Moves all of the surface out by so many voxels, or in if it is below zero.
+    /// Each part of it keeps its paint and what else it has. A large amount takes
+    /// longer. It is a step to undo of its own. After an error the model is as it
+    /// was before the call.
+    pub fn offset(self: *Model, amount: f32) (solids.Error || error{BadAmount})!void {
+        if (!std.math.isFinite(amount)) return error.BadAmount;
+        self.endStroke();
+        if (amount == 0) return;
+        const own = self.grid();
+        var count: f64 = 1;
+        for (own.bounds_min, own.bounds_max) |low, high| count *= @max(@as(f64, @floatFromInt(high)) - @as(f64, @floatFromInt(low)) + 1 + 2 * @as(f64, amount), 0) / 128 + 1;
+        if (count > solids.MOST_REGIONS) return error.GridTooLarge;
+        const rounds = @ceil(@abs(amount) / Grown.FURTHEST_STEP);
+        const step = amount / rounds;
+        // All rounds but the last are for a copy, so that the model is changed once.
+        var made: ?Model = null;
+        defer if (made) |*other| other.deinit();
+        var left = rounds;
+        while (left > 1) : (left -= 1) {
+            if (made == null) {
+                made = try self.copy();
+                made.?.undo_limit = 0;
+            }
+            const other = &made.?;
+            if (other.leaves.used() == 0) break; // nothing is left of it
+            try other.combineWith(.{ .grown = &try .init(&other.file, 0, step) }, @splat(0), null);
+        }
+        try self.combineWith(.{ .grown = &try .init(if (made) |*other| &other.file else &self.file, 0, step) }, @splat(0), null);
     }
 
     /// Paints all of the surface. It is a step to undo of its own. After an error
@@ -519,7 +550,7 @@ pub const Model = struct {
         slot: SlotOf(*const Leaf) = undefined,
 
         fn slotAt(self: *View, ijk: [3]i32) SlotOf(*const Leaf) {
-            const origin = [3]i32{ ijk[0] & ~@as(i32, 7), ijk[1] & ~@as(i32, 7), ijk[2] & ~@as(i32, 7) };
+            const origin = picovdb.leafOrigin(ijk);
             if (!std.mem.eql(i32, &origin, &self.origin)) {
                 self.origin = origin;
                 self.slot = self.model.leafBefore(self.first, origin);
@@ -1095,7 +1126,7 @@ pub const Model = struct {
             codec: Codec(f),
 
             fn wants(self: @This(), old: Slot) bool {
-                return old != @as(std.meta.Tag(Slot), if (self.is_add) .inside else .outside);
+                return old != @as(Side, if (self.is_add) .inside else .outside);
             }
 
             fn visit(self: @This(), model: *Model, at: Place) !void {
@@ -1466,12 +1497,12 @@ pub const Model = struct {
         leaf: ?*const Leaf,
 
         fn init(model: *const Model, ijk: [3]i32) PastData {
-            const origin = leafOrigin(ijk);
+            const origin = picovdb.leafOrigin(ijk);
             return .{ .model = model, .origin = origin, .leaf = model.pastLeaf(origin).node() };
         }
 
         pub fn indexAt(self: *PastData, ijk: [3]i32, on: picovdb.Voxels) ?u32 {
-            const origin = leafOrigin(ijk);
+            const origin = picovdb.leafOrigin(ijk);
             if (!std.mem.eql(i32, &origin, &self.origin)) self.* = .init(self.model, ijk);
             return indexIn(self.leaf orelse return null, ijk, on);
         }
@@ -1557,7 +1588,7 @@ pub const Model = struct {
 
     /// Finds the surface voxels of the changed leaves. A voxel looks at its
     /// neighbors one up on each axis, so the leaves below look again too.
-    fn resurface(self: *Model, comptime f: Format, brush: Brush, dabs: []const Dab, other: ?*const solids.Placed) Error!void {
+    fn resurface(self: *Model, comptime f: Format, brush: Brush, dabs: []const Dab, other: ?*const Solid) Error!void {
         const edit = &self.edit;
         const codec: Codec(f) = .init(self.grid());
         for (0..edit.regions.count()) |r| {
@@ -1587,7 +1618,7 @@ pub const Model = struct {
             }
         }
         if (edit.looks.items.len == 0) return;
-        const has_color = brush.color[3] > 0 or if (other) |from| from.grid.colors != NONE else false;
+        const has_color = brush.color[3] > 0 or if (other) |from| from.what.source().?.grid().colors != NONE else false;
         if (has_color and self.grid().colors == NONE) try self.layOut(self.values.len, self.surface.len, true);
 
         const has_paint = self.hasPaint();
@@ -1618,7 +1649,7 @@ pub const Model = struct {
         model: *Model,
         looks: []const Look,
         color: picovdb.Color,
-        other: ?*const solids.Placed,
+        other: ?*const Solid,
 
         pub fn run(self: MoveData, _: usize, first: usize, end: usize) void {
             const edit = &self.model.edit;
@@ -1750,8 +1781,8 @@ pub const Model = struct {
                 const own = &from[next];
                 next += 1;
                 if (nearest(1, near, at)[0] >= 0) continue;
-                const offset: [3]f32 = if (on == .surface) move.surfaceIn(values, n) else @splat(0);
-                for (&points, at, offset) |*axis, v, add| axis[count] = v[0] + add;
+                const inner: [3]f32 = if (on == .surface) move.surfaceIn(values, n) else @splat(0);
+                for (&points, at, inner) |*axis, v, add| axis[count] = v[0] + add;
                 which[count] = own;
                 count += 1;
             }
@@ -1803,10 +1834,19 @@ pub const Model = struct {
     }
 
     /// Gives the new voxels of a run what the grid that they came from has.
-    fn copyOther(self: *Model, other: *const solids.Placed, look: *const Look, on: picovdb.Voxels, from: []const u32, to: u32) void {
-        var accessor: picovdb.Accessor = .init(other.file, other.grid);
+    fn copyOther(self: *Model, other: *const Solid, look: *const Look, on: picovdb.Voxels, from: []const u32, to: u32) void {
+        if (std.mem.findScalar(u32, from, NONE) == null) return;
+        const source = other.what.source().?;
+        var accessor: picovdb.Accessor = .init(source.file, source.grid());
         const words = &self.edit.leaves.items[look.leaf].record.words;
         const origin = picovdb.slotOrigin(self.edit.regions.keys()[look.region], look.slot, 3, 4);
+        // The surface as it is now tells the way back to where it was.
+        var window: windows.Window(9) = undefined;
+        if (other.what == .grown) {
+            var values: NewValues = .{ .model = self, .look = look, .origin = origin };
+            window.init();
+            if (window.fill(origin, .{ origin[0] + 8, origin[1] + 8, origin[2] + 8 }, &values)) |value| window.values = @splat(value);
+        }
         var next: usize = 0;
         for (words, 0..) |word, w| {
             var bits = if (on == .surface) word.value & word.state else word.value;
@@ -1814,16 +1854,45 @@ pub const Model = struct {
                 const i = next;
                 next += 1;
                 if (from[i] != NONE) continue;
-                const source = other.sourceOf(&accessor, picovdb.slotOrigin(origin, @intCast(w * 32 + @ctz(bits)), 0, 3), on) orelse continue;
+                const ijk = picovdb.slotOrigin(origin, @intCast(w * 32 + @ctz(bits)), 0, 3);
+                const found = switch (other.what) {
+                    .shape => unreachable,
+                    .grid => |grid_| grid_.sourceOf(&accessor, ijk, on),
+                    .grown => |grown| grown.sourceOf(&accessor, ijk, paints.surfaceAt(&window, ijk), on),
+                } orelse continue;
                 const index: u32 = to + @as(u32, @intCast(i));
-                if (on == .surface and other.grid.colors != NONE) self.colorsAt(index, 1)[0] = other.colorAt(source);
+                if (on == .surface and source.grid().colors != NONE) self.colorsAt(index, 1)[0] = source.colorAt(found);
                 for (self.file.channels.items) |*own| {
                     if (own.on != on) continue;
-                    if (other.channelLike(own)) |theirs| @memcpy(own.run(index, 1), theirs.run(source, 1));
+                    if (source.channelLike(own)) |theirs| @memcpy(own.run(index, 1), theirs.run(found, 1));
                 }
             }
         }
     }
+
+    /// The values that a leaf of the edit and those one up from it are about to
+    /// have, for a window.
+    const NewValues = struct {
+        model: *const Model,
+        look: *const Look,
+        /// The first voxel of the leaf.
+        origin: [3]i32,
+        block: Block = undefined,
+
+        pub fn valuesOf(self: *NewValues, leaf: [3]i32) windows.Values {
+            const model = self.model;
+            var corner: usize = 0;
+            for (leaf, self.origin) |v, from| corner = corner * 2 + @intFromBool(v > from);
+            const cell = self.look.cells[corner];
+            const new = &model.edit.leaves.items[cell.leaf() orelse return .{ .all = if (cell == .inside) model.grid().inside else model.grid().outside }];
+            const first = if (new.has_values) new.record.value_base else model.file.leaves.items[new.old.?].value_base;
+            switch (model.format()) {
+                _ => unreachable,
+                inline else => |f| Codec(f).init(model.grid()).unpackPlanes(&model.file, &new.planes, first, &self.block),
+            }
+            return .{ .each = &self.block };
+        }
+    };
 
     fn markData(self: *Model, on: picovdb.Voxels, first: u32, count: u32) void {
         if (on == .surface and self.grid().colors != NONE) self.markColors(first, count);
@@ -1885,29 +1954,26 @@ pub const Model = struct {
 
     // Edits of the whole model
 
+    // Without an op the other solid takes the place of the model.
+
     /// The regions with something that an op can change.
-    fn findRegions(self: *const Model, solid: *const Solid, op: Op, found: *solids.Regions) solids.Error!void {
-        if (op == .@"union") {
-            try solid.addRegions(self.gpa, found);
-            return;
-        }
+    fn findRegions(self: *const Model, solid: *const Solid, op: ?Op, found: *solids.Regions) solids.Error!void {
+        if (op == null or op == .@"union") try solid.addRegions(self.gpa, found);
+        if (op == .@"union") return;
         for (self.file.roots.items[0..self.grid().upper_count], self.file.uppers.items[0..self.grid().upper_count]) |root, *upper| {
             for (&upper.words, 0..) |word, w| {
                 var bits = word.state | word.value; // not those that are outside
                 while (bits != 0) : (bits &= bits - 1) {
                     const region = picovdb.slotOrigin(picovdb.keyToCoord(root.key), @intCast(w * 32 + @ctz(bits)), 7, 5);
-                    if (op == .intersect or solid.reaches(region)) try found.put(self.gpa, region, {});
+                    if (op != .subtract or solid.reaches(region)) try found.put(self.gpa, region, {});
                 }
             }
         }
     }
 
-    fn combineWith(self: *Model, what: Solid.What, new_color: picovdb.Color, op: Op) solids.Error!void {
-        const other = switch (what) {
-            .shape => null,
-            .grid => |grid_| grid_,
-        };
-        const has_paint = self.hasPaint() or new_color[3] > 0 or if (other) |from| from.grid.colors != NONE else false;
+    fn combineWith(self: *Model, what: Solid.What, new_color: picovdb.Color, op: ?Op) solids.Error!void {
+        const source = what.source();
+        const has_paint = self.hasPaint() or new_color[3] > 0 or if (source) |from| from.grid().colors != NONE else false;
         const solid: Solid = try .init(what, self.band(), has_paint);
         {
             defer self.edit.clear();
@@ -1916,7 +1982,7 @@ pub const Model = struct {
                 _ => unreachable,
                 inline else => |f| {
                     try self.reshapeWith(f, &solid, op);
-                    try self.resurface(f, .{ .kind = .add, .color = new_color }, &.{}, other);
+                    try self.resurface(f, .{ .kind = .add, .color = new_color }, &.{}, if (source != null) &solid else null);
                 },
             }
             try self.commit(true);
@@ -1925,7 +1991,7 @@ pub const Model = struct {
     }
 
     /// Gives the leaves that another solid changes new values.
-    fn reshapeWith(self: *Model, comptime f: Format, solid: *const Solid, op: Op) solids.Error!void {
+    fn reshapeWith(self: *Model, comptime f: Format, solid: *const Solid, op: ?Op) solids.Error!void {
         const gpa = self.gpa;
         var regions: solids.Regions = .empty;
         defer regions.deinit(gpa);
@@ -1955,7 +2021,7 @@ pub const Model = struct {
         return struct {
             model: *const Model,
             solid: *const Solid,
-            op: Op,
+            op: ?Op,
             codec: Codec(f),
             regions: []const [3]i32,
             lanes: []solids.Lane,
@@ -2013,15 +2079,25 @@ pub const Model = struct {
                 var wanted: LowerMask = .empty;
                 if (old.node()) |index| {
                     for (&wanted.masks, &self.model.file.lowers.items[index].words) |*mask, word| {
-                        mask.* = if (self.op == .@"union") ~(word.state & ~word.value) else word.state | word.value;
+                        const op = self.op orelse {
+                            mask.* = ~@as(u32, 0);
+                            continue;
+                        };
+                        mask.* = if (op == .@"union") ~(word.state & ~word.value) else word.state | word.value;
                     }
-                } else if (self.op.wants(old)) wanted = .full;
+                } else if (self.op == null or self.op.?.wants(old)) wanted = .full;
                 try self.solid.fill(gpa, lane, origin, &wanted);
 
-                for ([_]bool{ false, true }) |is_inside| {
-                    const to = self.op.sideOf(is_inside) orelse continue;
+                const outside = wanted.differenceWith(lane.inside).differenceWith(lane.near);
+                for ([_]*const LowerMask{ &outside, &lane.inside }, 0..) |there, side| {
+                    const is_inside = side == 1;
+                    const to: Side = if (self.op) |op| op.sideOf(is_inside) orelse continue else if (is_inside) .inside else .outside;
                     const slots = if (to == .inside) &part.inside else &part.outside;
-                    slots.* = if (is_inside) lane.inside else wanted.differenceWith(lane.inside).differenceWith(lane.near);
+                    slots.* = there.*;
+                    if (self.op != null) continue;
+                    // Most of them were on that side already.
+                    var each = there.iterator(.{});
+                    while (each.next()) |slot| if (self.model.leafIn(old, @intCast(slot)) == to) slots.unset(slot);
                 }
                 var near = lane.near.iterator(.{});
                 while (near.next()) |slot| {
@@ -2031,7 +2107,9 @@ pub const Model = struct {
                     var before: Block = undefined;
                     var after: Block = undefined;
                     self.model.unpackSlot(f, self.codec, old_leaf, &before);
-                    for (0..64) |row| after[row * 8 ..][0..8].* = self.op.apply(before[row * 8 ..][0..8].*, values[row * 8 ..][0..8].*);
+                    if (self.op) |op| {
+                        for (0..64) |row| after[row * 8 ..][0..8].* = op.apply(before[row * 8 ..][0..8].*, values[row * 8 ..][0..8].*);
+                    } else after = values.*;
                     var stored: [512]Stored(f) = undefined;
                     var result = packLeaf(f, self.codec, old_leaf, &before, &after, false, &stored);
                     switch (result.is) {
@@ -2528,6 +2606,7 @@ fn SlotOf(comptime Child: type) type {
 }
 
 const Slot = SlotOf(u32);
+const Side = std.meta.Tag(Slot);
 const Solid = solids.Solid;
 
 fn slotIn(words: []const picovdb.MaskWord, base: u32, slot: u32) Slot {
@@ -2650,11 +2729,6 @@ fn passesThrough(dabs: []const Dab, ijk: [3]i32) bool {
     var inside: u32 = 0;
     for (0..8) |corner| inside += @intFromBool(nearest(1, dabs, pointOf(picovdb.slotOrigin(ijk, @intCast(corner), 0, 1)))[0] < 0);
     return inside != 0 and inside != 8;
-}
-
-/// The first voxel of the leaf that holds a voxel.
-fn leafOrigin(ijk: [3]i32) [3]i32 {
-    return .{ ijk[0] & ~@as(i32, 7), ijk[1] & ~@as(i32, 7), ijk[2] & ~@as(i32, 7) };
 }
 
 fn floorOf(v: f32) i32 {
@@ -4754,8 +4828,269 @@ test "a whole model joins with the same bytes however many jobs share it" {
         try model.combine(&other, &placement, .subtract);
         try model.combineShape(&.box(.{ 30, 20, -20 }, .{ 60, 70, 30 }, 5), .{ 1, 2, 3, 255 }, .intersect);
         try model.paint(&.{ .colors = halves });
+        for ([_]f32{ 2.5, -10 }) |amount| try model.offset(amount);
         try checkModel(&model);
         if (count == 1) std.mem.swap(Model, &one, &model) else try expectSameBytes(&one, &model);
+    }
+}
+
+/// How far the values of a model are from those of a shape: the furthest of all,
+/// and of those near its surface, and how many of these are off by more than 0.15.
+fn offFrom(model: *const Model, shape: *const Shape) !struct { f32, f32, f32 } {
+    var want: Model = try .create(testing.allocator, .f32, model.band());
+    defer want.deinit();
+    try want.combineShape(shape, @splat(0), .@"union");
+    var a: picovdb.Accessor = .init(&model.file, model.grid());
+    var b: picovdb.Accessor = .init(&want.file, want.grid());
+    var low = want.grid().bounds_min;
+    var high = want.grid().bounds_max;
+    for (&low, &high, model.grid().bounds_min, model.grid().bounds_max) |*from, *to, v, w| {
+        from.* = @min(from.*, v) - 1;
+        to.* = @max(to.*, w) + 1;
+    }
+    var worst: [2]f32 = @splat(0);
+    var counts: [2]f32 = @splat(0);
+    var walk: Walk = .init(low, high, null, 0, 1);
+    while (walk.next()) |ijk| {
+        const value = b.getValue(ijk);
+        const off = @abs(a.getValue(ijk) - value);
+        worst[0] = @max(worst[0], off);
+        if (@abs(value) >= 1) continue;
+        worst[1] = @max(worst[1], off);
+        counts[@intFromBool(off > 0.15)] += 1;
+    }
+    return .{ worst[0], worst[1], counts[1] / @max(counts[0] + counts[1], 1) };
+}
+
+test "an offset gives the distances of a larger or a smaller shape" {
+    const c: [3]f32 = .{ 4096.3, 1.2, -4097.1 };
+    const end: [3]f32 = .{ 4116.9, 14.4, -4086.9 };
+    const Kind = enum { ball, capsule, box };
+    const Case = struct { format: Format = .f32, kind: Kind = .ball, size: f32 = 20, amount: f32, all: f32, near: f32, band: f32 = 3 };
+    for ([_]Case{
+        .{ .amount = 0.3, .all = 0.03, .near = 0.001 },
+        .{ .amount = 2, .all = 0.03, .near = 0.001 },
+        .{ .amount = -2, .all = 0.03, .near = 0.001 },
+        .{ .amount = 5, .all = 0.03, .near = 0.03 },
+        .{ .amount = -5, .all = 0.04, .near = 0.03 },
+        .{ .amount = 2, .all = 0.03, .near = 0.01, .format = .u16 },
+        .{ .amount = -2, .all = 0.07, .near = 0.03, .format = .u8 },
+        .{ .kind = .capsule, .size = 6, .amount = 2, .all = 0.07, .near = 0.001 },
+        .{ .kind = .capsule, .size = 6, .amount = -4, .all = 0.15, .near = 0.15 },
+        .{ .kind = .capsule, .size = 2.2, .amount = 7, .all = 0.15, .near = 0.15 },
+        // In more than one step.
+        .{ .amount = 13, .all = 0.03, .near = 0.03 },
+        .{ .amount = -13, .all = 0.07, .near = 0.06 },
+        // A band that is wider than a leaf, and one that is narrow.
+        .{ .amount = 4, .all = 0.05, .near = 0.001, .band = 10 },
+        .{ .amount = -3, .all = 0.05, .near = 0.05, .band = 1.8 },
+        // The edges of a box get round, as far out as they go.
+        .{ .kind = .box, .size = 12, .amount = 0.3, .all = 0.3, .near = 0.06 },
+        .{ .kind = .box, .size = 12, .amount = 5, .all = 0.3, .near = 0.3 },
+        // Inside of one the distances to its faces count, and not to its edges.
+        .{ .kind = .box, .size = 12, .amount = -5, .all = 1.2, .near = 0.08 },
+    }, 0..) |case, i| {
+        const size = case.size + case.amount;
+        const from: Shape, const to: Shape = switch (case.kind) {
+            .ball => .{ .sphere(c, case.size), .sphere(c, size) },
+            .capsule => .{ .capsule(c, end, case.size), .capsule(c, end, size) },
+            .box => .{ .box(c, @splat(case.size), 0), if (case.amount > 0) .box(c, @splat(case.size), case.amount) else .box(c, @splat(size), 0) },
+        };
+        var model: Model = try .create(testing.allocator, case.format, case.band);
+        defer model.deinit();
+        try model.combineShape(&from, @splat(0), .@"union");
+        try model.offset(case.amount);
+        try checkModel(&model);
+        const all, const near, _ = try offFrom(&model, &to);
+        errdefer std.debug.print("number {}: off by {} and {}\n", .{ i, all, near });
+        try testing.expect(all < case.all and near < case.near);
+        try testing.expectEqual(2, model.history().current);
+    }
+}
+
+test "an offset follows the surface, not where solids were joined" {
+    // The boxes overlap a little. The distances in them are those to the faces that
+    // are inside of the model.
+    for ([_]f32{ 0, 0.4, 0.7 }, [_]f32{ 0, 0.3, 0.5 }) |x, y| for ([_]f32{ -0.6, -1, -2, 1.5 }) |amount| {
+        const c = [3]f32{ 4096 + x, y, 0.2 - 4096 };
+        var two: Model = try .create(testing.allocator, .u16, 3);
+        defer two.deinit();
+        try two.combineShape(&.box(.{ c[0] - 6, c[1], c[2] }, .{ 6, 8, 8 }, 0), @splat(0), .@"union");
+        try two.combineShape(&.box(.{ c[0] + 5.5, c[1], c[2] }, .{ 6.5, 8, 8 }, 0), @splat(0), .@"union");
+        const size: [3]f32 = .{ 12 + @min(amount, 0), 8 + @min(amount, 0), 8 + @min(amount, 0) };
+        try two.offset(amount);
+        try checkModel(&two);
+        const near = (try offFrom(&two, &.box(c, size, @max(amount, 0))))[1];
+        errdefer std.debug.print("at {d} by {d}: off by {d}\n", .{ x, amount, near });
+        try testing.expect(near < 0.35);
+    };
+}
+
+/// The distances to two balls that were joined, or to one that was cut by the
+/// other, and an offset of that. The circle where they meet is what is nearest to
+/// some points. The args are the middle of the first one, both sizes, how far apart
+/// they are, the amount, and if they are joined.
+const Balls = struct {
+    const WAY = [3]f32{ 2.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0 };
+
+    fn distances(shape: *const Shape, origin: *const [3]f32, step: f32, out: *Block) callconv(.c) i32 {
+        const first, const second, const apart, const amount = shape.args[3..7].*;
+        const is_joined = shape.args[7] == 1;
+        const edge = (apart * apart + first * first - second * second) / (2 * apart);
+        const width = @sqrt(first * first - edge * edge);
+        for (out, 0..) |*v, n| {
+            var along: f32 = 0;
+            var square: f32 = 0;
+            for (origin, shape.args[0..3], WAY, [3]usize{ n >> 6, n >> 3 & 7, n & 7 }) |from, middle, way, k| {
+                const at = from + step * @as(f32, @floatFromInt(k)) - middle;
+                along += at * way;
+                square += at * at;
+            }
+            const aside = @sqrt(@max(square - along * along, 0));
+            const lengths = [2]f32{ @sqrt(square), std.math.hypot(along - apart, aside) };
+            var least = std.math.hypot(along - edge, aside - width);
+            // The nearest point of a ball counts if it is still there.
+            if (along * first <= edge * lengths[0]) least = @min(least, @abs(lengths[0] - first));
+            const foot = apart + (along - apart) * second / lengths[1];
+            if ((foot >= edge) == is_joined) least = @min(least, @abs(lengths[1] - second));
+            const is_inside = if (is_joined) lengths[0] < first or lengths[1] < second else lengths[0] < first and lengths[1] > second;
+            v.* = (if (is_inside) -least else least) - amount;
+        }
+        return 0;
+    }
+};
+
+test "an offset is right where two balls were joined or cut" {
+    for ([_]f32{ 0, 0.3, 0.7 }) |off| for ([_]bool{ true, false }) |is_joined| for ([_]f32{ 0.6, 2, 5, -0.6, -2, -4 }) |amount| {
+        const c = [3]f32{ 4090 + off, 5.2 - off, 0.9 - 4096 };
+        var other = c;
+        for (&other, Balls.WAY) |*v, way| v.* += 13 * way;
+        var model: Model = try .create(testing.allocator, .u16, 3);
+        defer model.deinit();
+        try model.combineShape(&.sphere(c, 14), @splat(0), .@"union");
+        try model.combineShape(&.sphere(other, 10), @splat(0), if (is_joined) .@"union" else .subtract);
+        try model.offset(amount);
+        try checkModel(&model);
+        var shape: Shape = .box(c, @splat(40), 0);
+        shape.distances = Balls.distances;
+        shape.args = .{ c[0], c[1], c[2], 14, 10, 13, amount, @floatFromInt(@intFromBool(is_joined)) };
+        _, const near, const many = try offFrom(&model, &shape);
+        errdefer std.debug.print("at {d}, joined {}, by {d}: off by {d}, {d} by much\n", .{ off, is_joined, amount, near, many });
+        // The rim of a cut is thinner than the voxels can hold.
+        try testing.expect(if (is_joined) near < 0.4 and many < 0.02 else near < 0.9 and many < 0.043);
+    };
+}
+
+test "an offset out and back closes gaps, and in and back removes thin walls" {
+    const c: [3]f32 = .{ 130.4, 7.3, 0.2 };
+    for ([_]bool{ true, false }) |has_gap| {
+        // A gap or a wall of three voxels in the middle.
+        var model: Model = try .create(testing.allocator, .u16, 3);
+        defer model.deinit();
+        const left: Shape = .box(.{ c[0] - 11.5, c[1], c[2] }, .{ 10, 10, 10 }, 0);
+        const right: Shape = .box(.{ c[0] + 11.5, c[1], c[2] }, .{ 10, 10, 10 }, 0);
+        try model.combineShape(if (has_gap) &left else &.box(c, .{ 21.5, 10, 10 }, 0), @splat(0), .@"union");
+        try model.combineShape(if (has_gap) &right else &left, @splat(0), if (has_gap) .@"union" else .subtract);
+        if (!has_gap) try model.combineShape(&right, @splat(0), .subtract);
+        var accessor: picovdb.Accessor = .init(&model.file, model.grid());
+        const middle: [3]i32 = .{ 130, 7, 0 };
+        try testing.expectEqual(!has_gap, accessor.getValue(middle) < 0);
+        const amount: f32 = if (has_gap) 2 else -2;
+        try model.offset(amount);
+        try model.offset(-amount);
+        try checkModel(&model);
+        accessor = .init(&model.file, model.grid());
+        // All values around the middle are at the end of the band, or nearly.
+        var walk: Walk = .init(.{ middle[0] - 2, middle[1] - 2, middle[2] - 2 }, .{ middle[0] + 2, middle[1] + 2, middle[2] + 2 }, null, 0, 1);
+        while (walk.next()) |ijk| {
+            const value = accessor.getValue(ijk);
+            try testing.expect(if (has_gap) value < -2.5 else value > 2.5);
+        }
+    }
+}
+
+test "an offset past the end of a model leaves nothing, and some are refused" {
+    const c: [3]f32 = .{ 4096.3, 1.2, -4097.1 };
+    var model: Model = try .create(testing.allocator, .u16, 3);
+    defer model.deinit();
+    try model.offset(3);
+    try model.offset(-30);
+    try testing.expectEqual(0, model.history().current);
+    try model.combineShape(&.sphere(c, 9), .{ 1, 2, 3, 255 }, .@"union");
+
+    const before: Slow = try .read(&model, Slow.UPPERS);
+    defer before.deinit();
+    try model.offset(0);
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |amount| try testing.expectError(error.BadAmount, model.offset(amount));
+    for ([_]f32{ 1e9, 1e38 }) |amount| try testing.expectError(error.GridTooLarge, model.offset(amount));
+    const after: Slow = try .read(&model, Slow.UPPERS);
+    defer after.deinit();
+    try before.expectEqual(after);
+    try testing.expectEqual(1, model.history().current);
+
+    for ([_]f32{ -9.5, -12.5, -30, -1e9 }) |amount| {
+        try model.offset(amount);
+        try checkModel(&model);
+        // The band goes on a little after the surface is gone.
+        var accessor: picovdb.Accessor = .init(&model.file, model.grid());
+        const middle = accessor.getValue(.{ 4096, 1, -4097 });
+        try testing.expect(if (amount == -9.5) middle > 0 else middle == model.grid().outside);
+        try testing.expect(try model.undo());
+        const back: Slow = try .read(&model, Slow.UPPERS);
+        defer back.deinit();
+        try before.expectEqual(back);
+    }
+}
+
+/// Colors that tell where the surface was, counted from a corner.
+fn placeColors(_: ?*anyopaque, count: u32, points: [*]const [3]f32, _: [*]const [3]f32, out: [*]picovdb.Color) callconv(.c) i32 {
+    for (points[0..count], out[0..count]) |p, *to| {
+        for (to[0..3], p, Slow.UPPERS) |*v, at, middle| v.* = @intFromFloat(@round((at - @as(f32, @floatFromInt(middle)) + 32) * 4));
+        to[3] = 255;
+    }
+    return 0;
+}
+
+test "an offset takes the nearest paint, and steps back" {
+    for ([_]f32{ 0.4, 2, -2, 5, -5, 11 }, 0..) |amount, i| {
+        // The seeds give a channel too, or only paint.
+        var model = try blob(if (i % 2 == 0) .u16 else .f32, Slow.UPPERS, i + 1);
+        defer model.deinit();
+        if (amount < 0) try model.combineShape(&.sphere(.{ 4099, 2, -4094 }, 11), @splat(0), .@"union");
+        try model.paint(&.{ .colors = placeColors });
+        const has_channel = model.file.channels.items.len > 0;
+        if (has_channel) for (model.colorsAt(0, model.surface.len), 0..) |*own, n| @memcpy(model.file.channels.items[0].run(@intCast(n), 1), own[1..3]);
+        var mirror: Mirror = .{};
+        defer mirror.deinit();
+        try mirror.follow(&model);
+        const before: Slow = try .read(&model, Slow.UPPERS);
+        defer before.deinit();
+        try model.offset(amount);
+
+        var accessor: picovdb.Accessor = .init(&model.file, model.grid());
+        var count: u32 = 0;
+        var far: u32 = 0;
+        var walk: Walk = .init(.{ 4096 - 30, -30, -4096 - 30 }, .{ 4096 + 30, 30, -4096 + 30 }, null, 0, 1);
+        while (walk.next()) |ijk| {
+            _ = accessor.get(ijk);
+            const index = accessor.surfaceIndex() orelse continue;
+            const own = model.colorsAt(index, 1)[0];
+            if (has_channel) try testing.expectEqualSlices(u8, own[1..3], model.file.channels.items[0].run(index, 1));
+            var away: f32 = 0;
+            for (own[0..3], ijk, Slow.UPPERS) |v, at, middle| {
+                const off = @as(f32, @floatFromInt(v)) / 4 - 32 + @as(f32, @floatFromInt(middle)) - @as(f32, @floatFromInt(at)) - 0.5;
+                away += off * off;
+            }
+            count += 1;
+            // The surface was as far away as it moved, up to where it is in its cells.
+            // In a new crease it can be more: the way back leads between two sides.
+            far += @intFromBool(@abs(@sqrt(away) - @abs(amount)) > 1.2);
+        }
+        errdefer std.debug.print("by {d}: {} of {} are off\n", .{ amount, far, count });
+        try testing.expect(count > 400 and far * 20 < count);
+        const after: Slow = try .read(&model, Slow.UPPERS);
+        defer after.deinit();
+        try checkEdit(&model, before, after, &mirror);
     }
 }
 
@@ -4781,7 +5116,7 @@ test "an edit of a whole model that fails changes nothing" {
             return if (stops()) 1 else 0;
         }
     };
-    const Edit = enum { join, shrink, shape, paint };
+    const Edit = enum { join, shrink, shape, paint, grow };
     for (std.enums.values(Edit)) |edit| {
         const middle: [3]f32 = .{ 4097, 3, -4094 };
         var shape: Shape = .sphere(middle, 12);
@@ -4808,19 +5143,22 @@ test "an edit of a whole model that fails changes nothing" {
                 .shrink => model.combine(&other, &.{ .scale = 0.3, .move = middle }, .subtract),
                 .shape => model.combineShape(&shape, .{ 1, 2, 3, 255 }, .@"union"),
                 .paint => model.paint(&.{ .colors = Stops.colors }),
+                .grow => grow: {
+                    model.offset(9) catch |err| break :grow @as(solids.Error, @errorCast(err));
+                },
             };
             model.gpa = gpa;
             const after: Slow = try .read(&model, Slow.UPPERS);
             defer after.deinit();
             if (result) |_| {
                 try testing.expect(model.history().current == history.current + 1);
-                if (stops or edit == .join or edit == .shrink) break;
+                if (stops or edit == .join or edit == .shrink or edit == .grow) break;
                 stopped = 1;
                 at = 0;
                 step = 0;
                 continue;
             } else |err| try testing.expectEqual(if (stops) error.Stopped else error.OutOfMemory, err);
-            step = 1;
+            step = if (edit == .grow) 5 else 1; // it has many of them
             if (stops) stopped += 1 else failures += 1;
             try before.expectEqual(after);
             try checkModel(&model);

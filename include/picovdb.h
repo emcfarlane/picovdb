@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 12
+#define PICOVDB_ABI_VERSION 13
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -258,6 +258,12 @@ picovdb_shape picovdb_cylinder(const float from[3], const float to[3], float rad
  * much the paint covers at the end. */
 int32_t picovdb_combine_shape(picovdb_model *model, const picovdb_shape *shape,
                               const uint8_t color[4], uint32_t op);
+
+/* Moves all of the surface out by so many voxels, or in if it is below zero. Edges
+ * get round where they move away from. Each part of the surface takes the paint and
+ * the channels that are nearest to where it came from. To hollow a model, take a
+ * smaller copy off it. More than 8 voxels take several rounds. */
+int32_t picovdb_offset(picovdb_model *model, float amount);
 
 /* Gives points of the surface a color, from where they are in voxels and which way
  * the surface faces there. A color is sRGB, and how much of what is below it

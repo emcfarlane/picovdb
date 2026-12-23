@@ -21,10 +21,13 @@ const picovdb = @import("picovdb.zig");
 const regions = @import("regions.zig");
 const Jobs = @import("jobs.zig").Jobs;
 const Area = @import("area.zig").Area;
-const Block = @import("area.zig").Block;
 const Eight = @import("area.zig").Eight;
 const Codec = @import("codec.zig").Codec;
 const Planes = @import("codec.zig").Planes;
+const nearest = @import("nearest.zig");
+const Marks = nearest.Marks;
+const NONE = nearest.NONE;
+const Points = nearest.Points;
 const lesser = picovdb.lesser;
 const greater = picovdb.greater;
 
@@ -92,7 +95,7 @@ pub fn meshToGrid(gpa: Allocator, jobs: Jobs, file: *picovdb.File, vertices: []c
     const marks = try gpa.alloc(Marks, area.leaves.items.len);
     defer gpa.free(marks);
     jobs.each(marks.len, Area.PART, Measure{ .mesh = &mesh, .area = &area, .marks = marks, .close = &close, .columns = &columns, .near = @min(NEAR, opts.half_width) });
-    try passOn(gpa, jobs, &mesh, &area, marks, opts.half_width);
+    try nearest.passOn(gpa, jobs, &area, marks, @splat(0), Nearby{ .mesh = &mesh, .furthest = opts.half_width * opts.half_width });
 
     const parts = try regions.partsOf(gpa, area.regions.keys());
     defer regions.free(gpa, parts);
@@ -180,9 +183,6 @@ fn voxelsNear(bounds: *const [2][3]f32, away: f32) [2][3]i32 {
     }
     return box;
 }
-
-/// Eight points.
-const Points = [3]Eight;
 
 fn splat(point: [3]f32) Points {
     return .{ @splat(point[0]), @splat(point[1]), @splat(point[2]) };
@@ -598,30 +598,6 @@ const CrossingFinder = struct {
     }
 };
 
-/// The nearest triangle of each voxel of a leaf, or NONE.
-const Nearest = [512]u32;
-const NONE = std.math.maxInt(u32);
-
-/// They are in `next` until the values to store take their place. The squares of
-/// the distances to them are in `values`.
-fn nearestIn(area: *Area, block: usize) *Nearest {
-    return @ptrCast(&area.next.items[block]);
-}
-
-/// Voxels of a leaf: one word per x, with 8 bits per y.
-const Marks = struct {
-    /// Those with a distance that is right for sure.
-    exact: [8]u64,
-    /// Those of each parity of x + y + z that got a nearer triangle since the
-    /// last pass for the other one.
-    fresh: [2][8]u64,
-};
-
-/// The voxels of a parity in the word of an x.
-fn ofParity(parity: u1, x: usize) u64 {
-    return if ((x + parity) % 2 == 0) 0xaa55_aa55_aa55_aa55 else 0x55aa_55aa_55aa_55aa;
-}
-
 /// Measures how far the voxels of leaves are from the triangles close to them.
 const Measure = struct {
     mesh: *const Mesh,
@@ -639,11 +615,11 @@ const Measure = struct {
         const place = &self.area.leaves.items[block];
         self.area.findAround(place, self.columns);
         const distances = &self.area.values.items[block];
-        const nearest = nearestIn(self.area, block);
+        const which = nearest.thingsIn(self.area, block);
         distances.* = @splat(std.math.inf(f32));
-        nearest.* = @splat(NONE);
+        which.* = @splat(NONE);
         var p: Points = undefined;
-        p[2] = @as(Eight, @splat(@floatFromInt(place.leaf[2]))) + Eight{ 0, 1, 2, 3, 4, 5, 6, 7 };
+        p[2] = @as(Eight, @splat(@floatFromInt(place.leaf[2]))) + nearest.ROW;
         for (self.close.of(block)) |index| {
             const triangle = self.mesh.get(index);
             const triangles: Triangles = .all(&triangle);
@@ -659,7 +635,7 @@ const Measure = struct {
                     const is = triangles.distancesSq(p);
                     const is_nearer = is < was;
                     distances[row..][0..8].* = @select(f32, is_nearer, is, was);
-                    nearest[row..][0..8].* = @select(u32, is_nearer, @as(@Vector(8, u32), @splat(index)), @as(@Vector(8, u32), nearest[row..][0..8].*));
+                    which[row..][0..8].* = @select(u32, is_nearer, @as(@Vector(8, u32), @splat(index)), @as(@Vector(8, u32), which[row..][0..8].*));
                 }
             }
         }
@@ -672,132 +648,29 @@ const Measure = struct {
                 exact.* |= @as(u64, @as(u8, @bitCast(row <= @as(Eight, @splat(self.near * self.near))))) << @intCast(y * 8);
                 has |= @as(u64, @as(u8, @bitCast(row < @as(Eight, @splat(std.math.inf(f32)))))) << @intCast(y * 8);
             }
-            for (&marks.fresh, 0..) |*fresh, parity| fresh[x] = has & ofParity(@intCast(parity), x);
+            for (&marks.fresh, 0..) |*fresh, parity| fresh[x] = has & nearest.ofParity(@intCast(parity), x);
         }
     }
 };
 
-/// Lets each voxel try the nearest triangles of the voxels next to it, until
-/// that gives none a nearer one. A pass is for the voxels of one parity, and
-/// those next to them have the other one. So nothing that it reads changes.
-fn passOn(gpa: Allocator, jobs: Jobs, mesh: *const Mesh, area: *Area, marks: []Marks, half_width: f32) Allocator.Error!void {
-    const has_changed = try gpa.alloc(bool, marks.len);
-    defer gpa.free(has_changed);
-    try area.listWork(gpa);
-    var parity: u1 = 0;
-    while (area.work.items.len > 0) : (parity ^= 1) {
-        jobs.each(area.work.items.len, Area.PART, Pass{ .mesh = mesh, .area = area, .marks = marks, .parity = parity, .furthest = half_width * half_width });
-        for (marks, has_changed) |*of, *has| {
-            has.* = !std.mem.allEqual(u64, &of.fresh[parity], 0);
-            of.fresh[parity ^ 1] = @splat(0); // all have seen them
-        }
-        area.listChanged(has_changed);
-    }
-}
-
-const Pass = struct {
+/// The triangles, for voxels further out that try those of the voxels next to them.
+const Nearby = struct {
     mesh: *const Mesh,
-    area: *Area,
-    marks: []Marks,
-    /// Of the voxels that this is for.
-    parity: u1,
     /// The square of the largest distance.
     furthest: f32,
 
-    pub fn run(self: Pass, _: usize, first: usize, end: usize) void {
-        for (self.area.work.items[first..end]) |block| self.leaf(block);
-    }
-
-    fn leaf(self: *const Pass, block: u32) void {
-        const area = self.area;
-        const place = &area.leaves.items[block];
-        const marks = &self.marks[block];
-        const nearest = nearestIn(area, block);
-        const last = &marks.fresh[self.parity ^ 1];
-        var trial: Trial = .{ .pass = self, .place = place.leaf, .distances = &area.values.items[block], .nearest = nearest, .fresh = &marks.fresh[self.parity] };
-
-        // Those one down and one up on each axis.
-        const nothing: [8]u64 = @splat(0);
-        var near: [6]*const Nearest = @splat(nearest);
-        var fresh: [6]*const [8]u64 = @splat(&nothing);
-        for (&near, &fresh, [6]usize{ 4, 22, 10, 16, 12, 14 }) |*to, *marks_of, n| {
-            const other = place.around[n];
-            if (other >= Area.INSIDE) continue;
-            to.* = nearestIn(area, other);
-            marks_of.* = &self.marks[other].fresh[self.parity ^ 1];
-        }
-        const lowest = 0x0101_0101_0101_0101; // z = 0
-        for (0..8) |x| {
-            const own = last[x];
-            const from: [6]u64 = .{
-                if (x > 0) last[x - 1] else fresh[0][7],
-                if (x < 7) last[x + 1] else fresh[1][0],
-                own << 8 | fresh[2][x] >> 56,
-                own >> 8 | fresh[3][x] << 56,
-                (own << 1 & ~@as(u64, lowest)) | (fresh[4][x] >> 7 & lowest),
-                (own >> 1 & ~@as(u64, lowest << 7)) | (fresh[5][x] & lowest) << 7,
-            };
-            var voxels = (from[0] | from[1] | from[2] | from[3] | from[4] | from[5]) & ~marks.exact[x];
-            while (voxels != 0) : (voxels &= voxels - 1) {
-                const n = x * 64 + @ctz(voxels);
-                var tried: [7]u32 = undefined;
-                tried[0] = nearest[n];
-                var count: usize = 1;
-                next: for (from, 0..) |has, side| {
-                    if (has & voxels & -%voxels == 0) continue;
-                    const step = @as(usize, 64) >> @intCast(side / 2 * 3);
-                    const at = n / step % 8;
-                    const triangle = if (side % 2 == 0)
-                        (if (at > 0) nearest[n - step] else near[side][n + 7 * step])
-                    else
-                        (if (at < 7) nearest[n + step] else near[side][n - 7 * step]);
-                    for (tried[0..count]) |other| if (other == triangle) continue :next;
-                    tried[count] = triangle;
-                    count += 1;
-                    trial.add(@intCast(n), triangle);
-                }
-            }
-        }
-        trial.measure();
-    }
-};
-
-/// Voxels of a leaf with triangles that may be nearer, measured eight at a time.
-const Trial = struct {
-    pass: *const Pass,
-    place: [3]i32,
-    distances: *Block,
-    nearest: *Nearest,
-    fresh: *[8]u64,
-    count: usize = 0,
-    voxels: [8]u32 = undefined,
-    triangles: [8]u32 = undefined,
-    points: [3][8]f32 = @splat(@splat(0)),
-    corners: [3][3][8]f32 = @splat(@splat(@splat(0))),
-
-    fn add(self: *Trial, voxel: u32, triangle: u32) void {
-        const i = self.count;
-        self.voxels[i] = voxel;
-        self.triangles[i] = triangle;
-        for (&self.points, picovdb.slotOrigin(self.place, voxel, 0, 3)) |*to, v| to[i] = @floatFromInt(v);
-        for (&self.corners, self.pass.mesh.get(triangle)) |*corner, own| {
+    pub fn distancesSq(self: Nearby, which: *const [8]u32, at: Points) Eight {
+        var corners: [3][3][8]f32 = undefined;
+        for (which, 0..) |triangle, i| for (&corners, self.mesh.get(triangle)) |*corner, own| {
             for (corner, own) |*to, v| to[i] = v;
-        }
-        self.count += 1;
-        if (self.count == 8) self.measure();
+        };
+        const a, const b, const c = corners;
+        const triangles: Triangles = .init(.{ a[0], a[1], a[2] }, .{ b[0], b[1], b[2] }, .{ c[0], c[1], c[2] });
+        return triangles.distancesSq(at);
     }
 
-    fn measure(self: *Trial) void {
-        const a, const b, const c = self.corners;
-        const triangles: Triangles = .init(.{ a[0], a[1], a[2] }, .{ b[0], b[1], b[2] }, .{ c[0], c[1], c[2] });
-        const distances: [8]f32 = triangles.distancesSq(.{ self.points[0], self.points[1], self.points[2] });
-        for (distances[0..self.count], self.voxels[0..self.count], self.triangles[0..self.count]) |distance, n, triangle| {
-            if (distance > self.pass.furthest or distance >= self.distances[n]) continue;
-            self.distances[n] = distance;
-            self.nearest[n] = triangle;
-            self.fresh[n / 64] |= @as(u64, 1) << @intCast(n % 64);
-        }
-        self.count = 0;
+    pub fn furthestSq(self: Nearby, _: usize, _: usize) f32 {
+        return self.furthest;
     }
 };
 
@@ -999,17 +872,17 @@ fn expectDistances(mesh: *const Mesh, file: *const picovdb.File, half_width: f32
         const ijk = picovdb.slotOrigin(leaf, @intCast(row * 8), 0, 3);
         var p = splat(.{ @floatFromInt(ijk[0]), @floatFromInt(ijk[1]), @floatFromInt(ijk[2]) });
         p[2] += .{ 0, 1, 2, 3, 4, 5, 6, 7 };
-        var nearest: Eight = @splat(std.math.inf(f32));
+        var least: Eight = @splat(std.math.inf(f32));
         var is_inside: @Vector(8, bool) = @splat(true);
         for (0..mesh.count()) |i| {
             const triangles: Triangles = .all(&mesh.get(i));
-            nearest = @min(nearest, triangles.distancesSq(p));
+            least = @min(least, triangles.distancesSq(p));
             const ab = triangles.ab;
             const ac = triangles.ac;
             const normal: Points = .{ ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0] };
             is_inside = is_inside & (dot(normal, minus(p, triangles.a)) < @as(Eight, @splat(0)));
         }
-        const distances: [8]f32 = @as(Eight, @sqrt(nearest));
+        const distances: [8]f32 = @as(Eight, @sqrt(least));
         const sides: [8]bool = is_inside;
         for (distances, sides, 0..) |distance, side, z| {
             const value = accessor.getValue(.{ ijk[0], ijk[1], ijk[2] + @as(i32, @intCast(z)) });

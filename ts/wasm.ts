@@ -3,7 +3,7 @@
 
 import type { Format } from './picovdb.ts';
 
-const ABI_VERSION = 12;
+const ABI_VERSION = 13;
 
 /** picovdb_value_type, in order. */
 export const VALUE_TYPES: Format[] = ['f32', 'u8', 'u16', 'f16'];
@@ -34,6 +34,7 @@ export interface Exports {
   picovdb_stroke_end(model: number): void;
   picovdb_combine(model: number, other: number, placement: number, op: number): number;
   picovdb_combine_shape(model: number, shape: number, color: number, op: number): number;
+  picovdb_offset(model: number, amount: number): number;
   picovdb_sphere(out: number, center: number, radius: number): void;
   picovdb_box(out: number, center: number, half: number, radius: number): void;
   picovdb_capsule(out: number, from: number, to: number, radius: number): void;

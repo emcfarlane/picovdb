@@ -159,7 +159,7 @@ pub const Area = struct {
                 const sides: Sides = .{ @splat(own.outside), @splat(own.inside) };
                 var wide: Wide = undefined;
                 for (area.work.items[first..end]) |block| {
-                    area.widen(block, &sides, &wide);
+                    area.widen(area.values.items, block, &sides, &wide);
                     const next = &area.next.items[block];
                     const rest = &area.rest.items[block];
                     for (0..64) |row| {
@@ -186,12 +186,12 @@ pub const Area = struct {
     }
 
     /// The values of a block with a border from those around it.
-    pub fn widen(self: *const Area, own: u32, sides: *const Sides, wide: *Wide) void {
+    pub fn widen(self: *const Area, values: []const Block, own: u32, sides: *const Sides, wide: *Wide) void {
         var blocks: [27]*const Block = undefined;
         for (&blocks, self.leaves.items[own].around) |*to, from| to.* = switch (from) {
             OUTSIDE => &sides[0],
             INSIDE => &sides[1],
-            else => |block| &self.values.items[block],
+            else => |block| &values[block],
         };
         for (0..10) |x| for (0..10) |y| {
             const near = blocks[((x + 7) / 8 * 3 + (y + 7) / 8) * 3 ..][0..3];

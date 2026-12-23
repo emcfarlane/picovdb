@@ -107,6 +107,19 @@ expect(try topColor() == [255, 255, 255, 255], "the image is over it: \(try topC
 try pair.paint(.color(red))
 expect(try topColor() == red, "all of it is red: \(try topColor())")
 
+// A shell of two voxels.
+let core = try PicoVDB.Model(copying: peg)
+try core.offset(-2)
+let shell = try PicoVDB.Model(copying: peg)
+shell.setThreads()
+try shell.offset(1)
+try shell.combine(.subtract, core)
+let wall = try shell.trace(origin: [25, 50, 0], direction: [0, -1, 0])!
+expect(abs(wall.distance - (50 - Float(96).squareRoot())) < 0.1, "the ball grew by one: \(wall)")
+let inner = try shell.trace(origin: [24, 0, 0], direction: [0, 1, 0])!
+expect(abs(inner.distance - Float(28).squareRoot()) < 0.1, "there is room inside of it: \(inner)")
+expect(shell.history.newest == 2, "an offset is one step: \(shell.history)")
+
 while try body.makeRoom() {}
 follow()
 
@@ -134,6 +147,8 @@ expectError(-9, "no such grid") { _ = try PicoVDB.Model(opening: file, name: "le
 expectError(-8, "no file") { _ = try PicoVDB.Model(opening: Data()) }
 expectError(-5, "a bad dab") { try body.stroke(.init(.add), [.init(from: .zero, radius: .nan)]) }
 expectError(-5, "a bad fill") { _ = try body.channel("gloss", .u8, components: 2, fill: [1]) }
+expectError(-5, "a bad offset") { try peg.offset(.nan) }
+expectError(-6, "an offset that is too large") { try peg.offset(1e9) }
 expectError(-5, "a bad placement") { try peg.combine(.union, pair, at: .init(scale: 0)) }
 expectError(-5, "a union without an end") { try peg.combine(.union, .custom(min: .init(repeating: -.infinity), max: .zero) { $0.x }) }
 expectError(-5, "an image with too few pixels") { try peg.paint(.image(pixels: Data(count: 20), width: 2, height: 3, size: 9)) }

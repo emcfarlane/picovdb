@@ -368,6 +368,22 @@ export class Model {
     return this;
   }
 
+  /**
+   * Moves all of the surface out by so many voxels, or in if it is below zero.
+   * Edges get round where they move away from. Each part of the surface takes the
+   * paint and the channels that are nearest to where it came from. It ends the
+   * stroke, and is one step to undo. More than 8 voxels take several rounds.
+   *
+   * To hollow a model, take a smaller copy off it:
+   *
+   *     using core = model.copy().offset(-2);
+   *     model.subtract(core);
+   */
+  offset(amount: number): this {
+    check(this.ex, 'offset', this.ex.picovdb_offset(this.ptr, amount));
+    return this;
+  }
+
   /** Paints all of the surface. It ends the stroke, and is one step to undo. */
   paint(paint: Paint): this {
     const { ex, ptr } = this;
