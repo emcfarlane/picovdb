@@ -145,13 +145,19 @@ pub const Model = struct {
         return self;
     }
 
-    /// A model of a grid of a file. The file can go once it returns.
-    pub fn open(gpa: Allocator, file: *const picovdb.File, index: usize) (Error || error{UnsupportedGrid})!Model {
+    /// A model of a grid of a file, which stores its values in another format
+    /// if one is given. The file can go once it returns.
+    pub fn open(gpa: Allocator, file: *const picovdb.File, index: usize, value_format: ?Format) (Error || error{UnsupportedGrid})!Model {
         const source = &file.grids.items[index];
         if (source.kind != @backingInt(picovdb.Kind.distance) or !(source.outside > 0) or !(source.inside < 0)) return error.UnsupportedGrid;
         var self: Model = .{ .gpa = gpa };
         errdefer self.deinit();
-        try picovdb.copyGrid(gpa, &self.file, file, index, "");
+        const converts = value_format != null and @backingInt(value_format.?) != source.format;
+        try picovdb.copyGrid(gpa, &self.file, file, index, "", if (converts) values: {
+            // Zero is in the middle of the range, so every value keeps its sign.
+            const half_width = @max(source.outside, -source.inside);
+            break :values .init(.distance, value_format.?, -half_width, half_width, source.outside, source.inside);
+        } else null);
         // A distance is never the same all through a slot.
         for (self.file.uppers.items) |*upper| if (picovdb.countWords(&upper.words).values > 0) return error.UnsupportedGrid;
         for (self.file.lowers.items) |*lower| if (picovdb.countWords(&lower.words).values > 0) return error.UnsupportedGrid;
@@ -180,7 +186,7 @@ pub const Model = struct {
 
     /// Adds the model to a file as a grid. Coarser levels are up to the caller.
     pub fn save(self: *const Model, file: *picovdb.File, name: []const u8) Error!void {
-        try picovdb.copyGrid(self.gpa, file, &self.file, 0, name);
+        try picovdb.copyGrid(self.gpa, file, &self.file, 0, name, null);
     }
 
     /// Applies a brush along some dabs, which act as one shape together. All
@@ -2823,7 +2829,7 @@ fn testEdits(format: Format, seed: u64) !void {
     var file: picovdb.File = .{};
     defer file.deinit(gpa);
     try model.save(&file, "model");
-    var again: Model = try .open(gpa, &file, 0);
+    var again: Model = try .open(gpa, &file, 0, null);
     defer again.deinit();
     const saved: Slow = try .read(&again, middle);
     defer saved.deinit();
@@ -2880,7 +2886,7 @@ test "channels of a file stay with their voxels" {
         try file.channels.append(gpa, own);
     }
 
-    var model: Model = try .open(gpa, &file, 0);
+    var model: Model = try .open(gpa, &file, 0, null);
     defer model.deinit();
     var slow: Slow = try .read(&model, Slow.UPPERS);
     defer slow.deinit();
@@ -2903,7 +2909,7 @@ test "channels of a file stay with their voxels" {
     var saved: picovdb.File = .{};
     defer saved.deinit(gpa);
     try model.save(&saved, "");
-    var again: Model = try .open(gpa, &saved, 0);
+    var again: Model = try .open(gpa, &saved, 0, null);
     defer again.deinit();
     const actual: Slow = try .read(&again, Slow.UPPERS);
     defer actual.deinit();
@@ -2916,6 +2922,75 @@ test "channels of a file stay with their voxels" {
     try testing.expectError(error.BadChannel, model.channel("heat", .f16, 1, "ab"));
     try testing.expectError(error.BadChannel, model.channel("new", .f16, 1, "a"));
     try testing.expectEqual(channels, model.file.channels.items.len);
+}
+
+test "a model opens with its values in another format" {
+    const gpa = testing.allocator;
+    for ([_]Format{ .u8, .u16, .f16, .f32 }) |from| for ([_]Format{ .u8, .u16, .f16, .f32 }) |to| {
+        var file: picovdb.File = .{};
+        defer file.deinit(gpa);
+        var before: Slow = undefined;
+        {
+            var model: Model = try .create(gpa, from, 2.5);
+            defer model.deinit();
+            _ = try model.channel("rough", .u8, 2, "ab");
+            try model.stroke(.{ .kind = .add, .color = .{ 1, 2, 3, 255 } }, &.{ball(-4, 9.3)});
+            _ = try model.channel("rough", .u8, 2, "cd");
+            try model.stroke(.{ .kind = .carve, .color = .{ 4, 5, 6, 200 } }, &.{ball(5, 7.1)});
+            try model.save(&file, "");
+            before = try .read(&model, Slow.UPPERS);
+        }
+        defer before.deinit();
+        var model: Model = try .open(gpa, &file, 0, to);
+        defer model.deinit();
+        try testing.expectEqual(to, model.format());
+        try testing.expectEqual(2.5, model.band());
+        try checkModel(&model);
+        var after: Slow = try .read(&model, Slow.UPPERS);
+        defer after.deinit();
+        // Half a step of the new format, or none if that has all the old values.
+        const most: f32 = switch (to) {
+            .u8 => if (from == .u8) 0 else 2.5 / 255.0,
+            .u16 => if (from == .u8 or from == .u16) 0 else 2.5 / 65535.0,
+            .f16 => if (from == .f16) 0 else 0.001,
+            else => 0,
+        };
+        for (before.voxels, after.voxels) |was, *is| {
+            try testing.expect(@abs(was.value - is.value) <= most + 1e-6);
+            try testing.expectEqual(was.value < 0, is.value < 0);
+            is.value = was.value;
+            try testing.expectEqual(was, is.*);
+        }
+    };
+}
+
+test "a model of u8 values that opens as u16 smooths like one of u16 values" {
+    const gpa = testing.allocator;
+    // How far the surface goes under a gentle brush, summed over its voxels.
+    var ways: [2]f32 = undefined;
+    for ([_]Format{ .u8, .u16 }, &ways) |made, *way| {
+        var file: picovdb.File = .{};
+        defer file.deinit(gpa);
+        {
+            var model: Model = try .create(gpa, made, 3);
+            defer model.deinit();
+            try model.stroke(.{ .kind = .add }, &.{ball(0, 9.3)});
+            try model.save(&file, "");
+        }
+        var model: Model = try .open(gpa, &file, 0, .u16);
+        defer model.deinit();
+        const before: Slow = try .read(&model, Slow.UPPERS);
+        defer before.deinit();
+        for (0..8) |_| try model.stroke(.{ .kind = .smooth, .strength = 0.1 }, &.{ball(6, 9)});
+        const after: Slow = try .read(&model, Slow.UPPERS);
+        defer after.deinit();
+        way.* = 0;
+        for (before.voxels, after.voxels) |was, is| {
+            if (was.surface) way.* += is.value - was.value;
+        }
+    }
+    try testing.expect(ways[1] > 1);
+    try testing.expectApproxEqRel(ways[1], ways[0], 0.03);
 }
 
 test "an edit that runs out of memory changes nothing" {
@@ -3236,7 +3311,7 @@ test "smoothing takes the surface into a region that was inside all through" {
         }
         try solid.save(&file, "");
     }
-    var model: Model = try .open(gpa, &file, 0);
+    var model: Model = try .open(gpa, &file, 0, null);
     defer model.deinit();
     try testing.expectEqual(Slot.inside, model.regionAt(corner));
     // At the corner, then at a face with leaves behind it that are inside.
@@ -3437,7 +3512,7 @@ test "bad dabs, brushes and grids are refused" {
     defer file.deinit(gpa);
     try model.save(&file, "");
     file.grids.items[0].kind = @backingInt(picovdb.Kind.density);
-    try testing.expectError(error.UnsupportedGrid, Model.open(gpa, &file, 0));
+    try testing.expectError(error.UnsupportedGrid, Model.open(gpa, &file, 0, null));
 }
 
 test "a value that is read and stored again stays the same" {

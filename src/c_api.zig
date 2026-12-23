@@ -22,7 +22,7 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 // Error codes: 0 is success, negatives map to strings via picovdb_error_string.
 pub const ERROR_PARSE: i32 = -1;
@@ -41,6 +41,8 @@ pub const ValueType = enum(u32) {
     u8,
     u16,
     f16,
+    /// As the file has it. Only for picovdb_model_open.
+    keep = std.math.maxInt(u32),
     _,
 
     fn format(self: ValueType) ?picovdb.Format {
@@ -49,7 +51,7 @@ pub const ValueType = enum(u32) {
             .u8 => .u8,
             .u16 => .u16,
             .f16 => .f16,
-            _ => null,
+            .keep, _ => null,
         };
     }
 };
@@ -294,15 +296,16 @@ fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, Inv
 }
 
 /// Opens a grid of a file by its name, or the first one for null.
-export fn picovdb_model_open(bytes: [*]const u8, len: usize, name: ?[*:0]const u8, out: *?*picovdb.Model) i32 {
+export fn picovdb_model_open(bytes: [*]const u8, len: usize, name: ?[*:0]const u8, value_type: ValueType, out: *?*picovdb.Model) i32 {
     out.* = null;
+    const format = if (value_type == .keep) null else value_type.format() orelse return ERROR_BAD_OPTIONS;
     var file = picovdb.decode(gpa, bytes[0..len]) catch |err| return mapError(err);
     defer file.deinit(gpa);
     const index = for (file.names.items, 0..) |own, i| {
         if (name == null or std.mem.eql(u8, own, std.mem.span(name.?))) break i;
     } else return ERROR_NO_GRID;
     const model = gpa.create(picovdb.Model) catch return ERROR_OOM;
-    model.* = picovdb.Model.open(gpa, &file, index) catch |err| {
+    model.* = picovdb.Model.open(gpa, &file, index, format) catch |err| {
         gpa.destroy(model);
         return mapError(err);
     };
@@ -566,19 +569,25 @@ test "models are edited and saved through C" {
     try std.testing.expectEqual(0, picovdb_save(&.{ arms.?, body.? }, &.{ "arms", "body" }, 2, 0, &bytes, &len));
     defer picovdb_free(bytes.?, len);
     var again: ?*picovdb.Model = null;
-    try std.testing.expectEqual(0, picovdb_model_open(bytes.?, len, "body", &again));
+    try std.testing.expectEqual(0, picovdb_model_open(bytes.?, len, "body", .keep, &again));
     try std.testing.expectEqual(2, again.?.file.grids.items[0].outside);
+    try std.testing.expectEqual(@backingInt(picovdb.Format.u8), again.?.file.grids.items[0].format);
     picovdb_model_free(again);
-    try std.testing.expectEqual(0, picovdb_model_open(bytes.?, len, null, &again));
+    try std.testing.expectEqual(0, picovdb_model_open(bytes.?, len, "body", .u16, &again));
+    try std.testing.expectEqual(@backingInt(picovdb.Format.u16), again.?.file.grids.items[0].format);
+    picovdb_model_free(again);
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_model_open(bytes.?, len, "body", @fromBackingInt(@intCast(9)), &again));
+    try std.testing.expectEqual(0, picovdb_model_open(bytes.?, len, null, .keep, &again));
     try std.testing.expectEqual(3, again.?.file.grids.items[0].outside);
     try std.testing.expectEqual(1, again.?.file.channels.items.len);
     picovdb_model_free(again);
 
-    try std.testing.expectEqual(ERROR_NO_GRID, picovdb_model_open(bytes.?, len, "legs", &again));
+    try std.testing.expectEqual(ERROR_NO_GRID, picovdb_model_open(bytes.?, len, "legs", .keep, &again));
     try std.testing.expectEqual(null, again);
-    try std.testing.expectEqual(ERROR_BAD_FILE, picovdb_model_open(bytes.?, len / 2, null, &again));
+    try std.testing.expectEqual(ERROR_BAD_FILE, picovdb_model_open(bytes.?, len / 2, null, .keep, &again));
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_model_create(std.math.nan(f32), .u16, &again));
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_model_create(3, @fromBackingInt(@intCast(9)), &again));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_model_create(3, .keep, &again));
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stroke(arms.?, &.{ .kind = @fromBackingInt(@intCast(9)), .color = @splat(0), .strength = 1 }, &dabs, 1));
     var bad = dabs;
     bad[0].radius = std.math.nan(f32);

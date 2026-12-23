@@ -278,7 +278,7 @@ touches the voxels near the brush:
 import { Editor } from '@emcfarlane/picovdb/edit';
 
 const editor = await Editor.load();
-using model = editor.open(bytes); // a .pvdb file, or editor.create() for an empty model
+using model = editor.open(bytes, { format: 'u16' }); // a .pvdb file, or editor.create() for an empty model
 
 // A dab is a ball, or one moved from one point to another. The new surface is red.
 model.stroke({ kind: 'carve', color: [0.8, 0.1, 0.1, 1] }, [{ from: [0, 0, 0], to: [30, 0, 0], radius: 12 }]);
@@ -310,9 +310,11 @@ for (const { array, size, offset, bytes } of model.takeChanges()) {
 }
 ```
 
-A model keeps the format of its values. Use `u16`, the default, for new ones: a
-step is 0.0001 voxels, at half the size of `f32`. Other channels of a file stay
-with their voxels, and `channel` adds one.
+Sculpt in `u16`, the default for new models: a step is 0.0001 voxels, at half the
+size of `f32`. A step of `u8` is 0.02 voxels, more than a gentle smooth brush
+does in a call. A file opens in its own format unless `format` names another one,
+which is then also the one that it is saved in. Other channels of a file stay with
+their voxels, and `channel` adds one.
 
 Apps in C or Swift have the same functions in
 [`include/picovdb.h`](include/picovdb.h). `zig build xcframework` builds the

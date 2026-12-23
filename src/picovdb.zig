@@ -322,15 +322,16 @@ pub const Builder = struct {
 
 /// Adds a grid of another file under a name, without its coarser levels. The
 /// source can have free room, and nodes in any order. The copy is depth first
-/// without room, and leaves out nodes that are the same everywhere.
-pub fn copyGrid(gpa: std.mem.Allocator, to: *File, from: *const File, index: usize, name: []const u8) Builder.Error!void {
+/// without room, and leaves out nodes that are the same everywhere. It stores
+/// the values as `other` says, or as they are for null.
+pub fn copyGrid(gpa: std.mem.Allocator, to: *File, from: *const File, index: usize, name: []const u8, other: ?Values) Builder.Error!void {
     const grid = &from.grids.items[index];
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var copy: Copy = .{ .arena = arena, .from = from, .builder = try .init(gpa, to, .of(grid), undefined, undefined) };
-    copy.builder.grid.value_scale = grid.value_scale; // not rounded again
+    var copy: Copy = .{ .arena = arena, .from = from, .grid = grid, .converts = other != null, .builder = try .init(gpa, to, other orelse .of(grid), undefined, undefined) };
+    if (other == null) copy.builder.grid.value_scale = grid.value_scale; // not rounded again
     const first = try copy.builder.nextValue();
     const order = try arena.alloc(u32, grid.upper_count);
     for (order, 0..) |*upper, i| upper.* = grid.upper_start + @as(u32, @intCast(i));
@@ -359,6 +360,8 @@ pub fn copyGrid(gpa: std.mem.Allocator, to: *File, from: *const File, index: usi
 const Copy = struct {
     arena: std.mem.Allocator,
     from: *const File,
+    grid: *const Grid,
+    converts: bool,
     builder: Builder,
     /// Where the values and the surface voxels of the copy were, in its order.
     values: std.ArrayList(Run) = .empty,
@@ -425,8 +428,12 @@ const Copy = struct {
 
     fn addValues(self: *Copy, start: u32, count: u32) !void {
         if (count == 0) return;
-        const size = formatSize(self.builder.values.format);
-        try self.builder.file.values.appendSlice(self.builder.gpa, self.from.values.items[@as(usize, start) * size ..][0 .. @as(usize, count) * size]);
+        if (self.converts) {
+            for (start..start + count) |i| try self.builder.append(self.from.getValue(self.grid, @intCast(i)));
+        } else {
+            const size = formatSize(self.builder.values.format);
+            try self.builder.file.values.appendSlice(self.builder.gpa, self.from.values.items[@as(usize, start) * size ..][0 .. @as(usize, count) * size]);
+        }
         try self.values.append(self.arena, .{ .start = start, .count = count });
     }
 };

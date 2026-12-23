@@ -760,7 +760,7 @@ test "copies of grids are the same as the source" {
     const names = file.names.items.len;
     var copy: picovdb.File = .{};
     defer copy.deinit(gpa);
-    for (0..names) |i| try picovdb.copyGrid(gpa, &copy, &file, i, file.names.items[i]);
+    for (0..names) |i| try picovdb.copyGrid(gpa, &copy, &file, i, file.names.items[i], null);
     for (0..names) |i| {
         const from = &file.grids.items[i];
         const to = &copy.grids.items[i];
@@ -807,7 +807,7 @@ test "copies of grids are the same as the source" {
     // And another copy of the copy is the same in every byte.
     var again: picovdb.File = .{};
     defer again.deinit(gpa);
-    for (0..names) |i| try picovdb.copyGrid(gpa, &again, &copy, i, copy.names.items[i]);
+    for (0..names) |i| try picovdb.copyGrid(gpa, &again, &copy, i, copy.names.items[i], null);
     try expectSameFile(&copy, &again);
 }
 

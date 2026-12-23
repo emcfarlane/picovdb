@@ -16,7 +16,7 @@
 //   }
 
 import type { Format } from './picovdb.ts';
-import { VALUE_TYPES, check, instantiate, stage, type Exports } from './wasm.ts';
+import { VALUE_KEEP, VALUE_TYPES, check, instantiate, stage, type Exports } from './wasm.ts';
 
 type Vec3 = [number, number, number];
 
@@ -76,12 +76,17 @@ export class Editor {
     return new Model(this.ex, (out) => check(this.ex, 'create', this.ex.picovdb_model_create(halfWidth, VALUE_TYPES.indexOf(format), out)));
   }
 
-  /** Opens a grid of a file by its name, or the first one. */
-  open(file: Uint8Array, name?: string): Model {
+  /**
+   * Opens a grid of a file by its name, or the first one. The model keeps the
+   * format of its values, or stores them in another one from then on. Open 'u8'
+   * as 'u16' to sculpt: a gentle smooth brush does less than a step of 8 bits.
+   */
+  open(file: Uint8Array, { name, format }: { name?: string; format?: Format } = {}): Model {
     using memory = new Staged(this.ex);
     const ptr = memory.bytes(file);
     const namePtr = name === undefined ? 0 : memory.string(name);
-    return new Model(this.ex, (out) => check(this.ex, 'open', this.ex.picovdb_model_open(ptr, file.length, namePtr, out)));
+    const valueType = format === undefined ? VALUE_KEEP : VALUE_TYPES.indexOf(format);
+    return new Model(this.ex, (out) => check(this.ex, 'open', this.ex.picovdb_model_open(ptr, file.length, namePtr, valueType, out)));
   }
 
   /** Writes models of this editor to one file, by name. maxLevels limits the coarser levels of each. */

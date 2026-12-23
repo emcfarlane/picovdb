@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 4
+#define PICOVDB_ABI_VERSION 5
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -31,6 +31,9 @@ typedef enum {
     PICOVDB_VALUE_U16 = 2,
     PICOVDB_VALUE_F16 = 3
 } picovdb_value_type;
+
+/* The value_type for picovdb_model_open that keeps the one of the file. */
+#define PICOVDB_VALUE_KEEP 0xffffffffu
 
 /* Cheap pre-voxelization pass: triangle count + world bounds. */
 typedef struct {
@@ -101,10 +104,13 @@ void picovdb_buffer_free(picovdb_buffer *buf);
 typedef struct picovdb_model picovdb_model;
 
 /* Opens a grid of a file by its name, or the first one for NULL. Coarser levels
- * are left out. The model keeps the format of its values, and all channels of
- * the file. The file's bytes can go once this returns. */
+ * are left out, and all channels are kept. value_type is how the model stores
+ * its distances from then on, also when it is saved: PICOVDB_VALUE_KEEP, or
+ * another one. Open PICOVDB_VALUE_U8 as PICOVDB_VALUE_U16 to sculpt, as a gentle
+ * smooth brush does less than a step of 8 bits. The file's bytes can go once
+ * this returns. */
 int32_t picovdb_model_open(const uint8_t *file, size_t len, const char *name,
-                           picovdb_model **out);
+                           uint32_t value_type, picovdb_model **out);
 
 /* A model with nothing in it. half_width is that of the narrow band in voxels;
  * 0 => 3.0. PICOVDB_VALUE_U16 is the best value_type for most models. */

@@ -3,10 +3,11 @@
 
 import type { Format } from './picovdb.ts';
 
-const ABI_VERSION = 4;
+const ABI_VERSION = 5;
 
 /** picovdb_value_type, in order. */
 export const VALUE_TYPES: Format[] = ['f32', 'u8', 'u16', 'f16'];
+export const VALUE_KEEP = 0xffffffff;
 
 /** The functions of include/picovdb.h. Pointers are byte offsets in the memory. */
 export interface Exports {
@@ -17,7 +18,7 @@ export interface Exports {
   picovdb_error_string(code: number): number;
   picovdb_stl_info(stl: number, len: number, out: number): number;
   picovdb_stl_to_grid(stl: number, len: number, opts: number, out: number): number;
-  picovdb_model_open(file: number, len: number, name: number, out: number): number;
+  picovdb_model_open(file: number, len: number, name: number, valueType: number, out: number): number;
   picovdb_model_create(halfWidth: number, valueType: number, out: number): number;
   picovdb_model_free(model: number): void;
   picovdb_save(models: number, names: number, count: number, maxLevels: number, out: number, outLen: number): number;

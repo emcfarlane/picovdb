@@ -169,10 +169,14 @@ test.skipIf(!wasm)('models of one editor are saved together', async () => {
   const file = await decodePicoVDB(bytes);
   expect(file.names).toEqual(['body', 'Arm é']);
   expect(file.grids.slice(0, 2).map((grid) => [gridType(grid).format, grid.outside])).toEqual([['u8', 2], ['u16', 3]]);
-  using again = editor.open(bytes, 'Arm é');
+  using again = editor.open(bytes, { name: 'Arm é' });
   expect(Buffer.from(editor.save({ body, 'Arm é': again }))).toEqual(Buffer.from(bytes));
 
-  expect(() => editor.open(bytes, 'leg')).toThrow('no such grid');
+  using finer = editor.open(bytes, { format: 'u16' });
+  const [grid] = (await decodePicoVDB(editor.save({ '': finer }))).grids;
+  expect([gridType(grid).format, grid.outside]).toEqual(['u16', 2]);
+
+  expect(() => editor.open(bytes, { name: 'leg' })).toThrow('no such grid');
   expect(() => editor.open(bytes.subarray(0, 100))).toThrow('damaged');
   expect(() => arm.stroke({ kind: 'add' }, [{ from: [0, 0, NaN], radius: 1 }])).toThrow('invalid options');
   expect(() => arm.stroke({ kind: 'move' }, [{ from: [0, 0, 0], to: [600, 0, 0], radius: 2 }])).toThrow('invalid options');
