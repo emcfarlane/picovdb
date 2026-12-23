@@ -192,6 +192,8 @@ pub const Model = struct {
     /// What smooth and move share their work with. The bytes that come out are the
     /// same however many jobs run side by side.
     jobs: Jobs = .{},
+    /// How many fills need the tree to stay as it is.
+    fills_open: u32 = 0,
 
     edit: Edit = .{},
 
@@ -319,30 +321,55 @@ pub const Model = struct {
     /// longer. It is a step to undo of its own. After an error the model is as it
     /// was before the call.
     pub fn offset(self: *Model, amount: f32) (solids.Error || error{BadAmount})!void {
-        if (!std.math.isFinite(amount)) return error.BadAmount;
         self.endStroke();
-        if (amount == 0) return;
-        const own = self.grid();
-        var count: f64 = 1;
-        for (own.bounds_min, own.bounds_max) |low, high| count *= @max(@as(f64, @floatFromInt(high)) - @as(f64, @floatFromInt(low)) + 1 + 2 * @as(f64, amount), 0) / 128 + 1;
-        if (count > solids.MOST_REGIONS) return error.GridTooLarge;
-        const rounds = @ceil(@abs(amount) / Grown.FURTHEST_STEP);
-        const step = amount / rounds;
-        // All rounds but the last are for a copy, so that the model is changed once.
-        var made: ?Model = null;
-        defer if (made) |*other| other.deinit();
-        var left = rounds;
-        while (left > 1) : (left -= 1) {
-            if (made == null) {
-                made = try self.copy();
-                made.?.undo_limit = 0;
-            }
-            const other = &made.?;
-            if (other.leaves.used() == 0) break; // nothing is left of it
-            try other.combineWith(.{ .grown = &try .init(&other.file, 0, step) }, @splat(0), null);
-        }
-        try self.combineWith(.{ .grown = &try .init(if (made) |*other| &other.file else &self.file, 0, step) }, @splat(0), null);
+        var rounds: Rounds = try .init(self, amount);
+        defer rounds.deinit();
+        while (try rounds.next()) |round| try round.model.combineWith(.{ .grown = &round.grown }, @splat(0), null);
     }
+
+    /// Large offsets go a part of the way at a time. All rounds but the last are for
+    /// a copy, so that the model is changed once.
+    pub const Rounds = struct {
+        model: *Model,
+        made: ?Model = null,
+        /// How far the surface goes in one, and how many are left.
+        step: f32,
+        left: f32,
+
+        pub const Round = struct {
+            /// What to change, and what takes the place of it.
+            model: *Model,
+            grown: Grown,
+        };
+
+        /// It stays where it is, as the rounds refer to it.
+        pub fn init(model: *Model, amount: f32) (solids.Error || error{BadAmount})!Rounds {
+            if (!std.math.isFinite(amount)) return error.BadAmount;
+            const own = model.grid();
+            var count: f64 = 1;
+            for (own.bounds_min, own.bounds_max) |low, high| count *= @max(@as(f64, @floatFromInt(high)) - @as(f64, @floatFromInt(low)) + 1 + 2 * @as(f64, amount), 0) / 128 + 1;
+            if (count > solids.MOST_REGIONS) return error.GridTooLarge;
+            const rounds = @ceil(@abs(amount) / Grown.FURTHEST_STEP);
+            return .{ .model = model, .step = if (amount == 0) 0 else amount / rounds, .left = rounds };
+        }
+
+        pub fn deinit(self: *Rounds) void {
+            if (self.made) |*made| made.deinit();
+        }
+
+        pub fn next(self: *Rounds) solids.Error!?Round {
+            if (self.left == 0) return null;
+            if (self.left > 1 and self.made == null) {
+                self.made = try self.model.copy();
+                self.made.?.undo_limit = 0;
+            }
+            const source = if (self.made) |*made| made else self.model;
+            // Once nothing is left of it, further rounds change nothing.
+            const is_last = self.left == 1 or source.leaves.used() == 0;
+            self.left = if (is_last) 0 else self.left - 1;
+            return .{ .model = if (is_last) self.model else source, .grown = try .init(&source.file, 0, self.step) };
+        }
+    };
 
     /// Paints all of the surface. It is a step to undo of its own. After an error
     /// the model is as it was before the call.
@@ -1972,59 +1999,107 @@ pub const Model = struct {
     }
 
     fn combineWith(self: *Model, what: Solid.What, new_color: picovdb.Color, op: ?Op) solids.Error!void {
-        const source = what.source();
-        const has_paint = self.hasPaint() or new_color[3] > 0 or if (source) |from| from.grid().colors != NONE else false;
-        const solid: Solid = try .init(what, self.band(), has_paint);
-        {
-            defer self.edit.clear();
-            errdefer self.abandon();
-            switch (self.format()) {
-                _ => unreachable,
-                inline else => |f| {
-                    try self.reshapeWith(f, &solid, op);
-                    try self.resurface(f, .{ .kind = .add, .color = new_color }, &.{}, if (source != null) &solid else null);
-                },
+        var join: Join = undefined;
+        try join.init(self, what, new_color, op);
+        defer join.deinit();
+        try join.reshape(&join.solid, join.regions.keys());
+        try join.finish();
+    }
+
+    /// An edit of the whole model. The regions can be given their distances some at
+    /// a time. The tree stays as it is until the end.
+    pub const Join = struct {
+        model: *Model,
+        /// There is a lane for each.
+        jobs: Jobs,
+        solid: Solid,
+        new_color: picovdb.Color,
+        op: ?Op,
+        /// Those with something to change.
+        regions: solids.Regions,
+        lanes: []solids.Lane,
+
+        /// It is too large to copy.
+        pub fn init(self: *Join, model: *Model, what: Solid.What, new_color: picovdb.Color, op: ?Op) solids.Error!void {
+            const gpa = model.gpa;
+            const source = what.source();
+            const has_paint = model.hasPaint() or new_color[3] > 0 or if (source) |from| from.grid().colors != NONE else false;
+            self.* = .{ .model = model, .jobs = model.jobs, .solid = try .init(what, model.band(), has_paint), .new_color = new_color, .op = op, .regions = .empty, .lanes = &.{} };
+            errdefer self.regions.deinit(gpa);
+            try model.findRegions(&self.solid, op, &self.regions);
+            self.lanes = try gpa.alloc(solids.Lane, self.jobs.count);
+            for (self.lanes) |*lane| lane.init(&self.solid);
+        }
+
+        /// The model stays as it was if the edit isn't finished.
+        pub fn deinit(self: *Join) void {
+            const gpa = self.model.gpa;
+            self.model.abandon();
+            self.model.edit.clear();
+            for (self.lanes) |*lane| lane.deinit(gpa);
+            gpa.free(self.lanes);
+            self.regions.deinit(gpa);
+        }
+
+        /// The slots of a region that the edit can change.
+        pub fn wantedIn(self: *const Join, region: [3]i32) LowerMask {
+            const old = self.model.regionAt(region);
+            const index = old.node() orelse return if (self.op == null or self.op.?.wants(old)) .full else .empty;
+            const op = self.op orelse return .full;
+            var wanted: LowerMask = .empty;
+            for (&wanted.masks, &self.model.file.lowers.items[index].words) |*mask, word| {
+                mask.* = if (op == .@"union") ~(word.state & ~word.value) else word.state | word.value;
             }
-            try self.commit(true);
+            return wanted;
         }
-        self.endStroke();
-    }
 
-    /// Gives the leaves that another solid changes new values.
-    fn reshapeWith(self: *Model, comptime f: Format, solid: *const Solid, op: ?Op) solids.Error!void {
-        const gpa = self.gpa;
-        var regions: solids.Regions = .empty;
-        defer regions.deinit(gpa);
-        try self.findRegions(solid, op, &regions);
-        if (regions.count() == 0) return;
-
-        const Work = Reshaped(f);
-        const lanes = try gpa.alloc(solids.Lane, self.jobs.count);
-        defer gpa.free(lanes);
-        for (lanes) |*lane| lane.init(solid);
-        defer for (lanes) |*lane| lane.deinit(gpa);
-        // Some regions at a time, so that few have their values twice.
-        const parts = try gpa.alloc(Work.Part, @min(regions.count(), 4 * @as(usize, self.jobs.count)));
-        defer gpa.free(parts);
-        @memset(parts, .{});
-        defer for (parts) |*part| part.deinit(gpa);
-        var first: usize = 0;
-        while (first < regions.count()) : (first += parts.len) {
-            const some = regions.keys()[first..@min(first + parts.len, regions.count())];
-            self.jobs.each(some.len, 1, Work{ .model = self, .solid = solid, .op = op, .codec = .init(self.grid()), .regions = some, .lanes = lanes, .parts = parts });
-            for (some, parts[0..some.len]) |region, *part| try part.put(self, region);
+        /// Gives the leaves of some regions new values. The solid is that of the
+        /// edit, or has distances that were worked out before.
+        pub fn reshape(self: *Join, solid: *const Solid, regions: []const [3]i32) solids.Error!void {
+            switch (self.model.format()) {
+                _ => unreachable,
+                inline else => |f| try self.reshapeAs(f, solid, regions),
+            }
         }
-    }
+
+        fn reshapeAs(self: *Join, comptime f: Format, solid: *const Solid, regions: []const [3]i32) solids.Error!void {
+            if (regions.len == 0) return;
+            const model = self.model;
+            const gpa = model.gpa;
+            const Work = Reshaped(f);
+            // Some regions at a time, so that few have their values twice.
+            const parts = try gpa.alloc(Work.Part, @min(regions.len, 4 * @as(usize, self.jobs.count)));
+            defer gpa.free(parts);
+            @memset(parts, .{});
+            defer for (parts) |*part| part.deinit(gpa);
+            var first: usize = 0;
+            while (first < regions.len) : (first += parts.len) {
+                const some = regions[first..@min(first + parts.len, regions.len)];
+                self.jobs.each(some.len, 1, Work{ .join = self, .solid = solid, .codec = .init(model.grid()), .regions = some, .parts = parts });
+                for (some, parts[0..some.len]) |region, *part| try part.put(model, region);
+            }
+        }
+
+        /// Puts it in the tree.
+        pub fn finish(self: *Join) solids.Error!void {
+            const model = self.model;
+            switch (model.format()) {
+                _ => unreachable,
+                inline else => |f| try model.resurface(f, .{ .kind = .add, .color = self.new_color }, &.{}, if (self.solid.what.source() != null) &self.solid else null),
+            }
+            try model.commit(true);
+            model.edit.clear();
+            model.endStroke();
+        }
+    };
 
     /// Joins regions of the model with another solid.
     fn Reshaped(comptime f: Format) type {
         return struct {
-            model: *const Model,
+            join: *const Join,
             solid: *const Solid,
-            op: ?Op,
             codec: Codec(f),
             regions: []const [3]i32,
-            lanes: []solids.Lane,
             parts: []Part,
 
             const Part = struct {
@@ -2063,51 +2138,43 @@ pub const Model = struct {
             pub fn run(self: @This(), lane: usize, first: usize, end: usize) void {
                 for (self.regions[first..end], self.parts[first..end]) |region, *part| {
                     part.failed = null;
-                    self.make(&self.lanes[lane], region, part) catch |err| {
+                    self.make(&self.join.lanes[lane], region, part) catch |err| {
                         part.failed = err;
                     };
                 }
             }
 
             fn make(self: @This(), lane: *solids.Lane, origin: [3]i32, part: *Part) solids.Error!void {
-                const gpa = self.model.gpa;
+                const model = self.join.model;
+                const gpa = model.gpa;
                 part.outside = .empty;
                 part.inside = .empty;
                 part.leaves.clearRetainingCapacity();
                 part.values.clearRetainingCapacity();
-                const old = self.model.regionAt(origin);
-                var wanted: LowerMask = .empty;
-                if (old.node()) |index| {
-                    for (&wanted.masks, &self.model.file.lowers.items[index].words) |*mask, word| {
-                        const op = self.op orelse {
-                            mask.* = ~@as(u32, 0);
-                            continue;
-                        };
-                        mask.* = if (op == .@"union") ~(word.state & ~word.value) else word.state | word.value;
-                    }
-                } else if (self.op == null or self.op.?.wants(old)) wanted = .full;
+                const old = model.regionAt(origin);
+                const wanted = self.join.wantedIn(origin);
                 try self.solid.fill(gpa, lane, origin, &wanted);
 
                 const outside = wanted.differenceWith(lane.inside).differenceWith(lane.near);
                 for ([_]*const LowerMask{ &outside, &lane.inside }, 0..) |there, side| {
                     const is_inside = side == 1;
-                    const to: Side = if (self.op) |op| op.sideOf(is_inside) orelse continue else if (is_inside) .inside else .outside;
+                    const to: Side = if (self.join.op) |op| op.sideOf(is_inside) orelse continue else if (is_inside) .inside else .outside;
                     const slots = if (to == .inside) &part.inside else &part.outside;
                     slots.* = there.*;
-                    if (self.op != null) continue;
+                    if (self.join.op != null) continue;
                     // Most of them were on that side already.
                     var each = there.iterator(.{});
-                    while (each.next()) |slot| if (self.model.leafIn(old, @intCast(slot)) == to) slots.unset(slot);
+                    while (each.next()) |slot| if (model.leafIn(old, @intCast(slot)) == to) slots.unset(slot);
                 }
                 var near = lane.near.iterator(.{});
                 while (near.next()) |slot| {
                     const block = lane.area.blockAt(picovdb.slotOrigin(origin, @intCast(slot), 3, 4));
                     const values = &lane.area.values.items[block];
-                    const old_leaf = self.model.leafIn(old, @intCast(slot));
+                    const old_leaf = model.leafIn(old, @intCast(slot));
                     var before: Block = undefined;
                     var after: Block = undefined;
-                    self.model.unpackSlot(f, self.codec, old_leaf, &before);
-                    if (self.op) |op| {
+                    model.unpackSlot(f, self.codec, old_leaf, &before);
+                    if (self.join.op) |op| {
                         for (0..64) |row| after[row * 8 ..][0..8].* = op.apply(before[row * 8 ..][0..8].*, values[row * 8 ..][0..8].*);
                     } else after = values.*;
                     var stored: [512]Stored(f) = undefined;

@@ -36,6 +36,8 @@ pub const Model = model.Model;
 pub const Shape = model.Shape;
 pub const Placement = model.Placement;
 pub const Paint = model.Paint;
+pub const fill = @import("fill.zig");
+pub const Fill = fill.Fill;
 pub const Saver = @import("saver.zig").Saver;
 pub const ray = @import("ray.zig");
 pub const Jobs = @import("jobs.zig").Jobs;
@@ -64,6 +66,7 @@ test {
     _ = @import("solid.zig");
     _ = @import("paint.zig");
     _ = model;
+    _ = fill;
     _ = @import("saver.zig");
     _ = stl;
     _ = mesh_to_grid;

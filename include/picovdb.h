@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 13
+#define PICOVDB_ABI_VERSION 14
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -24,6 +24,7 @@ extern "C" {
 #define PICOVDB_ERROR_NO_GRID (-9)
 #define PICOVDB_ERROR_UNSUPPORTED (-10)
 #define PICOVDB_ERROR_STOPPED (-11)
+#define PICOVDB_ERROR_IN_USE (-12)
 
 /* How distances are stored. */
 typedef enum {
@@ -264,6 +265,85 @@ int32_t picovdb_combine_shape(picovdb_model *model, const picovdb_shape *shape,
  * the channels that are nearest to where it came from. To hollow a model, take a
  * smaller copy off it. More than 8 voxels take several rounds. */
 int32_t picovdb_offset(picovdb_model *model, float amount);
+
+/* The same edits, and the import of a mesh, with distances that a kernel works out
+ * on a GPU: those in wgsl/fill_*.wgsl, or their translation. The library finds the
+ * leaves that need some and hands them out in batches, some regions at a time. It
+ * takes the distances back, and does all the rest.
+ *
+ *     picovdb_fill *fill;
+ *     picovdb_fill_batch batch;
+ *     picovdb_fill_offset(model, 2, &fill);
+ *     while (picovdb_fill_next(fill, 4096, &batch) == 1) {
+ *         // run the kernel
+ *         picovdb_fill_put(fill, distances);
+ *     }
+ *     picovdb_fill_finish(fill);
+ *     picovdb_fill_free(fill);
+ *
+ * Two batches can be out at once, so that the GPU works on one while the library
+ * takes the distances of the other. ts/gpu/fill.ts does that.
+ *
+ * Calls that change one of the models fail with PICOVDB_ERROR_IN_USE until the fill
+ * is freed, and neither can be freed before it. */
+typedef struct picovdb_fill picovdb_fill;
+
+typedef enum {
+    PICOVDB_FILL_OFFSET = 0, /* wgsl/fill_offset.wgsl */
+    PICOVDB_FILL_PLACE = 1,  /* wgsl/fill_place.wgsl */
+    PICOVDB_FILL_MESH = 2,   /* wgsl/fill_mesh.wgsl */
+} picovdb_fill_kernel;
+
+typedef struct {
+    const void *data;
+    size_t len;
+} picovdb_bytes;
+
+/* The bytes are good until the next call for the fill. */
+typedef struct {
+    uint32_t kernel; /* picovdb_fill_kernel */
+    uint32_t leaf_count;
+    uint32_t result_count; /* of these leaves, which come first, it wants distances */
+    uint32_t pass_count;   /* how often to run the passes of the kernel */
+    /* Another number than that of the batch before if the arrays changed. */
+    uint32_t source;
+    picovdb_bytes params; /* PicoVDBFillBatch in wgsl/gen/fill.wgsl */
+    picovdb_bytes leaves; /* PicoVDBFillLeaf for each leaf */
+    /* What the kernel reads: the arrays of a grid as in picovdb_array, or the
+     * points, the triangles and the close triangles of a mesh. */
+    picovdb_bytes arrays[6];
+} picovdb_fill_batch;
+
+int32_t picovdb_fill_offset(picovdb_model *model, float amount, picovdb_fill **out);
+int32_t picovdb_fill_combine(picovdb_model *model, picovdb_model *other,
+                             const picovdb_placement *placement, uint32_t op,
+                             picovdb_fill **out);
+
+/* The half_width can be up to 16 here. The bytes can go once these return. */
+int32_t picovdb_fill_mesh(const float *points, uint32_t point_count,
+                          const uint32_t *triangles, uint32_t triangle_count,
+                          const picovdb_mesh_to_grid_options *opts, picovdb_fill **out);
+int32_t picovdb_fill_stl(const uint8_t *stl, size_t len,
+                         const picovdb_mesh_to_grid_options *opts, picovdb_fill **out);
+
+/* Returns 1 for a batch, 0 if there are no more, or an error. It has at most so
+ * many leaves, unless a single region has more. It also returns 0 if there may be
+ * more once the batches that are out have their distances: then put them, and call
+ * it again. */
+int32_t picovdb_fill_next(picovdb_fill *fill, uint32_t most_leaves, picovdb_fill_batch *out);
+
+/* Takes the distances of the first batch that is out: 512 for each leaf, z counts
+ * fastest. PICOVDB_FILL_MESH gives the squares of them, and the library finds the
+ * sides. */
+int32_t picovdb_fill_put(picovdb_fill *fill, const float *distances);
+
+/* Changes the model, which is one step to undo. Without it nothing changes. */
+int32_t picovdb_fill_finish(picovdb_fill *fill);
+
+/* Takes its place for a mesh: gives the file, as picovdb_mesh_to_grid does. */
+int32_t picovdb_fill_encode(picovdb_fill *fill, uint32_t max_levels, picovdb_buffer *out);
+
+void picovdb_fill_free(picovdb_fill *fill);
 
 /* Gives points of the surface a color, from where they are in voxels and which way
  * the surface faces there. A color is sRGB, and how much of what is below it

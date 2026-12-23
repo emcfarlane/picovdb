@@ -60,6 +60,12 @@ pub const Grown = struct {
         return @intFromFloat(@ceil(self.around(limit) + 2 * solids.HALF_VOXEL));
     }
 
+    /// How often disks have to be passed on until each voxel has seen its own. They
+    /// go along the axes, so to a corner of a cube the way is longest.
+    pub fn passes(self: *const Grown, limit: f32) u32 {
+        return @intFromFloat(@ceil((self.around(limit) + solids.HALF_VOXEL) * @sqrt(3.0)));
+    }
+
     /// The box with all voxels that can be in the band because of a leaf, or null
     /// if the surface isn't in it.
     fn boxOf(own: LeavesOf.Own, reach: f64) ?[2][3]f64 {
@@ -252,6 +258,11 @@ pub const Grown = struct {
     }
 
     fn nearOf(self: *const Grown, lane: *Lane, limit: f32) Near {
+        return .{ .disks = lane.disks.items, .area = &lane.area, .furthest = self.furthestSq(limit) };
+    }
+
+    /// The squares of how far voxels outside and inside may be from their disk.
+    pub fn furthestSq(self: *const Grown, limit: f32) [2]f32 {
         var furthest: [2]f32 = .{ limit + self.amount, limit - self.amount };
         for (&furthest) |*most| {
             // A disk that isn't the nearest one is a little further. The corners of
@@ -259,7 +270,7 @@ pub const Grown = struct {
             most.* = @max(most.* + 0.5, 2 * solids.HALF_VOXEL);
             most.* *= most.*;
         }
-        return .{ .disks = lane.disks.items, .area = &lane.area, .furthest = furthest };
+        return furthest;
     }
 
     /// A part of the surface. A point has neither a normal nor a radius.

@@ -487,3 +487,19 @@ async function runRays(device: GPUDevice, arrays: GPUBuffer[], rays: (Ray & { li
   submitPass(device, (pass) => kernels.dispatch(pass, 'main', rays.length, { ...arrays, 6: createU32Buffer(device, new Uint32Array(rayData.buffer)), 7: results }));
   return readBackU32(device, results, rays.length * size);
 }
+
+export function writeBinarySTL(points: Float32Array, triangles: Uint32Array): Uint8Array<ArrayBuffer> {
+  const triCount = triangles.length / 3;
+  const bytes = new Uint8Array(84 + triCount * 50);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(80, triCount, true);
+  for (let t = 0; t < triCount; t++) {
+    const base = 84 + t * 50 + 12; // normal left zero
+    for (let v = 0; v < 3; v++) {
+      for (let c = 0; c < 3; c++) {
+        view.setFloat32(base + (v * 3 + c) * 4, points[triangles[t * 3 + v] * 3 + c], true);
+      }
+    }
+  }
+  return bytes;
+}

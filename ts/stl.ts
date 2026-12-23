@@ -11,6 +11,7 @@
 // Web Worker for large inputs. Each call instantiates a fresh wasm instance so
 // linear memory (which never shrinks) is released afterwards.
 
+import type { FillKernels } from './gpu/fill.ts';
 import { decodePicoVDB, type Format, type PicoVDBFile } from './picovdb.ts';
 import { VALUE_TYPES, check, instantiate, stage } from './wasm.ts';
 
@@ -44,6 +45,8 @@ export interface STLImportOptions {
    * Default: unlimited.
    */
   maxVoxels?: number;
+  /** Let a GPU measure the distances, which is faster. halfWidth can be up to 16 then. */
+  kernels?: FillKernels;
 }
 
 /** Counts of the full resolution. */
@@ -114,7 +117,17 @@ export async function importSTL(stl: Uint8Array, options: STLImportOptions): Pro
   }
 
   const outPtr = ex.picovdb_alloc(88); // picovdb_buffer, wasm32 layout
-  check(ex, 'STL import', ex.picovdb_stl_to_grid(stlPtr, stl.length, optsPtr, outPtr));
+  if (options.kernels) {
+    const maxLevels = new Uint32Array(ex.memory.buffer, optsPtr + 32, 1)[0];
+    await options.kernels.run(
+      ex,
+      'STL import',
+      (out) => ex.picovdb_fill_stl(stlPtr, stl.length, optsPtr, out),
+      (fill) => ex.picovdb_fill_encode(fill, maxLevels, outPtr)
+    );
+  } else {
+    check(ex, 'STL import', ex.picovdb_stl_to_grid(stlPtr, stl.length, optsPtr, outPtr));
+  }
 
   // Read picovdb_buffer { data u32@0, len u32@4, stats@8 } and copy the result out;
   // the instance (and its grown memory) is discarded, so no frees needed.

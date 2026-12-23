@@ -291,7 +291,7 @@ pub const Placed = struct {
     }
 
     /// Where a point of the model is in the grid.
-    fn there(self: *const Placed, point: [3]f64) [3]f64 {
+    pub fn there(self: *const Placed, point: [3]f64) [3]f64 {
         var to: [3]f64 = @splat(0);
         for (self.axes, point, self.move) |row, v, moved| for (&to, row) |*sum, a| {
             sum.* += a * (v - moved) / self.scale;
@@ -333,7 +333,7 @@ pub const Placed = struct {
     }
 
     /// The passes that work out the rest of the band.
-    fn passes(self: *const Placed, limit: f32) error{BadPlacement}!i32 {
+    pub fn passes(self: *const Placed, limit: f32) error{BadPlacement}!i32 {
         const known: f32 = @floatCast(self.known * self.scale);
         if (known >= limit) return 0;
         // Two voxels with the surface between them must not both be unknown.
@@ -714,6 +714,12 @@ pub const Solid = struct {
     has_surface: bool,
     /// How many voxels away the values of one can come from.
     margin: i32,
+    /// The distances, if they were worked out before.
+    ready: ?Ready = null,
+
+    /// The leaves that `find` listed for some regions. Those that `isNeeded` come
+    /// first, and have values.
+    pub const Ready = struct { area: *const Area, values: []const Block };
 
     pub const What = union(enum) {
         shape: *const Shape,
@@ -781,14 +787,30 @@ pub const Solid = struct {
         }
     }
 
-    /// Finds which leaves of a region it has voxels in, of those that are
-    /// wanted, and their distances.
-    pub fn fill(self: *const Solid, gpa: Allocator, lane: *Lane, region: [3]i32, wanted: *const LowerMask) Error!void {
+    /// The same with distances that were worked out before.
+    pub fn with(self: *const Solid, ready: Ready) Solid {
+        var other = self.*;
+        other.ready = ready;
+        other.margin = 0;
+        return other;
+    }
+
+    /// If a leaf is of a region, or its values say where the surface of one is: a
+    /// cell has its corners one up.
+    pub fn isNeeded(self: *const Solid, leaf: [3]i32, region: [3]i32) bool {
+        const end: i32 = if (self.has_surface) 128 else 127;
+        for (leaf, region) |v, from| if (v < from or v > from + end) return false;
+        return true;
+    }
+
+    /// Finds which leaves of a region it has voxels in, of those that are wanted.
+    /// Lists them in the area of the lane, with those around them that it needs.
+    pub fn find(self: *const Solid, gpa: Allocator, lane: *Lane, region: [3]i32, wanted: *const LowerMask) Error!void {
         lane.near = .empty;
         lane.inside = .empty;
         lane.area.clearRetainingCapacity();
         if (wanted.findFirstSet() == null) return;
-        // Passes take values from all around. A cell has its corners one up.
+        // Passes take values from all around.
         const down: usize = @intCast(@divFloor(self.margin + 7, 8));
         const up = @max(down, @intFromBool(self.has_surface));
         lane.side = 16 + down + up;
@@ -809,8 +831,6 @@ pub const Solid = struct {
             .near => lane.near.set(slot),
         };
         if (lane.near.findFirstSet() == null) return;
-
-        const area = &lane.area;
         for (lane.states.items, 0..) |state, i| {
             if (state != .near) continue;
             const leaf = lane.leafAt(i);
@@ -818,21 +838,39 @@ pub const Solid = struct {
             const to = 8 * @as(i32, @intCast(down));
             var near: picovdb.Walk = .init(.{ leaf[0] - from, leaf[1] - from, leaf[2] - from }, .{ leaf[0] + to, leaf[1] + to, leaf[2] + to }, region, 16, 8);
             while (near.next()) |own| if (lane.near.isSet(picovdb.lowerCoordToOffset(own))) {
-                try area.add(gpa, leaf, true);
+                try lane.area.add(gpa, leaf, true);
                 break;
             };
         }
+    }
+
+    /// Finds the leaves of a region, and their distances.
+    pub fn fill(self: *const Solid, gpa: Allocator, lane: *Lane, region: [3]i32, wanted: *const LowerMask) Error!void {
+        try self.find(gpa, lane, region, wanted);
+        const area = &lane.area;
+        if (area.leaves.items.len == 0) return;
         try area.reserve(gpa);
-        if (self.margin > 0) for (area.leaves.items) |*place| area.findAround(place, Sides{ .solid = self, .lane = lane });
-        switch (self.what) {
+        if (self.ready) |ready| {
+            for (area.leaves.items, area.values.items) |*place, *values| values.* = ready.values[ready.area.blockAt(place.leaf)];
+        } else switch (self.what) {
             .shape => |shape| for (area.leaves.items, area.values.items) |*place, *values| try shape.fill(floatsOf(place.leaf, 0), 1, values),
             .grid => |grid| {
                 for (area.leaves.items, area.values.items, area.rest.items) |*place, *values, *is_known| grid.fill(lane, place.leaf, self.limit, values, is_known);
-                if (self.margin > 0) try bands.widen(gpa, area, self.limit, self.margin);
+                if (self.margin > 0) {
+                    self.findAround(lane);
+                    try bands.widen(gpa, area, self.limit, self.margin);
+                }
             },
-            .grown => |grown| try grown.fill(gpa, lane, region, self.limit),
+            .grown => |grown| {
+                self.findAround(lane);
+                try grown.fill(gpa, lane, region, self.limit);
+            },
         }
         if (self.has_surface) try self.findSurface(gpa, lane, region);
+    }
+
+    fn findAround(self: *const Solid, lane: *Lane) void {
+        for (lane.area.leaves.items) |*place| lane.area.findAround(place, Sides{ .solid = self, .lane = lane });
     }
 
     /// Asks a shape about the middle of each leaf.
@@ -856,11 +894,16 @@ pub const Solid = struct {
 
     fn stateOf(self: *const Solid, lane: *Lane, leaf: [3]i32) Lane.State {
         const state = lane.stateAt(leaf);
-        if (state.* == .unknown) state.* = switch (self.what) {
-            .shape => unreachable,
-            inline .grid, .grown => |own| if (own.isInside(lane, leaf)) .inside else .outside,
-        };
+        if (state.* == .unknown) state.* = if (self.isInside(lane, leaf)) .inside else .outside;
         return state.*;
+    }
+
+    /// The side of a leaf that has no voxels in the band.
+    pub fn isInside(self: *const Solid, lane: *Lane, leaf: [3]i32) bool {
+        return switch (self.what) {
+            .shape => unreachable, // it is asked about all leaves before
+            inline .grid, .grown => |own| own.isInside(lane, leaf),
+        };
     }
 
     /// Tells an area about the leaves that it doesn't have.

@@ -337,6 +337,23 @@ round and closes gaps, and in removes what is thin. New surface takes the paint
 nearest to it. Round shapes stay right within a few hundredths of a voxel. Where
 sides meet it can be off by about half of one, and by more at a sharp rim.
 
+These edits can take seconds for a large model, as the library has one thread in a
+browser. A GPU works the distances out faster. The library then does all the rest,
+and the result is the same but for rounding:
+
+```ts
+import { FillKernels } from '@emcfarlane/picovdb/kernels';
+import { importSTL } from '@emcfarlane/picovdb/stl';
+
+const kernels = new FillKernels(device);
+await kernels.offset(model, 2);
+await kernels.union(model, bolt, { scale: 0.5 }); // or subtract, or intersect
+const { bytes } = await importSTL(stl, { voxelsPerUnit: 8, kernels });
+```
+
+Neither model can change until such a call is done. An error leaves it as it was.
+Shapes and brushes stay with the library, where they are quick.
+
 The model is in the same arrays as a loaded file, with free room between the
 nodes, so the shaders draw it as it is. Copy what changed to the GPU before each
 frame:
@@ -373,7 +390,9 @@ wraps it for Swift. The library starts no threads, but smooth, move, the edits o
 whole models, saves, and the mesh import can use those of the app, with the same
 result to the byte:
 `picovdb_set_jobs` lends them to a model, `picovdb_saver_set_jobs` to a saver, and
-the options of the import have the same fields.
+the options of the import have the same fields. `picovdb_fill_next` hands out the
+work for a GPU. The kernels in [`wgsl/`](wgsl/) that start with `fill` do it, and
+`naga` translates them to Metal.
 
 A save has two steps there, so that editing goes on while the file is written:
 `picovdb_saver_copy` copies the models, and `picovdb_saver_write` can run on

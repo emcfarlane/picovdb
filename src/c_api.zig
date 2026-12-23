@@ -23,7 +23,7 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
-pub const ABI_VERSION: u32 = 13;
+pub const ABI_VERSION: u32 = 14;
 
 /// For savers and imports. They take and give back many large blocks. The malloc
 /// of macOS keeps those, so a program would grow by 50 MB with each save of a
@@ -42,6 +42,7 @@ pub const ERROR_BAD_FILE: i32 = -8;
 pub const ERROR_NO_GRID: i32 = -9;
 pub const ERROR_UNSUPPORTED: i32 = -10;
 pub const ERROR_STOPPED: i32 = -11;
+pub const ERROR_IN_USE: i32 = -12;
 
 pub const ValueType = enum(u32) {
     f32,
@@ -137,6 +138,9 @@ comptime {
         std.debug.assert(@offsetOf(picovdb.Shape, "min") == 40);
         std.debug.assert(@offsetOf(Buffer, "stats") == 8);
         std.debug.assert(@sizeOf(Buffer) == 88);
+        // As does gpu/fill.ts.
+        std.debug.assert(@sizeOf(Batch) == 84);
+        std.debug.assert(@offsetOf(Batch, "params") == 20);
     }
 }
 
@@ -176,6 +180,7 @@ export fn picovdb_error_string(code: i32) [*:0]const u8 {
         ERROR_BAD_FILE => "not a PicoVDB file, or a damaged one",
         ERROR_NO_GRID => "the file has no such grid",
         ERROR_STOPPED => "a function of the caller stopped it",
+        ERROR_IN_USE => "a kernel is still at work on the model",
         ERROR_UNSUPPORTED => "the file needs another version, or has a kind of grid that can't be edited",
         else => "unknown error",
     };
@@ -247,11 +252,32 @@ fn rotate(vertices: []f32, rotate_deg: [3]f32) void {
 }
 
 fn meshToGrid(vertices: []const f32, triangles: []const u32, opts: *const MeshToGridOptions, out: *Buffer) i32 {
-    if (triangles.len < 3 or vertices.len < 9) return ERROR_EMPTY_MESH;
+    const code = checkMesh(vertices, triangles, opts);
+    if (code < 0) return code;
+    var file: picovdb.File = .{};
+    defer file.deinit(pages);
+    const stats = picovdb.mesh_to_grid.meshToGrid(pages, jobsOf(opts), &file, vertices, triangles, gridOptions(opts)) catch |err| return mapError(err);
+    return encodeMesh(jobsOf(opts), &file, stats, picovdb.stl.vertexBounds(vertices), opts.max_levels, out);
+}
 
-    const hw = if (opts.half_width > 0) opts.half_width else picovdb.LEVEL_SET_HALF_WIDTH;
-    const b = picovdb.stl.vertexBounds(vertices);
+fn jobsOf(opts: *const MeshToGridOptions) picovdb.Jobs {
+    return .{ .run = opts.run, .context = opts.context, .count = @max(opts.job_count, 1) };
+}
+
+fn gridOptions(opts: *const MeshToGridOptions) picovdb.mesh_to_grid.Options {
+    return .{
+        .voxel_size = 1.0 / opts.voxels_per_unit,
+        .half_width = if (opts.half_width > 0) opts.half_width else picovdb.LEVEL_SET_HALF_WIDTH,
+        .format = opts.value_type.format().?,
+    };
+}
+
+/// Returns an error if a mesh is empty or gets too large.
+fn checkMesh(vertices: []const f32, triangles: []const u32, opts: *const MeshToGridOptions) i32 {
+    if (triangles.len < 3 or vertices.len < 9) return ERROR_EMPTY_MESH;
     if (opts.max_voxels > 0) {
+        const b = picovdb.stl.vertexBounds(vertices);
+        const hw = gridOptions(opts).half_width;
         // Upper bound on the voxel count: bbox dilated by the narrow band
         // (without the dilation the bound is exceeded at coarse resolutions).
         var estimate: f64 = 1;
@@ -261,24 +287,12 @@ fn meshToGrid(vertices: []const f32, triangles: []const u32, opts: *const MeshTo
         }
         if (estimate > @as(f64, @floatFromInt(opts.max_voxels))) return ERROR_TOO_MANY_VOXELS;
     }
+    return 0;
+}
 
-    const jobs: picovdb.Jobs = .{ .run = opts.run, .context = opts.context, .count = @max(opts.job_count, 1) };
-    var file: picovdb.File = .{};
-    defer file.deinit(pages);
-    const stats = picovdb.mesh_to_grid.meshToGrid(pages, jobs, &file, vertices, triangles, .{
-        .voxel_size = 1.0 / opts.voxels_per_unit,
-        .half_width = hw,
-        .format = opts.value_type.format().?,
-    }) catch |err| return switch (err) {
-        error.EmptyMesh, error.NoActiveVoxels => ERROR_EMPTY_MESH,
-        error.NonFiniteVertex => ERROR_NON_FINITE,
-        error.VertexOutOfRange, error.TriangleIndexOutOfRange => ERROR_BAD_GEOMETRY,
-        error.GridTooLarge => ERROR_TOO_MANY_VOXELS,
-        error.OutOfMemory => ERROR_OOM,
-    };
-
-    picovdb.addLevels(pages, jobs, &file, opts.max_levels) catch |err| return mapError(err);
-    const bytes = picovdb.encode(pages, jobs, &file, .gzip) catch |err| return mapError(err);
+fn encodeMesh(jobs: picovdb.Jobs, file: *picovdb.File, stats: picovdb.mesh_to_grid.Stats, b: [2][3]f32, max_levels: u32, out: *Buffer) i32 {
+    picovdb.addLevels(pages, jobs, file, max_levels) catch |err| return mapError(err);
+    const bytes = picovdb.encode(pages, jobs, file, .gzip) catch |err| return mapError(err);
     defer pages.free(bytes);
     const encoded = gpa.dupe(u8, bytes) catch return ERROR_OOM; // for picovdb_buffer_free
     out.* = .{
@@ -306,13 +320,16 @@ fn mapStlError(err: picovdb.stl.Error) i32 {
     };
 }
 
-fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadShape, BadPlacement, BadAmount, BadImage, Stopped }) i32 {
+fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadShape, BadPlacement, BadAmount, BadImage, BadOrder, BandTooWide, EmptyMesh, NoActiveVoxels, NonFiniteVertex, VertexOutOfRange, TriangleIndexOutOfRange, Stopped }) i32 {
     return switch (err) {
         error.OutOfMemory => ERROR_OOM,
         error.GridTooLarge, error.FileTooLarge => ERROR_TOO_MANY_VOXELS,
         error.NotPicoVDB, error.InvalidData => ERROR_BAD_FILE,
         error.UnsupportedVersion, error.UnsupportedGrid => ERROR_UNSUPPORTED,
-        error.BadDab, error.BadBrush, error.BadChannel, error.BadRay, error.BadShape, error.BadPlacement, error.BadAmount, error.BadImage => ERROR_BAD_OPTIONS,
+        error.BadDab, error.BadBrush, error.BadChannel, error.BadRay, error.BadShape, error.BadPlacement, error.BadAmount, error.BadImage, error.BadOrder, error.BandTooWide => ERROR_BAD_OPTIONS,
+        error.EmptyMesh, error.NoActiveVoxels => ERROR_EMPTY_MESH,
+        error.NonFiniteVertex => ERROR_NON_FINITE,
+        error.VertexOutOfRange, error.TriangleIndexOutOfRange => ERROR_BAD_GEOMETRY,
         error.Stopped => ERROR_STOPPED,
     };
 }
@@ -422,6 +439,7 @@ export fn picovdb_saver_write(saver: *picovdb.Saver, out: *?[*]const u8, out_len
 }
 
 export fn picovdb_stroke(model: *picovdb.Model, brush: *const Brush, dabs: [*]const picovdb.model.Dab, count: u32) i32 {
+    if (model.fills_open > 0) return ERROR_IN_USE;
     const kind: picovdb.model.Brush.Kind = switch (brush.kind) {
         .add => .add,
         .carve => .carve,
@@ -440,18 +458,131 @@ export fn picovdb_stroke_end(model: *picovdb.Model) void {
 
 /// Leaves the other model where it is if there is no placement.
 export fn picovdb_combine(model: *picovdb.Model, other: *const picovdb.Model, placement: ?*const picovdb.Placement, op: u32) i32 {
+    if (model.fills_open > 0) return ERROR_IN_USE;
     model.combine(other, placement orelse &.{}, std.enums.fromInt(Op, op) orelse return ERROR_BAD_OPTIONS) catch |err| return mapError(err);
     return 0;
 }
 
 export fn picovdb_combine_shape(model: *picovdb.Model, shape: *const picovdb.Shape, color: *const picovdb.Color, op: u32) i32 {
+    if (model.fills_open > 0) return ERROR_IN_USE;
     model.combineShape(shape, color.*, std.enums.fromInt(Op, op) orelse return ERROR_BAD_OPTIONS) catch |err| return mapError(err);
     return 0;
 }
 
 export fn picovdb_offset(model: *picovdb.Model, amount: f32) i32 {
+    if (model.fills_open > 0) return ERROR_IN_USE;
     model.offset(amount) catch |err| return mapError(err);
     return 0;
+}
+
+const Bytes = extern struct {
+    data: ?[*]const u8,
+    len: usize,
+
+    fn of(items: anytype) Bytes {
+        const bytes = std.mem.sliceAsBytes(items);
+        return .{ .data = bytes.ptr, .len = bytes.len };
+    }
+};
+
+pub const Batch = extern struct {
+    kernel: picovdb.fill.Kernel,
+    leaf_count: u32,
+    result_count: u32,
+    pass_count: u32,
+    source: u32,
+    params: Bytes,
+    leaves: Bytes,
+    arrays: [6]Bytes,
+};
+
+export fn picovdb_fill_offset(model: *picovdb.Model, amount: f32, out: *?*picovdb.Fill) i32 {
+    out.* = null;
+    if (model.fills_open > 0) return ERROR_IN_USE;
+    out.* = picovdb.Fill.offset(gpa, model, amount) catch |err| return mapError(err);
+    return 0;
+}
+
+export fn picovdb_fill_combine(model: *picovdb.Model, other: *picovdb.Model, placement: ?*const picovdb.Placement, op: u32, out: *?*picovdb.Fill) i32 {
+    out.* = null;
+    if (model.fills_open > 0) return ERROR_IN_USE;
+    out.* = picovdb.Fill.place(gpa, model, other, placement orelse &.{}, std.enums.fromInt(Op, op) orelse return ERROR_BAD_OPTIONS) catch |err| return mapError(err);
+    return 0;
+}
+
+export fn picovdb_fill_stl(bytes: [*]const u8, len: usize, opts: *const MeshToGridOptions, out: *?*picovdb.Fill) i32 {
+    out.* = null;
+    if (!validOptions(opts)) return ERROR_BAD_OPTIONS;
+    var mesh = picovdb.stl.parse(pages, bytes[0..len]) catch |err| return mapStlError(err);
+    rotate(mesh.vertices, opts.rotate_deg);
+    return fillMesh(&mesh, opts, out);
+}
+
+export fn picovdb_fill_mesh(points: [*]const f32, point_count: u32, triangles: [*]const u32, triangle_count: u32, opts: *const MeshToGridOptions, out: *?*picovdb.Fill) i32 {
+    out.* = null;
+    if (!validOptions(opts)) return ERROR_BAD_OPTIONS;
+    var mesh: picovdb.stl.Mesh = .{ .vertices = pages.dupe(f32, points[0 .. @as(usize, point_count) * 3]) catch return ERROR_OOM, .triangles = &.{} };
+    mesh.triangles = pages.dupe(u32, triangles[0 .. @as(usize, triangle_count) * 3]) catch {
+        mesh.deinit(pages);
+        return ERROR_OOM;
+    };
+    rotate(mesh.vertices, opts.rotate_deg);
+    return fillMesh(&mesh, opts, out);
+}
+
+/// Takes over the mesh.
+fn fillMesh(mesh: *picovdb.stl.Mesh, opts: *const MeshToGridOptions, out: *?*picovdb.Fill) i32 {
+    const code = checkMesh(mesh.vertices, mesh.triangles, opts);
+    if (code < 0) {
+        mesh.deinit(pages);
+        return code;
+    }
+    const fill = picovdb.Fill.mesh(pages, jobsOf(opts), mesh.vertices, mesh.triangles, gridOptions(opts)) catch |err| {
+        mesh.deinit(pages);
+        return mapError(err);
+    };
+    fill.owned = mesh.*;
+    out.* = fill;
+    return 0;
+}
+
+export fn picovdb_fill_encode(fill: *picovdb.Fill, max_levels: u32, out: *Buffer) i32 {
+    out.* = std.mem.zeroes(Buffer);
+    var file: picovdb.File = .{};
+    defer file.deinit(pages);
+    const stats = fill.finishMesh(&file) catch |err| return mapError(err);
+    return encodeMesh(fill.what.mesh.jobs, &file, stats, fill.owned.?.bounds(), max_levels, out);
+}
+
+/// Returns 1 for a batch, 0 if there are no more, or an error.
+export fn picovdb_fill_next(fill: *picovdb.Fill, most: u32, out: *Batch) i32 {
+    const batch = (fill.next(most) catch |err| return mapError(err)) orelse return 0;
+    out.* = .{
+        .kernel = fill.what,
+        .leaf_count = batch.params.leaf_count,
+        .result_count = batch.params.result_count,
+        .pass_count = batch.params.pass_count,
+        .source = batch.source,
+        .params = .of(batch.params[0..1]),
+        .leaves = .of(batch.leaves),
+        .arrays = undefined,
+    };
+    for (&out.arrays, batch.arrays) |*to, bytes| to.* = .of(bytes);
+    return 1;
+}
+
+export fn picovdb_fill_put(fill: *picovdb.Fill, values: [*]const [512]f32) i32 {
+    fill.put(values) catch |err| return mapError(err);
+    return 0;
+}
+
+export fn picovdb_fill_finish(fill: *picovdb.Fill) i32 {
+    fill.finish() catch |err| return mapError(err);
+    return 0;
+}
+
+export fn picovdb_fill_free(fill: ?*picovdb.Fill) void {
+    if (fill) |own| own.deinit();
 }
 
 export fn picovdb_sphere(center: *const [3]f32, radius: f32) picovdb.Shape {
@@ -471,6 +602,7 @@ export fn picovdb_cylinder(from: *const [3]f32, to: *const [3]f32, radius: f32) 
 }
 
 export fn picovdb_paint(model: *picovdb.Model, paint: *const picovdb.Paint) i32 {
+    if (model.fills_open > 0) return ERROR_IN_USE;
     model.paint(paint) catch |err| return mapError(err);
     return 0;
 }
@@ -517,10 +649,12 @@ comptime {
 
 /// Returns 1, 0 if there is nothing to undo, or an error.
 export fn picovdb_undo(model: *picovdb.Model) i32 {
+    if (model.fills_open > 0) return ERROR_IN_USE;
     return @intFromBool(model.undo() catch |err| return mapError(err));
 }
 
 export fn picovdb_redo(model: *picovdb.Model) i32 {
+    if (model.fills_open > 0) return ERROR_IN_USE;
     return @intFromBool(model.redo() catch |err| return mapError(err));
 }
 
@@ -544,6 +678,7 @@ export fn picovdb_set_undo_limit(model: *picovdb.Model, bytes: usize) void {
 }
 
 export fn picovdb_make_room(model: *picovdb.Model) i32 {
+    if (model.fills_open > 0) return ERROR_IN_USE;
     return @intFromBool(model.makeRoom() catch |err| return mapError(err));
 }
 
@@ -552,6 +687,7 @@ export fn picovdb_set_jobs(model: *picovdb.Model, run: ?picovdb.Jobs.Run, contex
 }
 
 export fn picovdb_channel(model: *picovdb.Model, name: [*:0]const u8, value_type: ValueType, components: u32, fill: [*]const u8, out_array: *u32) i32 {
+    if (model.fills_open > 0) return ERROR_IN_USE;
     const format = value_type.format() orelse return ERROR_BAD_OPTIONS;
     const numbers = std.math.cast(u8, components) orelse return ERROR_BAD_OPTIONS;
     const size = picovdb.formatSize(format) * numbers;
@@ -870,4 +1006,122 @@ test "whole models are joined, copied and painted through C" {
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine(body.?, other.?, null, 3));
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine(body.?, other.?, &.{ .scale = 0 }, join));
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine_shape(body.?, &picovdb_sphere(&.{ 0, 0, 0 }, std.math.nan(f32)), &red, join));
+}
+
+test "distances of a kernel go in through C" {
+    const join, const cut = .{ 0, 1 };
+    const red: picovdb.Color = .{ 255, 0, 0, 255 };
+    var body: ?*picovdb.Model = null;
+    try std.testing.expectEqual(0, picovdb_model_create(0, .u16, &body));
+    defer picovdb_model_free(body);
+    var ball: ?*picovdb.Model = null;
+    try std.testing.expectEqual(0, picovdb_model_create(0, .u16, &ball));
+    defer picovdb_model_free(ball);
+    try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_box(&.{ 0, 0, 0 }, &.{ 20, 4, 9 }, 1), &@splat(0), join));
+    try std.testing.expectEqual(0, picovdb_combine_shape(ball.?, &picovdb_sphere(&.{ 0, 0, 0 }, 10), &red, join));
+
+    var values: [64][512]f32 = undefined;
+    var hit: picovdb.ray.Hit = undefined;
+    for ([_]bool{ false, true }) |is_finished| {
+        var fill: ?*picovdb.Fill = null;
+        try std.testing.expectEqual(0, picovdb_fill_combine(body.?, ball.?, &.{ .scale = 1.2, .move = .{ 20.5, 0, 0 } }, join, &fill));
+        var batch: Batch = undefined;
+        while (picovdb_fill_next(fill.?, 1, &batch) == 1) {
+            try std.testing.expectEqual(.place, batch.kernel);
+            try std.testing.expectEqual(@sizeOf(picovdb.fill.Params), batch.params.len);
+            try std.testing.expectEqual(@sizeOf(picovdb.fill.Leaf) * batch.leaf_count, batch.leaves.len);
+            try std.testing.expectEqual(@sizeOf(picovdb.Leaf) * ball.?.file.leaves.items.len, batch.arrays[4].len);
+            const leaves: [*]const picovdb.fill.Leaf = @ptrCast(@alignCast(batch.leaves.data.?));
+            for (leaves[0..batch.result_count], values[0..batch.result_count]) |*leaf, *to| for (to, 0..) |*v, n| {
+                const x: f32 = @as(f32, @floatFromInt(leaf.origin[0] + @as(i32, @intCast(n / 64)))) - 20.5;
+                const y: f32 = @floatFromInt(leaf.origin[1] + @as(i32, @intCast(n / 8 % 8)));
+                const z: f32 = @floatFromInt(leaf.origin[2] + @as(i32, @intCast(n % 8)));
+                v.* = std.math.clamp(@sqrt(x * x + y * y + z * z) - 12, -3, 3);
+            };
+            try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_fill_finish(fill.?));
+            try std.testing.expectEqual(0, picovdb_fill_put(fill.?, &values));
+            try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_fill_put(fill.?, &values));
+        }
+        // Neither can change until then.
+        for ([_]*picovdb.Model{ body.?, ball.? }) |model| {
+            var array: u32 = undefined;
+            var other: ?*picovdb.Fill = null;
+            const dab: picovdb.model.Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 4 };
+            try std.testing.expectEqual(ERROR_IN_USE, picovdb_stroke(model, &.{ .kind = .add, .color = red, .strength = 1 }, @ptrCast(&dab), 1));
+            try std.testing.expectEqual(ERROR_IN_USE, picovdb_combine(model, ball.?, null, cut));
+            try std.testing.expectEqual(ERROR_IN_USE, picovdb_combine_shape(model, &picovdb_sphere(&.{ 0, 0, 0 }, 4), &red, join));
+            try std.testing.expectEqual(ERROR_IN_USE, picovdb_offset(model, 1));
+            try std.testing.expectEqual(ERROR_IN_USE, picovdb_paint_color(model, &red));
+            try std.testing.expectEqual(ERROR_IN_USE, picovdb_channel(model, "gloss", .u8, 1, &.{0}, &array));
+            try std.testing.expectEqual(ERROR_IN_USE, picovdb_make_room(model));
+            try std.testing.expectEqual(ERROR_IN_USE, picovdb_undo(model));
+            try std.testing.expectEqual(ERROR_IN_USE, picovdb_redo(model));
+            try std.testing.expectEqual(ERROR_IN_USE, picovdb_fill_offset(model, 1, &other));
+            try std.testing.expectEqual(ERROR_IN_USE, picovdb_fill_combine(model, ball.?, null, join, &other));
+            try std.testing.expectEqual(null, other);
+        }
+        if (is_finished) try std.testing.expectEqual(0, picovdb_fill_finish(fill.?));
+        picovdb_fill_free(fill);
+        try std.testing.expectEqual(1, picovdb_trace(body.?, &.{ 100, 0, 0 }, &.{ -1, 0, 0 }, 100, .now, &hit));
+        try std.testing.expectApproxEqAbs(if (is_finished) @as(f32, 67.5) else 79, hit.distance, 0.02);
+    }
+    try std.testing.expectEqual(1, picovdb_undo(body.?));
+    var fill: ?*picovdb.Fill = null;
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_fill_offset(body.?, std.math.nan(f32), &fill));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_fill_combine(body.?, ball.?, null, 3, &fill));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_fill_combine(body.?, ball.?, &.{ .scale = 0 }, join, &fill));
+    try std.testing.expectEqual(null, fill);
+    try std.testing.expectEqual(0, picovdb_offset(body.?, 1)); // nothing holds it any more
+    picovdb_fill_free(null);
+}
+
+test "a kernel measures a mesh through C" {
+    var stl: [134]u8 = undefined;
+    writeTestStl(&stl);
+    var opts = test_options;
+    opts.rotate_deg = .{ 90, 0, 0 };
+    var expected: Buffer = undefined;
+    try std.testing.expectEqual(0, picovdb_stl_to_grid(&stl, stl.len, &opts, &expected));
+    defer picovdb_buffer_free(&expected);
+    var mesh = try picovdb.stl.parse(std.testing.allocator, &stl);
+    defer mesh.deinit(std.testing.allocator);
+    rotate(mesh.vertices, opts.rotate_deg);
+
+    var import: picovdb.mesh_to_grid.Import = undefined;
+    try import.init(std.testing.allocator, .{}, mesh.vertices, mesh.triangles, gridOptions(&opts));
+    defer import.deinit();
+    try import.measure();
+    var fills: [2]?*picovdb.Fill = undefined;
+    var unturned = try picovdb.stl.parse(std.testing.allocator, &stl);
+    defer unturned.deinit(std.testing.allocator);
+    try std.testing.expectEqual(0, picovdb_fill_stl(&stl, stl.len, &opts, &fills[0]));
+    try std.testing.expectEqual(0, picovdb_fill_mesh(unturned.vertices.ptr, @intCast(unturned.vertexCount()), unturned.triangles.ptr, @intCast(unturned.triangleCount()), &opts, &fills[1]));
+    for (fills) |fill| {
+        defer picovdb_fill_free(fill);
+        var actual: Buffer = undefined;
+        var batch: Batch = undefined;
+        try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_fill_encode(fill.?, opts.max_levels, &actual));
+        while (picovdb_fill_next(fill.?, 100, &batch) == 1) {
+            try std.testing.expectEqual(.mesh, batch.kernel);
+            try std.testing.expectEqual(mesh.vertices.len * 4, batch.arrays[0].len);
+            try std.testing.expectEqual(mesh.triangles.len * 4, batch.arrays[1].len);
+            const leaves: [*]const picovdb.fill.Leaf = @ptrCast(@alignCast(batch.leaves.data.?));
+            const values = try std.testing.allocator.alloc([512]f32, batch.result_count);
+            defer std.testing.allocator.free(values);
+            for (values, leaves[0..values.len]) |*to, *leaf| to.* = import.area.values.items[import.area.blockAt(leaf.origin)];
+            try std.testing.expectEqual(0, picovdb_fill_put(fill.?, values.ptr));
+        }
+        try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_fill_finish(fill.?));
+        try std.testing.expectEqual(0, picovdb_fill_encode(fill.?, opts.max_levels, &actual));
+        defer picovdb_buffer_free(&actual);
+        try std.testing.expectEqual(expected.stats, actual.stats);
+        try std.testing.expectEqualSlices(u8, expected.data.?[0..expected.len], actual.data.?[0..actual.len]);
+    }
+    opts.half_width = 17;
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_fill_stl(&stl, stl.len, &opts, &fills[0]));
+    try std.testing.expectEqual(null, fills[0]);
+    opts.half_width = 3;
+    opts.max_voxels = 10;
+    try std.testing.expectEqual(ERROR_TOO_MANY_VOXELS, picovdb_fill_stl(&stl, stl.len, &opts, &fills[0]));
+    try std.testing.expectEqual(ERROR_PARSE, picovdb_fill_stl(&stl, 90, &opts, &fills[0]));
 }

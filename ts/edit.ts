@@ -21,7 +21,7 @@
 //   }
 
 import type { Format } from './picovdb.ts';
-import { VALUE_KEEP, VALUE_TYPES, check, instantiate, runWith, stage, type Exports } from './wasm.ts';
+import { Staged, VALUE_KEEP, VALUE_TYPES, check, checkIdle, instantiate, runWith, stage, type Exports } from './wasm.ts';
 
 type Vec3 = [number, number, number];
 
@@ -56,7 +56,8 @@ export interface Dab {
   radius: number;
 }
 
-const OPS = ['union', 'subtract', 'intersect'] as const;
+/** @internal */
+export const OPS = ['union', 'subtract', 'intersect'] as const;
 
 /**
  * Where a model goes: it is scaled, then turned, then moved. Its values stay as
@@ -262,6 +263,11 @@ export class Saver {
 export class Model {
   /** @internal */
   readonly ex: Exports;
+  /**
+   * How many kernels need it as it is.
+   * @internal
+   */
+  readers = 0;
   private pointer: number;
 
   /** @internal */
@@ -487,6 +493,7 @@ export class Model {
 
   /** Gives back the memory of the model. */
   free(): void {
+    if (this.readers > 0) throw new Error('a kernel is still at work on the model');
     if (this.pointer) this.ex.picovdb_model_free(this.ptr);
     this.pointer = 0;
   }
@@ -519,11 +526,6 @@ export class Model {
   }
 }
 
-/** The functions of a shape and a paint run in the middle of an edit. */
-function checkIdle(ex: Exports): void {
-  if (ex.caller.run) throw new Error("the function of a shape or a paint can't use its editor");
-}
-
 function toBytes(color: Color = [0, 0, 0, 0]): Uint8Array {
   return Uint8Array.from(color, (v) => Math.round(Math.min(Math.max(v, 0), 1) * 255));
 }
@@ -545,38 +547,4 @@ function colorsOf(ex: Exports, paint: (point: Vec3, normal: Vec3) => Color): (co
     const colors = new Uint8Array(ex.memory.buffer, out, count * 4);
     for (let i = 0; i < count; i++) colors.set(toBytes(paint([p[3 * i], p[3 * i + 1], p[3 * i + 2]], [n[3 * i], n[3 * i + 1], n[3 * i + 2]])), 4 * i);
   };
-}
-
-/** What a call reads and writes in the memory of the library. */
-class Staged {
-  private readonly ex: Exports;
-  private readonly runs: [number, number][] = [];
-
-  constructor(ex: Exports) {
-    checkIdle(ex);
-    this.ex = ex;
-  }
-
-  bytes(bytes: Uint8Array | Uint8ClampedArray): number {
-    const ptr = stage(this.ex, bytes);
-    this.runs.push([ptr, bytes.length]);
-    return ptr;
-  }
-
-  words(words: number[]): number {
-    return this.bytes(new Uint8Array(new Uint32Array(words).buffer));
-  }
-
-  floats(floats: number[]): number {
-    return this.bytes(new Uint8Array(new Float32Array(floats).buffer));
-  }
-
-  string(text: string): number {
-    if (text.includes('\0')) throw new Error(`${JSON.stringify(text)} has a zero in it`);
-    return this.bytes(new TextEncoder().encode(`${text}\0`));
-  }
-
-  [Symbol.dispose](): void {
-    for (const [ptr, length] of this.runs) this.ex.picovdb_free(ptr, length);
-  }
 }

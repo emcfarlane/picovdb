@@ -3,7 +3,7 @@
 
 import type { Format } from './picovdb.ts';
 
-const ABI_VERSION = 13;
+const ABI_VERSION = 14;
 
 /** picovdb_value_type, in order. */
 export const VALUE_TYPES: Format[] = ['f32', 'u8', 'u16', 'f16'];
@@ -35,6 +35,14 @@ export interface Exports {
   picovdb_combine(model: number, other: number, placement: number, op: number): number;
   picovdb_combine_shape(model: number, shape: number, color: number, op: number): number;
   picovdb_offset(model: number, amount: number): number;
+  picovdb_fill_offset(model: number, amount: number, out: number): number;
+  picovdb_fill_combine(model: number, other: number, placement: number, op: number, out: number): number;
+  picovdb_fill_stl(stl: number, length: number, options: number, out: number): number;
+  picovdb_fill_encode(fill: number, maxLevels: number, out: number): number;
+  picovdb_fill_next(fill: number, most: number, out: number): number;
+  picovdb_fill_put(fill: number, values: number): number;
+  picovdb_fill_finish(fill: number): number;
+  picovdb_fill_free(fill: number): void;
   picovdb_sphere(out: number, center: number, radius: number): void;
   picovdb_box(out: number, center: number, half: number, radius: number): void;
   picovdb_capsule(out: number, from: number, to: number, radius: number): void;
@@ -136,5 +144,44 @@ export function runWith(ex: Exports, run: Callback, call: () => number): number 
   } finally {
     ex.caller.run = null;
     ex.caller.error = undefined;
+  }
+}
+
+/** The functions of a shape and a paint run in the middle of an edit. */
+export function checkIdle(ex: Exports): void {
+  if (ex.caller.run) throw new Error("the function of a shape or a paint can't use its editor");
+}
+
+/** What a call reads and writes in the memory of the library. */
+export class Staged {
+  private readonly ex: Exports;
+  private readonly runs: [number, number][] = [];
+
+  constructor(ex: Exports) {
+    checkIdle(ex);
+    this.ex = ex;
+  }
+
+  bytes(bytes: Uint8Array | Uint8ClampedArray): number {
+    const ptr = stage(this.ex, bytes);
+    this.runs.push([ptr, bytes.length]);
+    return ptr;
+  }
+
+  words(words: number[]): number {
+    return this.bytes(new Uint8Array(new Uint32Array(words).buffer));
+  }
+
+  floats(floats: number[]): number {
+    return this.bytes(new Uint8Array(new Float32Array(floats).buffer));
+  }
+
+  string(text: string): number {
+    if (text.includes('\0')) throw new Error(`${JSON.stringify(text)} has a zero in it`);
+    return this.bytes(new TextEncoder().encode(`${text}\0`));
+  }
+
+  [Symbol.dispose](): void {
+    for (const [ptr, length] of this.runs) this.ex.picovdb_free(ptr, length);
   }
 }

@@ -21,6 +21,7 @@ const picovdb = @import("picovdb.zig");
 const regions = @import("regions.zig");
 const Jobs = @import("jobs.zig").Jobs;
 const Area = @import("area.zig").Area;
+const Block = @import("area.zig").Block;
 const Eight = @import("area.zig").Eight;
 const Codec = @import("codec.zig").Codec;
 const Planes = @import("codec.zig").Planes;
@@ -75,60 +76,110 @@ const NEAR: f32 = 1;
 /// triangles are vertex index triples. Jobs that run side by side allocate too,
 /// so `gpa` has to allow that. After an error the file is as it was.
 pub fn meshToGrid(gpa: Allocator, jobs: Jobs, file: *picovdb.File, vertices: []const f32, triangles: []const u32, opts: Options) Error!Stats {
-    if (triangles.len < 3 or vertices.len < 9) return error.EmptyMesh;
-    std.debug.assert(opts.voxel_size > 0 and std.math.isFinite(opts.voxel_size));
-    std.debug.assert(opts.half_width > 0 and opts.half_width <= MAX_HALF_WIDTH);
-    const before = file.*; // for the sizes of its arrays
-    errdefer file.takeBack(gpa, &before);
-
-    const mesh: Mesh = try .init(vertices, triangles, opts.voxel_size);
-    var area: Area = .{};
-    defer area.deinit(gpa);
-    const close: Close = try .init(gpa, jobs, &area, &mesh, opts.half_width);
-    defer close.deinit(gpa);
-    var columns: Columns = try .init(gpa, jobs, &mesh);
-    defer columns.deinit(gpa);
-    inline for (.{ &area.values, &area.next }) |blocks| {
-        try blocks.ensureTotalCapacityPrecise(gpa, area.leaves.items.len);
-        blocks.items.len = area.leaves.items.len;
-    }
-    const marks = try gpa.alloc(Marks, area.leaves.items.len);
-    defer gpa.free(marks);
-    jobs.each(marks.len, Area.PART, Measure{ .mesh = &mesh, .area = &area, .marks = marks, .close = &close, .columns = &columns, .near = @min(NEAR, opts.half_width) });
-    try nearest.passOn(gpa, jobs, &area, marks, @splat(0), Nearby{ .mesh = &mesh, .furthest = opts.half_width * opts.half_width });
-
-    const parts = try regions.partsOf(gpa, area.regions.keys());
-    defer regions.free(gpa, parts);
-    const planes = try gpa.alloc(Planes, marks.len);
-    defer gpa.free(planes);
-    var builder: picovdb.Builder = try .init(gpa, file, .distance(opts.format, opts.half_width), undefined, undefined);
-    switch (opts.format) {
-        _ => unreachable,
-        inline else => |f| {
-            jobs.each(planes.len, Area.PART, Pack(f){ .codec = .init(&builder.grid), .area = &area, .columns = &columns, .planes = planes });
-            jobs.each(parts.len, 1, Fill(f){ .gpa = gpa, .area = &area, .columns = &columns, .planes = planes, .parts = parts });
-        },
-    }
-    const box = try regions.boxOf(parts);
-    if (box.min[0] > box.max[0]) return error.NoActiveVoxels;
-    builder.grid.bounds_min = box.min;
-    builder.grid.bounds_max = box.max;
-    area.clearAndFree(gpa); // the parts have copies
-    try regions.join(&builder, parts, &columns);
-    try builder.finish(opts.name);
-
-    var active: u64 = 0;
-    for (parts) |*part| active += part.active;
-    return .{
-        .active_voxels = active,
-        .surface_voxels = builder.surface,
-        .leaf_count = @intCast(file.leaves.items.len - before.leaves.items.len),
-        .lower_count = @intCast(file.lowers.items.len - before.lowers.items.len),
-        .upper_count = builder.grid.upper_count,
-        .index_bounds_min = box.min,
-        .index_bounds_max = box.max,
-    };
+    var import: Import = undefined;
+    try import.init(gpa, jobs, vertices, triangles, opts);
+    defer import.deinit();
+    try import.measure();
+    return import.finish(file);
 }
+
+/// The way from a mesh to a grid. `measure` can be left to a kernel: fill.zig hands
+/// out what it needs, and puts the squares of the distances in the area.
+pub const Import = struct {
+    gpa: Allocator,
+    jobs: Jobs,
+    opts: Options,
+    mesh: Mesh,
+    /// All leaves that get values.
+    area: Area = .{},
+    close: Close,
+    columns: Columns,
+
+    pub fn init(self: *Import, gpa: Allocator, jobs: Jobs, vertices: []const f32, triangles: []const u32, opts: Options) Error!void {
+        if (triangles.len < 3 or vertices.len < 9) return error.EmptyMesh;
+        std.debug.assert(opts.voxel_size > 0 and std.math.isFinite(opts.voxel_size));
+        std.debug.assert(opts.half_width > 0 and opts.half_width <= MAX_HALF_WIDTH);
+        self.* = .{ .gpa = gpa, .jobs = jobs, .opts = opts, .mesh = try .init(vertices, triangles, opts.voxel_size), .close = undefined, .columns = undefined };
+        errdefer self.area.deinit(gpa);
+        self.close = try .init(gpa, jobs, &self.area, &self.mesh, opts.half_width);
+        errdefer self.close.deinit(gpa);
+        self.columns = try .init(gpa, jobs, &self.mesh);
+        errdefer self.columns.deinit(gpa);
+        try self.reserve(&self.area.values);
+    }
+
+    pub fn deinit(self: *Import) void {
+        self.area.deinit(self.gpa);
+        self.close.deinit(self.gpa);
+        self.columns.deinit(self.gpa);
+    }
+
+    fn reserve(self: *Import, blocks: *std.ArrayList(Block)) Allocator.Error!void {
+        try blocks.ensureTotalCapacityPrecise(self.gpa, self.area.leaves.items.len);
+        blocks.items.len = self.area.leaves.items.len;
+    }
+
+    /// Up to here all distances are measured.
+    pub fn near(self: *const Import) f32 {
+        return @min(NEAR, self.opts.half_width);
+    }
+
+    /// Takes the squares of the distances of a leaf.
+    pub fn take(self: *Import, leaf: [3]i32, squares: *const Block) void {
+        const block = self.area.blockAt(leaf);
+        self.area.findAround(&self.area.leaves.items[block], &self.columns);
+        self.area.values.items[block] = squares.*;
+    }
+
+    pub fn measure(self: *Import) Error!void {
+        try self.reserve(&self.area.next);
+        const marks = try self.gpa.alloc(Marks, self.area.leaves.items.len);
+        defer self.gpa.free(marks);
+        self.jobs.each(marks.len, Area.PART, Measure{ .mesh = &self.mesh, .area = &self.area, .marks = marks, .close = &self.close, .columns = &self.columns, .near = self.near() });
+        try nearest.passOn(self.gpa, self.jobs, &self.area, marks, @splat(0), Nearby{ .mesh = &self.mesh, .furthest = self.opts.half_width * self.opts.half_width });
+    }
+
+    /// Adds the grid to a file.
+    pub fn finish(self: *Import, file: *picovdb.File) Error!Stats {
+        const gpa = self.gpa;
+        const jobs = self.jobs;
+        const area = &self.area;
+        const before = file.*; // for the sizes of its arrays
+        errdefer file.takeBack(gpa, &before);
+        try self.reserve(&area.next); // for what is stored
+        const parts = try regions.partsOf(gpa, area.regions.keys());
+        defer regions.free(gpa, parts);
+        const planes = try gpa.alloc(Planes, area.leaves.items.len);
+        defer gpa.free(planes);
+        var builder: picovdb.Builder = try .init(gpa, file, .distance(self.opts.format, self.opts.half_width), undefined, undefined);
+        switch (self.opts.format) {
+            _ => unreachable,
+            inline else => |f| {
+                jobs.each(planes.len, Area.PART, Pack(f){ .codec = .init(&builder.grid), .area = area, .columns = &self.columns, .planes = planes });
+                jobs.each(parts.len, 1, Fill(f){ .gpa = gpa, .area = area, .columns = &self.columns, .planes = planes, .parts = parts });
+            },
+        }
+        const box = try regions.boxOf(parts);
+        if (box.min[0] > box.max[0]) return error.NoActiveVoxels;
+        builder.grid.bounds_min = box.min;
+        builder.grid.bounds_max = box.max;
+        area.clearAndFree(gpa); // the parts have copies
+        try regions.join(&builder, parts, &self.columns);
+        try builder.finish(self.opts.name);
+
+        var active: u64 = 0;
+        for (parts) |*part| active += part.active;
+        return .{
+            .active_voxels = active,
+            .surface_voxels = builder.surface,
+            .leaf_count = @intCast(file.leaves.items.len - before.leaves.items.len),
+            .lower_count = @intCast(file.lowers.items.len - before.lowers.items.len),
+            .upper_count = builder.grid.upper_count,
+            .index_bounds_min = box.min,
+            .index_bounds_max = box.max,
+        };
+    }
+};
 
 /// The corners of a triangle in voxels.
 const Triangle = [3][3]f32;
@@ -192,11 +243,6 @@ fn minus(a: Points, b: Points) Points {
     return .{ a[0] - b[0], a[1] - b[1], a[2] - b[2] };
 }
 
-/// a - b * t
-fn minusTimes(a: Points, b: Points, t: Eight) Points {
-    return .{ a[0] - b[0] * t, a[1] - b[1] * t, a[2] - b[2] * t };
-}
-
 fn dot(a: Points, b: Points) Eight {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
@@ -205,16 +251,46 @@ fn lengthSq(a: Points) Eight {
     return dot(a, a);
 }
 
+fn cross(a: Points, b: Points) Points {
+    return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+}
+
 /// Eight triangles.
 const Triangles = struct {
-    a: Points,
-    b: Points,
-    c: Points,
-    ab: Points,
-    ac: Points,
+    corners: [3]Points,
+    /// From each corner to the next one.
+    edges: [3]Points,
+    /// Along the triangle, away from each edge to the other corner.
+    inward: [3]Points,
+    normal: Points,
+    /// What makes the squares of the edges and of the normal 1.
+    per_edge: [3]Eight,
+    per_normal: Eight,
+    /// If it isn't so narrow that its normal is only what was rounded off. All of
+    /// one that is lies at its edges.
+    is_wide: @Vector(8, bool),
 
     fn init(a: Points, b: Points, c: Points) Triangles {
-        return .{ .a = a, .b = b, .c = c, .ab = minus(b, a), .ac = minus(c, a) };
+        var self: Triangles = undefined;
+        self.corners = .{ a, b, c };
+        self.edges = .{ minus(b, a), minus(c, b), minus(a, c) };
+        self.normal = cross(self.edges[0], self.edges[1]);
+        var longest: Eight = @splat(0);
+        for (&self.inward, &self.per_edge, self.edges) |*inward, *per, edge| {
+            inward.* = cross(self.normal, edge);
+            const square = lengthSq(edge);
+            per.* = perOf(square);
+            longest = greater(8, longest, square);
+        }
+        const square = lengthSq(self.normal);
+        self.per_normal = perOf(square);
+        self.is_wide = square > longest * longest * @as(Eight, @splat(1e-7));
+        return self;
+    }
+
+    fn perOf(square: Eight) Eight {
+        const zero: Eight = @splat(0);
+        return @select(f32, square > zero, @as(Eight, @splat(1)) / square, zero);
     }
 
     /// The same one eight times.
@@ -222,60 +298,30 @@ const Triangles = struct {
         return .init(splat(triangle[0]), splat(triangle[1]), splat(triangle[2]));
     }
 
-    /// The square of how far each point is from its triangle. See "Closest Point
-    /// on Triangle" in Ericson, Real-Time Collision Detection.
+    /// The square of how far each point is from its triangle: from its plane if it
+    /// is above or below the triangle, or else from the nearest edge. Formulas that
+    /// look for the nearest corner or edge first take differences of products, which
+    /// are only what was rounded off if the triangle is narrow.
     fn distancesSq(self: *const Triangles, p: Points) Eight {
         const zero: Eight = @splat(0);
-        const ap = minus(p, self.a);
-        const bp = minus(p, self.b);
-        const cp = minus(p, self.c);
-        const d1 = dot(self.ab, ap);
-        const d2 = dot(self.ac, ap);
-        const d3 = dot(self.ab, bp);
-        const d4 = dot(self.ac, bp);
-        const d5 = dot(self.ab, cp);
-        const d6 = dot(self.ac, cp);
-        const vc = d1 * d4 - d3 * d2;
-        const vb = d5 * d2 - d1 * d6;
-        const va = d3 * d6 - d5 * d4;
-
-        // Several of these can hold for a point. The last one counts.
-        const sum = va + vb + vc;
-        const inverse = @as(Eight, @splat(1)) / sum; // as in WGSL
-        const v = vb * inverse;
-        const w = vc * inverse;
-        var inner: Points = undefined;
-        inline for (&inner, 0..) |*to, axis| to.* = ap[axis] - (self.ab[axis] * v + self.ac[axis] * w);
-        var distance = lengthSq(inner);
-        const is_line = sum <= zero;
-        if (@reduce(.Or, is_line)) {
-            const edges = lesser(8, segmentSq(p, self.a, self.b), lesser(8, segmentSq(p, self.a, self.c), segmentSq(p, self.b, self.c)));
-            distance = @select(f32, is_line, edges, distance);
+        const one: Eight = @splat(1);
+        var from: [3]Points = undefined;
+        var is_over = self.is_wide;
+        for (&from, self.corners, self.inward) |*to, corner, inward| {
+            to.* = minus(p, corner);
+            is_over = is_over & (dot(to.*, inward) >= zero);
         }
-        const along_bc = (d4 - d3) + (d5 - d6);
-        const is_bc = (va <= zero) & (d4 - d3 >= zero) & (d5 - d6 >= zero) & (along_bc > zero);
-        distance = @select(f32, is_bc, lengthSq(minusTimes(bp, minus(self.c, self.b), (d4 - d3) / along_bc)), distance);
-        const along_ac = d2 - d6;
-        const is_ac = (vb <= zero) & (d2 >= zero) & (d6 <= zero) & (along_ac > zero);
-        distance = @select(f32, is_ac, lengthSq(minusTimes(ap, self.ac, d2 / along_ac)), distance);
-        distance = @select(f32, (d6 >= zero) & (d5 <= d6), lengthSq(cp), distance);
-        const along_ab = d1 - d3;
-        const is_ab = (vc <= zero) & (d1 >= zero) & (d3 <= zero) & (along_ab > zero);
-        distance = @select(f32, is_ab, lengthSq(minusTimes(ap, self.ab, d1 / along_ab)), distance);
-        distance = @select(f32, (d3 >= zero) & (d4 <= d3), lengthSq(bp), distance);
-        return @select(f32, (d1 <= zero) & (d2 <= zero), lengthSq(ap), distance);
+        const height = dot(from[0], self.normal);
+        const to_plane = height * height * self.per_normal;
+        if (@reduce(.And, is_over)) return to_plane;
+        var to_edge: Eight = @splat(std.math.inf(f32));
+        for (from, self.edges, self.per_edge) |way, edge, per| {
+            const along = lesser(8, greater(8, dot(way, edge) * per, zero), one);
+            to_edge = lesser(8, to_edge, lengthSq(.{ way[0] - edge[0] * along, way[1] - edge[1] * along, way[2] - edge[2] * along }));
+        }
+        return @select(f32, is_over, to_plane, to_edge);
     }
 };
-
-/// The square of how far points are from the lines between two others.
-fn segmentSq(p: Points, a: Points, b: Points) Eight {
-    const zero: Eight = @splat(0);
-    const ab = minus(b, a);
-    const ap = minus(p, a);
-    const length = lengthSq(ab);
-    const along = lesser(8, greater(8, dot(ap, ab) / length, zero), @splat(1));
-    return lengthSq(minusTimes(ap, ab, @select(f32, length > zero, along, zero)));
-}
 
 /// Triangles that a job goes through at a time. Each run of them finds things on
 /// its own, which are then put together in the order of the mesh.
@@ -366,7 +412,7 @@ const Close = struct {
         gpa.free(self.triangles);
     }
 
-    fn of(self: *const Close, block: usize) []const u32 {
+    pub fn of(self: *const Close, block: usize) []const u32 {
         return self.triangles[self.starts[block]..self.starts[block + 1]];
     }
 };
@@ -856,6 +902,60 @@ test "a triangle that is a line or a point has a distance too" {
     try testing.expectApproxEqAbs(4, Triangles.all(&.{ .{ 0, 3, 0 }, .{ 0, 3, 0 }, .{ 0, 3, 0 } }).distancesSq(p)[0], 1e-6);
 }
 
+test "distances to narrow triangles are exact" {
+    const Exact = @Vector(3, f64);
+    const exact = struct {
+        fn dotOf(a: Exact, b: Exact) f64 {
+            return @reduce(.Add, a * b);
+        }
+
+        fn crossOf(a: Exact, b: Exact) Exact {
+            return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+        }
+
+        fn distance(corners: [3]Exact, p: Exact) f64 {
+            const normal = crossOf(corners[1] - corners[0], corners[2] - corners[0]);
+            var is_over = true;
+            var least = std.math.inf(f64);
+            for (corners, [3]Exact{ corners[1], corners[2], corners[0] }) |a, b| {
+                const edge = b - a;
+                is_over = is_over and dotOf(crossOf(normal, edge), p - a) >= 0;
+                const along: Exact = @splat(std.math.clamp(dotOf(p - a, edge) / dotOf(edge, edge), 0, 1));
+                const off = p - a - edge * along;
+                least = @min(least, @sqrt(dotOf(off, off)));
+            }
+            return if (is_over) @abs(dotOf(p - corners[0], normal)) / @sqrt(dotOf(normal, normal)) else least;
+        }
+
+        fn expectClose(triangle: Triangle, p: [3]f32) !void {
+            var corners: [3]Exact = undefined;
+            for (&corners, triangle) |*to, corner| to.* = .{ corner[0], corner[1], corner[2] };
+            const actual = @sqrt(Triangles.all(&triangle).distancesSq(splat(p))[0]);
+            try testing.expectApproxEqAbs(distance(corners, .{ p[0], p[1], p[2] }), actual, 2e-3);
+        }
+    };
+    var random: std.Random.DefaultPrng = .init(5);
+    const r = random.random();
+    for (0..4000) |round| {
+        // Up to 70 voxels long, and at last all on one line.
+        const width: f32 = ([_]f32{ 1, 1e-1, 1e-2, 1e-3, 1e-4, 0 })[round % 6];
+        const at = r.float(f32);
+        const on = r.float(f32);
+        var triangle: Triangle = undefined;
+        var p: [3]f32 = undefined;
+        for (&triangle[0], &triangle[1], &triangle[2], &p) |*a, *b, *c, *to| {
+            a.* = 80 + 40 * r.float(f32);
+            b.* = 80 + 40 * r.float(f32);
+            c.* = a.* + at * (b.* - a.*) + width * (r.float(f32) - 0.5);
+            to.* = a.* + on * (b.* - a.*) + 2 * r.float(f32) - 1;
+        }
+        try exact.expectClose(triangle, p);
+    }
+    // The normals of these are so far off that the height above them is wrong.
+    try exact.expectClose(.{ .{ 101.49016, 110.414635, 110.42018 }, .{ 84.356575, 84.86372, 83.39926 }, .{ 97.9002, 105.06184, 104.75939 } }, .{ 90.786606, 93.888176, 94.19876 });
+    try exact.expectClose(.{ .{ 95.998116, 101.407326, 104.13658 }, .{ 119.58998, 115.46803, 82.65953 }, .{ 97.42062, 102.2548, 102.84143 } }, .{ 111.02133, 110.57792, 90.07595 });
+}
+
 /// Compares a grid with the distances to all triangles of a mesh in voxels,
 /// which has to be convex. Returns the mean difference.
 fn expectDistances(mesh: *const Mesh, file: *const picovdb.File, half_width: f32) !f64 {
@@ -877,10 +977,7 @@ fn expectDistances(mesh: *const Mesh, file: *const picovdb.File, half_width: f32
         for (0..mesh.count()) |i| {
             const triangles: Triangles = .all(&mesh.get(i));
             least = @min(least, triangles.distancesSq(p));
-            const ab = triangles.ab;
-            const ac = triangles.ac;
-            const normal: Points = .{ ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0] };
-            is_inside = is_inside & (dot(normal, minus(p, triangles.a)) < @as(Eight, @splat(0)));
+            is_inside = is_inside & (dot(triangles.normal, minus(p, triangles.corners[0])) < @as(Eight, @splat(0)));
         }
         const distances: [8]f32 = @as(Eight, @sqrt(least));
         const sides: [8]bool = is_inside;
