@@ -183,7 +183,7 @@ extension PicoVDB {
     /// One grid of distances that can be edited. Use it from one thread at a
     /// time. A call that throws leaves it as it was.
     public final class Model {
-        private let model: OpaquePointer
+        fileprivate let model: OpaquePointer
 
         /// A model with nothing in it. `halfWidth` is that of the narrow band, in voxels.
         public init(halfWidth: Float = 3, valueType: ValueType = .u16) throws {
@@ -262,12 +262,7 @@ extension PicoVDB {
         /// How many threads smooth and move share their work between at most. The
         /// result is the same with any number.
         public func setThreads(_ count: Int = ProcessInfo.processInfo.activeProcessorCount) {
-            picovdb_set_jobs(model, { _, job, work, count in
-                // They are done with both before this returns.
-                nonisolated(unsafe) let work = work
-                nonisolated(unsafe) let job = job!
-                DispatchQueue.concurrentPerform(iterations: Int(count)) { job(work, UInt32($0)) }
-            }, nil, UInt32(max(count, 1)))
+            picovdb_set_jobs(model, sideBySide, nil, UInt32(max(count, 1)))
         }
 
         /// Finds the first surface along a ray, such as what is under the
@@ -332,19 +327,67 @@ extension PicoVDB {
             }
         }
 
-        /// Writes models to one file, as grids with these names.
+        /// Writes models to one file, as grids with these names. A `Saver` is
+        /// quicker for the same models again, and can write in the background.
         public static func save(_ models: [(name: String, model: Model)], maxLevels: UInt32 = .max) throws -> Data {
-            let names = models.map { strdup($0.name) }
-            defer { names.forEach { free($0) } }
-            var bytes: UnsafeMutablePointer<UInt8>?
-            var count = 0
-            _ = try withExtendedLifetime(models) {
-                try check(picovdb_save(models.map { $0.model.model }, names.map { UnsafePointer($0) }, UInt32(models.count), maxLevels, &bytes, &count))
-            }
-            defer { picovdb_free(bytes, count) }
-            return Data(bytes: bytes!, count: count)
+            let saver = try Saver()
+            try saver.copy(models, maxLevels: maxLevels)
+            return try saver.write()
         }
     }
+
+    /// Saves models again and again, while they are edited. Call `copy` where they
+    /// are edited, which takes about 10 ms, and then `write` on any thread. It
+    /// keeps its last file, and only compresses what changed since.
+    public final class Saver: @unchecked Sendable {
+        private let saver: OpaquePointer
+        /// It does one call at a time.
+        private let lock = NSLock()
+
+        /// `threads` is how many share the work of `write` at most.
+        public init(threads: Int = ProcessInfo.processInfo.activeProcessorCount) throws {
+            var out: OpaquePointer?
+            try check(picovdb_saver_create(&out))
+            saver = out!
+            picovdb_saver_set_jobs(saver, sideBySide, nil, UInt32(max(threads, 1)))
+        }
+
+        deinit {
+            picovdb_saver_free(saver)
+        }
+
+        /// Copies models for the next file, as grids with these names. It waits
+        /// for a `write` that is still running.
+        public func copy(_ models: [(name: String, model: Model)], maxLevels: UInt32 = .max) throws {
+            let names = models.map { strdup($0.name) }
+            defer { names.forEach { free($0) } }
+            _ = try lock.withLock {
+                try withExtendedLifetime(models) {
+                    try check(picovdb_saver_copy(saver, models.map { $0.model.model }, names.map { UnsafePointer($0) }, UInt32(models.count), maxLevels))
+                }
+            }
+        }
+
+        /// Writes the file of the last copy. While someone edits, call it from a
+        /// queue with the quality of service `.utility`. With a higher one its
+        /// threads take the cores that the brushes need.
+        public func write() throws -> Data {
+            try lock.withLock {
+                var bytes: UnsafePointer<UInt8>?
+                var count = 0
+                try check(picovdb_saver_write(saver, &bytes, &count))
+                return Data(bytes: bytes!, count: count)
+            }
+        }
+    }
+}
+
+/// Runs the jobs of the library on the threads of the system.
+private let sideBySide: picovdb_run = { _, job, work, count in
+    // They are done with both before this returns.
+    nonisolated(unsafe) let work = work
+    nonisolated(unsafe) let job = job!
+    DispatchQueue.concurrentPerform(iterations: Int(count)) { job(work, UInt32($0)) }
 }
 
 @discardableResult

@@ -326,11 +326,22 @@ does in a call. A file opens in its own format unless `format` names another one
 which is then also the one that it is saved in. Other channels of a file stay with
 their voxels, and `channel` adds one.
 
+An app that saves often keeps a `Saver`. It takes the parts that are the same as
+in its last file from there, and only compresses the rest:
+
+```ts
+using saver = editor.saver();
+const file = saver.save({ model }); // after each stroke, for example
+```
+
 Apps in C or Swift have the same functions in
 [`include/picovdb.h`](include/picovdb.h). `zig build xcframework` builds the
 library for Apple platforms, and [`swift/PicoVDB.swift`](swift/PicoVDB.swift)
 wraps it for Swift. The library starts no threads, but `picovdb_set_jobs` lets
-smooth and move use those of the app, with the same result to the byte.
+smooth and move use those of the app, with the same result to the byte. There a
+save has two steps, so that editing goes on while the file is written:
+`picovdb_saver_copy` copies the models, and `picovdb_saver_write` can run on
+another thread. Give that thread a low priority, or the brushes stall.
 
 ## Converting Files
 ```bash

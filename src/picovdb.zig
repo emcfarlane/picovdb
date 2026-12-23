@@ -344,6 +344,7 @@ pub fn copyGrid(gpa: std.mem.Allocator, to: *File, from: *const File, index: usi
     const order = try arena.alloc(u32, grid.upper_count);
     for (order, 0..) |*upper, i| upper.* = grid.upper_start + @as(u32, @intCast(i));
     std.mem.sort(u32, order, from, Copy.isBefore);
+    try copy.reserve();
     for (order) |upper| try copy.addUpper(upper);
     copy.builder.grid.bounds_min, copy.builder.grid.bounds_max = if (copy.box.min[0] <= copy.box.max[0]) .{ copy.box.min, copy.box.max } else .{ @splat(0), @splat(-1) };
 
@@ -359,6 +360,9 @@ pub fn copyGrid(gpa: std.mem.Allocator, to: *File, from: *const File, index: usi
         var own = try channel.like(gpa, to.grids.items.len, first);
         errdefer own.deinit(gpa);
         const runs = if (channel.on == .active) copy.values.items else copy.surface.items;
+        var size: usize = 0;
+        for (runs) |run| size += channel.run(run.start, run.count).len;
+        try own.data.ensureUnusedCapacity(gpa, size);
         for (runs) |run| try own.data.appendSlice(gpa, channel.run(run.start, run.count));
         try to.channels.append(gpa, own);
     }
@@ -380,6 +384,42 @@ const Copy = struct {
 
     fn isBefore(from: *const File, a: u32, b: u32) bool {
         return std.mem.order(i32, &keyToCoord(from.roots.items[a].key), &keyToCoord(from.roots.items[b].key)) == .lt;
+    }
+
+    /// Makes room for all of the grid. Arrays that grow step by step are copied
+    /// each time, which takes longer than the rest of the copy.
+    fn reserve(self: *Copy) !void {
+        const from = self.from;
+        const to = self.builder.file;
+        const gpa = self.builder.gpa;
+        const uppers = from.uppers.items[self.grid.upper_start..][0..self.grid.upper_count];
+        var lowers: usize = 0;
+        var leaves: usize = 0;
+        var values: usize = 0;
+        var surface: usize = 0;
+        for (uppers) |*upper| {
+            const in_upper = countWords(&upper.words);
+            lowers += in_upper.children;
+            values += in_upper.values;
+            for (from.lowers.items[upper.lower_base..][0..in_upper.children]) |*lower| {
+                const in_lower = countWords(&lower.words);
+                leaves += in_lower.children;
+                values += in_lower.values;
+                for (from.leaves.items[lower.leaf_base..][0..in_lower.children]) |*leaf| {
+                    const in_leaf = countWords(&leaf.words);
+                    values += in_leaf.values;
+                    surface += in_leaf.children;
+                }
+            }
+        }
+        const colors = if (self.grid.colors == NONE) 0 else 3 + surface * @sizeOf(Color); // on a whole word
+        try to.roots.ensureUnusedCapacity(gpa, uppers.len);
+        try to.uppers.ensureUnusedCapacity(gpa, uppers.len);
+        try to.lowers.ensureUnusedCapacity(gpa, lowers);
+        try to.leaves.ensureUnusedCapacity(gpa, leaves);
+        try to.values.ensureUnusedCapacity(gpa, values * formatSize(self.builder.values.format) + colors);
+        try self.values.ensureUnusedCapacity(self.arena, uppers.len + lowers + leaves);
+        try self.surface.ensureUnusedCapacity(self.arena, leaves);
     }
 
     fn addUpper(self: *Copy, index: u32) !void {

@@ -201,8 +201,8 @@ pub const Model = struct {
     }
 
     /// Adds the model to a file as a grid. Coarser levels are up to the caller.
-    pub fn save(self: *const Model, file: *picovdb.File, name: []const u8) Error!void {
-        try picovdb.copyGrid(self.gpa, file, &self.file, 0, name, null);
+    pub fn save(self: *const Model, gpa: Allocator, file: *picovdb.File, name: []const u8) Error!void {
+        try picovdb.copyGrid(gpa, file, &self.file, 0, name, null);
     }
 
     /// Applies a brush along some dabs, which act as one shape together. All
@@ -3049,7 +3049,7 @@ fn testEdits(format: Format, seed: u64) !void {
     // A saved model opens as it was.
     var file: picovdb.File = .{};
     defer file.deinit(gpa);
-    try model.save(&file, "model");
+    try model.save(testing.allocator, &file, "model");
     var again: Model = try .open(gpa, &file, 0, null);
     defer again.deinit();
     const saved: Slow = try .read(&again, middle);
@@ -3093,7 +3093,7 @@ fn fileWithChannels() !picovdb.File {
         var model: Model = try .create(gpa, .u16, 3);
         defer model.deinit();
         try model.stroke(.{ .kind = .add, .color = .{ 1, 2, 3, 255 } }, &.{ball(-4, 9)});
-        try model.save(&file, "");
+        try model.save(testing.allocator, &file, "");
     }
     const last = file.leaves.getLast();
     for ([_]picovdb.Channel{
@@ -3136,7 +3136,7 @@ test "channels of a file stay with their voxels" {
     // They are in a saved file too.
     var saved: picovdb.File = .{};
     defer saved.deinit(gpa);
-    try model.save(&saved, "");
+    try model.save(testing.allocator, &saved, "");
     var again: Model = try .open(gpa, &saved, 0, null);
     defer again.deinit();
     const actual: Slow = try .read(&again, Slow.UPPERS);
@@ -3165,7 +3165,7 @@ test "a model opens with its values in another format" {
             try model.stroke(.{ .kind = .add, .color = .{ 1, 2, 3, 255 } }, &.{ball(-4, 9.3)});
             _ = try model.channel("rough", .u8, 2, "cd");
             try model.stroke(.{ .kind = .carve, .color = .{ 4, 5, 6, 200 } }, &.{ball(5, 7.1)});
-            try model.save(&file, "");
+            try model.save(testing.allocator, &file, "");
             before = try .read(&model, Slow.UPPERS);
         }
         defer before.deinit();
@@ -3203,7 +3203,7 @@ test "a model of u8 values that opens as u16 smooths like one of u16 values" {
             var model: Model = try .create(gpa, made, 3);
             defer model.deinit();
             try model.stroke(.{ .kind = .add }, &.{ball(0, 9.3)});
-            try model.save(&file, "");
+            try model.save(testing.allocator, &file, "");
         }
         var model: Model = try .open(gpa, &file, 0, .u16);
         defer model.deinit();
@@ -3604,7 +3604,7 @@ test "a shape larger than a region is inside all through" {
     try model.stroke(.{ .kind = .carve }, &.{larger});
     var file: picovdb.File = .{};
     defer file.deinit(gpa);
-    try model.save(&file, "");
+    try model.save(testing.allocator, &file, "");
     try testing.expectEqual(0, file.leaves.items.len);
     try testing.expectEqual(0, file.lowers.items.len);
     try testing.expectEqual(0, file.uppers.items.len);
@@ -3683,7 +3683,7 @@ test "smoothing takes the surface into a region that was inside all through" {
             at[axis] -= 1003.2;
             try solid.stroke(.{ .kind = .carve }, &.{.{ .from = at, .to = at, .radius = 1000 }});
         }
-        try solid.save(&file, "");
+        try solid.save(testing.allocator, &file, "");
     }
     var model: Model = try .open(gpa, &file, 0, null);
     defer model.deinit();
@@ -3884,7 +3884,7 @@ test "bad dabs, brushes and grids are refused" {
 
     var file: picovdb.File = .{};
     defer file.deinit(gpa);
-    try model.save(&file, "");
+    try model.save(testing.allocator, &file, "");
     file.grids.items[0].kind = @backingInt(picovdb.Kind.density);
     try testing.expectError(error.UnsupportedGrid, Model.open(gpa, &file, 0, null));
 }

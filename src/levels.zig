@@ -29,13 +29,14 @@ pub const SMALLEST = 128;
 
 /// Adds coarser levels to every grid of a file that has none, until they are
 /// small or there are max_levels of them. Jobs that run side by side allocate
-/// too, so `gpa` has to allow that. After an error the file has parts of a level
-/// that no grid uses.
+/// too, so `gpa` has to allow that. After an error the file is as it was.
 pub fn addLevels(gpa: Allocator, jobs: Jobs, file: *picovdb.File, max_levels: u32) Error!void {
     return addLevelsAbove(gpa, jobs, file, max_levels, SMALLEST);
 }
 
 fn addLevelsAbove(gpa: Allocator, jobs: Jobs, file: *picovdb.File, max_levels: u32, smallest: i64) Error!void {
+    const before = file.*; // for the sizes of its arrays
+    errdefer takeBack(gpa, file, &before);
     // The next level of every grid, then the one after that, as in a file
     // that was read.
     var first: usize = 0;
@@ -45,11 +46,26 @@ fn addLevelsAbove(gpa: Allocator, jobs: Jobs, file: *picovdb.File, max_levels: u
         for (first..end) |i| {
             const fine = file.grids.items[i]; // a copy, as the array grows
             if (fine.coarser != picovdb.NONE or across(&fine) <= smallest) continue;
-            const level = try coarsen(gpa, jobs, file, &fine, i) orelse continue;
-            file.grids.items[i].coarser = std.math.cast(u32, file.grids.items.len) orelse return error.GridTooLarge;
-            try file.grids.append(gpa, level);
+            const next = std.math.cast(u32, file.grids.items.len) orelse return error.GridTooLarge;
+            try file.grids.ensureUnusedCapacity(gpa, 1);
+            file.grids.appendAssumeCapacity(try coarsen(gpa, jobs, file, &fine, i) orelse continue);
+            file.grids.items[i].coarser = next;
         }
         first = end;
+    }
+}
+
+/// Removes what was added to a file since.
+fn takeBack(gpa: Allocator, file: *picovdb.File, before: *const picovdb.File) void {
+    while (file.channels.items.len > before.channels.items.len) {
+        var channel = file.channels.pop().?;
+        channel.deinit(gpa);
+    }
+    inline for (.{ "grids", "roots", "uppers", "lowers", "leaves", "values" }) |array| {
+        @field(file, array).shrinkRetainingCapacity(@field(before, array).items.len);
+    }
+    for (file.grids.items) |*grid| {
+        if (grid.coarser != picovdb.NONE and grid.coarser >= file.grids.items.len) grid.coarser = picovdb.NONE;
     }
 }
 
@@ -1008,6 +1024,50 @@ test "levels are the same with any number of threads" {
         try testing.expect(file.grids.items.len >= 5);
         try @import("file.zig").expectSameFile(&files[0], file);
     }
+}
+
+test "a file is as it was after an error" {
+    const gpa = testing.allocator;
+    const Two = struct {
+        fn add(file: *picovdb.File) !void {
+            for ([_]i32{ 5, -200 }, 0..) |x, i| {
+                try (Ball{ .center = .{ @floatFromInt(x), 2, -7 }, .radius = 10 }).add(file, .distance(.u16, 3));
+                var gloss: picovdb.Channel = .{ .grid = @intCast(i), .name = try gpa.dupe(u8, "gloss"), .on = .surface, .format = .u8, .components = 1 };
+                errdefer gloss.deinit(gpa);
+                const last = file.leaves.items[file.leaves.items.len - 1];
+                try gloss.data.appendNTimes(gpa, 9, last.surface_base + picovdb.countWords(&last.words).children);
+                try file.channels.append(gpa, gloss);
+            }
+        }
+    };
+    var before: picovdb.File = .{};
+    defer before.deinit(gpa);
+    try Two.add(&before);
+    var after: picovdb.File = .{};
+    defer after.deinit(gpa);
+    try Two.add(&after);
+    try addLevelsAbove(gpa, .{}, &after, 2, 8);
+    try testing.expectEqual(6, after.grids.items.len);
+    try testing.expectEqual(6, after.channels.items.len);
+    var failures: usize = 0;
+    var fail_at: usize = 0;
+    while (true) : (fail_at += 1 + fail_at / 8) {
+        var file: picovdb.File = .{};
+        defer file.deinit(gpa);
+        try Two.add(&file);
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_at });
+        addLevelsAbove(failing.allocator(), .{}, &file, 2, 8) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try @import("file.zig").expectSameFile(&before, &file);
+            try addLevelsAbove(gpa, .{}, &file, 2, 8);
+            try @import("file.zig").expectSameFile(&after, &file);
+            failures += 1;
+            continue;
+        };
+        try @import("file.zig").expectSameFile(&after, &file);
+        break;
+    }
+    try testing.expect(failures > 20);
 }
 
 test "flat faces between two samples" {

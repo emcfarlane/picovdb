@@ -79,6 +79,21 @@ let file = try PicoVDB.Model.save([("body", body), ("Leer é", empty)], maxLevel
 let again = try PicoVDB.Model(opening: file, name: "body")
 expect(try PicoVDB.Model.save([("body", again), ("Leer é", empty)], maxLevels: 0) == file, "a file that is opened and saved is the same")
 
+// A file is of the models as they were, however they change while it is written.
+let saver = try PicoVDB.Saver()
+try saver.copy([("body", body)])
+let before = try PicoVDB.Model.save([("body", body)])
+let writing = DispatchGroup()
+nonisolated(unsafe) var written: Result<Data, any Error>?
+DispatchQueue.global().async(group: writing) { written = Result { try saver.write() } }
+for i in 0 ..< 10 { try body.stroke(.init(.carve), [.init(from: [20, 20, Float(i)], radius: 9)]) }
+body.endStroke()
+writing.wait()
+expect(try written!.get() == before, "a file that was written during a stroke")
+try saver.copy([("body", body)])
+expect(try saver.write() == PicoVDB.Model.save([("body", body)]), "a file with parts of the last one")
+follow()
+
 expectError(-9, "no such grid") { _ = try PicoVDB.Model(opening: file, name: "leg") }
 expectError(-8, "no file") { _ = try PicoVDB.Model(opening: Data()) }
 expectError(-5, "a bad dab") { try body.stroke(.init(.add), [.init(from: .zero, radius: .nan)]) }

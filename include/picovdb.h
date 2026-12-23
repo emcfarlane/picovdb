@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 9
+#define PICOVDB_ABI_VERSION 10
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -119,11 +119,38 @@ int32_t picovdb_model_create(float half_width, uint32_t value_type,
 
 void picovdb_model_free(picovdb_model *model);
 
+/* Calls job(work, i) for each i below count, side by side if it can, and returns
+ * once all calls have. dispatch_apply does that. */
+typedef void (*picovdb_run)(void *context, void (*job)(void *work, uint32_t i), void *work, uint32_t count);
+
 /* Writes models as the grids of one file, in this order, and makes at most
  * max_levels coarser levels of each. Release *out with picovdb_free. */
 int32_t picovdb_save(const picovdb_model *const *models,
                      const char *const *names, uint32_t count,
                      uint32_t max_levels, uint8_t **out, size_t *out_len);
+
+/* Saves models again and again, while they are edited: picovdb_saver_copy takes
+ * a copy, which takes about 10 ms, and picovdb_saver_write makes the file from
+ * it, on any thread. A saver keeps its last file and takes the parts that are
+ * the same from there, so a save after a small edit is quick. It does one call
+ * at a time. */
+typedef struct picovdb_saver picovdb_saver;
+
+int32_t picovdb_saver_create(picovdb_saver **out);
+void picovdb_saver_free(picovdb_saver *saver);
+
+/* Lets picovdb_saver_write share its work, as picovdb_set_jobs does for brushes. */
+void picovdb_saver_set_jobs(picovdb_saver *saver, picovdb_run run, void *context, uint32_t count);
+
+/* Copies models for the next file, with the options of picovdb_save. Call it where
+ * they are edited. They can change or go once this returns. */
+int32_t picovdb_saver_copy(picovdb_saver *saver, const picovdb_model *const *models,
+                           const char *const *names, uint32_t count, uint32_t max_levels);
+
+/* Writes the file of the last copy. *out stays with the saver, until it writes the
+ * next one or is freed. After an error the call can be tried again. Run it and its
+ * jobs at a lower priority than the brushes, or strokes stall while it runs. */
+int32_t picovdb_saver_write(picovdb_saver *saver, const uint8_t **out, size_t *out_len);
 
 typedef enum {
     PICOVDB_ADD = 0,
@@ -208,10 +235,6 @@ void picovdb_set_undo_limit(picovdb_model *model, size_t bytes);
  * which moves all of it and may take 30 ms. Call this between strokes, when there
  * is time, and that hardly ever happens. The changes have the whole array then. */
 int32_t picovdb_make_room(picovdb_model *model);
-
-/* Calls job(work, i) for each i below count, side by side if it can, and returns
- * once all calls have. dispatch_apply does that. */
-typedef void (*picovdb_run)(void *context, void (*job)(void *work, uint32_t i), void *work, uint32_t count);
 
 /* Lets smooth and move share their work between threads of the program: at most
  * count jobs at a time, such as one for each core. The library starts no threads

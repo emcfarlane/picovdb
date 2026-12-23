@@ -3,7 +3,7 @@
 
 import type { Format } from './picovdb.ts';
 
-const ABI_VERSION = 9;
+const ABI_VERSION = 10;
 
 /** picovdb_value_type, in order. */
 export const VALUE_TYPES: Format[] = ['f32', 'u8', 'u16', 'f16'];
@@ -21,7 +21,10 @@ export interface Exports {
   picovdb_model_open(file: number, len: number, name: number, valueType: number, out: number): number;
   picovdb_model_create(halfWidth: number, valueType: number, out: number): number;
   picovdb_model_free(model: number): void;
-  picovdb_save(models: number, names: number, count: number, maxLevels: number, out: number, outLen: number): number;
+  picovdb_saver_create(out: number): number;
+  picovdb_saver_free(saver: number): void;
+  picovdb_saver_copy(saver: number, models: number, names: number, count: number, maxLevels: number): number;
+  picovdb_saver_write(saver: number, out: number, outLen: number): number;
   picovdb_stroke(model: number, brush: number, dabs: number, count: number): number;
   picovdb_stroke_end(model: number): void;
   picovdb_trace(model: number, origin: number, direction: number, maxDistance: number, when: number, out: number): number;

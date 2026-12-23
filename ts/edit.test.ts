@@ -184,6 +184,17 @@ test.skipIf(!wasm)('models of one editor are saved together', async () => {
   using again = editor.open(bytes, { name: 'Arm é' });
   expect(Buffer.from(editor.save({ body, 'Arm é': again }))).toEqual(Buffer.from(bytes));
 
+  // A saver takes what is the same from its last file.
+  using saver = editor.saver();
+  arm.endStroke();
+  for (let i = 0; i < 3; i++) {
+    expect(Buffer.from(saver.save({ body, 'Arm é': arm }))).toEqual(Buffer.from(editor.save({ body, 'Arm é': arm })));
+    if (i == 0) arm.stroke({ kind: 'carve' }, [{ from: [530, 0, -500], radius: 3 }]);
+    arm.endStroke();
+    if (i == 1) arm.undo();
+  }
+  expect(Buffer.from(saver.save({ body, 'Arm é': arm }))).toEqual(Buffer.from(bytes));
+
   using finer = editor.open(bytes, { format: 'u16' });
   const [grid] = (await decodePicoVDB(editor.save({ '': finer }))).grids;
   expect([gridType(grid).format, grid.outside]).toEqual(['u16', 2]);
@@ -196,6 +207,10 @@ test.skipIf(!wasm)('models of one editor are saved together', async () => {
   expect(() => arm.array(99)).toThrow('no array');
   const other = (await Editor.load()).create();
   expect(() => editor.save({ other })).toThrow('another editor');
+  const freed = editor.saver();
+  freed.free();
+  expect(() => freed.save({ body })).toThrow('freed');
+  freed.free();
   other.free();
   expect(() => other.undo()).toThrow('freed');
 });

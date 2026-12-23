@@ -44,12 +44,13 @@ pub const Jobs = struct {
     }
 };
 
-/// Runs each job in a thread of its own, for the tests.
+/// Runs each job in a thread of its own, for the tests. Their stacks are as
+/// small as those that apps on Apple's systems get for this.
 pub fn threads(count: u32) Jobs {
     return .{ .count = count, .run = struct {
         fn run(_: ?*anyopaque, job: Jobs.Job, work: *anyopaque, jobs: u32) callconv(.c) void {
             var own: [64]std.Thread = undefined;
-            for (own[0..jobs], 0..) |*thread, i| thread.* = std.Thread.spawn(.{}, struct {
+            for (own[0..jobs], 0..) |*thread, i| thread.* = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, struct {
                 fn call(of: Jobs.Job, on: *anyopaque, index: u32) void {
                     of(on, index);
                 }

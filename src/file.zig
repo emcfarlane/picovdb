@@ -9,6 +9,7 @@ const flate = std.compress.flate;
 const Allocator = std.mem.Allocator;
 const picovdb = @import("picovdb.zig");
 const laze = @import("laze.zig");
+const Jobs = @import("jobs.zig").Jobs;
 const pvdb = @import("gen/file.zig");
 
 pub const VERSION = 1;
@@ -357,16 +358,39 @@ pub const EncodeError = error{FileTooLarge} || Allocator.Error;
 /// Writes a file. All levels of a grid must have the same kind of values, the
 /// same channels, and all or none of them paint.
 pub fn encode(gpa: Allocator, file: *const picovdb.File, compression: Compression) EncodeError![]u8 {
+    var written = try encodeAfter(gpa, .{}, file, compression, &.{});
+    written.blocks.deinit(gpa);
+    return written.bytes;
+}
+
+/// A file, and where its blocks are.
+pub const Written = struct {
+    bytes: []u8 = &.{},
+    blocks: std.AutoHashMapUnmanaged(Hash, Range) = .empty,
+
+    /// Of a block before it is compressed. No two blocks that differ will have
+    /// the same 128 bits.
+    const Hash = [2]u64;
+    const Range = struct { start: usize, size: u32 };
+
+    pub fn deinit(self: *Written, gpa: Allocator) void {
+        gpa.free(self.bytes);
+        self.blocks.deinit(gpa);
+    }
+
+    fn hash(block: []const u8) Hash {
+        return .{ std.hash.Wyhash.hash(0, block), std.hash.Wyhash.hash(1, block) };
+    }
+};
+
+/// Writes a file as encode does, and takes the blocks that are the same as in
+/// another file with this compression from there. Jobs that run side by side
+/// allocate too, so `gpa` has to allow that.
+pub fn encodeAfter(gpa: Allocator, jobs: Jobs, file: *const picovdb.File, compression: Compression, last: *const Written) EncodeError!Written {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var encoder: Encoder = .{
-        .gpa = gpa,
-        .file = file,
-        .window = if (compression == .gzip) try arena.alloc(u8, flate.max_window_len) else null,
-    };
-    defer encoder.deinit();
     const grids = try arena.alloc(GridEntry, file.names.items.len);
     var most_levels: usize = 0;
     for (grids, file.names.items, 0..) |*entry, name, i| {
@@ -390,17 +414,55 @@ pub fn encode(gpa: Allocator, file: *const picovdb.File, compression: Compressio
         most_levels = @max(most_levels, levels.items.len);
     }
     // The coarsest level of every grid comes first, so a reader has something to show early.
+    var uppers: std.ArrayList(UpperEntry) = .empty;
+    var regions: std.ArrayList(RegionEntry) = .empty;
     for (0..most_levels) |n| {
         for (grids) |*entry| {
-            if (n < entry.levels.len) try encoder.writeLevel(&entry.levels[entry.levels.len - 1 - n]);
+            if (n >= entry.levels.len) continue;
+            const level = &entry.levels[entry.levels.len - 1 - n];
+            for (level.uppers, level.grid.upper_start..) |*head, i| {
+                const upper = &file.uppers.items[i];
+                const lowers = file.lowers.items[upper.lower_base..][0..picovdb.countWords(&upper.words).children];
+                try uppers.append(arena, .{ .level = level, .upper = upper, .head = head, .first_region = regions.items.len, .regions = lowers.len });
+                head.* = .{ .origin = picovdb.keyToCoord(file.roots.items[i].key), .size = 0, .offset = 0, .regions = 0 };
+                for (lowers) |*lower| try regions.append(arena, .{ .level = level, .lower = lower });
+            }
         }
     }
 
+    const lanes = try arena.alloc(Lane, jobs.count);
+    for (lanes) |*lane| lane.* = .{ .arena = .init(gpa), .deflate = undefined, .window = undefined };
+    defer for (lanes) |*lane| lane.arena.deinit();
+    defer for (regions.items) |*entry| entry.piece.deinit(gpa);
+    defer for (uppers.items) |*entry| entry.piece.deinit(gpa);
+    const packer: Packer = .{ .gpa = gpa, .file = file, .compression = compression, .last = last, .lanes = lanes };
+    jobs.each(regions.items.len, 1, PackAll(RegionEntry){ .packer = &packer, .entries = regions.items });
+    var regions_size: u64 = 0;
+    for (uppers.items) |*entry| {
+        entry.head.regions = regions_size;
+        for (regions.items[entry.first_region..][0..entry.regions]) |*region| regions_size += try region.piece.finish();
+    }
+    // An upper block has the sizes of its regions.
+    jobs.each(uppers.items.len, 1, PackAll(UpperEntry){ .packer = &.{ .gpa = gpa, .file = file, .compression = compression, .last = last, .lanes = lanes, .regions = regions.items }, .entries = uppers.items });
+    var uppers_size: u64 = 0;
+    for (uppers.items) |*entry| {
+        entry.head.offset = uppers_size;
+        entry.head.size = try entry.piece.finish();
+        uppers_size += entry.head.size;
+    }
+
     // The offsets don't change the size of the head.
-    const uppers = (try writeHead(arena, grids, compression, 0, 0)).len;
-    const regions = uppers + encoder.uppers.items.len;
-    const head = try writeHead(arena, grids, compression, uppers, regions);
-    return std.mem.concat(gpa, u8, &.{ head, encoder.uppers.items, encoder.regions.items });
+    const head_size = (try writeHead(arena, grids, compression, 0, 0)).len;
+    const head = try writeHead(arena, grids, compression, head_size, head_size + uppers_size);
+    const size = std.math.cast(usize, head_size + uppers_size + regions_size) orelse return error.FileTooLarge;
+    var written: Written = .{ .bytes = try gpa.alloc(u8, size) };
+    errdefer written.deinit(gpa);
+    try written.blocks.ensureTotalCapacity(gpa, @intCast(uppers.items.len + regions.items.len));
+    @memcpy(written.bytes[0..head_size], head);
+    var start = head_size;
+    for (uppers.items) |*entry| start = entry.piece.write(&written, start, last);
+    for (regions.items) |*entry| start = entry.piece.write(&written, start, last);
+    return written;
 }
 
 const GridEntry = struct { name: []const u8, levels: []const LevelEntry };
@@ -472,74 +534,184 @@ fn writeHead(arena: Allocator, entries: []const GridEntry, compression: Compress
     return bytes;
 }
 
-const Encoder = struct {
+/// A block to write.
+const Piece = struct {
+    hash: Written.Hash = undefined,
+    /// Where it is in the last file, or its own bytes.
+    from: union(enum) { last: Written.Range, own: []u8, failed: EncodeError } = .{ .own = &.{} },
+
+    fn deinit(self: *Piece, gpa: Allocator) void {
+        if (self.from == .own) gpa.free(self.from.own);
+    }
+
+    /// Its size, or what went wrong.
+    fn finish(self: *const Piece) EncodeError!u32 {
+        return switch (self.from) {
+            .last => |range| range.size,
+            .own => |bytes| std.math.cast(u32, bytes.len) orelse error.FileTooLarge,
+            .failed => |err| err,
+        };
+    }
+
+    /// Returns where the next one starts.
+    fn write(self: *const Piece, to: *Written, start: usize, last: *const Written) usize {
+        const bytes = switch (self.from) {
+            .last => |range| last.bytes[range.start..][0..range.size],
+            .own => |own| own,
+            .failed => unreachable,
+        };
+        @memcpy(to.bytes[start..][0..bytes.len], bytes);
+        to.blocks.putAssumeCapacity(self.hash, .{ .start = start, .size = @intCast(bytes.len) });
+        return start + bytes.len;
+    }
+};
+
+const RegionEntry = struct {
+    level: *const LevelEntry,
+    lower: *const picovdb.Lower,
+    piece: Piece = .{},
+    head: pvdb.Region = undefined,
+};
+const UpperEntry = struct {
+    level: *const LevelEntry,
+    upper: *const picovdb.Upper,
+    /// What the head of the file says about it.
+    head: *pvdb.Upper,
+    first_region: usize,
+    regions: usize,
+    piece: Piece = .{},
+};
+
+/// Does what flate.Compress.init does, in place. That one returns 224 KB by value,
+/// with up to three copies on the stack, and threads may have only 512 KB.
+fn startGzip(deflate: *flate.Compress, output: *std.Io.Writer, window: []u8) std.Io.Writer.Error!void {
+    const vtable = comptime made: {
+        var header: [32]u8 = undefined;
+        var to: std.Io.Writer = .fixed(&header);
+        var buffer: [flate.max_window_len]u8 = undefined;
+        const other = flate.Compress.init(&to, &buffer, .gzip, .default) catch unreachable;
+        break :made other.writer.vtable;
+    };
+    comptime std.debug.assert(std.meta.fieldNames(flate.Compress).len == 9); // all are set here
+    try output.writeAll(flate.Container.gzip.header());
+    deflate.writer = .{ .buffer = window, .vtable = vtable };
+    deflate.history_len = 0;
+    deflate.history_end_unhashed = false;
+    deflate.bit_writer = .init(output);
+    const tokens = &deflate.buffered_tokens;
+    tokens.pos = 0;
+    tokens.n = 0;
+    @memset(&tokens.lit_freqs, 0);
+    @memset(&tokens.dist_freqs, 0);
+    @memset(&deflate.lookup.head, .{ .value = std.math.maxInt(u15), .is_null = true });
+    deflate.lookup.chain_pos = std.math.maxInt(u15);
+    deflate.container = .gzip;
+    deflate.opts = .default;
+    deflate.hasher = .init(.gzip);
+}
+
+test "blocks are compressed as by the standard library" {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(4);
+    const block = try gpa.alloc(u8, 200_000);
+    defer gpa.free(block);
+    for (block, 0..) |*byte, i| byte.* = if (i % 1000 < 700) prng.random().uintLessThan(u8, 9) else @truncate(i / 1000);
+    const lane = try gpa.create(Lane);
+    defer gpa.destroy(lane);
+    @memset(std.mem.asBytes(&lane.deflate), 0xaa); // as after another block
+    var outputs: [2]std.Io.Writer.Allocating = .{ .init(gpa), .init(gpa) };
+    defer for (&outputs) |*output| output.deinit();
+    for (&outputs, 0..) |*output, i| {
+        try output.ensureUnusedCapacity(64);
+        if (i == 0) lane.deflate = try .init(&output.writer, &lane.window, .gzip, .default) else try startGzip(&lane.deflate, &output.writer, &lane.window);
+        try lane.deflate.writer.writeAll(block);
+        try lane.deflate.finish();
+    }
+    try testing.expectEqualSlices(u8, outputs[0].written(), outputs[1].written());
+}
+
+/// What a job needs to pack blocks. It is large, and threads have small stacks.
+const Lane = struct {
+    /// For one block at a time.
+    arena: std.heap.ArenaAllocator,
+    deflate: flate.Compress,
+    window: [flate.max_window_len]u8,
+};
+
+/// Packs blocks side by side.
+fn PackAll(comptime Entry: type) type {
+    return struct {
+        packer: *const Packer,
+        entries: []Entry,
+
+        pub fn run(self: @This(), lane: usize, first: usize, end: usize) void {
+            for (self.entries[first..end]) |*entry| {
+                self.packer.pack(&self.packer.lanes[lane], entry) catch |err| {
+                    entry.piece.from = .{ .failed = err };
+                };
+            }
+        }
+    };
+}
+
+const Packer = struct {
     gpa: Allocator,
     file: *const picovdb.File,
-    window: ?[]u8,
-    /// The upper blocks come before all region blocks, so that one read right
-    /// after the head finds where everything is.
-    uppers: std.ArrayList(u8) = .empty,
-    regions: std.ArrayList(u8) = .empty,
+    compression: Compression,
+    last: *const Written,
+    lanes: []Lane,
+    /// Those of all levels, once they are packed.
+    regions: []const RegionEntry = &.{},
 
-    fn deinit(self: *Encoder) void {
-        self.uppers.deinit(self.gpa);
-        self.regions.deinit(self.gpa);
-    }
-
-    /// Adds a block to a list, and returns its size.
-    fn append(self: *Encoder, out: *std.ArrayList(u8), block: []const u8) EncodeError!u32 {
-        const start = out.items.len;
-        if (self.window) |window| {
-            var output: std.Io.Writer.Allocating = .fromArrayList(self.gpa, out);
-            defer out.* = output.toArrayList();
-            compress(&output, window, block) catch return error.OutOfMemory;
+    fn pack(self: *const Packer, lane: *Lane, entry: anytype) EncodeError!void {
+        _ = lane.arena.reset(.retain_capacity);
+        const arena = lane.arena.allocator();
+        const block = if (@TypeOf(entry) == *RegionEntry) try self.regionBlock(arena, entry) else try self.upperBlock(arena, entry);
+        entry.piece.hash = Written.hash(block);
+        if (self.last.blocks.get(entry.piece.hash)) |range| {
+            entry.piece.from = .{ .last = range };
+        } else if (self.compression == .none) {
+            entry.piece.from = .{ .own = try self.gpa.dupe(u8, block) };
         } else {
-            try out.appendSlice(self.gpa, block);
+            var output: std.Io.Writer.Allocating = .init(self.gpa);
+            defer output.deinit();
+            compress(&output, lane, block) catch return error.OutOfMemory;
+            entry.piece.from = .{ .own = try output.toOwnedSlice() };
         }
-        return std.math.cast(u32, out.items.len - start) orelse error.FileTooLarge;
     }
 
-    fn compress(output: *std.Io.Writer.Allocating, window: []u8, block: []const u8) !void {
+    fn compress(output: *std.Io.Writer.Allocating, lane: *Lane, block: []const u8) !void {
         try output.ensureUnusedCapacity(64);
-        var deflate: flate.Compress = try .init(&output.writer, window, .gzip, .default);
-        try deflate.writer.writeAll(block);
-        try deflate.finish();
+        try startGzip(&lane.deflate, &output.writer, &lane.window);
+        try lane.deflate.writer.writeAll(block);
+        try lane.deflate.finish();
     }
 
-    fn writeLevel(self: *Encoder, level: *const LevelEntry) EncodeError!void {
-        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
-        defer scratch_state.deinit();
-        const scratch = scratch_state.allocator();
-
-        const grid = level.grid;
-        for (level.uppers, self.file.roots.items[grid.upper_start..][0..grid.upper_count], self.file.uppers.items[grid.upper_start..][0..grid.upper_count]) |*entry, root, *upper| {
-            _ = scratch_state.reset(.retain_capacity);
-            entry.* = .{ .origin = picovdb.keyToCoord(root.key), .size = 0, .offset = 0, .regions = self.regions.items.len };
-            const counts = picovdb.countWords(&upper.words);
-            var writer: laze.Writer = try .init(scratch, pvdb.UpperBlock);
-            const masks = joinMasks(1024, &upper.words);
-            const regions = try scratch.alloc(pvdb.Region, counts.children);
-            for (regions, self.file.lowers.items[upper.lower_base..][0..counts.children]) |*region, *lower| region.* = try self.writeRegion(level, lower);
-            var values: ValueWriters = try .init(scratch, self.file, level, .{ .children = 0, .values = counts.values });
-            values.tiles(upper.tile_base, counts.values);
-            const block: pvdb.UpperBlock = .{
-                .masks = try writer.list(u32, &masks),
-                .regions = try writer.list(pvdb.Region, regions),
-                .channels = try values.finish(scratch, &writer),
-            };
-            entry.offset = self.uppers.items.len;
-            entry.size = try self.append(&self.uppers, writer.finish(block));
+    fn upperBlock(self: *const Packer, arena: Allocator, entry: *const UpperEntry) EncodeError![]const u8 {
+        const upper = entry.upper;
+        const counts = picovdb.countWords(&upper.words);
+        var writer: laze.Writer = try .init(arena, pvdb.UpperBlock);
+        const masks = joinMasks(1024, &upper.words);
+        const regions = try arena.alloc(pvdb.Region, entry.regions);
+        for (regions, self.regions[entry.first_region..][0..entry.regions]) |*region, *from| {
+            region.* = from.head;
+            region.size = try from.piece.finish();
         }
+        var values: ValueWriters = try .init(arena, self.file, entry.level, .{ .children = 0, .values = counts.values });
+        values.tiles(upper.tile_base, counts.values);
+        return writer.finish(pvdb.UpperBlock{
+            .masks = try writer.list(u32, &masks),
+            .regions = try writer.list(pvdb.Region, regions),
+            .channels = try values.finish(arena, &writer),
+        });
     }
 
-    fn writeRegion(self: *Encoder, level: *const LevelEntry, lower: *const picovdb.Lower) EncodeError!pvdb.Region {
-        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-
+    fn regionBlock(self: *const Packer, arena: Allocator, entry: *RegionEntry) EncodeError![]const u8 {
+        const lower = entry.lower;
         const counts = picovdb.countWords(&lower.words);
         const leaves = self.file.leaves.items[lower.leaf_base..][0..counts.children];
-        var region: pvdb.Region = .{ .size = 0, .leaves = counts.children, .values = counts.values, .surface = 0 };
+        const region = &entry.head;
+        region.* = .{ .size = 0, .leaves = counts.children, .values = counts.values, .surface = 0 };
         const leaf_masks = try arena.alloc([32]u32, leaves.len);
         for (leaf_masks, leaves) |*to, *leaf| {
             to.* = joinMasks(16, &leaf.words);
@@ -547,19 +719,17 @@ const Encoder = struct {
             region.values += in_leaf.values;
             region.surface += in_leaf.children;
         }
-        var values: ValueWriters = try .init(arena, self.file, level, .{ .children = region.surface, .values = region.values });
+        var values: ValueWriters = try .init(arena, self.file, entry.level, .{ .children = region.surface, .values = region.values });
         values.tiles(lower.tile_base, counts.values);
         for (leaves) |*leaf| values.leaf(leaf);
 
         var writer: laze.Writer = try .init(arena, pvdb.RegionBlock);
         const masks = joinMasks(128, &lower.words);
-        const block: pvdb.RegionBlock = .{
+        return writer.finish(pvdb.RegionBlock{
             .masks = try writer.list(u32, &masks),
             .leaves = try writer.list(u32, @ptrCast(leaf_masks)),
             .channels = try values.finish(arena, &writer),
-        };
-        region.size = try self.append(&self.regions, writer.finish(block));
-        return region;
+        });
     }
 };
 

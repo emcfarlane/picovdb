@@ -22,7 +22,12 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
-pub const ABI_VERSION: u32 = 9;
+pub const ABI_VERSION: u32 = 10;
+
+/// For savers. Each save takes and gives back many large blocks. The malloc of
+/// macOS keeps those, so a program would grow by 50 MB with each save of a large
+/// model, up to 1 GB.
+const pages: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm()) gpa else std.heap.page_allocator;
 
 // Error codes: 0 is success, negatives map to strings via picovdb_error_string.
 pub const ERROR_PARSE: i32 = -1;
@@ -346,11 +351,49 @@ export fn picovdb_save(models: [*]const *const picovdb.Model, names: [*]const [*
 }
 
 fn save(models: []const *const picovdb.Model, names: []const [*:0]const u8, max_levels: u32) ![]u8 {
-    var file: picovdb.File = .{};
-    defer file.deinit(gpa);
-    for (models, names) |model, name| try model.save(&file, std.mem.span(name));
-    try picovdb.addLevels(gpa, .{}, &file, max_levels);
-    return picovdb.encode(gpa, &file, .gzip);
+    var saver: picovdb.Saver = .{ .gpa = pages };
+    defer saver.deinit();
+    try copyTo(&saver, models, names, max_levels);
+    return gpa.dupe(u8, try saver.write()); // for picovdb_free
+}
+
+fn copyTo(saver: *picovdb.Saver, models: []const *const picovdb.Model, names: []const [*:0]const u8, max_levels: u32) !void {
+    const slices = try gpa.alloc([]const u8, names.len);
+    defer gpa.free(slices);
+    for (slices, names) |*slice, name| slice.* = std.mem.span(name);
+    try saver.copy(models, slices, max_levels);
+}
+
+export fn picovdb_saver_create(out: *?*picovdb.Saver) i32 {
+    out.* = null;
+    const saver = gpa.create(picovdb.Saver) catch |err| return mapError(err);
+    saver.* = .{ .gpa = pages };
+    out.* = saver;
+    return 0;
+}
+
+export fn picovdb_saver_free(saver: ?*picovdb.Saver) void {
+    const own = saver orelse return;
+    own.deinit();
+    gpa.destroy(own);
+}
+
+export fn picovdb_saver_set_jobs(saver: *picovdb.Saver, run: ?picovdb.Jobs.Run, context: ?*anyopaque, count: u32) void {
+    saver.jobs = .{ .run = run, .context = context, .count = @max(count, 1) };
+}
+
+export fn picovdb_saver_copy(saver: *picovdb.Saver, models: [*]const *const picovdb.Model, names: [*]const [*:0]const u8, count: u32, max_levels: u32) i32 {
+    copyTo(saver, models[0..count], names[0..count], max_levels) catch |err| return mapError(err);
+    return 0;
+}
+
+export fn picovdb_saver_write(saver: *picovdb.Saver, out: *?[*]const u8, out_len: *usize) i32 {
+    out.* = null;
+    out_len.* = 0;
+    const bytes = saver.write() catch |err| return mapError(err);
+    out.* = bytes.ptr;
+    out_len.* = bytes.len;
+    return 0;
 }
 
 export fn picovdb_stroke(model: *picovdb.Model, brush: *const Brush, dabs: [*]const picovdb.model.Dab, count: u32) i32 {
@@ -609,6 +652,17 @@ test "models are edited and saved through C" {
     var bytes: ?[*]u8 = null;
     try std.testing.expectEqual(0, picovdb_save(&.{ arms.?, body.? }, &.{ "arms", "body" }, 2, 0, &bytes, &len));
     defer picovdb_free(bytes.?, len);
+    var saver: ?*picovdb.Saver = null;
+    try std.testing.expectEqual(0, picovdb_saver_create(&saver));
+    defer picovdb_saver_free(saver);
+    picovdb_saver_set_jobs(saver.?, null, null, 0);
+    for (0..2) |_| {
+        try std.testing.expectEqual(0, picovdb_saver_copy(saver.?, &.{ arms.?, body.? }, &.{ "arms", "body" }, 2, 0));
+        var same: ?[*]const u8 = null;
+        var same_len: usize = 0;
+        try std.testing.expectEqual(0, picovdb_saver_write(saver.?, &same, &same_len));
+        try std.testing.expectEqualSlices(u8, bytes.?[0..len], same.?[0..same_len]);
+    }
     var again: ?*picovdb.Model = null;
     try std.testing.expectEqual(0, picovdb_model_open(bytes.?, len, "body", .keep, &again));
     try std.testing.expectEqual(2, again.?.file.grids.items[0].outside);
@@ -635,4 +689,5 @@ test "models are edited and saved through C" {
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stroke(arms.?, &add, &bad, 1));
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_channel(arms.?, "gloss", .u8, 1, &.{0}, &gloss));
     picovdb_model_free(null);
+    picovdb_saver_free(null);
 }

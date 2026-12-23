@@ -115,18 +115,59 @@ export class Editor {
   }
 
   /** Writes models of this editor to one file, by name. maxLevels limits the coarser levels of each. */
-  save(models: Record<string, Model>, { maxLevels = Infinity }: { maxLevels?: number } = {}): Uint8Array<ArrayBuffer> {
+  save(models: Record<string, Model>, options: SaveOptions = {}): Uint8Array<ArrayBuffer> {
+    using saver = this.saver();
+    return saver.save(models, options);
+  }
+
+  /** For an app that saves its models again and again. */
+  saver(): Saver {
+    return new Saver(this.ex);
+  }
+}
+
+export interface SaveOptions {
+  maxLevels?: number;
+}
+
+/**
+ * Saves models of an editor again and again. It keeps its last file, and takes
+ * the parts that are the same from there. Free it after use.
+ */
+export class Saver {
+  private readonly ex: Exports;
+  private pointer: number;
+
+  /** @internal */
+  constructor(ex: Exports) {
+    using memory = new Staged(ex);
+    const out = memory.words([0]);
+    check(ex, 'saver', ex.picovdb_saver_create(out));
+    this.ex = ex;
+    this.pointer = new Uint32Array(ex.memory.buffer, out, 1)[0];
+  }
+
+  save(models: Record<string, Model>, { maxLevels = Infinity }: SaveOptions = {}): Uint8Array<ArrayBuffer> {
+    if (!this.pointer) throw new Error('the saver was freed');
     using memory = new Staged(this.ex);
     const own = Object.values(models);
     if (own.some((model) => model.ex !== this.ex)) throw new Error('a model of another editor');
     const pointers = memory.words(own.map((model) => model.ptr));
     const names = memory.words(Object.keys(models).map((name) => memory.string(name)));
+    check(this.ex, 'save', this.ex.picovdb_saver_copy(this.pointer, pointers, names, own.length, Math.min(maxLevels, 0xffffffff)));
     const out = memory.words([0, 0]);
-    check(this.ex, 'save', this.ex.picovdb_save(pointers, names, own.length, Math.min(maxLevels, 0xffffffff), out, out + 4));
+    check(this.ex, 'save', this.ex.picovdb_saver_write(this.pointer, out, out + 4));
     const [ptr, len] = new Uint32Array(this.ex.memory.buffer, out, 2);
-    const file = new Uint8Array(this.ex.memory.buffer, ptr, len).slice();
-    this.ex.picovdb_free(ptr, len);
-    return file;
+    return new Uint8Array(this.ex.memory.buffer, ptr, len).slice();
+  }
+
+  free(): void {
+    this.ex.picovdb_saver_free(this.pointer);
+    this.pointer = 0;
+  }
+
+  [Symbol.dispose](): void {
+    this.free();
   }
 }
 
