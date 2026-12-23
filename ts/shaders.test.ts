@@ -3,7 +3,7 @@
 import { expect, test } from 'bun:test';
 import { hasWebGPU, requestDevice } from './gpu/device.ts';
 import { Space, color, sphere, type Solid } from './model.ts';
-import { FORMATS, joinFiles, joinLevels, storedAs, traceRays, uploadFile, type Ray } from './gpu/test_util.ts';
+import { FORMATS, intersectCells, joinFiles, joinLevels, mulberry32, storedAs, traceRays, uploadFile, type Ray } from './gpu/test_util.ts';
 import { decodePicoVDB, encodePicoVDB, type PicoVDBFile } from './picovdb.ts';
 
 const gpu = await hasWebGPU();
@@ -31,6 +31,35 @@ test.skipIf(!gpu)('rays hit a sphere at its surface, within their range', async 
   for (const r of [short, shorter, miss, behind]) expect(r.distance).toBe(-1);
   expect(hit.value).toBe(3);
   expect(inside.value).toBe(-3);
+});
+
+test.skipIf(!gpu)('rays hit curved cells whose cubic term is only rounding', async () => {
+  const random = mulberry32(5);
+  const some = () => random() * 2 - 1;
+  const cells = [];
+  const expected: number[] = [];
+  while (cells.length < 100_000) {
+    // Without a term in xyz the distance is a quadratic along a ray.
+    const [a, b, c, d, e, f, g] = Array.from({ length: 7 }, some);
+    const distance = (x: number, y: number, z: number) => a + b * x + c * y + d * z + e * x * y + f * y * z + g * x * z;
+    const way = [some(), some(), some()];
+    const dir = way.map((v) => v / Math.hypot(...way)) as Ray['dir'];
+    const origin = [random(), random(), random()] as Ray['origin'];
+    const tmax = Math.min(...dir.map((v, axis) => ((v > 0 ? 1 : 0) - origin[axis]) / v));
+    const at = (t: number) => distance(origin[0] + dir[0] * t, origin[1] + dir[1] * t, origin[2] + dir[2] * t);
+    const slope = (at(1) - at(-1)) / 2;
+    const bend = (at(1) + at(-1)) / 2 - at(0);
+    const turn = -slope / (2 * bend);
+    // Rounding decides whether a ray hits that only just touches the surface.
+    if (at(0) < 0.01 || [tmax, turn].some((t) => Math.abs(at(t)) < 0.01)) continue;
+    const half = Math.sqrt(slope * slope - 4 * bend * at(0)) / (2 * Math.abs(bend));
+    expected.push([turn - half, turn + half].find((t) => t > 0 && t < tmax) ?? -1);
+    cells.push({ origin, dir, tmax, corners: [0, 1, 2, 3, 4, 5, 6, 7].map((n) => distance(n >> 2, (n >> 1) & 1, n & 1)) });
+  }
+  const found = await intersectCells(await requestDevice(), cells);
+  expect(expected.filter((t, i) => t < 0 !== found[i] < 0)).toEqual([]);
+  // A few steps of Newton leave this much where a ray is nearly along the surface.
+  expect(Math.max(...expected.map((t, i) => Math.abs(t - found[i])))).toBeLessThan(0.05);
 });
 
 test.skipIf(!gpu)('unused roots are not tiles', async () => {

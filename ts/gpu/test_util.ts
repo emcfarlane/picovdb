@@ -450,6 +450,29 @@ export async function marchRays(device: GPUDevice, arrays: GPUBuffer[], rays: (R
   return rays.map((_, i) => ({ depth: out[i * 4], limited: out[i * 4 + 1], steps: words[i * 4 + 2], isInOrder: words[i * 4 + 3] === 1 }));
 }
 
+const cellWgsl = /* wgsl */ `
+@group(0) @binding(7) var<storage, read_write> results: array<f32>;
+@group(0) @binding(8) var<storage> corners: array<PicoVDBStencil>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= arrayLength(&results)) { return; }
+    let ray = rays[id.x];
+    let hit = picovdbVoxelIntersect(ray[0].xyz, ray[1].xyz, ray[1].w, corners[id.x]);
+    results[id.x] = select(-1.0, hit.t, hit.hit);
+}
+`;
+
+/** How far each ray goes in a cell of its own before it meets the surface, or -1. The values at the corners are in the order of PicoVDBStencil. */
+export async function intersectCells(device: GPUDevice, cells: { origin: P; dir: P; tmax: number; corners: number[] }[]): Promise<Float32Array> {
+  const floats = (values: number[]) => createU32Buffer(device, new Uint32Array(new Float32Array(values).buffer));
+  const results = createU32Buffer(device, new Uint32Array(cells.length));
+  const kernels = new Kernels(device, 'cells', raysWgsl + cellWgsl + picovdbWgsl);
+  const rays = floats(cells.flatMap((c) => [...c.origin, 0, ...c.dir, c.tmax, 0, 0, 0, 0]));
+  submitPass(device, (pass) => kernels.dispatch(pass, 'main', Math.ceil(cells.length / 64), { 6: rays, 7: results, 8: floats(cells.flatMap((c) => c.corners)) }));
+  return new Float32Array((await readBackU32(device, results, cells.length)).buffer);
+}
+
 /** One pipeline of each per device, since they take a while to compile. */
 const tracers = new WeakMap<GPUDevice, Kernels>();
 const marchers = new WeakMap<GPUDevice, Kernels>();

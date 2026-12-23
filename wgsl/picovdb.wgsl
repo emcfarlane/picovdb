@@ -963,11 +963,12 @@ fn picovdbVoxelIntersect(
 
     if (abs(qA) > 1e-8) {
         let disc = qB * qB - 4.0 * qA * qC;
-        if (disc >= 0.0) {
-            let inv2A = 0.5 / qA;
-            let sqrtDisc = sqrt(disc);
-            let ra = (-qB - sqrtDisc) * inv2A;
-            let rb = (-qB + sqrtDisc) * inv2A;
+        if (disc > 0.0) {
+            // qB and the root have the same sign here, so they never cancel. In
+            // a cell where qA is only rounding that would leave a root of noise.
+            let q = -0.5 * (qB + select(-1.0, 1.0, qB >= 0.0) * sqrt(disc));
+            let ra = q / qA;
+            let rb = qC / q;
             r0 = min(ra, rb);
             r1 = max(ra, rb);
         }
