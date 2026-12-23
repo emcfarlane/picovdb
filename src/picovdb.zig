@@ -158,6 +158,12 @@ pub const File = struct {
         return grid.value_min + stored * grid.value_scale;
     }
 
+    /// The stored values of a run, which has to be in this format.
+    pub fn valuesAs(self: *const File, comptime format: Format, first: u32, count: u32) []Stored(format) {
+        const size = @sizeOf(Stored(format));
+        return @alignCast(std.mem.bytesAsSlice(Stored(format), self.values.items[@as(usize, first) * size ..][0 .. @as(usize, count) * size]));
+    }
+
     /// The colors of a run of surface voxels of a painted grid, by index of
     /// Accessor.surfaceIndex.
     pub fn colorsOf(self: *const File, grid: *const Grid, start: u32, count: u32) []const Color {

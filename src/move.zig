@@ -18,7 +18,7 @@ const smooth = @import("smooth.zig");
 const lesser = picovdb.lesser;
 const greater = picovdb.greater;
 const Dab = @import("model.zig").Dab;
-const Block = smooth.Block;
+const Block = @import("area.zig").Block;
 
 /// No voxel that valueAt reads is further from the point.
 pub const STENCIL = 2 * @sqrt(3.0);

@@ -14,6 +14,10 @@ const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const picovdb = @import("picovdb.zig");
 const Jobs = @import("jobs.zig").Jobs;
+const areas = @import("area.zig");
+const Area = areas.Area;
+const Block = areas.Block;
+const Eight = areas.Eight;
 const lesser = picovdb.lesser;
 const greater = picovdb.greater;
 const Dab = @import("model.zig").Dab;
@@ -112,226 +116,73 @@ pub fn step(comptime n: comptime_int, value: @Vector(n, f32), around: *const [3]
     return lesser(n, greater(n, next, @splat(inside)), @splat(outside));
 }
 
-pub const Block = [512]f32;
+/// Smooths the work of an area.
+pub fn apply(area: *Area, jobs: Jobs, dabs: []const Dab, strength: f32, outside: f32, inside: f32) void {
+    jobs.each(area.work.items.len, Area.PART, First{ .area = area, .dabs = dabs, .strength = strength, .outside = outside, .inside = inside });
+    std.mem.swap(std.ArrayList(Block), &area.values, &area.next);
+    passes(area, jobs, step, outside, inside);
+}
 
-/// The leaves that a brush smooths or moves, and those next to them, which are
-/// only read.
-pub const Area = struct {
-    /// The block of each leaf of a region, or NOTHING, for each region here.
-    regions: std.AutoArrayHashMapUnmanaged([3]i32, void) = .empty,
-    blocks: std.ArrayList([16 * 16 * 16]u32) = .empty,
-    /// The leaf of each block.
-    leaves: std.ArrayList(Place) = .empty,
-    values: std.ArrayList(Block) = .empty,
-    next: std.ArrayList(Block) = .empty,
-    /// What the passes need to know about each voxel besides its value.
-    rest: std.ArrayList(Block) = .empty,
-    /// The blocks to change.
-    work: std.ArrayList(u32) = .empty,
-
-    pub const NOTHING = std.math.maxInt(u32);
-    pub const OUTSIDE = NOTHING - 1;
-    pub const INSIDE = NOTHING - 2;
-    /// Leaves that a thread takes at a time.
-    pub const PART = 16;
-
-    pub const Place = struct {
-        /// The first voxel.
-        leaf: [3]i32,
-        region: u32,
-        /// If its values may change.
-        is_work: bool,
-        /// If it has values of more than one kind.
-        is_mixed: bool = false,
-        /// The blocks of the leaves around it and its own, or a side: z counts
-        /// fastest, then y, then x. Only for work.
-        around: [27]u32 = undefined,
-    };
-
-    const Eight = @Vector(8, f32);
-    /// A leaf with a border of one voxel.
-    const Wide = [10 * 10 * 10]f32;
-
-    pub fn deinit(self: *Area, gpa: Allocator) void {
-        inline for (comptime std.meta.fieldNames(Area)) |name| @field(self, name).deinit(gpa);
-    }
-
-    pub fn clearRetainingCapacity(self: *Area) void {
-        inline for (comptime std.meta.fieldNames(Area)) |name| @field(self, name).clearRetainingCapacity();
-    }
-
-    pub fn clearAndFree(self: *Area, gpa: Allocator) void {
-        self.deinit(gpa);
-        self.* = .{};
-    }
-
-    /// The index of a region, which joins if it isn't here.
-    pub fn regionOf(self: *Area, gpa: Allocator, region: [3]i32) Allocator.Error!u32 {
-        const entry = try self.regions.getOrPut(gpa, region);
-        if (!entry.found_existing) {
-            errdefer _ = self.regions.pop();
-            try self.blocks.append(gpa, @splat(NOTHING));
-        }
-        return @intCast(entry.index);
-    }
-
-    pub fn add(self: *Area, gpa: Allocator, leaf: [3]i32, is_work: bool) Allocator.Error!void {
-        const region = try self.regionOf(gpa, regionAt(leaf));
-        const block = &self.blocks.items[region][picovdb.lowerCoordToOffset(leaf)];
-        try self.leaves.append(gpa, .{ .leaf = leaf, .region = region, .is_work = is_work });
-        block.* = @intCast(self.leaves.items.len - 1);
-    }
-
-    /// The block of a leaf, or NOTHING.
-    pub fn blockAt(self: *const Area, leaf: [3]i32) u32 {
-        const region = self.regions.getIndex(regionAt(leaf)) orelse return NOTHING;
-        return self.blocks.items[region][picovdb.lowerCoordToOffset(leaf)];
-    }
-
-    /// The blocks around a leaf and its own, or NOTHING.
-    pub fn around(self: *const Area, place: *const Place) [27]u32 {
-        var found: [27]u32 = undefined;
-        const slot = picovdb.lowerCoordToOffset(place.leaf);
-        const x, const y, const z = .{ slot >> 8, slot >> 4 & 15, slot & 15 };
-        if (x -% 1 < 14 and y -% 1 < 14 and z -% 1 < 14) {
-            const blocks = &self.blocks.items[place.region];
-            for (&found, 0..) |*to, n| to.* = blocks[slot + n / 9 * 256 + n / 3 % 3 * 16 + n % 3 - (256 + 16 + 1)];
-        } else {
-            for (&found, 0..) |*to, n| to.* = self.blockAt(nextTo(place.leaf, n));
-        }
-        return found;
-    }
-
-    /// The leaf that is number n of those around one.
-    pub fn nextTo(leaf: [3]i32, n: usize) [3]i32 {
-        return .{ leaf[0] + (@as(i32, @intCast(n / 9)) - 1) * 8, leaf[1] + (@as(i32, @intCast(n / 3 % 3)) - 1) * 8, leaf[2] + (@as(i32, @intCast(n % 3)) - 1) * 8 };
-    }
-
-    fn regionAt(leaf: [3]i32) [3]i32 {
-        return .{ leaf[0] & ~@as(i32, 127), leaf[1] & ~@as(i32, 127), leaf[2] & ~@as(i32, 127) };
-    }
-
-    /// Makes room for the values of all leaves.
-    pub fn reserve(self: *Area, gpa: Allocator) Allocator.Error!void {
-        inline for (.{ "values", "next", "rest" }) |name| try @field(self, name).resize(gpa, self.leaves.items.len);
-    }
-
-    /// Lists the work, once it is known.
-    pub fn listWork(self: *Area, gpa: Allocator) Allocator.Error!void {
-        try self.work.ensureTotalCapacity(gpa, self.leaves.items.len);
-        for (self.leaves.items, 0..) |*place, block| if (place.is_work) self.work.appendAssumeCapacity(@intCast(block));
-    }
-
-    /// Smooths the work.
-    pub fn smooth(self: *Area, jobs: Jobs, dabs: []const Dab, strength: f32, outside: f32, inside: f32) void {
-        jobs.each(self.work.items.len, PART, First{ .area = self, .dabs = dabs, .strength = strength, .outside = outside, .inside = inside });
-        std.mem.swap(std.ArrayList(Block), &self.values, &self.next);
-        self.passes(jobs, step, outside, inside);
-    }
-
-    /// Each pass gives a voxel the value that `next_value` works out from it,
-    /// its neighbors and `rest`. Blocks that are only read have to be in `next` too.
-    pub fn passes(self: *Area, jobs: Jobs, comptime next_value: anytype, outside: f32, inside: f32) void {
-        const Pass = struct {
-            area: *Area,
-            outside: f32,
-            inside: f32,
-
-            pub fn run(pass: @This(), _: usize, first: usize, end: usize) void {
-                const area = pass.area;
-                const least = @min(pullAway(1, @splat(pass.outside))[0], -pullAway(1, @splat(pass.inside))[0]);
-                var wide: Wide = undefined;
-                for (area.work.items[first..end]) |block| {
-                    area.widen(block, pass.outside, pass.inside, &wide);
-                    const next = &area.next.items[block];
-                    const rest = &area.rest.items[block];
-                    for (0..64) |row| {
-                        const at = rowOf(row);
-                        const value: Eight = wide[at..][0..8].*;
-                        const near = neighbors(&wide, at);
-                        const left_out: Eight = rest[row * 8 ..][0..8].*;
-                        // Many rows are out of the band, and stay as they are.
-                        const stays = isFlat(8, value, &near, pass.outside, pass.inside) and @reduce(.Max, @abs(left_out)) <= least;
-                        next[row * 8 ..][0..8].* = if (stays) value else next_value(8, value, &near, left_out, pass.outside, pass.inside);
-                    }
-                }
-            }
-        };
-        for (0..PASSES) |_| {
-            jobs.each(self.work.items.len, PART, Pass{ .area = self, .outside = outside, .inside = inside });
-            std.mem.swap(std.ArrayList(Block), &self.values, &self.next);
-        }
-    }
-
-    /// Writes the smoothed values of leaves, and what the passes leave out.
-    const First = struct {
-        area: *Area,
-        dabs: []const Dab,
-        strength: f32,
+/// Pulls the values of the work back to distances. Each pass gives a voxel what
+/// `next_value` works out from it, its neighbors and what it leaves out, which
+/// is in `rest`.
+pub fn passes(area: *Area, jobs: Jobs, comptime next_value: anytype, outside: f32, inside: f32) void {
+    const Pull = struct {
         outside: f32,
         inside: f32,
+        /// A pass that leaves out no more than this keeps values at the end of the band.
+        least: f32,
 
-        pub fn run(self: First, _: usize, first: usize, end: usize) void {
-            var wide: Wide = undefined;
-            for (self.area.work.items[first..end]) |block| {
-                self.area.widen(block, self.outside, self.inside, &wide);
-                self.leaf(&wide, self.area.leaves.items[block].leaf, &self.area.next.items[block], &self.area.rest.items[block]);
-            }
-        }
-
-        fn leaf(self: First, wide: *const Wide, origin: [3]i32, next: *Block, rest: *Block) void {
-            // One axis after the other.
-            var along_z: [10 * 10]Eight = undefined;
-            for (&along_z, 0..) |*to, row| to.* = blend(8, wide[row * 10 ..][0..8].*, wide[row * 10 + 1 ..][0..8].*, wide[row * 10 + 2 ..][0..8].*);
-            var along_y: [10 * 8]Eight = undefined;
-            for (&along_y, 0..) |*to, i| {
-                const row = i / 8 * 10 + i % 8;
-                to.* = blend(8, along_z[row], along_z[row + 1], along_z[row + 2]);
-            }
-            var buffer: [16]Dab = undefined;
-            const near = dabsNear(self.dabs, origin, 0, &buffer);
-            for (0..64) |row| {
-                const mean = blend(8, along_y[row], along_y[row + 8], along_y[row + 16]) * @as(Eight, @splat(1.0 / 64.0));
-                const at = rowOf(row);
-                const value: Eight = wide[at..][0..8].*;
-                const z: Eight = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
-                const weight = weights(8, near, self.strength, .{
-                    @splat(@floatFromInt(origin[0] + @as(i32, @intCast(row / 8)))),
-                    @splat(@floatFromInt(origin[1] + @as(i32, @intCast(row % 8)))),
-                    @as(Eight, @splat(@floatFromInt(origin[2]))) + z,
-                });
-                next[row * 8 ..][0..8].* = smoothed(8, value, mean, &neighbors(wide, at), weight);
-                rest[row * 8 ..][0..8].* = restOf(8, value, pull(8, value, &neighbors(wide, at)), weight, self.outside, self.inside);
-            }
+        pub fn next(self: @This(), value: Eight, near: *const [3][2]Eight, left_out: Eight) Eight {
+            // Many rows are out of the band, and stay as they are.
+            if (isFlat(8, value, near, self.outside, self.inside) and @reduce(.Max, @abs(left_out)) <= self.least) return value;
+            return next_value(8, value, near, left_out, self.outside, self.inside);
         }
     };
+    const least = @min(pullAway(1, @splat(outside))[0], -pullAway(1, @splat(inside))[0]);
+    for (0..PASSES) |_| area.pass(jobs, outside, inside, Pull{ .outside = outside, .inside = inside, .least = least });
+}
 
-    fn rowOf(row: usize) usize {
-        return ((row / 8 + 1) * 10 + row % 8 + 1) * 10 + 1;
+/// Writes the smoothed values of leaves, and what the passes leave out.
+const First = struct {
+    area: *Area,
+    dabs: []const Dab,
+    strength: f32,
+    outside: f32,
+    inside: f32,
+
+    pub fn run(self: First, _: usize, first: usize, end: usize) void {
+        var wide: Area.Wide = undefined;
+        for (self.area.work.items[first..end]) |block| {
+            self.area.widen(block, self.outside, self.inside, &wide);
+            self.leaf(&wide, self.area.leaves.items[block].leaf, &self.area.next.items[block], &self.area.rest.items[block]);
+        }
     }
 
-    fn neighbors(wide: *const Wide, at: usize) [3][2]Eight {
-        var pairs: [3][2]Eight = undefined;
-        for (&pairs, [3]usize{ 100, 10, 1 }) |*pair, away| pair.* = .{ wide[at - away ..][0..8].*, wide[at + away ..][0..8].* };
-        return pairs;
-    }
-
-    fn widen(self: *const Area, own: u32, outside: f32, inside: f32, wide: *Wide) void {
-        const sides = [2]Block{ @splat(outside), @splat(inside) };
-        var blocks: [27]*const Block = undefined;
-        for (&blocks, self.leaves.items[own].around) |*to, from| to.* = switch (from) {
-            OUTSIDE => &sides[0],
-            INSIDE => &sides[1],
-            else => |block| &self.values.items[block],
-        };
-        for (0..10) |x| for (0..10) |y| {
-            const near = blocks[((x + 7) / 8 * 3 + (y + 7) / 8) * 3 ..][0..3];
-            const from = ((x + 7) % 8 * 8 + (y + 7) % 8) * 8;
-            const row = wide[(x * 10 + y) * 10 ..][0..10];
-            row[0] = near[0][from + 7];
-            row[1..9].* = near[1][from..][0..8].*;
-            row[9] = near[2][from];
-        };
+    fn leaf(self: First, wide: *const Area.Wide, origin: [3]i32, next: *Block, rest: *Block) void {
+        // One axis after the other.
+        var along_z: [10 * 10]Eight = undefined;
+        for (&along_z, 0..) |*to, row| to.* = blend(8, wide[row * 10 ..][0..8].*, wide[row * 10 + 1 ..][0..8].*, wide[row * 10 + 2 ..][0..8].*);
+        var along_y: [10 * 8]Eight = undefined;
+        for (&along_y, 0..) |*to, i| {
+            const row = i / 8 * 10 + i % 8;
+            to.* = blend(8, along_z[row], along_z[row + 1], along_z[row + 2]);
+        }
+        var buffer: [16]Dab = undefined;
+        const near = dabsNear(self.dabs, origin, 0, &buffer);
+        for (0..64) |row| {
+            const mean = blend(8, along_y[row], along_y[row + 8], along_y[row + 16]) * @as(Eight, @splat(1.0 / 64.0));
+            const at = Area.rowOf(row);
+            const value: Eight = wide[at..][0..8].*;
+            const z: Eight = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+            const weight = weights(8, near, self.strength, .{
+                @splat(@floatFromInt(origin[0] + @as(i32, @intCast(row / 8)))),
+                @splat(@floatFromInt(origin[1] + @as(i32, @intCast(row % 8)))),
+                @as(Eight, @splat(@floatFromInt(origin[2]))) + z,
+            });
+            next[row * 8 ..][0..8].* = smoothed(8, value, mean, &Area.neighbors(wide, at), weight);
+            rest[row * 8 ..][0..8].* = restOf(8, value, pull(8, value, &Area.neighbors(wide, at)), weight, self.outside, self.inside);
+        }
     }
 };
 
@@ -391,7 +242,7 @@ const Box = struct {
 
     fn smooth(self: *Box, times: usize, radius: f32) void {
         const dab: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = radius };
-        for (0..times) |_| self.area.smooth(.{}, &.{dab}, 1, 3, -3);
+        for (0..times) |_| apply(&self.area, .{}, &.{dab}, 1, 3, -3);
     }
 
     /// The mean distance of the surface from the origin.
@@ -466,7 +317,7 @@ test "a pass gives each voxel what step gives it" {
             values[n] = step(1, @splat(before[n]), &around, @splat(rests[n]), 3, -3)[0];
         };
     }
-    area.passes(.{}, step, 3, -3);
+    passes(area, .{}, step, 3, -3);
     for (area.leaves.items, area.values.items) |*place, *actual| {
         for (actual, 0..) |value, v| try testing.expectEqual(values[indexOf(place.leaf, v)], value);
     }

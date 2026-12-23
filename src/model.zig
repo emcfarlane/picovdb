@@ -18,7 +18,14 @@ const smooth = @import("smooth.zig");
 const move = @import("move.zig");
 const ray = @import("ray.zig");
 const Jobs = @import("jobs.zig").Jobs;
-const Area = smooth.Area;
+const areas = @import("area.zig");
+const Area = areas.Area;
+const Block = areas.Block;
+const codecs = @import("codec.zig");
+const Codec = codecs.Codec;
+const Planes = codecs.Planes;
+const storedOf = codecs.storedOf;
+const surfaceOf = codecs.surfaceOf;
 const Room = room.Room;
 const Format = picovdb.Format;
 const Stored = picovdb.Stored;
@@ -681,11 +688,6 @@ pub const Model = struct {
         self.changes.items[@backingInt(array)].mark(first * size, count * size);
     }
 
-    fn valuesAs(self: *const Model, comptime f: Format, first: u32, count: u32) []Stored(f) {
-        const size = @sizeOf(Stored(f));
-        return @alignCast(std.mem.bytesAsSlice(Stored(f), self.file.values.items[@as(usize, first) * size ..][0 .. @as(usize, count) * size]));
-    }
-
     fn colorsAt(self: *const Model, first: u32, count: u32) []picovdb.Color {
         return std.mem.bytesAsSlice(picovdb.Color, self.file.values.items[(@as(usize, self.grid().colors) + first) * 4 ..][0 .. @as(usize, count) * 4]);
     }
@@ -917,17 +919,6 @@ pub const Model = struct {
         counts: picovdb.Counts = undefined,
     };
 
-    /// Which voxels of a leaf are below zero, at or below zero, and stored. One
-    /// word per x, with 8 bits per y.
-    const Planes = struct {
-        negative: [8]u64,
-        not_positive: [8]u64,
-        stored: [8]u64,
-
-        const outside: Planes = .{ .negative = @splat(0), .not_positive = @splat(0), .stored = @splat(0) };
-        const inside: Planes = .{ .negative = @splat(~@as(u64, 0)), .not_positive = @splat(~@as(u64, 0)), .stored = @splat(0) };
-    };
-
     /// Where a leaf is, for a visitor of eachLeaf.
     const Place = struct {
         region: [3]i32,
@@ -1029,7 +1020,7 @@ pub const Model = struct {
                 const Eight = @Vector(8, f32);
                 var before: [512]f32 = undefined;
                 var after: [512]f32 = undefined;
-                self.codec.unpackSlot(model, at.old, &before);
+                model.unpackSlot(f, self.codec, at.old, &before);
                 for (0..64) |row| {
                     const z: Eight = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
                     const distance = nearest(8, at.near, .{
@@ -1097,7 +1088,7 @@ pub const Model = struct {
                 const area = &own.model.edit.area;
                 for (area.leaves.items[first..end], first..) |*place, i| {
                     const values = &area.values.items[i];
-                    own.codec.unpackSlot(own.model, own.model.leafAt(place.leaf), values);
+                    own.model.unpackSlot(f, own.codec, own.model.leafAt(place.leaf), values);
                     if (place.is_work) place.around = own.model.blocksAround(place) else area.next.items[i] = values.*;
                 }
             }
@@ -1123,7 +1114,7 @@ pub const Model = struct {
         try area.reserve(gpa);
         try area.listWork(gpa);
         self.jobs.each(area.leaves.items.len, Area.PART, Read{ .model = self, .codec = codec });
-        area.smooth(self.jobs, dabs, strength, codec.outside, codec.inside);
+        smooth.apply(area, self.jobs, dabs, strength, codec.outside, codec.inside);
         try self.setLeaves(f, codec, false);
     }
 
@@ -1150,7 +1141,7 @@ pub const Model = struct {
                 for (area.leaves.items[first..end], first..) |*place, i| {
                     const values = &area.values.items[i];
                     const slot = own.model.leafAt(place.leaf);
-                    own.codec.unpackSlot(own.model, slot, values);
+                    own.model.unpackSlot(f, own.codec, slot, values);
                     if (place.is_work) place.is_work = own.model.moveLeaf(f, &source, place.leaf, own.dabs, values, &area.rest.items[i]);
                     place.is_mixed = slot.node() != null or (place.is_work and !std.mem.allEqual(f32, values, if (slot == .inside) own.codec.inside else own.codec.outside));
                     area.next.items[i] = values.*;
@@ -1196,7 +1187,7 @@ pub const Model = struct {
         self.jobs.each(area.leaves.items.len, 4, Sample{ .model = self, .codec = codec, .dabs = dabs });
         self.jobs.each(area.leaves.items.len, 64, Border{ .model = self });
         try area.listWork(gpa);
-        area.passes(self.jobs, move.step, codec.outside, codec.inside);
+        smooth.passes(area, self.jobs, move.step, codec.outside, codec.inside);
         const has_data = self.hasPaint() or self.hasChannel(.active);
         try self.setLeaves(f, codec, has_data);
     }
@@ -1241,7 +1232,7 @@ pub const Model = struct {
             pub fn run(own: @This(), _: usize, first: usize, end: usize) void {
                 const past = &own.model.past;
                 for (past.leaves.items[own.known..][first..end], past.values.items[own.known..][first..end]) |*place, *values| {
-                    own.codec.unpack(own.model, own.model.pastLeaf(place.leaf).node().?, values);
+                    own.codec.unpack(&own.model.file, own.model.pastLeaf(place.leaf).node().?, values);
                 }
             }
         };
@@ -1274,7 +1265,7 @@ pub const Model = struct {
 
     /// Takes the values of the voxels under the brush from before the path.
     /// Returns false if there are none.
-    fn moveLeaf(self: *const Model, comptime f: Format, source: *PastValues(f), leaf: [3]i32, dabs: []const Dab, values: *smooth.Block, shares: *smooth.Block) bool {
+    fn moveLeaf(self: *const Model, comptime f: Format, source: *PastValues(f), leaf: [3]i32, dabs: []const Dab, values: *Block, shares: *Block) bool {
         var buffer: [16]Dab = undefined;
         const near = smooth.dabsNear(dabs, leaf, 0, &buffer);
         const none: [8]bool = @splat(false);
@@ -1448,7 +1439,7 @@ pub const Model = struct {
                 for (edit.area.work.items[first..end], edit.results.items[first..end]) |block, *result| {
                     const old = own.model.leafAt(edit.area.leaves.items[block].leaf);
                     var before: [512]f32 = undefined;
-                    own.codec.unpackSlot(own.model, old, &before);
+                    own.model.unpackSlot(f, own.codec, old, &before);
                     result.* = packLeaf(f, own.codec, old, &before, &edit.area.values.items[block], own.always and old.node() != null, storedIn(edit, block));
                 }
             }
@@ -1470,56 +1461,25 @@ pub const Model = struct {
     /// What a leaf becomes with other values, which go to `out` as they are
     /// stored. It is the same if none of them differs, unless `always` is set.
     fn packLeaf(comptime f: Format, codec: Codec(f), old: Slot, before: *const [512]f32, after: *const [512]f32, always: bool, out: *[512]Stored(f)) Result {
-        const Eight = @Vector(8, f32);
-        const outside: Eight = @splat(codec.outside);
-        const inside: Eight = @splat(codec.inside);
-        var new: NewLeaf = .{ .planes = undefined, .old = old.node(), .record = undefined };
-        var any_moved: u64 = 0;
-        var count: u32 = 0;
-        for (0..8) |x| {
-            var negative: u64 = 0;
-            var not_positive: u64 = 0;
-            var stored: u64 = 0;
-            var moved: u64 = 0;
-            for (0..8) |y| {
-                const n = x * 64 + y * 8;
-                const was: Eight = before[n..][0..8].*;
-                const is: Eight = after[n..][0..8].*;
-                const values: [8]Stored(f) = codec.store(8, is);
-                // What a shader will read.
-                const seen = codec.load(8, values);
-                const is_out = bitsOf(is >= outside) | bitsOf(seen >= outside);
-                const is_in = (bitsOf(is <= inside) | bitsOf(seen <= inside)) & ~is_out;
-                const is_stored = ~(is_out | is_in);
-                const shift: u6 = @intCast(y * 8);
-                negative |= @as(u64, is_in | (is_stored & bitsOf(seen < @as(Eight, @splat(0))))) << shift;
-                not_positive |= @as(u64, is_in | (is_stored & bitsOf(seen <= @as(Eight, @splat(0))))) << shift;
-                stored |= @as(u64, is_stored) << shift;
-                moved |= @as(u64, (is_out & bitsOf(was != outside)) | (is_in & bitsOf(was != inside)) | (is_stored & bitsOf(was != seen))) << shift;
-                if (is_stored == 0xff) {
-                    out[count..][0..8].* = values;
-                    count += 8;
-                    continue;
-                }
-                var bits = is_stored;
-                while (bits != 0) : (bits &= bits - 1) {
-                    out[count] = values[@ctz(bits)];
-                    count += 1;
-                }
-            }
-            new.planes.negative[x] = negative;
-            new.planes.not_positive[x] = not_positive;
-            new.planes.stored[x] = stored;
-            new.moved[x] = moved;
-            any_moved |= moved;
-        }
-        const side = new.planes.negative[0];
-        const is_one_side = count == 0 and (side == 0 or side == ~@as(u64, 0)) and std.mem.allEqual(u64, &new.planes.negative, side);
+        const new = codec.pack(before, after, out);
+        const is_same = !always and std.mem.allEqual(u64, &new.moved, 0);
         return .{
-            .is = if (any_moved == 0 and !always) .same else if (!is_one_side) .mixed else if (side == 0) .outside else .inside,
-            .new = new,
-            .count = count,
+            .is = if (is_same) .same else if (new.planes.side()) |side| switch (side) {
+                .outside => .outside,
+                .inside => .inside,
+            } else .mixed,
+            .new = .{ .planes = new.planes, .moved = new.moved, .old = old.node(), .record = undefined },
+            .count = new.count,
         };
+    }
+
+    /// All values of a slot of a lower node.
+    fn unpackSlot(self: *const Model, comptime f: Format, codec: Codec(f), slot: Slot, out: *[512]f32) void {
+        switch (slot) {
+            .outside => out.* = @splat(codec.outside),
+            .inside => out.* = @splat(codec.inside),
+            .child => |leaf| codec.unpack(&self.file, &self.file.leaves.items[leaf], out),
+        }
     }
 
     /// Puts what a leaf becomes in the edit, with the values that it stores.
@@ -1536,7 +1496,7 @@ pub const Model = struct {
                 new.* = result.new;
                 new.record.value_base = try self.takeValues(result.count);
                 new.has_values = true;
-                @memcpy(self.valuesAs(f, new.record.value_base, result.count), values[0..result.count]);
+                @memcpy(self.file.valuesAs(f, new.record.value_base, result.count), values[0..result.count]);
                 self.mark(.values, new.record.value_base, result.count, @sizeOf(Stored(f)));
                 break :mixed .of(self.edit.leaves.items.len - 1);
             },
@@ -1629,7 +1589,7 @@ pub const Model = struct {
             .inside => cell.* = .inside,
             .child => |leaf| {
                 cell.* = .of(self.edit.leaves.items.len);
-                try self.edit.leaves.append(self.gpa, .{ .planes = codec.planesOf(self, &self.file.leaves.items[leaf]), .old = leaf, .record = undefined });
+                try self.edit.leaves.append(self.gpa, .{ .planes = codec.planesOf(&self.file, &self.file.leaves.items[leaf]), .old = leaf, .record = undefined });
             },
         }
         return cell.*;
@@ -1659,15 +1619,9 @@ pub const Model = struct {
                 const edit = &model.edit;
                 const new = &edit.leaves.items[look.leaf];
                 const origin = picovdb.slotOrigin(edit.regions.keys()[look.region], look.slot, 3, 4);
-                var negative: [8]*const [8]u64 = undefined;
-                var not_positive: [8]*const [8]u64 = undefined;
-                for (look.cells, &negative, &not_positive) |cell, *a, *b| {
-                    const planes = if (cell.leaf()) |i| &edit.leaves.items[i].planes else if (cell == .inside) &Planes.inside else &Planes.outside;
-                    a.* = &planes.negative;
-                    b.* = &planes.not_positive;
-                }
-                var surface: [8]u64 = undefined;
-                for (&surface, new.planes.stored, 0..) |*plane, stored, x| plane.* = stored & (crossing(&negative, x) | crossing(&not_positive, x));
+                var near_planes: [8]*const Planes = undefined;
+                for (look.cells, &near_planes) |cell, *planes| planes.* = if (cell.leaf()) |i| &edit.leaves.items[i].planes else if (cell == .inside) &Planes.inside else &Planes.outside;
+                const surface = Planes.surface(&near_planes);
 
                 const old = if (new.old) |leaf| &model.file.leaves.items[leaf] else null;
                 const was: [8]u64 = if (old) |leaf| surfaceOf(leaf) else @splat(0);
@@ -1696,22 +1650,12 @@ pub const Model = struct {
                 const record = &new.record;
                 record.slot = look.slot;
                 if (!new.has_values) record.value_base = old.?.value_base;
-                var counts: picovdb.Counts = .{ .children = 0, .values = 0 };
-                for (&record.words, 0..) |*word, w| {
-                    const shift: u6 = @intCast(w % 2 * 32);
-                    const stored: u32 = @truncate(new.planes.stored[w / 2] >> shift);
-                    const below: u32 = @truncate(new.planes.negative[w / 2] >> shift);
-                    const on_surface: u32 = @truncate(surface[w / 2] >> shift);
-                    word.* = .{ .state = (below & ~stored) | on_surface, .value = stored, .counts = counts.children << 16 | counts.values };
-                    counts.children += @popCount(on_surface);
-                    counts.values += @popCount(stored);
-                }
-                look.counts = counts;
+                record.words, look.counts = new.planes.words(&surface);
                 record.surface_base = if (old) |leaf| leaf.surface_base else 0;
                 look.moves_surface = !same_surface or !std.mem.allEqual(u64, &painted, 0) or (is_moved and self.has_paint);
 
-                var values: smooth.Block = undefined;
-                if (is_moved) self.codec.unpackPlanes(model, new, &values);
+                var values: Block = undefined;
+                if (is_moved) self.codec.unpackPlanes(&model.file, &new.planes, new.record.value_base, &values);
                 if (look.moves_surface and self.has_paint) {
                     findSources(of_surface, &surface, &was, &painted, record.surface_base);
                     if (is_moved) model.findMovedSources(of_surface, &surface, near, origin, &values, .surface);
@@ -1729,7 +1673,7 @@ pub const Model = struct {
 
     /// Finds where the voxels of a leaf under a move brush had their data
     /// before the path. If nothing near there had any, they keep what they have.
-    fn findMovedSources(self: *const Model, from: *[512]u32, now: *const [8]u64, near: []const Dab, origin: [3]i32, values: *const smooth.Block, on: picovdb.Voxels) void {
+    fn findMovedSources(self: *const Model, from: *[512]u32, now: *const [8]u64, near: []const Dab, origin: [3]i32, values: *const Block, on: picovdb.Voxels) void {
         var points: [3][512]f32 = @splat(@splat(0));
         var which: [512]*u32 = undefined;
         var count: usize = 0;
@@ -2277,22 +2221,6 @@ fn countSlots(words: []picovdb.MaskWord) u32 {
     return children;
 }
 
-fn storedOf(leaf: *const Leaf) [8]u64 {
-    var planes: [8]u64 = undefined;
-    for (&planes, 0..) |*plane, x| plane.* = leaf.words[2 * x].value | @as(u64, leaf.words[2 * x + 1].value) << 32;
-    return planes;
-}
-
-fn surfaceOf(leaf: *const Leaf) [8]u64 {
-    var planes: [8]u64 = undefined;
-    for (&planes, 0..) |*plane, x| {
-        const a = leaf.words[2 * x];
-        const b = leaf.words[2 * x + 1];
-        plane.* = (a.state & a.value) | @as(u64, b.state & b.value) << 32;
-    }
-    return planes;
-}
-
 /// The neighbor that a voxel gets its data from as the surface moves to it: the
 /// one most along the slope, so that paint doesn't creep along the surface.
 fn nearestSource(accessor: *picovdb.Accessor, ijk: [3]i32, on: picovdb.Voxels) u32 {
@@ -2330,127 +2258,6 @@ fn nearestSource(accessor: *picovdb.Accessor, ijk: [3]i32, on: picovdb.Voxels) u
         }
     }
     return source;
-}
-
-/// Values of a format as distances, and back.
-fn Codec(comptime f: Format) type {
-    return struct {
-        values: picovdb.Values,
-        min: f32,
-        scale: f32,
-        outside: f32,
-        inside: f32,
-
-        const Self = @This();
-
-        fn init(grid: *const picovdb.Grid) Self {
-            return .{ .values = .of(grid), .min = grid.value_min, .scale = grid.value_scale, .outside = grid.outside, .inside = grid.inside };
-        }
-
-        fn store(self: *const Self, comptime n: comptime_int, values: @Vector(n, f32)) @Vector(n, Stored(f)) {
-            // Floats can hold more than the band. Integers stop at its ends.
-            return self.values.store(f, n, lesser(n, greater(n, values, @splat(self.inside)), @splat(self.outside)));
-        }
-
-        fn load(self: *const Self, comptime n: comptime_int, stored: @Vector(n, Stored(f))) @Vector(n, f32) {
-            const Many = @Vector(n, f32);
-            const values: Many = if (@typeInfo(Stored(f)) == .float) @floatCast(stored) else @floatFromInt(stored);
-            return @as(Many, @splat(self.min)) + values * @as(Many, @splat(self.scale));
-        }
-
-        /// All values of a slot of a lower node.
-        fn unpackSlot(self: *const Self, model: *const Model, slot: Slot, out: *[512]f32) void {
-            switch (slot) {
-                .outside => out.* = @splat(self.outside),
-                .inside => out.* = @splat(self.inside),
-                .child => |leaf| self.unpack(model, &model.file.leaves.items[leaf], out),
-            }
-        }
-
-        /// All values of a leaf.
-        fn unpack(self: *const Self, model: *const Model, leaf: *const Leaf, out: *[512]f32) void {
-            const stored = model.valuesAs(f, leaf.value_base, picovdb.countWords(&leaf.words).values);
-            var next: usize = 0;
-            for (leaf.words, 0..) |word, w| {
-                for (0..4) |y| {
-                    const row = out[w * 32 + y * 8 ..][0..8];
-                    const state: u8 = @truncate(word.state >> @intCast(y * 8));
-                    var bits: u8 = @truncate(word.value >> @intCast(y * 8));
-                    // Most rows have all values or none.
-                    if (bits == 0xff) {
-                        row.* = self.load(8, stored[next..][0..8].*);
-                        next += 8;
-                        continue;
-                    }
-                    row.* = @select(f32, @as(@Vector(8, bool), @bitCast(state)), @as(@Vector(8, f32), @splat(self.inside)), @as(@Vector(8, f32), @splat(self.outside)));
-                    while (bits != 0) : (bits &= bits - 1) {
-                        row[@ctz(bits)] = self.load(1, .{stored[next]})[0];
-                        next += 1;
-                    }
-                }
-            }
-        }
-
-        /// All values of a new leaf.
-        fn unpackPlanes(self: *const Self, model: *const Model, leaf: *const Model.NewLeaf, out: *[512]f32) void {
-            var next = leaf.record.value_base;
-            for (leaf.planes.stored, leaf.planes.negative, 0..) |stored, negative, x| {
-                for (out[x * 64 ..][0..64], 0..) |*value, n| value.* = if (negative >> @intCast(n) & 1 != 0) self.inside else self.outside;
-                var bits = stored;
-                while (bits != 0) : (bits &= bits - 1) {
-                    out[x * 64 + @ctz(bits)] = self.load(1, model.valuesAs(f, next, 1)[0..1].*)[0];
-                    next += 1;
-                }
-            }
-        }
-
-        fn planesOf(self: *const Self, model: *const Model, leaf: *const Leaf) Model.Planes {
-            const stored = model.valuesAs(f, leaf.value_base, picovdb.countWords(&leaf.words).values);
-            var planes: Model.Planes = .{ .negative = undefined, .not_positive = undefined, .stored = storedOf(leaf) };
-            var next: usize = 0;
-            for (0..8) |x| {
-                const state = leaf.words[2 * x].state | @as(u64, leaf.words[2 * x + 1].state) << 32;
-                var negative = state & ~planes.stored[x];
-                var not_positive = negative;
-                var bits = planes.stored[x];
-                while (bits != 0) : (bits &= bits - 1) {
-                    const value = self.load(1, .{stored[next]})[0];
-                    next += 1;
-                    if (value < 0) negative |= bits & -%bits;
-                    if (value <= 0) not_positive |= bits & -%bits;
-                }
-                planes.negative[x] = negative;
-                planes.not_positive[x] = not_positive;
-            }
-            return planes;
-        }
-    };
-}
-
-fn bitsOf(values: @Vector(8, bool)) u8 {
-    return @bitCast(values);
-}
-
-/// The voxels of a plane whose eight corners are not all alike, from a bit per
-/// voxel of the leaf and its neighbors one up: z counts fastest, then y, then x.
-fn crossing(near: *const [8]*const [8]u64, plane: usize) u64 {
-    const last_z = 0x8080808080808080;
-    var all: u64 = ~@as(u64, 0);
-    var any: u64 = 0;
-    for (0..2) |dx| {
-        const at = (plane + dx) & 7;
-        const leaves = near[(plane + dx) / 8 * 4 ..][0..4];
-        const here = leaves[0][at];
-        const up_y = here >> 8 | leaves[2][at] << 56;
-        const above_z = leaves[1][at];
-        const above_yz = above_z >> 8 | leaves[3][at] << 56;
-        for ([_][2]u64{ .{ here, above_z }, .{ up_y, above_yz } }) |row| {
-            const up_z = (row[0] >> 1 & ~@as(u64, last_z)) | (row[1] << 7 & last_z);
-            all &= row[0] & up_z;
-            any |= row[0] | up_z;
-        }
-    }
-    return any & ~all;
 }
 
 /// Where each voxel of `now` had its data: from `base` on for those of `was`
@@ -2922,7 +2729,7 @@ const Slow = struct {
         const at = [3]usize{ n / SIDE / SIDE, n / SIDE % SIDE, n % SIDE };
         var offset: [3]f32 = @splat(0);
         if (on == .surface) {
-            var leaf: smooth.Block = undefined;
+            var leaf: Block = undefined;
             for (&leaf, 0..) |*value, i| value.* = self.voxels[((at[0] / 8 * 8 + i / 64) * SIDE + at[1] / 8 * 8 + i / 8 % 8) * SIDE + at[2] / 8 * 8 + i % 8].value;
             offset = move.surfaceIn(&leaf, (at[0] % 8 * 8 + at[1] % 8) * 8 + at[2] % 8);
         }
