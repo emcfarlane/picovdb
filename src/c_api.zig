@@ -22,7 +22,7 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 
 // Error codes: 0 is success, negatives map to strings via picovdb_error_string.
 pub const ERROR_PARSE: i32 = -1;
@@ -97,15 +97,16 @@ pub const Buffer = extern struct {
     stats: GridStats,
 };
 
-pub const BrushKind = enum(u32) { add, carve, paint, _ };
+pub const BrushKind = enum(u32) { add, carve, paint, smooth, _ };
 
 pub const Brush = extern struct {
     kind: BrushKind,
     color: picovdb.Color,
+    strength: f32,
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Brush) == 8);
+    std.debug.assert(@sizeOf(Brush) == 12);
     std.debug.assert(@sizeOf(picovdb.model.Dab) == 28);
     std.debug.assert(@sizeOf(MeshInfo) == 28);
     std.debug.assert(@sizeOf(MeshToGridOptions) == 40);
@@ -282,13 +283,13 @@ fn mapStlError(err: picovdb.stl.Error) i32 {
     };
 }
 
-fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadChannel }) i32 {
+fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel }) i32 {
     return switch (err) {
         error.OutOfMemory => ERROR_OOM,
         error.GridTooLarge, error.FileTooLarge => ERROR_TOO_MANY_VOXELS,
         error.NotPicoVDB, error.InvalidData => ERROR_BAD_FILE,
         error.UnsupportedVersion, error.UnsupportedGrid => ERROR_UNSUPPORTED,
-        error.BadDab, error.BadChannel => ERROR_BAD_OPTIONS,
+        error.BadDab, error.BadBrush, error.BadChannel => ERROR_BAD_OPTIONS,
     };
 }
 
@@ -351,9 +352,10 @@ export fn picovdb_stroke(model: *picovdb.Model, brush: *const Brush, dabs: [*]co
         .add => .add,
         .carve => .carve,
         .paint => .paint,
+        .smooth => .smooth,
         _ => return ERROR_BAD_OPTIONS,
     };
-    model.stroke(.{ .kind = kind, .color = brush.color }, dabs[0..count]) catch |err| return mapError(err);
+    model.stroke(.{ .kind = kind, .color = brush.color, .strength = brush.strength }, dabs[0..count]) catch |err| return mapError(err);
     return 0;
 }
 
@@ -520,7 +522,7 @@ test "models are edited and saved through C" {
     defer picovdb_model_free(body);
 
     const dabs = [_]picovdb.model.Dab{.{ .from = .{ 0, 0, 0 }, .to = .{ 20, 0, 0 }, .radius = 10 }};
-    const add: Brush = .{ .kind = .add, .color = .{ 255, 0, 0, 255 } };
+    const add: Brush = .{ .kind = .add, .color = .{ 255, 0, 0, 255 }, .strength = 0 };
     try std.testing.expectEqual(0, picovdb_stroke(arms.?, &add, &dabs, 1));
     try std.testing.expectEqual(0, picovdb_stroke(body.?, &add, &dabs, 1));
     picovdb_stroke_end(arms.?);
@@ -528,6 +530,16 @@ test "models are edited and saved through C" {
     try std.testing.expectEqual(0, picovdb_undo(arms.?));
     try std.testing.expectEqual(1, picovdb_redo(arms.?));
     try std.testing.expectEqual(0, picovdb_redo(arms.?));
+    var smooth: Brush = .{ .kind = .smooth, .color = @splat(0), .strength = 0 };
+    const end = [_]picovdb.model.Dab{.{ .from = .{ 30, 0, 0 }, .to = .{ 30, 0, 0 }, .radius = 8 }};
+    try std.testing.expectEqual(0, picovdb_stroke(arms.?, &smooth, &end, 1));
+    try std.testing.expect(!arms.?.in_stroke);
+    smooth.strength = 0.5;
+    try std.testing.expectEqual(0, picovdb_stroke(arms.?, &smooth, &end, 1));
+    try std.testing.expect(arms.?.in_stroke);
+    smooth.strength = 2;
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stroke(arms.?, &smooth, &end, 1));
+    picovdb_stroke_end(arms.?);
     picovdb_set_undo_limit(arms.?, 0);
     try std.testing.expectEqual(0, picovdb_undo(arms.?));
 
@@ -560,7 +572,7 @@ test "models are edited and saved through C" {
     try std.testing.expectEqual(ERROR_BAD_FILE, picovdb_model_open(bytes.?, len / 2, null, &again));
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_model_create(std.math.nan(f32), .u16, &again));
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_model_create(3, @fromBackingInt(@intCast(9)), &again));
-    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stroke(arms.?, &.{ .kind = @fromBackingInt(@intCast(9)), .color = @splat(0) }, &dabs, 1));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stroke(arms.?, &.{ .kind = @fromBackingInt(@intCast(9)), .color = @splat(0), .strength = 1 }, &dabs, 1));
     var bad = dabs;
     bad[0].radius = std.math.nan(f32);
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stroke(arms.?, &add, &bad, 1));

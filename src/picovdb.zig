@@ -21,6 +21,17 @@ pub const Voxels = pvdb.Voxels;
 /// No node, no coarser grid, or no colors.
 pub const NONE = std.math.maxInt(u32);
 
+/// The lesser of each two. @min also looks for floats that aren't numbers, and
+/// wasm has no instruction for that: smoothing took three times as long.
+pub inline fn lesser(comptime n: comptime_int, a: @Vector(n, f32), b: @Vector(n, f32)) @Vector(n, f32) {
+    return @select(f32, a < b, a, b);
+}
+
+/// The greater of each two, like lesser.
+pub inline fn greater(comptime n: comptime_int, a: @Vector(n, f32), b: @Vector(n, f32)) @Vector(n, f32) {
+    return @select(f32, a > b, a, b);
+}
+
 /// Where the values of the first grid start, in bytes. Value indices 0 and 1
 /// stand for outside and inside, so no value has them.
 pub const VALUES_START = 8;
@@ -185,7 +196,7 @@ pub const Values = struct {
         if (@typeInfo(Stored(format)) == .float) return @floatCast(stored);
         // The middle of the range rounds up, so a distance keeps its sign.
         const rounded = @floor(stored + @as(Many, @splat(0.5)));
-        return @intFromFloat(@min(@max(rounded, @as(Many, @splat(0))), largest));
+        return @intFromFloat(lesser(n, greater(n, rounded, @splat(0)), largest));
     }
 
     /// Distances of a narrow band, in voxels.

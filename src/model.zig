@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const picovdb = @import("picovdb.zig");
 const color = @import("color.zig");
 const room = @import("room.zig");
+const smooth = @import("smooth.zig");
 const Room = room.Room;
 const Format = picovdb.Format;
 const Stored = picovdb.Stored;
@@ -22,6 +23,8 @@ const Leaf = picovdb.Leaf;
 const Lower = picovdb.Lower;
 const LowerMask = picovdb.LowerMask;
 const NONE = picovdb.NONE;
+const lesser = picovdb.lesser;
+const greater = picovdb.greater;
 
 pub const Error = error{ OutOfMemory, GridTooLarge };
 
@@ -44,7 +47,7 @@ pub const Dab = extern struct {
     }
 
     /// The distance from the surface at n points, negative inside.
-    fn distance(self: *const Dab, comptime n: comptime_int, at: [3]@Vector(n, f32)) @Vector(n, f32) {
+    pub fn distance(self: *const Dab, comptime n: comptime_int, at: [3]@Vector(n, f32)) @Vector(n, f32) {
         const Many = @Vector(n, f32);
         const zero: Many = @splat(0);
         var along: Many = zero;
@@ -53,7 +56,7 @@ pub const Dab = extern struct {
             along += (v - @as(Many, @splat(from))) * @as(Many, @splat(to - from));
             length += (to - from) * (to - from);
         }
-        if (length > 0) along = @min(@max(along / @as(Many, @splat(length)), zero), @as(Many, @splat(1)));
+        if (length > 0) along = lesser(n, greater(n, along / @as(Many, @splat(length)), zero), @splat(1));
         var sum = zero;
         for (self.from, self.to, at) |from, to, v| {
             const off = (v - @as(Many, @splat(from))) - @as(Many, @splat(to - from)) * along;
@@ -67,8 +70,11 @@ pub const Brush = struct {
     kind: Kind,
     /// The paint of a paint brush, and of new surface that the others make.
     color: picovdb.Color = @splat(0),
+    /// How much a smooth brush does in one call, from 0 to 1. It keeps the
+    /// paint, and has no use for a color.
+    strength: f32 = 1,
 
-    pub const Kind = enum { add, carve, paint };
+    pub const Kind = enum { add, carve, paint, smooth };
 };
 
 /// The arrays of a model. The data of its channels comes after these.
@@ -159,10 +165,11 @@ pub const Model = struct {
     /// Applies a brush along some dabs, which act as one shape together. All
     /// strokes until endStroke are one step to undo. After an error the model
     /// is as it was before the call.
-    pub fn stroke(self: *Model, with: Brush, dabs: []const Dab) (Error || error{BadDab})!void {
+    pub fn stroke(self: *Model, with: Brush, dabs: []const Dab) (Error || error{ BadDab, BadBrush })!void {
         for (dabs) |*dab| if (!dab.isValid()) return error.BadDab;
         var brush = with;
-        if (brush.color[3] == 0) brush.color = @splat(0); // bare
+        if (brush.color[3] == 0 or brush.kind == .smooth) brush.color = @splat(0); // bare
+        if (brush.kind == .smooth and !(brush.strength >= 0 and brush.strength <= 1)) return error.BadBrush;
         defer self.edit.clear();
         errdefer self.abandon();
         switch (self.format()) {
@@ -170,6 +177,10 @@ pub const Model = struct {
             inline else => |f| switch (brush.kind) {
                 .add, .carve => {
                     try self.eachLeaf(dabs, self.band(), Reshape(f){ .is_add = brush.kind == .add, .codec = .init(self.grid()) });
+                    try self.resurface(f, brush, dabs);
+                },
+                .smooth => {
+                    try self.smoothRegions(f, brush.strength, dabs);
                     try self.resurface(f, brush, dabs);
                 },
                 .paint => try self.eachLeaf(dabs, 1, Paint{ .color = brush.color }),
@@ -529,6 +540,9 @@ pub const Model = struct {
         near: std.ArrayList(Dab) = .empty,
         /// Regions without a lower node.
         missing: std.ArrayList([3]i32) = .empty,
+        /// The regions to smooth, and the values of one of them.
+        smooth: std.AutoArrayHashMapUnmanaged([3]i32, void) = .empty,
+        tile: smooth.Tile = .{},
 
         fn deinit(self: *Edit, gpa: Allocator) void {
             inline for (comptime std.meta.fieldNames(Edit)) |name| @field(self, name).deinit(gpa);
@@ -612,51 +626,50 @@ pub const Model = struct {
     /// `reach`, and maybe for some others.
     fn eachLeaf(self: *Model, dabs: []const Dab, reach: f32, visitor: anytype) !void {
         const near = &self.edit.near;
-        var low, var high = nodesNear(dabs, reach, 7) orelse return;
-        if (!visitor.wants(.outside)) {
-            // Then it wants nothing where no upper node is.
-            var box: picovdb.Box = .empty;
-            for (self.file.roots.items[0..self.grid().upper_count]) |*root| {
-                const upper = picovdb.keyToCoord(root.key);
-                box.add(upper, .{ upper[0] + 4095, upper[1] + 4095, upper[2] + 4095 });
-            }
-            for (&low, &high, box.min, box.max) |*from, *to, min, max| {
-                from.* = @max(from.*, min);
-                to.* = @min(to.*, max);
+        var regions = self.regionsNear(dabs, reach, visitor.wants(.outside));
+        while (regions.next()) |region| {
+            const old = self.regionAt(region);
+            if (old.node() == null and !visitor.wants(old)) continue;
+            try self.findNear(region, dabs, reach);
+            const first, const last = nodesNear(near.items, reach, 3) orelse continue;
+            var leaves: Walk = .init(first, last, region, 16, 8);
+            while (leaves.next()) |leaf| {
+                const slot = picovdb.lowerCoordToOffset(leaf);
+                const old_leaf = self.leafIn(old, slot);
+                if (!visitor.wants(old_leaf)) continue;
+                const distance = nearest(1, near.items, middleOf(leaf, 8))[0];
+                if (distance >= reach + LEAF_RADIUS) continue;
+                try visitor.visit(self, .{ .region = region, .slot = slot, .origin = leaf, .old = old_leaf, .distance = distance, .near = near.items });
             }
         }
-        var region: [3]i32 = undefined;
-        region[0] = low[0];
-        while (region[0] <= high[0]) : (region[0] += 128) {
-            region[1] = low[1];
-            while (region[1] <= high[1]) : (region[1] += 128) {
-                region[2] = low[2];
-                while (region[2] <= high[2]) : (region[2] += 128) {
-                    const old = self.regionAt(region);
-                    if (old.node() == null and !visitor.wants(old)) continue;
-                    near.clearRetainingCapacity();
-                    for (dabs) |dab| {
-                        if (dab.distance(1, middleOf(region, 128))[0] < reach + 63.5 * @sqrt(3.0) + 0.1) try near.append(self.gpa, dab);
-                    }
-                    const first, const last = nodesNear(near.items, reach, 3) orelse continue;
-                    var leaf: [3]i32 = undefined;
-                    leaf[0] = @max(first[0], region[0]);
-                    while (leaf[0] <= @min(last[0], region[0] + 120)) : (leaf[0] += 8) {
-                        leaf[1] = @max(first[1], region[1]);
-                        while (leaf[1] <= @min(last[1], region[1] + 120)) : (leaf[1] += 8) {
-                            leaf[2] = @max(first[2], region[2]);
-                            while (leaf[2] <= @min(last[2], region[2] + 120)) : (leaf[2] += 8) {
-                                const slot = picovdb.lowerCoordToOffset(leaf);
-                                const old_leaf = self.leafIn(old, slot);
-                                if (!visitor.wants(old_leaf)) continue;
-                                const distance = nearest(1, near.items, middleOf(leaf, 8))[0];
-                                if (distance >= reach + LEAF_RADIUS) continue;
-                                try visitor.visit(self, .{ .region = region, .slot = slot, .origin = leaf, .old = old_leaf, .distance = distance, .near = near.items });
-                            }
-                        }
-                    }
-                }
-            }
+    }
+
+    /// The regions that may have voxels this near to a dab: all of them, or
+    /// only those of the upper nodes.
+    fn regionsNear(self: *const Model, dabs: []const Dab, reach: f32, everywhere: bool) Walk {
+        const none: Walk = .{ .first = @splat(0), .last = @splat(-1), .at = @splat(0), .size = 128 };
+        const low, const high = nodesNear(dabs, reach, 7) orelse return none;
+        var walk: Walk = .{ .first = low, .last = high, .at = low, .size = 128 };
+        if (everywhere) return walk;
+        var box: picovdb.Box = .empty;
+        for (self.file.roots.items[0..self.grid().upper_count]) |*root| {
+            const upper = picovdb.keyToCoord(root.key);
+            box.add(upper, .{ upper[0] + 4095, upper[1] + 4095, upper[2] + 4095 });
+        }
+        for (&walk.first, &walk.last, box.min, box.max) |*from, *to, min, max| {
+            from.* = @max(from.*, min);
+            to.* = @min(to.*, max);
+        }
+        walk.at = walk.first;
+        return walk;
+    }
+
+    /// Keeps the dabs that may have voxels of a region this near.
+    fn findNear(self: *Model, region: [3]i32, dabs: []const Dab, reach: f32) Error!void {
+        const near = &self.edit.near;
+        near.clearRetainingCapacity();
+        for (dabs) |dab| {
+            if (dab.distance(1, middleOf(region, 128))[0] < reach + 63.5 * @sqrt(3.0) + 0.1) try near.append(self.gpa, dab);
         }
     }
 
@@ -692,76 +705,156 @@ pub const Model = struct {
                     return;
                 }
                 const Eight = @Vector(8, f32);
-                const outside: Eight = @splat(self.codec.outside);
-                const inside: Eight = @splat(self.codec.inside);
-                var old: [512]f32 = undefined;
-                if (at.old.node()) |leaf| self.codec.unpack(model, &model.file.leaves.items[leaf], &old) else @memset(&old, if (at.old == .inside) self.codec.inside else self.codec.outside);
-
-                var new: NewLeaf = .{ .planes = undefined, .old = at.old.node(), .record = undefined };
-                var values: [512]Stored(f) = undefined;
-                var any_moved: u64 = 0;
-                var count: u32 = 0;
-                for (0..8) |x| {
-                    var negative: u64 = 0;
-                    var not_positive: u64 = 0;
-                    var stored: u64 = 0;
-                    var moved: u64 = 0;
-                    for (0..8) |y| {
-                        const n = x * 64 + y * 8;
-                        const z: Eight = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
-                        const distance = nearest(8, at.near, .{
-                            @splat(@floatFromInt(at.origin[0] + @as(i32, @intCast(x)))),
-                            @splat(@floatFromInt(at.origin[1] + @as(i32, @intCast(y)))),
-                            @as(Eight, @splat(@floatFromInt(at.origin[2]))) + z,
-                        });
-                        const before: Eight = old[n..][0..8].*;
-                        const after = if (self.is_add) @min(before, distance) else @max(before, -distance);
-                        const packed_values = self.codec.store(8, after);
-                        values[n..][0..8].* = packed_values;
-                        // What a shader will read.
-                        const seen = self.codec.load(8, packed_values);
-                        const is_out = bitsOf(after >= outside) | bitsOf(seen >= outside);
-                        const is_in = (bitsOf(after <= inside) | bitsOf(seen <= inside)) & ~is_out;
-                        const is_stored = ~(is_out | is_in);
-                        const shift: u6 = @intCast(y * 8);
-                        negative |= @as(u64, is_in | (is_stored & bitsOf(seen < @as(Eight, @splat(0))))) << shift;
-                        not_positive |= @as(u64, is_in | (is_stored & bitsOf(seen <= @as(Eight, @splat(0))))) << shift;
-                        stored |= @as(u64, is_stored) << shift;
-                        moved |= @as(u64, (is_out & bitsOf(before != outside)) | (is_in & bitsOf(before != inside)) | (is_stored & bitsOf(before != seen))) << shift;
-                    }
-                    new.planes.negative[x] = negative;
-                    new.planes.not_positive[x] = not_positive;
-                    new.planes.stored[x] = stored;
-                    new.moved[x] = moved;
-                    any_moved |= moved;
-                    count += @popCount(stored);
+                var before: [512]f32 = undefined;
+                var after: [512]f32 = undefined;
+                self.codec.unpackSlot(model, at.old, &before);
+                for (0..64) |row| {
+                    const z: Eight = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+                    const distance = nearest(8, at.near, .{
+                        @splat(@floatFromInt(at.origin[0] + @as(i32, @intCast(row / 8)))),
+                        @splat(@floatFromInt(at.origin[1] + @as(i32, @intCast(row % 8)))),
+                        @as(Eight, @splat(@floatFromInt(at.origin[2]))) + z,
+                    });
+                    const old: Eight = before[row * 8 ..][0..8].*;
+                    after[row * 8 ..][0..8].* = if (self.is_add) lesser(8, old, distance) else greater(8, old, -distance);
                 }
-                if (any_moved == 0) return;
-
-                const index = try model.editRegion(at.region);
-                const side = new.planes.negative[0];
-                const is_one_side = count == 0 and (side == 0 or side == ~@as(u64, 0)) and std.mem.allEqual(u64, &new.planes.negative, side);
-                if (!is_one_side) {
-                    try model.edit.leaves.ensureUnusedCapacity(model.gpa, 1);
-                    new.record.value_base = try model.takeValues(count);
-                    new.has_values = true;
-                    const out = model.valuesAs(f, new.record.value_base, count);
-                    var k: usize = 0;
-                    for (new.planes.stored, 0..) |plane, x| {
-                        var bits = plane;
-                        while (bits != 0) : (bits &= bits - 1) {
-                            out[k] = values[x * 64 + @ctz(bits)];
-                            k += 1;
-                        }
-                    }
-                    model.mark(.values, new.record.value_base, count, @sizeOf(Stored(f)));
-                }
-                const region = &model.edit.regions.values()[index];
-                region.changed.set(at.slot);
-                region.cells[at.slot] = if (is_one_side) (if (side == 0) .outside else .inside) else .of(model.edit.leaves.items.len);
-                if (!is_one_side) model.edit.leaves.appendAssumeCapacity(new);
+                try model.setLeaf(f, self.codec, at.region, at.slot, at.old, &before, &after);
             }
         };
+    }
+
+    /// Smooths the leaves near the dabs.
+    fn smoothRegions(self: *Model, comptime f: Format, strength: f32, dabs: []const Dab) Error!void {
+        // The surface may come into the regions around one that it is in.
+        var regions = self.regionsNear(dabs, smooth.REACH, false);
+        while (regions.next()) |region| {
+            if (self.regionAt(region).node() == null) continue;
+            var around: Walk = .init(.{ region[0] - 128, region[1] - 128, region[2] - 128 }, .{ region[0] + 128, region[1] + 128, region[2] + 128 }, null, 3, 128);
+            while (around.next()) |other| try self.edit.smooth.put(self.gpa, other, {});
+        }
+        const codec: Codec(f) = .init(self.grid());
+        for (self.edit.smooth.keys()) |region| {
+            try self.findNear(region, dabs, smooth.REACH);
+            try self.smoothRegion(f, codec, strength, region);
+        }
+    }
+
+    fn smoothRegion(self: *Model, comptime f: Format, codec: Codec(f), strength: f32, region: [3]i32) Error!void {
+        const Tile = smooth.Tile;
+        const gpa = self.gpa;
+        const near = self.edit.near.items;
+        const tile = &self.edit.tile;
+        const first, const last = nodesNear(near, smooth.REACH + 8, 3) orelse return;
+        try tile.reset(gpa);
+        const border = [3]i32{ region[0] - 8, region[1] - 8, region[2] - 8 };
+
+        // The leaves near the dabs, and those that only their neighbors read.
+        var leaves: Walk = .init(first, last, border, 18, 8);
+        while (leaves.next()) |leaf| {
+            const slot = self.leafIn(self.regionAt(leaf), picovdb.lowerCoordToOffset(leaf));
+            if (slot == .outside) continue;
+            const distance = nearest(1, near, middleOf(leaf, 8))[0];
+            if (distance >= smooth.REACH + LEAF_RADIUS + 8 * @sqrt(3.0)) continue;
+            const place = tilePlace(region, leaf);
+            const block: u32 = @intCast(tile.values.items.len);
+            tile.blocks.items[place] = if (slot == .inside) Tile.INSIDE else block;
+            if (slot == .inside) continue;
+            codec.unpackSlot(self, slot, try tile.values.addOne(gpa));
+            if (distance < smooth.REACH + LEAF_RADIUS) try tile.work.append(gpa, .{ .place = place, .block = block });
+        }
+        // The surface may come into a leaf that is on one side so far.
+        const count = tile.values.items.len;
+        if (count == 0) return;
+        leaves = .init(first, last, border, 18, 8);
+        while (leaves.next()) |leaf| {
+            const place = tilePlace(region, leaf);
+            const side = tile.blocks.items[place];
+            if (side < Tile.INSIDE) continue;
+            for (Tile.around(place)) |other| {
+                if (tile.blocks.items[other] < count) break;
+            } else continue;
+            if (nearest(1, near, middleOf(leaf, 8))[0] >= smooth.REACH + LEAF_RADIUS) continue;
+            const block: u32 = @intCast(tile.values.items.len);
+            try tile.values.append(gpa, @splat(if (side == Tile.INSIDE) codec.inside else codec.outside));
+            try tile.work.append(gpa, .{ .place = place, .block = block });
+            tile.blocks.items[place] = block;
+        }
+
+        try tile.smooth(gpa, region, near, strength, codec.outside, codec.inside);
+        const old = self.regionAt(region);
+        for (tile.work.items) |work| {
+            const leaf = Tile.leafAt(region, work.place);
+            if (!std.mem.eql(i32, &regionOf(leaf), &region)) continue; // of the border
+            const slot = picovdb.lowerCoordToOffset(leaf);
+            const old_leaf = self.leafIn(old, slot);
+            var before: [512]f32 = undefined;
+            codec.unpackSlot(self, old_leaf, &before);
+            try self.setLeaf(f, codec, region, slot, old_leaf, &before, &tile.values.items[work.block]);
+        }
+    }
+
+    /// Gives a leaf other values, if any of them differ from those before.
+    fn setLeaf(self: *Model, comptime f: Format, codec: Codec(f), region_origin: [3]i32, slot: u32, old: Slot, before: *const [512]f32, after: *const [512]f32) Error!void {
+        const Eight = @Vector(8, f32);
+        const outside: Eight = @splat(codec.outside);
+        const inside: Eight = @splat(codec.inside);
+        var new: NewLeaf = .{ .planes = undefined, .old = old.node(), .record = undefined };
+        var values: [512]Stored(f) = undefined;
+        var any_moved: u64 = 0;
+        var count: u32 = 0;
+        for (0..8) |x| {
+            var negative: u64 = 0;
+            var not_positive: u64 = 0;
+            var stored: u64 = 0;
+            var moved: u64 = 0;
+            for (0..8) |y| {
+                const n = x * 64 + y * 8;
+                const was: Eight = before[n..][0..8].*;
+                const is: Eight = after[n..][0..8].*;
+                const packed_values = codec.store(8, is);
+                values[n..][0..8].* = packed_values;
+                // What a shader will read.
+                const seen = codec.load(8, packed_values);
+                const is_out = bitsOf(is >= outside) | bitsOf(seen >= outside);
+                const is_in = (bitsOf(is <= inside) | bitsOf(seen <= inside)) & ~is_out;
+                const is_stored = ~(is_out | is_in);
+                const shift: u6 = @intCast(y * 8);
+                negative |= @as(u64, is_in | (is_stored & bitsOf(seen < @as(Eight, @splat(0))))) << shift;
+                not_positive |= @as(u64, is_in | (is_stored & bitsOf(seen <= @as(Eight, @splat(0))))) << shift;
+                stored |= @as(u64, is_stored) << shift;
+                moved |= @as(u64, (is_out & bitsOf(was != outside)) | (is_in & bitsOf(was != inside)) | (is_stored & bitsOf(was != seen))) << shift;
+            }
+            new.planes.negative[x] = negative;
+            new.planes.not_positive[x] = not_positive;
+            new.planes.stored[x] = stored;
+            new.moved[x] = moved;
+            any_moved |= moved;
+            count += @popCount(stored);
+        }
+        if (any_moved == 0) return;
+
+        const index = try self.editRegion(region_origin);
+        const side = new.planes.negative[0];
+        const is_one_side = count == 0 and (side == 0 or side == ~@as(u64, 0)) and std.mem.allEqual(u64, &new.planes.negative, side);
+        if (!is_one_side) {
+            try self.edit.leaves.ensureUnusedCapacity(self.gpa, 1);
+            new.record.value_base = try self.takeValues(count);
+            new.has_values = true;
+            const out = self.valuesAs(f, new.record.value_base, count);
+            var k: usize = 0;
+            for (new.planes.stored, 0..) |plane, x| {
+                var bits = plane;
+                while (bits != 0) : (bits &= bits - 1) {
+                    out[k] = values[x * 64 + @ctz(bits)];
+                    k += 1;
+                }
+            }
+            self.mark(.values, new.record.value_base, count, @sizeOf(Stored(f)));
+        }
+        const region = &self.edit.regions.values()[index];
+        region.changed.set(slot);
+        region.cells[slot] = if (is_one_side) (if (side == 0) .outside else .inside) else .of(self.edit.leaves.items.len);
+        if (!is_one_side) self.edit.leaves.appendAssumeCapacity(new);
     }
 
     /// Finds the surface voxels of the changed leaves. A voxel looks at its
@@ -776,7 +869,7 @@ pub const Model = struct {
                 const origin = picovdb.slotOrigin(edit.regions.keys()[r], @intCast(slot), 3, 4);
                 for (0..8) |corner| {
                     const below = picovdb.slotOrigin(.{ origin[0] - 8, origin[1] - 8, origin[2] - 8 }, @intCast(corner), 3, 1);
-                    const region = try self.regionOf(below, r); // the regions may move
+                    const region = try self.editedRegionOf(below, r); // the regions may move
                     edit.regions.values()[region].look.set(picovdb.lowerCoordToOffset(below));
                 }
             }
@@ -790,7 +883,7 @@ pub const Model = struct {
                 var cells: [8]Cell = undefined;
                 for (&cells, 0..) |*cell, corner| {
                     const at = picovdb.slotOrigin(origin, @intCast(corner), 3, 1);
-                    cell.* = try self.cellAt(f, codec, try self.regionOf(at, r), picovdb.lowerCoordToOffset(at));
+                    cell.* = try self.cellAt(f, codec, try self.editedRegionOf(at, r), picovdb.lowerCoordToOffset(at));
                 }
                 var negative: [8]*const [8]u64 = undefined;
                 var not_positive: [8]*const [8]u64 = undefined;
@@ -807,8 +900,8 @@ pub const Model = struct {
     }
 
     /// The region that holds a leaf. It is mostly the one with index r.
-    fn regionOf(self: *Model, leaf: [3]i32, r: usize) Error!usize {
-        const origin: [3]i32 = .{ leaf[0] & ~@as(i32, 127), leaf[1] & ~@as(i32, 127), leaf[2] & ~@as(i32, 127) };
+    fn editedRegionOf(self: *Model, leaf: [3]i32, r: usize) Error!usize {
+        const origin = regionOf(leaf);
         return if (std.mem.eql(i32, &origin, &self.edit.regions.keys()[r])) r else self.editRegion(origin);
     }
 
@@ -843,7 +936,7 @@ pub const Model = struct {
         // brush passes through its cell.
         var painted: [8]u64 = undefined;
         for (&painted, surface, was) |*plane, now, before| plane.* = now & ~before;
-        if (self.hasPaint()) {
+        if (brush.kind != .smooth and self.hasPaint()) {
             const near = &self.edit.near;
             near.clearRetainingCapacity();
             for (0..8) |x| {
@@ -878,6 +971,7 @@ pub const Model = struct {
             if (self.hasPaint()) {
                 var from: [512]u32 = undefined;
                 findSources(&from, surface, &was, &painted, if (old) |*leaf| leaf.surface_base else 0);
+                if (brush.kind == .smooth) self.findNearSources(&from, surface, origin, .surface);
                 self.moveSurface(from[0..counts.children], record.surface_base, brush.color);
             }
         }
@@ -888,9 +982,23 @@ pub const Model = struct {
             var from: [512]u32 = undefined;
             const had: [8]u64 = if (old) |*leaf| storedOf(leaf) else @splat(0);
             findSources(&from, &new.planes.stored, &had, &@as([8]u64, @splat(0)), if (old) |*leaf| leaf.value_base else 0);
+            if (brush.kind == .smooth) self.findNearSources(&from, &new.planes.stored, origin, .active);
             for (0..self.file.channels.items.len) |c| if (self.file.channels.items[c].on == .active) self.moveChannel(c, from[0..counts.values], record.value_base);
         }
         return true;
+    }
+
+    /// Finds a source for the voxels of a leaf that have none.
+    fn findNearSources(self: *const Model, from: *[512]u32, now: *const [8]u64, origin: [3]i32, on: picovdb.Voxels) void {
+        var accessor: picovdb.Accessor = .init(&self.file, self.grid());
+        var count: usize = 0;
+        for (now, 0..) |plane, x| {
+            var bits = plane;
+            while (bits != 0) : (bits &= bits - 1) {
+                if (from[count] == NONE) from[count] = nearestSource(&accessor, picovdb.slotOrigin(origin, @intCast(x * 64 + @ctz(bits)), 0, 3), on);
+                count += 1;
+            }
+        }
     }
 
     /// If surface voxels have anything besides the shape.
@@ -1254,6 +1362,45 @@ fn surfaceOf(leaf: *const Leaf) [8]u64 {
     return planes;
 }
 
+/// The neighbor that a voxel gets its data from as the surface moves to it: the
+/// one most along the slope, so that paint doesn't creep along the surface.
+fn nearestSource(accessor: *picovdb.Accessor, ijk: [3]i32, on: picovdb.Voxels) u32 {
+    var slope: [3]f32 = undefined;
+    for (&slope, 0..) |*to, axis| {
+        var at = ijk;
+        at[axis] += 1;
+        const above = accessor.getValue(at);
+        at[axis] -= 2;
+        to.* = above - accessor.getValue(at);
+    }
+    const steepness = slope[0] * slope[0] + slope[1] * slope[1] + slope[2] * slope[2];
+    var source: u32 = NONE;
+    var least = std.math.inf(f32);
+    for (0..27) |n| {
+        const at = picovdb.slotOrigin(.{ ijk[0] - 1, ijk[1] - 1, ijk[2] - 1 }, @intCast(n / 9 * 16 + n / 3 % 3 * 4 + n % 3), 0, 2);
+        const index = accessor.get(at).index;
+        const own = switch (on) {
+            .surface => accessor.surfaceIndex() orelse continue,
+            .active => if (index > 1) index else continue,
+            _ => unreachable,
+        };
+        var length: f32 = 0;
+        var along: f32 = 0;
+        for (at, ijk, slope) |v, from, rise| {
+            const away: f32 = @floatFromInt(v - from);
+            length += away * away;
+            along += away * rise;
+        }
+        // Squared, how far it is off the slope. Of two on it the nearer one counts.
+        const off = length * (1.01 * steepness + 0.01) - along * along;
+        if (off < least) {
+            least = off;
+            source = own;
+        }
+    }
+    return source;
+}
+
 /// Values of a format as distances, and back.
 fn Codec(comptime f: Format) type {
     return struct {
@@ -1271,13 +1418,22 @@ fn Codec(comptime f: Format) type {
 
         fn store(self: *const Self, comptime n: comptime_int, values: @Vector(n, f32)) @Vector(n, Stored(f)) {
             // Floats can hold more than the band. Integers stop at its ends.
-            return self.values.store(f, n, @min(@max(values, @as(@Vector(n, f32), @splat(self.inside))), @as(@Vector(n, f32), @splat(self.outside))));
+            return self.values.store(f, n, lesser(n, greater(n, values, @splat(self.inside)), @splat(self.outside)));
         }
 
         fn load(self: *const Self, comptime n: comptime_int, stored: @Vector(n, Stored(f))) @Vector(n, f32) {
             const Many = @Vector(n, f32);
             const values: Many = if (@typeInfo(Stored(f)) == .float) @floatCast(stored) else @floatFromInt(stored);
             return @as(Many, @splat(self.min)) + values * @as(Many, @splat(self.scale));
+        }
+
+        /// All values of a slot of a lower node.
+        fn unpackSlot(self: *const Self, model: *const Model, slot: Slot, out: *[512]f32) void {
+            switch (slot) {
+                .outside => out.* = @splat(self.outside),
+                .inside => out.* = @splat(self.inside),
+                .child => |leaf| self.unpack(model, &model.file.leaves.items[leaf], out),
+            }
         }
 
         /// All values of a leaf.
@@ -1372,7 +1528,7 @@ fn middleOf(origin: [3]i32, comptime side: comptime_int) [3]@Vector(1, f32) {
 
 fn nearest(comptime n: comptime_int, dabs: []const Dab, at: [3]@Vector(n, f32)) @Vector(n, f32) {
     var distance: @Vector(n, f32) = @splat(std.math.inf(f32));
-    for (dabs) |*dab| distance = @min(distance, dab.distance(n, at));
+    for (dabs) |*dab| distance = lesser(n, distance, dab.distance(n, at));
     return distance;
 }
 
@@ -1382,6 +1538,48 @@ fn passesThrough(dabs: []const Dab, ijk: [3]i32) bool {
     for (0..8) |corner| inside += @intFromBool(nearest(1, dabs, pointOf(picovdb.slotOrigin(ijk, @intCast(corner), 0, 1)))[0] < 0);
     return inside != 0 and inside != 8;
 }
+
+/// The first voxel of the region that holds a voxel.
+fn regionOf(ijk: [3]i32) [3]i32 {
+    return .{ ijk[0] & ~@as(i32, 127), ijk[1] & ~@as(i32, 127), ijk[2] & ~@as(i32, 127) };
+}
+
+fn tilePlace(region: [3]i32, leaf: [3]i32) u32 {
+    return smooth.Tile.placeOf(.{ @divExact(leaf[0] - region[0], 8), @divExact(leaf[1] - region[1], 8), @divExact(leaf[2] - region[2], 8) });
+}
+
+/// Goes through the nodes of a box, by their first voxels.
+const Walk = struct {
+    first: [3]i32,
+    last: [3]i32,
+    at: [3]i32,
+    /// Voxels of a node per axis.
+    size: i32,
+
+    /// The nodes from first to last. If there is a corner, only those of the
+    /// `side` nodes per axis that start there.
+    fn init(first: [3]i32, last: [3]i32, corner: ?[3]i32, side: i32, size: i32) Walk {
+        var walk: Walk = .{ .first = first, .last = last, .at = undefined, .size = size };
+        if (corner) |from| for (&walk.first, &walk.last, from) |*low, *high, v| {
+            low.* = @max(low.*, v);
+            high.* = @min(high.*, v + (side - 1) * size);
+        };
+        walk.at = walk.first;
+        return walk;
+    }
+
+    fn next(self: *Walk) ?[3]i32 {
+        for (self.at, self.last) |at, last| if (at > last) return null;
+        const here = self.at;
+        self.at[2] += self.size;
+        for ([2]usize{ 2, 1 }) |axis| {
+            if (self.at[axis] <= self.last[axis]) break;
+            self.at[axis] = self.first[axis];
+            self.at[axis - 1] += self.size;
+        }
+        return here;
+    }
+};
 
 /// The first and the last node of 2^bits voxels per axis that can have voxels
 /// this near to a dab, by their first voxels.
@@ -1459,10 +1657,18 @@ const Slow = struct {
         const before = try testing.allocator.dupe(Voxel, self.voxels);
         defer testing.allocator.free(before);
         const values: picovdb.Values = .of(grid);
+        const smoothed = try testing.allocator.alloc(f32, self.voxels.len);
+        defer testing.allocator.free(smoothed);
+        if (brush.kind == .smooth) try self.smoothInto(grid, brush.strength, dabs, smoothed);
         if (brush.kind != .paint) {
             for (self.voxels, 0..) |*voxel, n| {
                 const d = nearest(1, dabs, pointOf(self.position(n)))[0];
-                const after = std.math.clamp(if (brush.kind == .add) @min(voxel.value, d) else @max(voxel.value, -d), grid.inside, grid.outside);
+                const after = std.math.clamp(switch (brush.kind) {
+                    .add => @min(voxel.value, d),
+                    .carve => @max(voxel.value, -d),
+                    .smooth => smoothed[n],
+                    .paint => unreachable,
+                }, grid.inside, grid.outside);
                 const seen: f32 = switch (values.format) {
                     _ => unreachable,
                     inline else => |f| seen: {
@@ -1473,11 +1679,19 @@ const Slow = struct {
                 voxel.value = if (@max(after, seen) >= grid.outside) grid.outside else if (@min(after, seen) <= grid.inside) grid.inside else seen;
                 voxel.stored = voxel.value < grid.outside and voxel.value > grid.inside;
                 if (!voxel.stored) voxel.heat = 0;
+                if (voxel.stored and !before[n].stored and brush.kind == .smooth) {
+                    if (nextTo(before, n, .active)) |from| voxel.heat = before[from].heat;
+                }
             }
             for (self.voxels, before, 0..) |*voxel, *was, n| {
-                voxel.surface = voxel.stored and self.isCrossed(n);
-                const is_new = !was.surface or voxel.value != was.value and passesThrough(dabs, self.position(n));
-                if (voxel.surface and is_new) {
+                if (!isAtEnd(n)) voxel.surface = voxel.stored and self.isCrossed(n);
+                if (brush.kind == .smooth) {
+                    if (voxel.surface and !was.surface) {
+                        const from = nextTo(before, n, .surface);
+                        voxel.color = if (from) |i| before[i].color else @splat(0);
+                        voxel.rough = if (from) |i| before[i].rough else fill;
+                    }
+                } else if (voxel.surface and (!was.surface or voxel.value != was.value and passesThrough(dabs, self.position(n)))) {
                     voxel.color = brush.color;
                     voxel.rough = fill;
                 }
@@ -1494,11 +1708,100 @@ const Slow = struct {
         }
     }
 
+    const AWAY = [3]usize{ SIDE * SIDE, SIDE, 1 };
+
+    fn isAtEnd(n: usize) bool {
+        for ([3]usize{ n / SIDE / SIDE, n / SIDE % SIDE, n % SIDE }) |at| if (at == 0 or at == SIDE - 1) return true;
+        return false;
+    }
+
+    /// The values that a smooth brush gives all voxels. Nothing changes at the end of the box.
+    fn smoothInto(self: Slow, grid: *const picovdb.Grid, strength: f32, dabs: []const Dab, out: []f32) !void {
+        const gpa = testing.allocator;
+        const values = try gpa.alloc(f32, out.len);
+        defer gpa.free(values);
+        const rest = try gpa.alloc(f32, out.len);
+        defer gpa.free(rest);
+        // Where all is on one side nothing changes, and a pass takes a change
+        // one voxel further.
+        const from_band = try gpa.alloc(u8, out.len);
+        defer gpa.free(from_band);
+        for (values, from_band, self.voxels) |*value, *steps, voxel| {
+            value.* = voxel.value;
+            steps.* = if (voxel.stored) 0 else 255;
+        }
+        for (0..smooth.PASSES + 1) |i| {
+            for (from_band, 0..) |*steps, n| {
+                if (steps.* != 255 or isAtEnd(n)) continue;
+                for (AWAY) |away| if (from_band[n - away] == i or from_band[n + away] == i) {
+                    steps.* = @intCast(i + 1);
+                };
+            }
+        }
+        @memcpy(out, values);
+        for (values, out, rest, 0..) |value, *to, *left, n| {
+            if (from_band[n] == 255 or isAtEnd(n)) continue;
+            const weight = smooth.weights(1, dabs, strength, pointOf(self.position(n)));
+            var by_x: [3]f32 = undefined;
+            for (&by_x, 0..) |*sum_y, x| {
+                var by_y: [3]f32 = undefined;
+                for (&by_y, 0..) |*sum, y| {
+                    const at = n + x * AWAY[0] + y * AWAY[1] - AWAY[0] - AWAY[1];
+                    sum.* = values[at - 1] + values[at] + values[at] + values[at + 1];
+                }
+                sum_y.* = by_y[0] + by_y[1] + by_y[1] + by_y[2];
+            }
+            const mean = (by_x[0] + by_x[1] + by_x[1] + by_x[2]) / 64;
+            to.* = smooth.smoothed(1, @splat(value), @splat(mean), &around(values, n), weight)[0];
+            left.* = smooth.restOf(1, @splat(value), smooth.pull(1, @splat(value), &around(values, n)), weight, grid.outside, grid.inside)[0];
+        }
+        for (0..smooth.PASSES) |_| {
+            @memcpy(values, out);
+            for (values, out, rest, 0..) |value, *to, left, n| {
+                if (from_band[n] != 255 and !isAtEnd(n)) to.* = smooth.step(1, @splat(value), &around(values, n), @splat(left), grid.outside, grid.inside)[0];
+            }
+        }
+    }
+
+    fn around(values: []const f32, n: usize) [3][2]@Vector(1, f32) {
+        var pairs: [3][2]@Vector(1, f32) = undefined;
+        for (&pairs, AWAY) |*pair, away| pair.* = .{ @splat(values[n - away]), @splat(values[n + away]) };
+        return pairs;
+    }
+
+    /// The neighbor that new surface has its paint from: of those that have
+    /// some, the one most along the slope.
+    fn nextTo(voxels: []const Voxel, n: usize, on: picovdb.Voxels) ?usize {
+        var slope: [3]f32 = undefined;
+        for (&slope, AWAY) |*to, away| to.* = voxels[n + away].value - voxels[n - away].value;
+        const steepness = slope[0] * slope[0] + slope[1] * slope[1] + slope[2] * slope[2];
+        var best: ?usize = null;
+        var least = std.math.inf(f32);
+        var x: f32 = -1;
+        while (x <= 1) : (x += 1) {
+            var y: f32 = -1;
+            while (y <= 1) : (y += 1) {
+                var z: f32 = -1;
+                while (z <= 1) : (z += 1) {
+                    const at: usize = @intCast(@as(i64, @intCast(n)) + @as(i64, @intFromFloat((x * SIDE + y) * SIDE + z)));
+                    if (!(if (on == .surface) voxels[at].surface else voxels[at].stored)) continue;
+                    const along = x * slope[0] + y * slope[1] + z * slope[2];
+                    const off = (x * x + y * y + z * z) * (1.01 * steepness + 0.01) - along * along;
+                    if (off < least) {
+                        least = off;
+                        best = at;
+                    }
+                }
+            }
+        }
+        return best;
+    }
+
     fn isCrossed(self: Slow, n: usize) bool {
         const value = self.voxels[n].value;
         for (1..8) |corner| {
             const at = n + (corner >> 2) * SIDE * SIDE + (corner >> 1 & 1) * SIDE + (corner & 1);
-            const other = self.voxels[at].value; // nothing is at the end of the box
+            const other = self.voxels[at].value;
             if ((value < 0) != (other < 0) or (value <= 0) != (other <= 0)) return true;
         }
         return false;
@@ -1640,8 +1943,9 @@ fn randomDabs(random: std.Random, around: [3]i32, out: *[3]Dab) []Dab {
 }
 
 fn randomBrush(random: std.Random) Brush {
-    const kinds = [_]Brush.Kind{ .add, .add, .carve, .carve, .paint };
+    const kinds = [_]Brush.Kind{ .add, .add, .carve, .carve, .paint, .smooth, .smooth };
     var brush: Brush = .{ .kind = kinds[random.uintLessThan(usize, kinds.len)] };
+    if (random.boolean()) brush.strength = random.float(f32);
     if (random.boolean()) {
         random.bytes(&brush.color);
         brush.color[3] |= 1;
@@ -1693,7 +1997,8 @@ fn testEdits(format: Format, seed: u64) !void {
                 in_stroke = false;
             },
             else => {
-                const brush = randomBrush(random);
+                var brush = randomBrush(random);
+                if (states.items.len == 1) brush.kind = .add; // nothing else does anything yet
                 const dabs = randomDabs(random, middle, &dabs_buffer);
                 const next: Slow = .{ .voxels = try gpa.dupe(Slow.Voxel, before.voxels), .middle = middle };
                 {
@@ -1733,7 +2038,7 @@ fn testEdits(format: Format, seed: u64) !void {
         for (before.voxels, actual.voxels, 0..) |was, is, n| {
             if (was.value == is.value and was.surface == is.surface) continue;
             const at = before.position(n);
-            try testing.expect(changed.contains(.{ at[0] & ~@as(i32, 127), at[1] & ~@as(i32, 127), at[2] & ~@as(i32, 127) }));
+            try testing.expect(changed.contains(regionOf(at)));
         }
     }
 
@@ -1819,7 +2124,7 @@ test "channels of a file stay with their voxels" {
     defer model.deinit();
     var slow: Slow = try .read(&model, Slow.UPPERS);
     defer slow.deinit();
-    for ([_]Brush.Kind{ .carve, .add, .paint, .carve }, [_]f32{ 3, 5, 0, -9 }) |kind, offset| {
+    for ([_]Brush.Kind{ .carve, .add, .paint, .smooth, .carve, .smooth }, [_]f32{ 3, 5, 0, -1, -9, -3 }) |kind, offset| {
         const brush: Brush = .{ .kind = kind, .color = .{ 9, 8, 7, 100 } };
         const dabs = [_]Dab{ball(offset, 7)};
         try slow.stroke(model.grid(), brush, &dabs, @splat(0));
@@ -1850,10 +2155,14 @@ test "channels of a file stay with their voxels" {
 }
 
 test "an edit that runs out of memory changes nothing" {
+    // The first grows every array, and is the first one with paint.
+    try testFailures(.{ .kind = .add, .color = .{ 9, 8, 7, 255 } }, ball(1, 14));
+    try testFailures(.{ .kind = .smooth }, ball(5, 5));
+}
+
+fn testFailures(brush: Brush, dab: Dab) !void {
     const gpa = testing.allocator;
-    // It grows every array, and is the first one with paint.
-    const brush: Brush = .{ .kind = .add, .color = .{ 9, 8, 7, 255 } };
-    const dabs = [_]Dab{ball(1, 14)};
+    const dabs = [_]Dab{dab};
     var failures: usize = 0;
     while (true) : (failures += 1) {
         var model: Model = try .create(gpa, .u16, 3);
@@ -1976,13 +2285,56 @@ test "a region that is added moves those after it" {
     }
 }
 
+test "smoothing takes the surface into a region that was inside all through" {
+    const gpa = testing.allocator;
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    const corner = Slow.REGIONS;
+    {
+        // The region from the corner up, and the corner of a solid around it.
+        var solid: Model = try .create(gpa, .u16, 3);
+        defer solid.deinit();
+        var middle: [3]f32 = undefined;
+        for (&middle, corner) |*v, at| v.* = @floatFromInt(at + 64);
+        try solid.stroke(.{ .kind = .add }, &.{.{ .from = middle, .to = middle, .radius = 118 }});
+        for (0..3) |axis| {
+            var at: [3]f32 = undefined;
+            for (&at, corner) |*v, c| v.* = @floatFromInt(c);
+            at[axis] -= 1003.2;
+            try solid.stroke(.{ .kind = .carve }, &.{.{ .from = at, .to = at, .radius = 1000 }});
+        }
+        try solid.save(&file, "");
+    }
+    var model: Model = try .open(gpa, &file, 0);
+    defer model.deinit();
+    try testing.expectEqual(Slot.inside, model.regionAt(corner));
+    // At the corner, then at a face with leaves behind it that are inside.
+    for ([_]i32{ 0, 30 }, [_]f32{ 17, 14 }) |along, radius| {
+        const middle = [3]i32{ corner[0], corner[1] + along, corner[2] + along };
+        var slow: Slow = try .read(&model, middle);
+        defer slow.deinit();
+        var at: [3]f32 = undefined;
+        for (&at, middle) |*v, m| v.* = @floatFromInt(m);
+        const dabs = [_]Dab{.{ .from = at, .to = at, .radius = radius }};
+        for (0..4) |_| {
+            try slow.stroke(model.grid(), .{ .kind = .smooth }, &dabs, @splat(0));
+            try model.stroke(.{ .kind = .smooth }, &dabs);
+        }
+        const actual: Slow = try .read(&model, middle);
+        defer actual.deinit();
+        try slow.expectEqual(actual);
+        try checkModel(&model);
+    }
+    try testing.expect(model.regionAt(corner).node() != null);
+}
+
 test "paint changes no shape, and a wide brush stays with the model" {
     const gpa = testing.allocator;
     var model: Model = try .create(gpa, .u16, 3);
     defer model.deinit();
     var regions: [20][3]i32 = undefined;
     const wide: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 1 << 21 };
-    for ([_]Brush.Kind{ .carve, .paint }) |kind| {
+    for ([_]Brush.Kind{ .carve, .paint, .smooth }) |kind| {
         try model.stroke(.{ .kind = kind, .color = .{ 1, 2, 3, 255 } }, &.{wide});
         try testing.expectEqual(0, model.steps.items.len);
     }
@@ -1997,12 +2349,14 @@ test "paint changes no shape, and a wide brush stays with the model" {
     const slow: Slow = try .read(&model, Slow.UPPERS);
     defer slow.deinit();
     for (slow.voxels) |voxel| try testing.expectEqual(voxel.surface, std.mem.eql(u8, &voxel.color, &.{ 1, 2, 3, 255 }));
+    try model.stroke(.{ .kind = .smooth }, &.{wide});
+    try testing.expectEqual(8, model.takeChangedRegions(&regions));
     try model.stroke(.{ .kind = .carve }, &.{wide});
     try testing.expectEqual(8, model.takeChangedRegions(&regions));
     for (model.file.lowers.items[0..model.lower_count]) |*lower| try testing.expectEqual(0, childCount(lower));
 }
 
-test "bad dabs and grids are refused" {
+test "bad dabs, brushes and grids are refused" {
     const gpa = testing.allocator;
     var model: Model = try .create(gpa, .u8, 3);
     defer model.deinit();
@@ -2015,6 +2369,7 @@ test "bad dabs and grids are refused" {
         dab.to[1] = if (bad == 0 or bad == -1) -1e9 else bad;
         try testing.expectError(error.BadDab, model.stroke(.{ .kind = .add }, &.{ good, dab }));
     }
+    for ([_]f32{ -0.1, 1.1, std.math.nan(f32) }) |bad| try testing.expectError(error.BadBrush, model.stroke(.{ .kind = .smooth, .strength = bad }, &.{good}));
     try testing.expectEqual(0, model.steps.items.len);
     try model.stroke(.{ .kind = .add }, &.{});
     try testing.expect(!try model.undo());

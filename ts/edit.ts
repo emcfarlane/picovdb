@@ -23,15 +23,18 @@ type Vec3 = [number, number, number];
 /** The arrays of a model by number. Those of further channels follow. */
 export const ARRAYS = ['grids', 'roots', 'uppers', 'lowers', 'leaves', 'values'] as const;
 
-const BRUSHES = ['add', 'carve', 'paint'] as const;
+const BRUSHES = ['add', 'carve', 'paint', 'smooth'] as const;
 
 export interface Brush {
   kind: (typeof BRUSHES)[number];
   /**
    * sRGB from 0 to 1, and how much the paint covers: what a paint brush paints,
-   * and the paint of new surface that the others make. They leave it bare by default.
+   * and the paint of new surface that add and carve make. They leave it bare by
+   * default. A smooth brush keeps the paint that is there.
    */
   color?: [number, number, number, number];
+  /** How much a smooth brush does in one call, from 0 to 1. The default is 1. */
+  strength?: number;
 }
 
 /** A ball, or one moved from one point to another, in voxels. */
@@ -121,7 +124,8 @@ export class Model {
   stroke(brush: Brush, dabs: Dab[]): void {
     using memory = new Staged(this.ex);
     const color = (brush.color ?? [0, 0, 0, 0]).map((v) => Math.round(Math.min(Math.max(v, 0), 1) * 255));
-    const brushPtr = memory.bytes(new Uint8Array([BRUSHES.indexOf(brush.kind), 0, 0, 0, ...color]));
+    const strength = new Uint8Array(new Float32Array([brush.strength ?? 1]).buffer);
+    const brushPtr = memory.bytes(new Uint8Array([BRUSHES.indexOf(brush.kind), 0, 0, 0, ...color, ...strength]));
     const dabsPtr = memory.bytes(new Uint8Array(new Float32Array(dabs.flatMap(({ from, to, radius }) => [...from, ...(to ?? from), radius])).buffer));
     check(this.ex, 'stroke', this.ex.picovdb_stroke(this.ptr, brushPtr, dabsPtr, dabs.length));
   }

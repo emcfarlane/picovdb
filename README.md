@@ -288,7 +288,9 @@ model.undo();
 const file = editor.save({ model }); // with coarser levels
 ```
 
-`kind` is `add`, `carve` or `paint`. The model is in the same arrays as a loaded
+`kind` is `add`, `carve`, `paint` or `smooth`. A smooth brush rounds off what is
+under it a little with each call and keeps the paint. Its `strength`, from 0 to
+1, can follow the pressure of a pen. The model is in the same arrays as a loaded
 file, with free room between the nodes, so the shaders draw it as it is. Copy
 what changed to the GPU before each frame:
 

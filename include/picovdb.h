@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 3
+#define PICOVDB_ABI_VERSION 4
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -122,14 +122,19 @@ int32_t picovdb_save(const picovdb_model *const *models,
 typedef enum {
     PICOVDB_ADD = 0,
     PICOVDB_CARVE = 1,
-    PICOVDB_PAINT = 2
+    PICOVDB_PAINT = 2,
+    PICOVDB_SMOOTH = 3
 } picovdb_brush_kind;
 
 typedef struct {
     uint32_t kind; /* picovdb_brush_kind */
     /* sRGB, and how much the paint covers: what a paint brush paints, and the
-     * paint of new surface that the others make. */
+     * paint of new surface that add and carve make. A smooth brush keeps the
+     * paint that is there. */
     uint8_t color[4];
+    /* How much a smooth brush does in one call, from 0 to 1. The others don't
+     * read it. */
+    float strength;
 } picovdb_brush;
 
 /* A ball moved from one point to another, which can be the same. */
