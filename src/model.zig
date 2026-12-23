@@ -1246,6 +1246,10 @@ pub const Model = struct {
         const first, const last = nodesNear(swept.items, move.STENCIL, 3) orelse return;
         var regions = self.regionsNear(swept.items, move.STENCIL, false);
         while (regions.next()) |region| {
+            // Without leaves there are none to add: those that the path took away
+            // were under its earlier dabs. A wide brush has many such regions.
+            const lower = self.regionAt(region).node() orelse continue;
+            if (childCount(&self.file.lowers.items[lower]) == 0) continue;
             try self.findNear(region, swept.items, move.STENCIL);
             if (self.edit.near.items.len == 0) continue;
             const index = try past.regionOf(gpa, region);
@@ -1308,6 +1312,7 @@ pub const Model = struct {
     /// Values from before the path, for move.valueAt.
     fn PastValues(comptime f: Format) type {
         return struct {
+            model: *const Model,
             past: *const Area,
             codec: Codec(f),
             /// The values at hand: where the first one is, and how many there
@@ -1321,7 +1326,19 @@ pub const Model = struct {
             const SIDE = 24;
 
             fn init(model: *const Model, codec: Codec(f)) Self {
-                return .{ .past = &model.past, .codec = codec };
+                return .{ .model = model, .past = &model.past, .codec = codec };
+            }
+
+            /// The block of a leaf, or its side. Regions without leaves aren't
+            /// in the past.
+            fn blockAt(self: *const Self, leaf: [3]i32) u32 {
+                const block = self.past.blockAt(leaf);
+                if (block != Area.NOTHING) return block;
+                return switch (self.model.pastLeaf(leaf)) {
+                    .outside => Area.OUTSIDE,
+                    .inside => Area.INSIDE,
+                    .child => Area.NOTHING, // too far from the dabs for any point
+                };
             }
 
             pub fn rowsAt(self: *Self, first: [3]i32) Rows {
@@ -1344,15 +1361,15 @@ pub const Model = struct {
                 for (low, high) |a, b| if (b - a >= SIDE) return null;
                 for (&self.size, low, high) |*size, a, b| size.* = b - a + 1;
                 var leaves: Walk = .init(leafOrigin(low), leafOrigin(high), null, 0, 8);
-                const side = self.past.blockAt(leaves.at);
+                const side = self.blockAt(leaves.at);
                 if (side == Area.OUTSIDE or side == Area.INSIDE) {
                     while (leaves.next()) |leaf| {
-                        if (self.past.blockAt(leaf) != side) break;
+                        if (self.blockAt(leaf) != side) break;
                     } else return self.sideOf(side);
                     leaves.at = leaves.first;
                 }
                 while (leaves.next()) |leaf| {
-                    const block = self.past.blockAt(leaf);
+                    const block = self.blockAt(leaf);
                     var from: [3]usize = undefined;
                     var to: [3]usize = undefined;
                     var count: [3]usize = undefined;
@@ -3856,6 +3873,33 @@ test "paint changes no shape, and a wide brush stays with the model" {
     try model.stroke(.{ .kind = .carve }, &.{wide});
     try testing.expectEqual(8, model.takeChangedRegions(&regions));
     for (model.file.lowers.items[0..model.lower_count]) |*lower| try testing.expectEqual(0, childCount(lower));
+}
+
+test "a move takes values from regions without leaves" {
+    const gpa = testing.allocator;
+    var model: Model = try .create(gpa, .u16, 3);
+    defer model.deinit();
+    // It fills the first region, and its surface is right behind the last corner.
+    const middle: [3]f32 = @splat(64);
+    try model.stroke(.{ .kind = .add }, &.{.{ .from = middle, .to = middle, .radius = 114 }});
+    model.endStroke();
+    const first: [3]i32 = @splat(0);
+    try testing.expectEqual(0, childCount(&model.file.lowers.items[model.regionAt(first).node().?]));
+    const eye: [3]f32 = @splat(200);
+    const before = (try model.trace(eye, @splat(-1), 500, .now)).?.distance;
+    var at: [3]f32 = @splat(130);
+    // Out and in again, so the surface comes into the regions around and goes.
+    for ([_]f32{ 3, 3, -3, -3 }, 0..) |way, i| {
+        const from = at;
+        for (&at) |*v| v.* += way;
+        try model.stroke(.{ .kind = .move, .strength = 1 }, &.{.{ .from = from, .to = at, .radius = 40 }});
+        try testing.expect(!model.past.regions.contains(first));
+        var accessor: picovdb.Accessor = .init(&model.file, model.grid());
+        for (120..129) |v| try testing.expect(accessor.getValue(@splat(@intCast(v))) < 0);
+        const now = (try model.trace(eye, @splat(-1), 500, .now)).?.distance;
+        if (i == 1) try testing.expect(now < before - 6);
+        if (i == 3) try testing.expectApproxEqAbs(before, now, 1);
+    }
 }
 
 test "bad dabs, brushes and grids are refused" {
