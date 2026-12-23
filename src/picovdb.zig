@@ -5,6 +5,7 @@
 const std = @import("std");
 const testing = std.testing;
 const gpu = @import("gen/gpu.zig");
+const pvdb = @import("gen/file.zig");
 
 pub const Format = gpu.Format;
 pub const Kind = gpu.Kind;
@@ -14,6 +15,8 @@ pub const Upper = gpu.Upper;
 pub const Lower = gpu.Lower;
 pub const Leaf = gpu.Leaf;
 pub const MaskWord = gpu.MaskWord;
+/// Which voxels a channel has values for.
+pub const Voxels = pvdb.Voxels;
 
 /// No node, no coarser grid, or no colors.
 pub const NONE = std.math.maxInt(u32);
@@ -50,6 +53,63 @@ pub fn formatMax(format: Format) f32 {
     };
 }
 
+/// A value as a format stores it.
+pub fn Stored(comptime format: Format) type {
+    return switch (format) {
+        .u8 => u8,
+        .u16 => u16,
+        .f16 => f16,
+        .f32 => f32,
+        _ => unreachable,
+    };
+}
+
+/// What a grid has for its voxels besides the shape and the colors, such as
+/// the paint of another program. The bytes are kept as they are.
+pub const Channel = struct {
+    /// The index of the grid. Coarser levels have channels of their own.
+    grid: u32,
+    name: []const u8,
+    on: Voxels,
+    format: Format,
+    /// Numbers per voxel.
+    components: u8,
+    min: f32 = 0,
+    max: f32 = 1,
+    outside: f32 = 0,
+    inside: f32 = 0,
+    /// The value index of the grid that the data starts at. Data of surface
+    /// voxels starts at the first one of the grid.
+    first: u32 = 0,
+    data: std.ArrayListAligned(u8, .@"4") = .empty,
+
+    /// Bytes per voxel.
+    pub fn size(self: *const Channel) u32 {
+        return formatSize(self.format) * self.components;
+    }
+
+    pub fn deinit(self: *Channel, gpa: std.mem.Allocator) void {
+        gpa.free(self.name);
+        self.data.deinit(gpa);
+    }
+
+    /// The same channel of another grid, without data.
+    pub fn like(self: *const Channel, gpa: std.mem.Allocator, grid: usize, first: u32) Builder.Error!Channel {
+        var channel = self.*;
+        channel.grid = std.math.cast(u32, grid) orelse return error.GridTooLarge;
+        channel.first = if (self.on == .active) first else 0;
+        channel.data = .empty;
+        channel.name = try gpa.dupe(u8, self.name);
+        return channel;
+    }
+
+    /// The bytes of a run of voxels, by value index or index among the surface voxels.
+    pub fn run(self: *const Channel, start: u32, count: u32) []u8 {
+        const bytes = self.size();
+        return self.data.items[@as(usize, start - self.first) * bytes ..][0 .. @as(usize, count) * bytes];
+    }
+};
+
 /// The grids of a file.
 pub const File = struct {
     /// The name of each grid of the file.
@@ -64,9 +124,12 @@ pub const File = struct {
     /// The values of every grid, each in its own format. The colors of a painted
     /// grid follow its values.
     values: std.ArrayListAligned(u8, .@"4") = .empty,
+    /// The further channels of each grid. All levels of a grid have the same ones.
+    channels: std.ArrayList(Channel) = .empty,
 
     pub fn deinit(self: *File, gpa: std.mem.Allocator) void {
         for (self.names.items) |name| gpa.free(name);
+        for (self.channels.items) |*channel| channel.deinit(gpa);
         inline for (comptime std.meta.fieldNames(File)) |name| @field(self, name).deinit(gpa);
     }
 
@@ -83,10 +146,11 @@ pub const File = struct {
         return grid.value_min + stored * grid.value_scale;
     }
 
-    /// The colors of a painted grid from an index of Accessor.surfaceIndex on.
-    pub fn colorsFrom(self: *const File, grid: *const Grid, index: u32) []const Color {
+    /// The colors of a run of surface voxels of a painted grid, by index of
+    /// Accessor.surfaceIndex.
+    pub fn colorsOf(self: *const File, grid: *const Grid, start: u32, count: u32) []const Color {
         std.debug.assert(grid.colors != NONE);
-        return std.mem.bytesAsSlice(Color, self.values.items)[grid.colors + index ..];
+        return std.mem.bytesAsSlice(Color, self.values.items[(@as(usize, grid.colors) + start) * 4 ..][0 .. @as(usize, count) * 4]);
     }
 };
 
@@ -111,6 +175,17 @@ pub const Values = struct {
         const format: Format = @fromBackingInt(@intCast(grid.format));
         const max: f32 = @floatCast(grid.value_min + @as(f64, grid.value_scale) * formatMax(format));
         return .{ .kind = @fromBackingInt(@intCast(grid.kind)), .format = format, .min = grid.value_min, .max = max, .outside = grid.outside, .inside = grid.inside };
+    }
+
+    /// Values as a format stores them. It has to be the format of these.
+    pub fn store(self: Values, comptime format: Format, comptime n: comptime_int, values: @Vector(n, f32)) @Vector(n, Stored(format)) {
+        const Many = @Vector(n, f32);
+        const largest: Many = @splat(formatMax(format));
+        const stored = (values - @as(Many, @splat(self.min))) / @as(Many, @splat(self.max - self.min)) * largest;
+        if (@typeInfo(Stored(format)) == .float) return @floatCast(stored);
+        // The middle of the range rounds up, so a distance keeps its sign.
+        const rounded = @floor(stored + @as(Many, @splat(0.5)));
+        return @intFromFloat(@min(@max(rounded, @as(Many, @splat(0))), largest));
     }
 
     /// Distances of a narrow band, in voxels.
@@ -187,17 +262,9 @@ pub const Builder = struct {
 
     /// Stores the next value of the last node.
     pub fn append(self: *Builder, value: f32) Error!void {
-        const values = &self.file.values;
-        const min = self.values.min;
-        const max = formatMax(self.values.format);
-        const stored = (value - min) / (self.values.max - min) * max;
-        // The middle of the range rounds up, so a distance keeps its sign.
-        const integer = std.math.clamp(@round(stored), 0, max);
         switch (self.values.format) {
-            .u8 => try values.append(self.gpa, @intFromFloat(integer)),
-            .u16 => try values.appendSlice(self.gpa, std.mem.asBytes(&@as(u16, @intFromFloat(integer)))),
-            .f16 => try values.appendSlice(self.gpa, std.mem.asBytes(&@as(f16, @floatCast(stored)))),
-            else => try values.appendSlice(self.gpa, std.mem.asBytes(&stored)),
+            _ => unreachable,
+            inline else => |format| try self.file.values.appendSlice(self.gpa, std.mem.asBytes(&self.values.store(format, 1, .{value})[0])),
         }
     }
 
@@ -239,6 +306,173 @@ pub const Builder = struct {
             stored += @popCount(if (words.len == 16) v else v & ~s);
         }
         return children;
+    }
+};
+
+/// Adds a grid of another file under a name, without its coarser levels. The
+/// source can have free room, and nodes in any order. The copy is depth first
+/// without room, and leaves out nodes that are the same everywhere.
+pub fn copyGrid(gpa: std.mem.Allocator, to: *File, from: *const File, index: usize, name: []const u8) Builder.Error!void {
+    const grid = &from.grids.items[index];
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var copy: Copy = .{ .arena = arena, .from = from, .builder = try .init(gpa, to, .of(grid), undefined, undefined) };
+    copy.builder.grid.value_scale = grid.value_scale; // not rounded again
+    const first = try copy.builder.nextValue();
+    const order = try arena.alloc(u32, grid.upper_count);
+    for (order, 0..) |*upper, i| upper.* = grid.upper_start + @as(u32, @intCast(i));
+    std.mem.sort(u32, order, from, Copy.isBefore);
+    for (order) |upper| try copy.addUpper(upper);
+    copy.builder.grid.bounds_min, copy.builder.grid.bounds_max = if (copy.box.min[0] <= copy.box.max[0]) .{ copy.box.min, copy.box.max } else .{ @splat(0), @splat(-1) };
+
+    if (grid.colors != NONE) {
+        var colors = try copy.builder.paint();
+        for (copy.surface.items) |run| {
+            @memcpy(colors[0..run.count], from.colorsOf(grid, run.start, run.count));
+            colors = colors[run.count..];
+        }
+    }
+    for (from.channels.items) |*channel| {
+        if (channel.grid != index) continue;
+        var own = try channel.like(gpa, to.grids.items.len, first);
+        errdefer own.deinit(gpa);
+        const runs = if (channel.on == .active) copy.values.items else copy.surface.items;
+        for (runs) |run| try own.data.appendSlice(gpa, channel.run(run.start, run.count));
+        try to.channels.append(gpa, own);
+    }
+    try copy.builder.finish(name);
+}
+
+const Copy = struct {
+    arena: std.mem.Allocator,
+    from: *const File,
+    builder: Builder,
+    /// Where the values and the surface voxels of the copy were, in its order.
+    values: std.ArrayList(Run) = .empty,
+    surface: std.ArrayList(Run) = .empty,
+    box: Box = .empty,
+
+    const Run = struct { start: u32, count: u32 };
+
+    fn isBefore(from: *const File, a: u32, b: u32) bool {
+        return std.mem.order(i32, &keyToCoord(from.roots.items[a].key), &keyToCoord(from.roots.items[b].key)) == .lt;
+    }
+
+    fn addUpper(self: *Copy, index: u32) !void {
+        const from = self.from;
+        const origin = keyToCoord(from.roots.items[index].key);
+        const upper = &from.uppers.items[index];
+        const lowers = from.lowers.items[upper.lower_base..][0..countWords(&upper.words).children];
+        var state, var value = splitWords(1024, &upper.words);
+        // Which slot each lower node has.
+        const slots = try self.arena.alloc(u32, lowers.len);
+        var any = false;
+        for (slots, lowers) |*slot, *lower| {
+            slot.* = lower.slot;
+            const is_inside = isUniform(lower) orelse continue;
+            const bit = @as(u32, 1) << @intCast(lower.slot & 31);
+            value[lower.slot >> 5] &= ~bit;
+            if (!is_inside) state[lower.slot >> 5] &= ~bit;
+        }
+        for (state, value) |s, v| any = any or s | v != 0;
+        if (!any) return; // outside everywhere, as without the node
+
+        try self.builder.upper(origin, &state, &value);
+        try self.addTiles(&upper.words, upper.tile_base, origin, 7, 5);
+        for (lowers) |*lower| {
+            if (isUniform(lower) == null) try self.addLower(lower, slotOrigin(origin, lower.slot, 7, 5));
+        }
+    }
+
+    fn addLower(self: *Copy, lower: *const Lower, origin: [3]i32) !void {
+        const state, const value = splitWords(128, &lower.words);
+        try self.builder.lower(lower.slot, &state, &value);
+        try self.addTiles(&lower.words, lower.tile_base, origin, 3, 4);
+        for (self.from.leaves.items[lower.leaf_base..][0..countWords(&lower.words).children]) |*leaf| {
+            const leaf_state, const leaf_value = splitWords(16, &leaf.words);
+            try self.builder.leaf(leaf.slot, &leaf_state, &leaf_value);
+            const counts = countWords(&leaf.words);
+            try self.addValues(leaf.value_base, counts.values);
+            if (counts.children > 0) try self.surface.append(self.arena, .{ .start = leaf.surface_base, .count = counts.children });
+            self.box.addLeaf(slotOrigin(origin, leaf.slot, 3, 4), leaf);
+        }
+    }
+
+    fn addTiles(self: *Copy, words: []const MaskWord, base: u32, origin: [3]i32, comptime child_bits: u5, comptime bits: u5) !void {
+        try self.addValues(base, countWords(words).values);
+        for (words, 0..) |word, w| {
+            var tiles = word.value & ~word.state;
+            while (tiles != 0) : (tiles &= tiles - 1) {
+                const at = slotOrigin(origin, @intCast(w * 32 + @ctz(tiles)), child_bits, bits);
+                const side = (1 << child_bits) - 1;
+                self.box.add(at, .{ at[0] + side, at[1] + side, at[2] + side });
+            }
+        }
+    }
+
+    fn addValues(self: *Copy, start: u32, count: u32) !void {
+        if (count == 0) return;
+        const size = formatSize(self.builder.values.format);
+        try self.builder.file.values.appendSlice(self.builder.gpa, self.from.values.items[@as(usize, start) * size ..][0 .. @as(usize, count) * size]);
+        try self.values.append(self.arena, .{ .start = start, .count = count });
+    }
+};
+
+/// The side that all of a lower node is on, or null if it has leaves or values.
+fn isUniform(lower: *const Lower) ?bool {
+    const first = lower.words[0].state;
+    if (first != 0 and first != ~@as(u32, 0)) return null;
+    for (&lower.words) |word| {
+        if (word.value != 0 or word.state != first) return null;
+    }
+    return first != 0;
+}
+
+fn splitWords(comptime n: usize, words: *const [n]MaskWord) struct { [n]u32, [n]u32 } {
+    var state: [n]u32 = undefined;
+    var value: [n]u32 = undefined;
+    for (words, &state, &value) |word, *s, *v| {
+        s.* = word.state;
+        v.* = word.value;
+    }
+    return .{ state, value };
+}
+
+/// A box of voxels. Both ends are in it.
+pub const Box = struct {
+    min: [3]i32,
+    max: [3]i32,
+
+    pub const empty: Box = .{ .min = @splat(std.math.maxInt(i32)), .max = @splat(std.math.minInt(i32)) };
+
+    pub fn add(self: *Box, min: [3]i32, max: [3]i32) void {
+        for (&self.min, min) |*to, v| to.* = @min(to.*, v);
+        for (&self.max, max) |*to, v| to.* = @max(to.*, v);
+    }
+
+    /// Adds the voxels of a leaf that have a value.
+    pub fn addLeaf(self: *Box, origin: [3]i32, leaf: *const Leaf) void {
+        // One bit per y and z, then one per z.
+        var plane: u64 = 0;
+        var low: i32 = 8;
+        var high: i32 = -1;
+        for (0..8) |x| {
+            const values = leaf.words[2 * x].value | @as(u64, leaf.words[2 * x + 1].value) << 32;
+            if (values == 0) continue;
+            plane |= values;
+            low = @min(low, @as(i32, @intCast(x)));
+            high = @intCast(x);
+        }
+        if (plane == 0) return;
+        var row = plane | plane >> 32;
+        row |= row >> 16;
+        row = (row | row >> 8) & 0xff;
+        self.add(
+            .{ origin[0] + low, origin[1] + @ctz(plane) / 8, origin[2] + @ctz(row) },
+            .{ origin[0] + high, origin[1] + (63 - @clz(plane)) / 8, origin[2] + (63 - @clz(row)) },
+        );
     }
 };
 

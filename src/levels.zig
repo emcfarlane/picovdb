@@ -4,6 +4,7 @@
 const std = @import("std");
 const testing = std.testing;
 const picovdb = @import("picovdb.zig");
+const color = @import("color.zig");
 const LeafMap = @import("leaf_map.zig").LeafMap;
 
 /// A grid that is at most this many voxels across gets no coarser level.
@@ -26,7 +27,7 @@ fn addLevelsAbove(gpa: std.mem.Allocator, file: *picovdb.File, max_levels: u32, 
         for (first..end) |i| {
             const fine = file.grids.items[i]; // a copy, as the array grows
             if (fine.coarser != picovdb.NONE or across(&fine) <= smallest) continue;
-            const level = try coarsen(gpa, file, &fine) orelse continue;
+            const level = try coarsen(gpa, file, &fine, i) orelse continue;
             file.grids.items[i].coarser = std.math.cast(u32, file.grids.items.len) orelse return error.GridTooLarge;
             try file.grids.append(gpa, level);
         }
@@ -43,7 +44,7 @@ fn across(grid: *const picovdb.Grid) i64 {
 
 /// Adds the nodes and values of a grid at half the resolution. Returns null
 /// if nothing would be left of it, or if the narrow band is too narrow.
-fn coarsen(gpa: std.mem.Allocator, file: *picovdb.File, fine: *const picovdb.Grid) picovdb.Builder.Error!?picovdb.Grid {
+fn coarsen(gpa: std.mem.Allocator, file: *picovdb.File, fine: *const picovdb.Grid, index: usize) picovdb.Builder.Error!?picovdb.Grid {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var level: Level = .{ .fine = .init(file, fine), .map = .{ .arena = arena.allocator() } };
@@ -60,7 +61,23 @@ fn coarsen(gpa: std.mem.Allocator, file: *picovdb.File, fine: *const picovdb.Gri
     }
     var builder = try level.map.write(gpa, file, values, &level) orelse return null;
     builder.grid.value_scale = fine.value_scale; // not rounded again
+    // Those of the finer grid, then its own.
+    const channels = file.channels.items.len;
+    for (0..channels) |i| {
+        if (file.channels.items[i].grid != index) continue;
+        var channel = try file.channels.items[i].like(gpa, file.grids.items.len, file.uppers.items[builder.grid.upper_start].tile_base);
+        errdefer channel.deinit(gpa);
+        try file.channels.append(gpa, channel);
+    }
     if (fine.colors != picovdb.NONE) try level.paint(&builder);
+    var own = channels;
+    for (0..channels) |i| {
+        if (file.channels.items[i].grid != index) continue;
+        const from = &file.channels.items[i];
+        const to = &file.channels.items[own];
+        own += 1;
+        try level.visit(&builder, Carry{ .gpa = gpa, .from = from, .to = to });
+    }
     return builder.grid;
 }
 
@@ -208,23 +225,63 @@ const Level = struct {
     /// covers. At least one of them is on the surface too, as the corners of
     /// the cell are samples of the finer grid.
     fn paint(self: *Level, builder: *picovdb.Builder) !void {
+        try self.visit(builder, Paint{ .colors = try builder.paint() });
+    }
+
+    const Paint = struct {
+        colors: []picovdb.Color,
+
+        fn visit(self: Paint, level: *Level, voxel: Voxel) !void {
+            if (voxel.surface) |i| self.colors[i] = level.colorAt(voxel.ijk);
+        }
+    };
+
+    const Voxel = struct {
+        ijk: [3]i32,
+        /// Its index among the surface voxels of the level, if it is one.
+        surface: ?u32,
+    };
+
+    /// Calls `visitor.visit` for each voxel of the level that has a value, in
+    /// the order of the values. A constant slot counts as its first voxel.
+    fn visit(self: *Level, builder: *const picovdb.Builder, visitor: anytype) !void {
         const file = builder.file;
-        const colors = try builder.paint();
-        var next: usize = 0;
         const start = builder.grid.upper_start;
         for (file.roots.items[start..], file.uppers.items[start..]) |root, *upper| {
+            const upper_origin = picovdb.keyToCoord(root.key);
+            var tiles: Tiles = .init(&upper.words, upper.tile_base);
+            while (tiles.next()) |tile| try visitor.visit(self, .{ .ijk = picovdb.slotOrigin(upper_origin, tile.slot, 7, 5), .surface = null });
             for (file.lowers.items[upper.lower_base..][0..picovdb.countWords(&upper.words).children]) |*lower| {
-                const lower_origin = picovdb.slotOrigin(picovdb.keyToCoord(root.key), lower.slot, 7, 5);
+                const lower_origin = picovdb.slotOrigin(upper_origin, lower.slot, 7, 5);
+                tiles = .init(&lower.words, lower.tile_base);
+                while (tiles.next()) |tile| try visitor.visit(self, .{ .ijk = picovdb.slotOrigin(lower_origin, tile.slot, 3, 4), .surface = null });
                 for (file.leaves.items[lower.leaf_base..][0..picovdb.countWords(&lower.words).children]) |*leaf| {
                     const origin = picovdb.slotOrigin(lower_origin, leaf.slot, 3, 4);
-                    var surface: picovdb.LeafMask = undefined;
-                    for (&surface.masks, leaf.words) |*mask, word| mask.* = word.state & word.value;
-                    var it = surface.iterator(.{});
-                    while (it.next()) |n| : (next += 1) colors[next] = self.colorAt(picovdb.slotOrigin(origin, @intCast(n), 0, 3));
+                    var next = leaf.surface_base;
+                    for (leaf.words, 0..) |word, w| {
+                        var bits = word.value;
+                        while (bits != 0) : (bits &= bits - 1) {
+                            const on_surface = word.state & bits & -%bits != 0;
+                            try visitor.visit(self, .{ .ijk = picovdb.slotOrigin(origin, @intCast(w * 32 + @ctz(bits)), 0, 3), .surface = if (on_surface) next else null });
+                            next += @intFromBool(on_surface);
+                        }
+                    }
                 }
             }
         }
-        std.debug.assert(next == colors.len);
+    }
+
+    /// The indices of the voxels that a surface voxel covers and that are on
+    /// the surface of the finer grid.
+    fn covered(self: *Level, ijk: [3]i32) struct { [8]u32, u32 } {
+        var indices: [8]u32 = undefined;
+        var count: u32 = 0;
+        for (0..8) |corner| {
+            _ = self.fine.get(picovdb.slotOrigin(.{ ijk[0] * 2, ijk[1] * 2, ijk[2] * 2 }, @intCast(corner), 0, 1));
+            indices[count] = self.fine.surfaceIndex() orelse continue;
+            count += 1;
+        }
+        return .{ indices, count };
     }
 
     fn colorAt(self: *Level, ijk: [3]i32) picovdb.Color {
@@ -233,18 +290,16 @@ const Level = struct {
         // darken it, they make the paint thinner.
         var light: @Vector(3, f32) = @splat(0);
         var paint_sum: f32 = 0;
-        var count: f32 = 0;
-        for (0..8) |corner| {
-            _ = self.fine.get(picovdb.slotOrigin(.{ ijk[0] * 2, ijk[1] * 2, ijk[2] * 2 }, @intCast(corner), 0, 1));
-            const r, const g, const b, const a = self.fine.file.colorsFrom(fine, self.fine.surfaceIndex() orelse continue)[0];
+        const indices, const count = self.covered(ijk);
+        for (indices[0..count]) |index| {
+            const r, const g, const b, const a = self.fine.file.colorsOf(fine, index, 1)[0];
             const alpha = @as(f32, @floatFromInt(a)) / 255;
-            light += @Vector(3, f32){ LINEAR[r], LINEAR[g], LINEAR[b] } * @as(@Vector(3, f32), @splat(alpha));
+            light += @Vector(3, f32){ color.LINEAR[r], color.LINEAR[g], color.LINEAR[b] } * @as(@Vector(3, f32), @splat(alpha));
             paint_sum += alpha;
-            count += 1;
         }
         if (paint_sum == 0) return @splat(0);
         light /= @splat(paint_sum);
-        return .{ toSrgb(light[0]), toSrgb(light[1]), toSrgb(light[2]), @intFromFloat(@round(paint_sum / count * 255)) };
+        return .{ color.toSrgb(light[0]), color.toSrgb(light[1]), color.toSrgb(light[2]), @intFromFloat(@round(paint_sum / @as(f32, @floatFromInt(count)) * 255)) };
     }
 
     /// Averages each sample with its neighbors, which count half as much per
@@ -284,26 +339,31 @@ const Level = struct {
     }
 };
 
-/// The light that each stored red, green or blue stands for.
-const LINEAR = blk: {
-    @setEvalBranchQuota(100_000);
-    var table: [256]f32 = undefined;
-    for (&table, 0..) |*linear, i| {
-        const srgb = @as(f64, i) / 255;
-        linear.* = @floatCast(if (srgb <= 0.04045) srgb / 12.92 else std.math.pow(f64, (srgb + 0.055) / 1.055, 2.4));
-    }
-    break :blk table;
-};
-
-/// The inverse of LINEAR.
-fn toSrgb(linear: f32) u8 {
-    const srgb = if (linear <= 0.0031308) linear * 12.92 else 1.055 * std.math.pow(f32, linear, 1.0 / 2.4) - 0.055;
-    return @intFromFloat(@round(std.math.clamp(srgb, 0, 1) * 255));
-}
-
 fn half(ijk: [3]i32) [3]i32 {
     return .{ ijk[0] >> 1, ijk[1] >> 1, ijk[2] >> 1 };
 }
+
+/// Gives the voxels of a level what the finer grid has in one of its channels.
+/// Nothing is known about the numbers, so they are not averaged: a voxel gets
+/// those of one that it covers, or zeros.
+const Carry = struct {
+    gpa: std.mem.Allocator,
+    from: *const picovdb.Channel,
+    to: *picovdb.Channel,
+
+    fn visit(self: Carry, level: *Level, voxel: Level.Voxel) !void {
+        if (self.to.on == .surface and voxel.surface == null) return;
+        const index: ?u32 = if (self.to.on == .surface) index: {
+            const indices, const count = level.covered(voxel.ijk);
+            break :index if (count > 0) indices[0] else null;
+        } else index: {
+            const found = level.fine.get(.{ voxel.ijk[0] *| 2, voxel.ijk[1] *| 2, voxel.ijk[2] *| 2 }).index;
+            break :index if (found < 2) null else found;
+        };
+        const to = try self.to.data.addManyAsSlice(self.gpa, self.to.size());
+        if (index) |i| @memcpy(to, self.from.run(i, 1)) else @memset(to, 0);
+    }
+};
 
 /// The constant slots of a node that have a value.
 const Tiles = struct {
@@ -514,10 +574,8 @@ test "levels of fog keep the total density, and its constant slots" {
     try testing.expectApproxEqRel(totals[0], totals[1] * 8, 1e-5);
 }
 
-test "a level has the mean color of the voxels it covers" {
+test "a level has the mean paint of the voxels it covers" {
     const gpa = testing.allocator;
-    for (0..256) |i| try testing.expectEqual(i, toSrgb(LINEAR[i]));
-
     var file: picovdb.File = .{};
     defer file.deinit(gpa);
     const ball: Ball = .{ .center = .{ 0.3, 0.2, 0.1 }, .radius = 40 };
@@ -557,14 +615,14 @@ test "a level has the mean color of the voxels it covers" {
             var z = level.grid.bounds_min[2];
             while (z <= level.grid.bounds_max[2]) : (z += 1) {
                 _ = level.get(.{ x, y, z });
-                const color = file.colorsFrom(level.grid, level.surfaceIndex() orelse continue)[0];
+                const mean = file.colorsOf(level.grid, level.surfaceIndex() orelse continue, 1)[0];
                 if (y >= 0) {
-                    try testing.expectEqual(picovdb.Color{ 0, 0, 0, 0 }, color);
+                    try testing.expectEqual(picovdb.Color{ 0, 0, 0, 0 }, mean);
                 } else if (x < 0) {
-                    try testing.expectEqual(picovdb.Color{ 200, 10, 0, 255 }, color);
+                    try testing.expectEqual(picovdb.Color{ 200, 10, 0, 255 }, mean);
                 } else {
-                    try testing.expectEqual(255, color[3]);
-                    gray += LINEAR[color[0]];
+                    try testing.expectEqual(255, mean[3]);
+                    gray += color.LINEAR[mean[0]];
                     grays += 1;
                 }
             }
@@ -574,6 +632,75 @@ test "a level has the mean color of the voxels it covers" {
     try testing.expect(grays > 500);
     try testing.expectApproxEqAbs(0.5, gray / grays, 0.02);
 }
+
+test "a level takes its channels from the voxels it covers" {
+    const gpa = testing.allocator;
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    const ball: Ball = .{ .center = .{ 0.3, 0.2, 0.1 }, .radius = 40 };
+    // Each voxel has its place, those of the second grid 1000 further on.
+    for (0..2) |i| {
+        try ball.add(&file, .distance(.u16, 3));
+        const grid = &file.grids.items[i];
+        const first = file.uppers.items[grid.upper_start].tile_base;
+        for ([_]picovdb.Voxels{ .active, .surface }) |on| {
+            const like: picovdb.Channel = .{ .grid = 0, .name = "place", .on = on, .format = .f32, .components = 3 };
+            var own = try like.like(gpa, i, first);
+            errdefer own.deinit(gpa);
+            var level: Level = .{ .fine = undefined, .map = undefined };
+            var count: u32 = 0;
+            try level.visit(&.{ .gpa = gpa, .file = &file, .values = .of(grid), .grid = grid.*, .surface = 0 }, Places{ .channel = &own, .shift = @floatFromInt(i * 1000), .count = &count });
+            try testing.expect(count > 10_000);
+            try file.channels.append(gpa, own);
+        }
+    }
+    try addLevelsAbove(gpa, &file, 1, 32);
+    try testing.expectEqual(8, file.channels.items.len);
+    for (file.channels.items[4..], 0..) |*channel, i| {
+        try testing.expectEqual(2 + i / 2, channel.grid);
+        const grid = &file.grids.items[channel.grid];
+        const shift: f32 = @floatFromInt(i / 2 * 1000);
+        var fine: picovdb.Accessor = .init(&file, &file.grids.items[i / 2]);
+        var level: picovdb.Accessor = .init(&file, grid);
+        var checked: usize = 0;
+        var x = grid.bounds_min[0];
+        while (x <= grid.bounds_max[0]) : (x += 1) {
+            var y = grid.bounds_min[1];
+            while (y <= grid.bounds_max[1]) : (y += 1) {
+                var z = grid.bounds_min[2];
+                while (z <= grid.bounds_max[2]) : (z += 1) {
+                    const value = level.get(.{ x, y, z }).index;
+                    if (value < 2) continue;
+                    const index = if (channel.on == .active) value else level.surfaceIndex() orelse continue;
+                    const place = std.mem.bytesToValue([3]f32, channel.run(index, 1));
+                    checked += 1;
+                    if (channel.on == .active and fine.get(.{ 2 * x, 2 * y, 2 * z }).index < 2) {
+                        try testing.expectEqual([3]f32{ 0, 0, 0 }, place); // new in this level
+                        continue;
+                    }
+                    const furthest: f32 = if (channel.on == .active) 0 else 2;
+                    for (place, [3]i32{ x, y, z }) |at, v| try testing.expect(@abs(at - shift - @as(f32, @floatFromInt(2 * v))) <= furthest);
+                }
+            }
+        }
+        try testing.expect(checked > 3000);
+    }
+}
+
+/// Gives each voxel of a channel its place.
+const Places = struct {
+    channel: *picovdb.Channel,
+    shift: f32,
+    count: *u32,
+
+    fn visit(self: Places, _: *Level, voxel: Level.Voxel) !void {
+        if (self.channel.on == .surface and voxel.surface == null) return;
+        var place: [3]f32 = undefined;
+        for (&place, voxel.ijk) |*to, v| to.* = @as(f32, @floatFromInt(v)) + self.shift;
+        try self.channel.data.appendSlice(testing.allocator, std.mem.asBytes(&place));
+        self.count.* += 1;
+    }
+};
 
 test "a file with levels reads back, and keeps the levels that it has" {
     const gpa = testing.allocator;

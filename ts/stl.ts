@@ -6,19 +6,15 @@
 //     maxVoxels: 100e6, // fail fast instead of ~1 GiB+ peak memory
 //   });
 //
-// The wasm binary comes from `zig build wasm` (zig-out/wasm/picovdb.wasm);
-// bundler users should call initSTL({ wasmURL }) or initSTL({ wasmBinary }).
+// The wasm binary comes from `zig build wasm`; see initWasm in wasm.ts.
 // Voxelization is CPU-bound (roughly 1 s per ~7 M active voxels) — call from a
 // Web Worker for large inputs. Each call instantiates a fresh wasm instance so
 // linear memory (which never shrinks) is released afterwards.
 
 import { decodePicoVDB, type Format, type PicoVDBFile } from './picovdb.ts';
+import { VALUE_TYPES, check, instantiate, stage } from './wasm.ts';
 
 export const LEVEL_SET_HALF_WIDTH = 3.0;
-
-const ABI_VERSION = 2;
-/** picovdb_value_type, in order. */
-const VALUE_TYPES: Format[] = ['f32', 'u8', 'u16', 'f16'];
 
 export interface STLInfo {
   triangleCount: number;
@@ -71,73 +67,6 @@ export interface STLImportResult {
   stats: STLImportStats;
 }
 
-interface StlWasmExports {
-  memory: WebAssembly.Memory;
-  picovdb_abi_version(): number;
-  picovdb_alloc(len: number): number;
-  picovdb_stl_info(stl: number, len: number, out: number): number;
-  picovdb_stl_to_grid(stl: number, len: number, opts: number, out: number): number;
-  picovdb_error_string(code: number): number;
-}
-
-let modulePromise: Promise<WebAssembly.Module> | null = null;
-
-/**
- * Compile the STL importer wasm. Optional: the other entry points call this
- * lazily with the default URL. Bundlers that don't resolve
- * `new URL(..., import.meta.url)` should pass wasmURL or wasmBinary.
- */
-export function initSTL(
-  options: { wasmURL?: string | URL; wasmBinary?: BufferSource } = {}
-): Promise<WebAssembly.Module> {
-  if (modulePromise && !options.wasmBinary && !options.wasmURL) return modulePromise;
-  const promise = options.wasmBinary
-    ? WebAssembly.compile(options.wasmBinary)
-    : compileFromURL(options.wasmURL ?? new URL('../zig-out/wasm/picovdb.wasm', import.meta.url));
-  modulePromise = promise;
-  // A failed load must not stick. The next call tries again.
-  promise.catch(() => {
-    if (modulePromise === promise) modulePromise = null;
-  });
-  return promise;
-}
-
-async function compileFromURL(url: string | URL): Promise<WebAssembly.Module> {
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(`Failed to load STL importer wasm from ${url}: ${response.status}`);
-  }
-  // compileStreaming requires the application/wasm MIME type; fall back for
-  // servers that don't send it.
-  if ('compileStreaming' in WebAssembly && response.headers.get('Content-Type')?.includes('application/wasm')) {
-    return WebAssembly.compileStreaming(response);
-  }
-  return WebAssembly.compile(await response.arrayBuffer());
-}
-
-async function instantiate(): Promise<StlWasmExports> {
-  const module = await initSTL();
-  const instance = await WebAssembly.instantiate(module, {});
-  const ex = instance.exports as unknown as StlWasmExports;
-  const abi = ex.picovdb_abi_version();
-  if (abi !== ABI_VERSION) throw new Error(`STL importer ABI version ${abi}, expected ${ABI_VERSION}`);
-  return ex;
-}
-
-function stage(ex: StlWasmExports, bytes: Uint8Array): number {
-  const ptr = ex.picovdb_alloc(bytes.length);
-  if (!ptr) throw new Error('wasm allocation failed');
-  new Uint8Array(ex.memory.buffer).set(bytes, ptr);
-  return ptr;
-}
-
-function throwPicoVDBError(ex: StlWasmExports, rc: number): never {
-  const mem = new Uint8Array(ex.memory.buffer, ex.picovdb_error_string(rc));
-  let end = 0;
-  while (mem[end] !== 0) end++;
-  throw new Error(`STL import failed (${rc}): ${new TextDecoder().decode(mem.subarray(0, end))}`);
-}
-
 function readInfo(view: DataView, ptr: number): STLInfo {
   const f3 = (o: number): [number, number, number] => [
     view.getFloat32(o, true),
@@ -155,8 +84,7 @@ function readInfo(view: DataView, ptr: number): STLInfo {
 export async function stlInfo(stl: Uint8Array): Promise<STLInfo> {
   const ex = await instantiate();
   const infoPtr = ex.picovdb_alloc(28);
-  const rc = ex.picovdb_stl_info(stage(ex, stl), stl.length, infoPtr);
-  if (rc !== 0) throwPicoVDBError(ex, rc);
+  check(ex, 'STL import', ex.picovdb_stl_info(stage(ex, stl), stl.length, infoPtr));
   return readInfo(new DataView(ex.memory.buffer), infoPtr);
 }
 
@@ -184,8 +112,7 @@ export async function importSTL(stl: Uint8Array, options: STLImportOptions): Pro
   }
 
   const outPtr = ex.picovdb_alloc(88); // picovdb_buffer, wasm32 layout
-  const rc = ex.picovdb_stl_to_grid(stlPtr, stl.length, optsPtr, outPtr);
-  if (rc !== 0) throwPicoVDBError(ex, rc);
+  check(ex, 'STL import', ex.picovdb_stl_to_grid(stlPtr, stl.length, optsPtr, outPtr));
 
   // Read picovdb_buffer { data u32@0, len u32@4, stats@8 } and copy the result out;
   // the instance (and its grown memory) is discarded, so no frees needed.

@@ -1,14 +1,15 @@
 import { expect, test } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
-import { importSTL, initSTL } from './stl.ts';
+import { importSTL } from './stl.ts';
+import { initWasm } from './wasm.ts';
 
 const wasm = new URL('../zig-out/wasm/picovdb.wasm', import.meta.url);
 
 test.skipIf(!existsSync(wasm))('a failed wasm load is not remembered', async () => {
-  await expect(initSTL({ wasmBinary: new Uint8Array([1, 2, 3]) })).rejects.toThrow();
-  await initSTL(); // loads the default module
-  const module = await initSTL({ wasmBinary: readFileSync(wasm) });
-  expect(await initSTL()).toBe(module);
+  await expect(initWasm({ wasmBinary: new Uint8Array([1, 2, 3]) })).rejects.toThrow();
+  await initWasm(); // loads the default module
+  const module = await initWasm({ wasmBinary: readFileSync(wasm) });
+  expect(await initWasm()).toBe(module);
 });
 
 test.skipIf(!existsSync(wasm))('a mesh gets coarser levels', async () => {
@@ -19,7 +20,7 @@ ${triangle.map((i) => `vertex ${[1, 2, 3].map((axis) => Number(axis === i)).join
 endloop
 endfacet`).join('\n')}
 endsolid tetrahedron`);
-  await initSTL({ wasmBinary: readFileSync(wasm) });
+  await initWasm({ wasmBinary: readFileSync(wasm) });
   const levels = async (maxLevels?: number) => (await importSTL(stl, { voxelsPerUnit: 300, valueType: 'u8', maxLevels })).file.grids;
   const all = await levels(); // 300, 150 and 75 voxels across
   expect(all.map((grid) => grid.coarser)).toEqual([1, 2, 0xffffffff]);

@@ -4,7 +4,8 @@ import { hasWebGPU, requestDevice, readBackU32 } from './device.ts';
 import { compareTreeToCpu } from './test_util.ts';
 import { Emitter } from './emit.ts';
 import { Loader, leafCoords } from './load.ts';
-import { initSTL, importSTL } from '../stl.ts';
+import { importSTL } from '../stl.ts';
+import { initWasm } from '../wasm.ts';
 import { decodePicoVDB, gridLeaves } from '../picovdb.ts';
 
 const gpu = await hasWebGPU();
@@ -32,7 +33,7 @@ try {
 
 test.skipIf(!gpu || !stl || !wasm)('load then emit reproduces the CPU tree', async () => {
   const device = await requestDevice();
-  initSTL({ wasmBinary: wasm! });
+  initWasm({ wasmBinary: wasm! });
   const cpu = (await importSTL(stl!, { voxelsPerUnit: 4 })).file;
 
   const grid = new Loader(device).load(cpu, { halfWidth: 3 });

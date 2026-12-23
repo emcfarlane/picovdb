@@ -76,10 +76,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_c_api_tests.step);
 
-    // WASM build of the C API (consumed by stl.ts).
+    // WASM build of the C API (consumed by stl.ts and edit.ts).
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,
+        .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
     });
     const wasm = b.addExecutable(.{
         .name = "picovdb",

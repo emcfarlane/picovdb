@@ -13,7 +13,8 @@ import { Rasterizer } from './rasterize.ts';
 import { Signer } from './sign.ts';
 import { Emitter } from './emit.ts';
 import { Merger } from './merge.ts';
-import { initSTL, importSTL } from '../stl.ts';
+import { importSTL } from '../stl.ts';
+import { initWasm } from '../wasm.ts';
 
 const gpu = await hasWebGPU();
 
@@ -62,7 +63,7 @@ test.skipIf(!gpu || !stl || !wasm)('full pipeline: convert x2, merge, re-emit ma
   for (let i = 0; i < meshA.triangles.length; i++) {
     combinedTris[meshA.triangles.length + i] = meshA.triangles[i] + meshA.points.length / 3;
   }
-  initSTL({ wasmBinary: wasm! });
+  initWasm({ wasmBinary: wasm! });
   const cpu = (await importSTL(writeBinarySTL(combinedPoints, combinedTris), { voxelsPerUnit: 4 })).file;
 
   // The GPU converts both meshes in the combined key space, merges, and emits.

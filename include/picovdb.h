@@ -1,5 +1,5 @@
 /* C ABI for the PicoVDB library (src/c_api.zig).
- * Struct layouts must stay in sync with src/c_api.zig and stl.ts. */
+ * Struct layouts must stay in sync with src/c_api.zig, stl.ts and edit.ts. */
 #ifndef PICOVDB_H
 #define PICOVDB_H
 
@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 2
+#define PICOVDB_ABI_VERSION 3
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -20,6 +20,9 @@ extern "C" {
 #define PICOVDB_ERROR_BAD_OPTIONS (-5)
 #define PICOVDB_ERROR_TOO_MANY_VOXELS (-6)
 #define PICOVDB_ERROR_BAD_GEOMETRY (-7)
+#define PICOVDB_ERROR_BAD_FILE (-8)
+#define PICOVDB_ERROR_NO_GRID (-9)
+#define PICOVDB_ERROR_UNSUPPORTED (-10)
 
 /* How distances are stored. */
 typedef enum {
@@ -91,6 +94,105 @@ int32_t picovdb_stl_to_grid(const uint8_t *stl, size_t len,
                             picovdb_buffer *out);
 
 void picovdb_buffer_free(picovdb_buffer *buf);
+
+/* A model is one grid of distances that can be edited. Use it from one thread
+ * at a time. Positions and sizes are in voxels. A call that fails leaves the
+ * model as it was. */
+typedef struct picovdb_model picovdb_model;
+
+/* Opens a grid of a file by its name, or the first one for NULL. Coarser levels
+ * are left out. The model keeps the format of its values, and all channels of
+ * the file. The file's bytes can go once this returns. */
+int32_t picovdb_model_open(const uint8_t *file, size_t len, const char *name,
+                           picovdb_model **out);
+
+/* A model with nothing in it. half_width is that of the narrow band in voxels;
+ * 0 => 3.0. PICOVDB_VALUE_U16 is the best value_type for most models. */
+int32_t picovdb_model_create(float half_width, uint32_t value_type,
+                             picovdb_model **out);
+
+void picovdb_model_free(picovdb_model *model);
+
+/* Writes models as the grids of one file, in this order, and makes at most
+ * max_levels coarser levels of each. Release *out with picovdb_free. */
+int32_t picovdb_save(const picovdb_model *const *models,
+                     const char *const *names, uint32_t count,
+                     uint32_t max_levels, uint8_t **out, size_t *out_len);
+
+typedef enum {
+    PICOVDB_ADD = 0,
+    PICOVDB_CARVE = 1,
+    PICOVDB_PAINT = 2
+} picovdb_brush_kind;
+
+typedef struct {
+    uint32_t kind; /* picovdb_brush_kind */
+    /* sRGB, and how much the paint covers: what a paint brush paints, and the
+     * paint of new surface that the others make. */
+    uint8_t color[4];
+} picovdb_brush;
+
+/* A ball moved from one point to another, which can be the same. */
+typedef struct {
+    float from[3];
+    float to[3];
+    float radius;
+} picovdb_dab;
+
+/* Applies a brush along some dabs, which act as one shape together. All calls
+ * until picovdb_stroke_end are one step to undo. */
+int32_t picovdb_stroke(picovdb_model *model, const picovdb_brush *brush,
+                       const picovdb_dab *dabs, uint32_t count);
+void picovdb_stroke_end(picovdb_model *model);
+
+/* Return 1, or 0 if there is nothing to undo or redo, or an error. Both end the
+ * stroke. */
+int32_t picovdb_undo(picovdb_model *model);
+int32_t picovdb_redo(picovdb_model *model);
+
+/* The most bytes that steps to undo may take. The oldest go first. There is no
+ * limit to begin with. */
+void picovdb_set_undo_limit(picovdb_model *model, size_t bytes);
+
+/* The arrays of a model, which shaders read. Those of further channels follow. */
+typedef enum {
+    PICOVDB_GRIDS = 0,
+    PICOVDB_ROOTS = 1,
+    PICOVDB_UPPERS = 2,
+    PICOVDB_LOWERS = 3,
+    PICOVDB_LEAVES = 4,
+    PICOVDB_VALUES = 5 /* and then the colors */
+} picovdb_array;
+
+/* Finds the channel of surface voxels with a name, or adds it. New surface gets
+ * the bytes in fill: `components` numbers of the value_type. The data is in the
+ * order of the surface indices. You can write to it, but such a write isn't part
+ * of a step to undo, nor of the changes below. */
+int32_t picovdb_channel(picovdb_model *model, const char *name,
+                        uint32_t value_type, uint32_t components,
+                        const void *fill, uint32_t *out_array);
+
+/* Returns NULL if there is no such array. An array moves when it grows, so ask
+ * again after each call that changes the model. */
+void *picovdb_get_array(picovdb_model *model, uint32_t array, size_t *out_len);
+
+/* Bytes of an array. */
+typedef struct {
+    uint32_t array;
+    size_t offset;
+    size_t len;
+} picovdb_range;
+
+/* What changed in the arrays since the last call, to copy to the GPU. At first,
+ * and after an array grew, that is all of it. Returns how many ranges there are.
+ * If that is `capacity`, there may be more: call again. */
+uint32_t picovdb_take_changes(picovdb_model *model, picovdb_range *out,
+                              uint32_t capacity);
+
+/* The 128^3 regions whose shape changed since the last call, by their first
+ * voxels. Returns how many, as above. */
+uint32_t picovdb_take_changed_regions(picovdb_model *model, int32_t (*out)[3],
+                                      uint32_t capacity);
 
 /* Static string, never freed. */
 const char *picovdb_error_string(int32_t code);

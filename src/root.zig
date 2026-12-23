@@ -1,4 +1,4 @@
-//! The picovdb library: grids, .pvdb files, and mesh import.
+//! The picovdb library: grids, .pvdb files, edits, and mesh import.
 
 const picovdb = @import("picovdb.zig");
 const file = @import("file.zig");
@@ -25,6 +25,15 @@ pub const keyToCoord = picovdb.keyToCoord;
 pub const slotOrigin = picovdb.slotOrigin;
 pub const surfaceVoxels = picovdb.surfaceVoxels;
 
+pub const Channel = picovdb.Channel;
+pub const Voxels = picovdb.Voxels;
+pub const Color = picovdb.Color;
+pub const formatSize = picovdb.formatSize;
+pub const copyGrid = picovdb.copyGrid;
+
+pub const model = @import("model.zig");
+pub const Model = model.Model;
+
 pub const addLevels = @import("levels.zig").addLevels;
 
 pub const Compression = file.Compression;
@@ -40,6 +49,9 @@ test {
     _ = @import("laze.zig");
     _ = @import("leaf_map.zig");
     _ = @import("levels.zig");
+    _ = @import("color.zig");
+    _ = @import("room.zig");
+    _ = model;
     _ = stl;
     _ = mesh_to_grid;
 }

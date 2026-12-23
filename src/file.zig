@@ -65,7 +65,7 @@ pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!picovdb.File {
     const grids = try reader.items(head.grids);
     const sources = try arena.alloc(Source, grids.len);
     for (grids, sources) |grid, *source| {
-        source.* = .{ .channels = try .init(&reader, &grid), .levels = try reader.items(grid.levels) };
+        source.* = .{ .channels = try .init(arena, &reader, &grid), .levels = try reader.items(grid.levels) };
         if (source.levels.len == 0) return error.InvalidData;
         const name = try gpa.dupe(u8, try reader.items(grid.name));
         errdefer gpa.free(name);
@@ -80,7 +80,7 @@ pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!picovdb.File {
         at_level = 0;
         for (sources) |source| {
             if (n >= source.levels.len) continue;
-            var grid = try decoder.readLevel(&reader, &file, source.channels, &source.levels[n]);
+            var grid = try decoder.readLevel(&reader, &file, &source.channels, &source.levels[n]);
             if (n + 1 < source.levels.len) {
                 grid.coarser = std.math.cast(u32, coarser) orelse return error.GridTooLarge;
                 coarser += 1;
@@ -92,20 +92,19 @@ pub fn decode(gpa: Allocator, bytes: []const u8) DecodeError!picovdb.File {
     return file;
 }
 
-/// The name of the channel with paint.
+/// The name of the channel with paint, and how it is stored.
 const COLOR = "color";
+const COLOR_CODED: Coded = .of(.u8, @sizeOf(picovdb.Color));
 
 /// How the values of a channel are stored in a block.
 const Coded = struct {
     format: picovdb.Format,
-    components: u8 = 1,
+    components: u8,
     coding: pvdb.Coding,
 
-    const color: Coded = .{ .format = .u8, .components = @sizeOf(picovdb.Color), .coding = .delta };
-
-    /// A shape. Only integers can be stored as differences.
-    fn shape(format: picovdb.Format) Coded {
-        return .{ .format = format, .coding = switch (format) {
+    /// What the writer does. Only integers can be stored as differences.
+    fn of(format: picovdb.Format, components: u8) Coded {
+        return .{ .format = format, .components = components, .coding = switch (format) {
             .u8, .u16 => .delta,
             else => .raw,
         } };
@@ -117,7 +116,7 @@ const Coded = struct {
             .f16, .f32 => channel.coding == .raw,
             _ => false,
         };
-        if (!known) return error.UnsupportedGrid;
+        if (!known or channel.components == 0) return error.UnsupportedGrid;
         return .{ .format = channel.format, .components = channel.components, .coding = channel.coding };
     }
 
@@ -127,31 +126,47 @@ const Coded = struct {
     }
 };
 
-/// The channels of a grid that this reader knows. The first one is the shape,
-/// which says which voxels are active.
+const Bytes = std.ArrayListAligned(u8, .@"4");
+
+/// The channels of a grid. The first one is the shape, which says which voxels
+/// are active. Of the others, only the colors have a place in the arrays.
 const Channels = struct {
     values: picovdb.Values,
-    shape: Coded,
-    color: ?struct { index: usize, coded: Coded } = null,
+    list: []const Channel,
 
-    fn init(reader: *laze.Reader, grid: *const pvdb.Grid) !Channels {
+    const Channel = struct {
+        on: picovdb.Voxels,
+        coded: Coded,
+        use: enum { shape, color, other },
+        channel: *const pvdb.Channel,
+        name: []const u8,
+    };
+
+    fn init(arena: Allocator, reader: *laze.Reader, grid: *const pvdb.Grid) !Channels {
         if (!std.mem.eql(u8, try reader.items(grid.tree), &TREE)) return error.UnsupportedGrid;
         const channels = try reader.items(grid.channels);
         if (channels.len == 0) return error.InvalidData;
-        const channel = &channels[0];
-        const kind = std.meta.stringToEnum(picovdb.Kind, try reader.items(channel.name)) orelse return error.UnsupportedGrid;
-        if (channel.on != .active or channel.components != 1) return error.UnsupportedGrid;
-        var known: Channels = .{
-            .values = .{ .kind = kind, .format = channel.format, .min = channel.min, .max = channel.max, .outside = channel.outside, .inside = channel.inside },
-            .shape = try .init(channel),
-        };
-        for (channels[1..], 1..) |*other, i| {
-            if (!std.mem.eql(u8, try reader.items(other.name), COLOR)) continue;
-            if (other.on != .surface or other.format != .u8 or other.components != @sizeOf(picovdb.Color)) return error.UnsupportedGrid;
-            known.color = .{ .index = i, .coded = try .init(other) };
-            break;
+        const list = try arena.alloc(Channel, channels.len);
+        var painted = false;
+        for (list, channels, 0..) |*to, *channel, i| {
+            const name = try reader.items(channel.name);
+            const is_color = i > 0 and !painted and std.mem.eql(u8, name, COLOR);
+            if (is_color and (channel.on != .surface or channel.format != .u8 or channel.components != @sizeOf(picovdb.Color))) return error.UnsupportedGrid;
+            painted = painted or is_color;
+            if (channel.on != .active and channel.on != .surface) return error.UnsupportedGrid;
+            to.* = .{ .on = channel.on, .coded = try .init(channel), .use = if (i == 0) .shape else if (is_color) .color else .other, .channel = channel, .name = name };
         }
-        return known;
+        const shape = &channels[0];
+        const kind = std.meta.stringToEnum(picovdb.Kind, list[0].name) orelse return error.UnsupportedGrid;
+        if (shape.on != .active or shape.components != 1) return error.UnsupportedGrid;
+        return .{ .values = .{ .kind = kind, .format = shape.format, .min = shape.min, .max = shape.max, .outside = shape.outside, .inside = shape.inside }, .list = list };
+    }
+
+    fn isPainted(self: *const Channels) bool {
+        for (self.list) |channel| {
+            if (channel.use == .color) return true;
+        }
+        return false;
     }
 };
 
@@ -164,12 +179,17 @@ const Decoder = struct {
     upper: Block = .empty,
     region: Block = .empty,
     /// The colors of the level so far. They follow its values.
-    colors: std.ArrayListAligned(u8, .@"4") = .empty,
+    colors: Bytes = .empty,
+    /// Where the values of each channel go, and those of the last block.
+    outs: std.ArrayList(*Bytes) = .empty,
+    readers: std.ArrayList(ValueReader) = .empty,
 
     fn deinit(self: *Decoder) void {
         self.upper.deinit(self.gpa);
         self.region.deinit(self.gpa);
         self.colors.deinit(self.gpa);
+        self.outs.deinit(self.gpa);
+        self.readers.deinit(self.gpa);
     }
 
     fn readBlock(self: *Decoder, block: *Block, offset: u64, size: u32) !laze.Reader {
@@ -190,9 +210,29 @@ const Decoder = struct {
         return .init(block.items);
     }
 
-    fn readLevel(self: *Decoder, reader: *laze.Reader, file: *picovdb.File, channels: Channels, level: *const pvdb.Level) !picovdb.Grid {
+    fn readLevel(self: *Decoder, reader: *laze.Reader, file: *picovdb.File, channels: *const Channels, level: *const pvdb.Level) !picovdb.Grid {
         var builder: picovdb.Builder = try .init(self.gpa, file, channels.values, level.bounds_min, level.bounds_max);
         self.colors.clearRetainingCapacity();
+        const others = file.channels.items.len;
+        for (channels.list) |*channel| {
+            if (channel.use != .other) continue;
+            const from = channel.channel;
+            const like: picovdb.Channel = .{ .grid = 0, .name = channel.name, .on = channel.on, .format = from.format, .components = from.components, .min = from.min, .max = from.max, .outside = from.outside, .inside = from.inside };
+            var own = try like.like(self.gpa, file.grids.items.len, try builder.nextValue());
+            errdefer own.deinit(self.gpa);
+            try file.channels.append(self.gpa, own);
+        }
+        self.outs.clearRetainingCapacity();
+        var next = others;
+        for (channels.list) |*channel| try self.outs.append(self.gpa, switch (channel.use) {
+            .shape => &file.values,
+            .color => &self.colors,
+            .other => out: {
+                defer next += 1;
+                break :out &file.channels.items[next].data;
+            },
+        });
+
         for (try reader.items(level.uppers)) |entry| {
             if ((entry.origin[0] | entry.origin[1] | entry.origin[2]) & 4095 != 0) return error.InvalidData;
             var arena = try self.readBlock(&self.upper, entry.offset, entry.size);
@@ -200,11 +240,11 @@ const Decoder = struct {
             const state, const value = try splitMasks(1024, try arena.items(block.masks));
             const regions = try arena.items(block.regions);
             try builder.upper(entry.origin, state, value);
-            var values: ValueReader = try .init(self.gpa, &arena, try arena.items(block.channels), 0, channels.shape, &file.values);
             const tiles = picovdb.countWords(&file.uppers.lastPtr().?.words);
             if (tiles.children != regions.len) return error.InvalidData;
-            try values.run(tiles.values);
-            try values.end();
+            try self.startValues(&arena, channels, block.channels);
+            try self.readValues(.{ .children = 0, .values = tiles.values }); // constant slots have no surface
+            try self.endValues();
 
             var offset = entry.regions;
             const occupied = children(picovdb.UpperMask, state, value);
@@ -214,11 +254,11 @@ const Decoder = struct {
                 offset = std.math.add(u64, offset, region.size) catch return error.InvalidData;
             }
         }
-        if (channels.color != null) @memcpy(try builder.paint(), std.mem.bytesAsSlice(picovdb.Color, self.colors.items));
+        if (channels.isPainted()) @memcpy(try builder.paint(), std.mem.bytesAsSlice(picovdb.Color, self.colors.items));
         return builder.grid;
     }
 
-    fn readRegion(self: *Decoder, builder: *picovdb.Builder, channels: Channels, region: *const pvdb.Region, offset: u64, slot: u32) !void {
+    fn readRegion(self: *Decoder, builder: *picovdb.Builder, channels: *const Channels, region: *const pvdb.Region, offset: u64, slot: u32) !void {
         const file = builder.file;
         const surface = builder.surface;
         var arena = try self.readBlock(&self.region, offset, region.size);
@@ -226,12 +266,10 @@ const Decoder = struct {
         const state, const value = try splitMasks(128, try arena.items(block.masks));
         const leaves = try arena.items(block.leaves);
         try builder.lower(slot, state, value);
-        const stored = try arena.items(block.channels);
-        var values: ValueReader = try .init(self.gpa, &arena, stored, 0, channels.shape, &file.values);
-        var colors: ?ValueReader = if (channels.color) |color| try .init(self.gpa, &arena, stored, color.index, color.coded, &self.colors) else null;
         const tiles = picovdb.countWords(&file.lowers.lastPtr().?.words);
         if (tiles.children != region.leaves or leaves.len != @as(usize, tiles.children) * 32) return error.InvalidData;
-        try values.run(tiles.values);
+        try self.startValues(&arena, channels, block.channels);
+        try self.readValues(.{ .children = 0, .values = tiles.values });
 
         const occupied = children(picovdb.LowerMask, state, value);
         var slots = occupied.iterator(.{});
@@ -239,13 +277,31 @@ const Decoder = struct {
         while (slots.next()) |leaf_slot| {
             const words = masks.next().?;
             try builder.leaf(@intCast(leaf_slot), words[0..16], words[16..32]);
-            const counts = picovdb.countWords(&file.leaves.lastPtr().?.words);
-            try values.run(counts.values);
-            if (colors) |*reader| try reader.run(counts.children);
+            try self.readValues(picovdb.countWords(&file.leaves.lastPtr().?.words));
         }
-        try values.end();
-        if (colors) |*reader| try reader.end();
-        if (values.count != region.values or builder.surface - surface != region.surface) return error.InvalidData;
+        try self.endValues();
+        if (self.readers.items[0].count != region.values or builder.surface - surface != region.surface) return error.InvalidData;
+    }
+
+    /// Starts on the values of a block, for every channel.
+    fn startValues(self: *Decoder, arena: *laze.Reader, channels: *const Channels, list: laze.List(laze.List(u8))) !void {
+        const stored = try arena.items(list);
+        if (stored.len < channels.list.len) return error.InvalidData;
+        self.readers.clearRetainingCapacity();
+        for (channels.list, self.outs.items, stored[0..channels.list.len]) |*channel, out, values| {
+            try self.readers.append(self.gpa, .{ .gpa = self.gpa, .out = out, .on = channel.on, .coded = channel.coded, .stored = try arena.items(values) });
+        }
+    }
+
+    /// Reads those of the next leaf, or of the constant slots.
+    fn readValues(self: *Decoder, counts: picovdb.Counts) !void {
+        for (self.readers.items) |*reader| try reader.run(if (reader.on == .active) counts.values else counts.children);
+    }
+
+    fn endValues(self: *const Decoder) !void {
+        for (self.readers.items) |*reader| {
+            if (reader.count * reader.coded.size() != reader.stored.len) return error.InvalidData;
+        }
     }
 };
 
@@ -262,16 +318,12 @@ fn children(comptime Mask: type, state: *const @FieldType(Mask, "masks"), value:
 /// Moves the values of a channel from a block to the end of a list.
 const ValueReader = struct {
     gpa: Allocator,
-    out: *std.ArrayListAligned(u8, .@"4"),
+    out: *Bytes,
+    on: picovdb.Voxels,
     coded: Coded,
     stored: []const u8,
     /// Values read so far.
     count: usize = 0,
-
-    fn init(gpa: Allocator, arena: *laze.Reader, channels: []const laze.List(u8), index: usize, coded: Coded, out: *std.ArrayListAligned(u8, .@"4")) !ValueReader {
-        if (index >= channels.len) return error.InvalidData;
-        return .{ .gpa = gpa, .out = out, .coded = coded, .stored = try arena.items(channels[index]) };
-    }
 
     fn run(self: *ValueReader, count: usize) !void {
         const size = self.coded.size();
@@ -285,25 +337,25 @@ const ValueReader = struct {
         } else if (self.coded.format == .u8) {
             for (out, stored, 0..) |*to, difference, i| to.* = difference +% if (i < size) MIDDLE_U8 else out[i - size];
         } else {
-            const low = self.stored[from..];
-            const high = self.stored[self.stored.len / 2 + from ..];
-            var value: u16 = MIDDLE_U16;
-            for (0..count) |i| {
-                value +%= low[i] | @as(u16, high[i]) << 8;
-                std.mem.writeInt(u16, out[i * 2 ..][0..2], value, .little);
+            const step = self.coded.components;
+            const low = self.stored[from * step ..];
+            const high = self.stored[self.stored.len / 2 + from * step ..];
+            for (0..step) |component| {
+                var value: u16 = MIDDLE_U16;
+                var i = component;
+                while (i < count * step) : (i += step) {
+                    value +%= low[i] | @as(u16, high[i]) << 8;
+                    std.mem.writeInt(u16, out[i * 2 ..][0..2], value, .little);
+                }
             }
         }
-    }
-
-    fn end(self: *const ValueReader) !void {
-        if (self.count * self.coded.size() != self.stored.len) return error.InvalidData;
     }
 };
 
 pub const EncodeError = error{FileTooLarge} || Allocator.Error;
 
-/// Writes a file. All levels of a grid must have the same kind of values, and
-/// all or none of them paint.
+/// Writes a file. All levels of a grid must have the same kind of values, the
+/// same channels, and all or none of them paint.
 pub fn encode(gpa: Allocator, file: *const picovdb.File, compression: Compression) EncodeError![]u8 {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -327,7 +379,12 @@ pub fn encode(gpa: Allocator, file: *const picovdb.File, compression: Compressio
                 grid.value_min == first.value_min and grid.value_scale == first.value_scale and
                 grid.outside == first.outside and grid.inside == first.inside and
                 (grid.colors == picovdb.NONE) == (first.colors == picovdb.NONE));
-            try levels.append(arena, .{ .grid = grid, .uppers = try arena.alloc(pvdb.Upper, grid.upper_count) });
+            var channels: std.ArrayList(*const picovdb.Channel) = .empty;
+            for (file.channels.items) |*channel| {
+                if (channel.grid == index) try channels.append(arena, channel);
+            }
+            if (levels.items.len > 0) std.debug.assert(channels.items.len == levels.items[0].channels.len);
+            try levels.append(arena, .{ .grid = grid, .channels = channels.items, .uppers = try arena.alloc(pvdb.Upper, grid.upper_count) });
         }
         entry.* = .{ .name = name, .levels = levels.items };
         most_levels = @max(most_levels, levels.items.len);
@@ -347,7 +404,7 @@ pub fn encode(gpa: Allocator, file: *const picovdb.File, compression: Compressio
 }
 
 const GridEntry = struct { name: []const u8, levels: []const LevelEntry };
-const LevelEntry = struct { grid: *const picovdb.Grid, uppers: []pvdb.Upper };
+const LevelEntry = struct { grid: *const picovdb.Grid, channels: []const *const picovdb.Channel, uppers: []pvdb.Upper };
 
 /// Writes the head of a file whose upper blocks and region blocks start at these bytes.
 fn writeHead(arena: Allocator, entries: []const GridEntry, compression: Compression, uppers_start: u64, regions_start: u64) EncodeError![]u8 {
@@ -365,34 +422,45 @@ fn writeHead(arena: Allocator, entries: []const GridEntry, compression: Compress
         }
         const first = entry.levels[0].grid;
         const values: picovdb.Values = .of(first);
-        const coded: Coded = .shape(values.format);
-        var channels: [2]pvdb.Channel = undefined;
-        channels[0] = .{
+        const shape: Coded = .of(values.format, 1);
+        var channels: std.ArrayList(pvdb.Channel) = .empty;
+        try channels.append(arena, .{
             .name = try writer.list(u8, @tagName(values.kind)),
             .on = .active,
-            .format = coded.format,
-            .components = coded.components,
-            .coding = coded.coding,
+            .format = shape.format,
+            .components = shape.components,
+            .coding = shape.coding,
             .min = values.min,
             .max = values.max,
             .outside = values.outside,
             .inside = values.inside,
-        };
-        if (first.colors != picovdb.NONE) channels[1] = .{
+        });
+        if (first.colors != picovdb.NONE) try channels.append(arena, .{
             .name = try writer.list(u8, COLOR),
             .on = .surface,
-            .format = Coded.color.format,
-            .components = Coded.color.components,
-            .coding = Coded.color.coding,
+            .format = COLOR_CODED.format,
+            .components = COLOR_CODED.components,
+            .coding = COLOR_CODED.coding,
             .min = 0,
             .max = 1,
             .outside = 0,
             .inside = 0,
-        };
+        });
+        for (entry.levels[0].channels) |channel| try channels.append(arena, .{
+            .name = try writer.list(u8, channel.name),
+            .on = channel.on,
+            .format = channel.format,
+            .components = channel.components,
+            .coding = Coded.of(channel.format, channel.components).coding,
+            .min = channel.min,
+            .max = channel.max,
+            .outside = channel.outside,
+            .inside = channel.inside,
+        });
         grid.* = .{
             .name = try writer.list(u8, entry.name),
             .tree = try writer.list(u8, &TREE),
-            .channels = try writer.list(pvdb.Channel, channels[0..channelCount(first)]),
+            .channels = try writer.list(pvdb.Channel, channels.items),
             .levels = try writer.list(pvdb.Level, levels),
         };
     }
@@ -402,11 +470,6 @@ fn writeHead(arena: Allocator, entries: []const GridEntry, compression: Compress
     @memcpy(bytes[0..4], MAGIC);
     std.mem.writeInt(u16, bytes[4..6], VERSION, .little);
     return bytes;
-}
-
-/// The shape, and the colors of a painted grid.
-fn channelCount(grid: *const picovdb.Grid) usize {
-    return if (grid.colors == picovdb.NONE) 1 else 2;
 }
 
 const Encoder = struct {
@@ -449,7 +512,6 @@ const Encoder = struct {
         const scratch = scratch_state.allocator();
 
         const grid = level.grid;
-        const coded: Coded = .shape(@fromBackingInt(@intCast(grid.format)));
         for (level.uppers, self.file.roots.items[grid.upper_start..][0..grid.upper_count], self.file.uppers.items[grid.upper_start..][0..grid.upper_count]) |*entry, root, *upper| {
             _ = scratch_state.reset(.retain_capacity);
             entry.* = .{ .origin = picovdb.keyToCoord(root.key), .size = 0, .offset = 0, .regions = self.regions.items.len };
@@ -457,61 +519,86 @@ const Encoder = struct {
             var writer: laze.Writer = try .init(scratch, pvdb.UpperBlock);
             const masks = joinMasks(1024, &upper.words);
             const regions = try scratch.alloc(pvdb.Region, counts.children);
-            for (regions, self.file.lowers.items[upper.lower_base..][0..counts.children]) |*region, *lower| region.* = try self.writeRegion(grid, lower);
-            var values: ValueWriter = try .init(scratch, self.file, coded, counts.values);
-            values.run(upper.tile_base, counts.values);
+            for (regions, self.file.lowers.items[upper.lower_base..][0..counts.children]) |*region, *lower| region.* = try self.writeRegion(level, lower);
+            var values: ValueWriters = try .init(scratch, self.file, level, .{ .children = 0, .values = counts.values });
+            values.tiles(upper.tile_base, counts.values);
             const block: pvdb.UpperBlock = .{
                 .masks = try writer.list(u32, &masks),
                 .regions = try writer.list(pvdb.Region, regions),
-                // Constant slots have no surface, so no colors.
-                .channels = try writeChannels(&writer, grid, values.stored, &.{}),
+                .channels = try values.finish(scratch, &writer),
             };
             entry.offset = self.uppers.items.len;
             entry.size = try self.append(&self.uppers, writer.finish(block));
         }
     }
 
-    fn writeRegion(self: *Encoder, grid: *const picovdb.Grid, lower: *const picovdb.Lower) EncodeError!pvdb.Region {
+    fn writeRegion(self: *Encoder, level: *const LevelEntry, lower: *const picovdb.Lower) EncodeError!pvdb.Region {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
         const counts = picovdb.countWords(&lower.words);
         const leaves = self.file.leaves.items[lower.leaf_base..][0..counts.children];
         var region: pvdb.Region = .{ .size = 0, .leaves = counts.children, .values = counts.values, .surface = 0 };
-        const leaf_masks = try self.gpa.alloc([32]u32, leaves.len);
-        defer self.gpa.free(leaf_masks);
+        const leaf_masks = try arena.alloc([32]u32, leaves.len);
         for (leaf_masks, leaves) |*to, *leaf| {
             to.* = joinMasks(16, &leaf.words);
             const in_leaf = picovdb.countWords(&leaf.words);
             region.values += in_leaf.values;
             region.surface += in_leaf.children;
         }
-        const painted = grid.colors != picovdb.NONE;
-        var values: ValueWriter = try .init(self.gpa, self.file, .shape(@fromBackingInt(@intCast(grid.format))), region.values);
-        defer self.gpa.free(values.stored);
-        var colors: ValueWriter = try .init(self.gpa, self.file, .color, if (painted) region.surface else 0);
-        defer self.gpa.free(colors.stored);
-        values.run(lower.tile_base, counts.values);
-        for (leaves) |*leaf| {
-            const in_leaf = picovdb.countWords(&leaf.words);
-            values.run(leaf.value_base, in_leaf.values);
-            if (painted) colors.run(@as(usize, grid.colors) + leaf.surface_base, in_leaf.children);
-        }
+        var values: ValueWriters = try .init(arena, self.file, level, .{ .children = region.surface, .values = region.values });
+        values.tiles(lower.tile_base, counts.values);
+        for (leaves) |*leaf| values.leaf(leaf);
 
-        var writer: laze.Writer = try .init(self.gpa, pvdb.RegionBlock);
-        defer writer.deinit();
+        var writer: laze.Writer = try .init(arena, pvdb.RegionBlock);
         const masks = joinMasks(128, &lower.words);
         const block: pvdb.RegionBlock = .{
             .masks = try writer.list(u32, &masks),
             .leaves = try writer.list(u32, @ptrCast(leaf_masks)),
-            .channels = try writeChannels(&writer, grid, values.stored, colors.stored),
+            .channels = try values.finish(arena, &writer),
         };
         region.size = try self.append(&self.regions, writer.finish(block));
         return region;
     }
 };
 
-fn writeChannels(writer: *laze.Writer, grid: *const picovdb.Grid, values: []const u8, colors: []const u8) !laze.List(laze.List(u8)) {
-    const channels = [_]laze.List(u8){ try writer.list(u8, values), try writer.list(u8, colors) };
-    return writer.list(laze.List(u8), channels[0..channelCount(grid)]);
-}
+/// Collects the values of a block, for every channel of a grid.
+const ValueWriters = struct {
+    list: []ValueWriter,
+
+    /// Room for the values of a block, which has these many in all.
+    fn init(arena: Allocator, file: *const picovdb.File, level: *const LevelEntry, counts: picovdb.Counts) !ValueWriters {
+        const grid = level.grid;
+        const painted = grid.colors != picovdb.NONE;
+        var list: std.ArrayList(ValueWriter) = try .initCapacity(arena, 2 + level.channels.len);
+        list.appendAssumeCapacity(.{ .on = .active, .coded = .of(@fromBackingInt(@intCast(grid.format)), 1), .from = file.values.items });
+        if (painted) list.appendAssumeCapacity(.{ .on = .surface, .coded = COLOR_CODED, .from = file.values.items[@as(usize, grid.colors) * 4 ..] });
+        for (level.channels) |channel| list.appendAssumeCapacity(.{ .on = channel.on, .coded = .of(channel.format, channel.components), .from = channel.data.items, .first = channel.first });
+        for (list.items) |*writer| writer.stored = try arena.alloc(u8, writer.coded.size() * @as(usize, if (writer.on == .active) counts.values else counts.children));
+        return .{ .list = list.items };
+    }
+
+    /// Adds the values of constant slots.
+    fn tiles(self: *ValueWriters, first: u32, count: u32) void {
+        for (self.list) |*writer| {
+            if (writer.on == .active) writer.run(first, count);
+        }
+    }
+
+    fn leaf(self: *ValueWriters, from: *const picovdb.Leaf) void {
+        const counts = picovdb.countWords(&from.words);
+        for (self.list) |*writer| {
+            if (writer.on == .active) writer.run(from.value_base, counts.values) else writer.run(from.surface_base, counts.children);
+        }
+    }
+
+    fn finish(self: *const ValueWriters, arena: Allocator, writer: *laze.Writer) !laze.List(laze.List(u8)) {
+        const lists = try arena.alloc(laze.List(u8), self.list.len);
+        for (lists, self.list) |*list, *values| list.* = try writer.list(u8, values.stored);
+        return writer.list(laze.List(u8), lists);
+    }
+};
 
 /// The state words of a node, then its value words.
 fn joinMasks(comptime words: usize, node: *const [words]picovdb.MaskWord) [words * 2]u32 {
@@ -525,19 +612,18 @@ fn joinMasks(comptime words: usize, node: *const [words]picovdb.MaskWord) [words
 
 /// The inverse of ValueReader.
 const ValueWriter = struct {
-    file: *const picovdb.File,
+    on: picovdb.Voxels,
     coded: Coded,
-    stored: []u8,
+    /// The values of the grid, and the index of the first one.
+    from: []const u8,
+    first: u32 = 0,
+    stored: []u8 = &.{},
     count: usize = 0,
 
-    /// The caller frees stored.
-    fn init(gpa: Allocator, file: *const picovdb.File, coded: Coded, count: usize) !ValueWriter {
-        return .{ .file = file, .coded = coded, .stored = try gpa.alloc(u8, count * coded.size()) };
-    }
-
-    fn run(self: *ValueWriter, first: usize, count: usize) void {
+    fn run(self: *ValueWriter, first: u32, count: usize) void {
+        if (count == 0) return;
         const size = self.coded.size();
-        const from = self.file.values.items[first * size ..][0 .. count * size];
+        const from = self.from[@as(usize, first - self.first) * size ..][0 .. count * size];
         const at = self.count;
         self.count += count;
         const stored = self.stored[at * size ..][0..from.len];
@@ -546,15 +632,19 @@ const ValueWriter = struct {
         } else if (self.coded.format == .u8) {
             for (stored, from, 0..) |*to, value, i| to.* = value -% if (i < size) MIDDLE_U8 else from[i - size];
         } else {
-            const low = self.stored[at..];
-            const high = self.stored[self.stored.len / 2 + at ..];
-            var last: u16 = MIDDLE_U16;
-            for (0..count) |i| {
-                const value = std.mem.readInt(u16, from[i * 2 ..][0..2], .little);
-                const difference = value -% last;
-                low[i] = @truncate(difference);
-                high[i] = @intCast(difference >> 8);
-                last = value;
+            const step = self.coded.components;
+            const low = self.stored[at * step ..];
+            const high = self.stored[self.stored.len / 2 + at * step ..];
+            for (0..step) |component| {
+                var last: u16 = MIDDLE_U16;
+                var i = component;
+                while (i < count * step) : (i += step) {
+                    const value = std.mem.readInt(u16, from[i * 2 ..][0..2], .little);
+                    const difference = value -% last;
+                    low[i] = @truncate(difference);
+                    high[i] = @intCast(difference >> 8);
+                    last = value;
+                }
             }
         }
     }
@@ -592,7 +682,17 @@ fn addRandomGrid(gpa: Allocator, file: *picovdb.File, random: std.Random, format
             }
         }
     }
+    const first = file.uppers.items[builder.grid.upper_start].tile_base;
+    const values = try builder.nextValue() - first;
     if (painted) random.bytes(std.mem.sliceAsBytes(try builder.paint()));
+    // Channels that this library doesn't know, on both kinds of voxels.
+    for ([_]picovdb.Voxels{ .surface, .active, .surface }, [_]picovdb.Format{ .u16, .f16, .u8 }, [_]u8{ 6, 2, 3 }) |on, channel_format, components| {
+        const like: picovdb.Channel = .{ .grid = 0, .name = "other", .on = on, .format = channel_format, .components = components, .max = 7, .inside = 3 };
+        var channel = try like.like(gpa, file.grids.items.len, first);
+        errdefer channel.deinit(gpa);
+        random.bytes(try channel.data.addManyAsSlice(gpa, @as(usize, if (on == .active) values else builder.surface) * channel.size()));
+        try file.channels.append(gpa, channel);
+    }
     return builder.grid;
 }
 
@@ -605,6 +705,15 @@ pub fn expectSameFile(expected: *const picovdb.File, actual: *const picovdb.File
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected.lowers.items), std.mem.sliceAsBytes(actual.lowers.items));
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected.leaves.items), std.mem.sliceAsBytes(actual.leaves.items));
     try testing.expectEqualSlices(u8, expected.values.items, actual.values.items);
+    try testing.expectEqual(expected.channels.items.len, actual.channels.items.len);
+    for (expected.channels.items, actual.channels.items) |*a, *b| {
+        try testing.expectEqualStrings(a.name, b.name);
+        try testing.expectEqualSlices(u8, a.data.items, b.data.items);
+        var same = b.*;
+        same.name = a.name;
+        same.data = a.data;
+        try testing.expectEqual(a.*, same);
+    }
 }
 
 /// Three grids, the first and last with coarser levels. The first is painted.
@@ -641,6 +750,65 @@ test "files read back" {
         defer back.deinit(gpa);
         try expectSameFile(&file, &back);
     }
+}
+
+test "copies of grids are the same as the source" {
+    const gpa = testing.allocator;
+    var file = try randomFile(gpa, 4);
+    defer file.deinit(gpa);
+    // With only the levels that have names, which are in the order of a copy.
+    const names = file.names.items.len;
+    var copy: picovdb.File = .{};
+    defer copy.deinit(gpa);
+    for (0..names) |i| try picovdb.copyGrid(gpa, &copy, &file, i, file.names.items[i]);
+    for (0..names) |i| {
+        const from = &file.grids.items[i];
+        const to = &copy.grids.items[i];
+        var box: picovdb.Box = .empty;
+        var a: picovdb.Accessor = .init(&file, from);
+        var b: picovdb.Accessor = .init(&copy, to);
+        for (file.roots.items[from.upper_start..][0..from.upper_count]) |root| {
+            var prng: std.Random.DefaultPrng = .init(i);
+            const random = prng.random();
+            for (0..20_000) |_| {
+                var ijk = picovdb.keyToCoord(root.key);
+                for (&ijk) |*v| v.* += random.uintLessThan(u12, 4095);
+                try testing.expectEqual(a.getValue(ijk), b.getValue(ijk));
+                try testing.expectEqual(a.surfaceIndex(), b.surfaceIndex());
+                if (a.get(ijk).index >= 2) box.add(ijk, ijk);
+            }
+        }
+        var expected = from.*;
+        expected.upper_start = to.upper_start;
+        expected.coarser = picovdb.NONE;
+        expected.colors = to.colors;
+        expected.bounds_min = to.bounds_min;
+        expected.bounds_max = to.bounds_max;
+        try testing.expectEqual(expected, to.*);
+        for (to.bounds_min, to.bounds_max, box.min, box.max) |low, high, min, max| try testing.expect(low <= min and high >= max);
+        if (from.colors != picovdb.NONE) {
+            const surface = file.leaves.items[file.lowers.items[file.uppers.items[from.upper_start + from.upper_count - 1].lower_base].leaf_base].surface_base;
+            try testing.expectEqualSlices(picovdb.Color, file.colorsOf(from, 0, surface), copy.colorsOf(to, 0, surface));
+        }
+        var channels: usize = 0;
+        for (copy.channels.items) |*channel| {
+            if (channel.grid != i) continue;
+            var skip = channels;
+            channels += 1;
+            const source = for (file.channels.items) |*other| {
+                if (other.grid != i) continue;
+                if (skip == 0) break other;
+                skip -= 1;
+            } else unreachable;
+            try testing.expectEqualSlices(u8, source.data.items, channel.data.items);
+        }
+        try testing.expectEqual(3, channels);
+    }
+    // And another copy of the copy is the same in every byte.
+    var again: picovdb.File = .{};
+    defer again.deinit(gpa);
+    for (0..names) |i| try picovdb.copyGrid(gpa, &again, &copy, i, copy.names.items[i]);
+    try expectSameFile(&copy, &again);
 }
 
 test "an empty file and an empty grid read back" {

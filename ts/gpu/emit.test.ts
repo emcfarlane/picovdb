@@ -7,7 +7,8 @@ import { Binner } from './mesh_to_grid.ts';
 import { Rasterizer } from './rasterize.ts';
 import { Signer } from './sign.ts';
 import { Emitter } from './emit.ts';
-import { initSTL, importSTL } from '../stl.ts';
+import { importSTL } from '../stl.ts';
+import { initWasm } from '../wasm.ts';
 
 const gpu = await hasWebGPU();
 
@@ -26,7 +27,7 @@ test.skipIf(!gpu || !stl || !wasm)('GPU tree emission matches CPU converter', as
   const device = await requestDevice();
   const { points, triangles } = parseBinarySTL(stl!);
 
-  initSTL({ wasmBinary: wasm! });
+  initWasm({ wasmBinary: wasm! });
   const cpu = (await importSTL(stl!, { voxelsPerUnit: 4 })).file;
 
   const binner = new Binner(device);

@@ -21,7 +21,7 @@ Compact sparse volumetric data format optimized for WebGPU real-time rendering.
 - **Fog.** Smoke and clouds are grids of density in the same tree, and a shader marches through them voxel by voxel
 
 This repository includes, WGSL shader library, Typescript loader, GPU Modelling
-API, converter from NanoVDB and STL files.
+API, an editor for sculpting, converter from NanoVDB and STL files.
 
 ## How It Works
 
@@ -268,6 +268,46 @@ scene.solid = model.offset(2)
 
 Add `?budget=16` to the address to see it stream into 16 MB of GPU memory.
 
+### Sculpting
+
+An `Editor` changes a model under a brush, for tools that edit it many times a
+second. It runs on the CPU, in the Zig library as a wasm module, and only
+touches the voxels near the brush:
+
+```ts
+import { Editor } from '@emcfarlane/picovdb/edit';
+
+const editor = await Editor.load();
+using model = editor.open(bytes); // a .pvdb file, or editor.create() for an empty model
+
+// A dab is a ball, or one moved from one point to another. The new surface is red.
+model.stroke({ kind: 'carve', color: [0.8, 0.1, 0.1, 1] }, [{ from: [0, 0, 0], to: [30, 0, 0], radius: 12 }]);
+model.endStroke(); // all since the last end are one step to undo
+model.undo();
+
+const file = editor.save({ model }); // with coarser levels
+```
+
+`kind` is `add`, `carve` or `paint`. The model is in the same arrays as a loaded
+file, with free room between the nodes, so the shaders draw it as it is. Copy
+what changed to the GPU before each frame:
+
+```ts
+for (const { array, size, offset, bytes } of model.takeChanges()) {
+  // The arrays are in the order of the bindings above. One that grew needs a new buffer.
+  if (buffers[array]?.size !== size) buffers[array] = createBuffer(size);
+  device.queue.writeBuffer(buffers[array], offset, bytes);
+}
+```
+
+A model keeps the format of its values. Use `u16`, the default, for new ones: a
+step is 0.0001 voxels, at half the size of `f32`. Other channels of a file stay
+with their voxels, and `channel` adds one.
+
+Apps in C or Swift have the same functions in
+[`include/picovdb.h`](include/picovdb.h). `zig build xcframework` builds the
+library for Apple platforms.
+
 ## Converting Files
 ```bash
 # Build converter (Zig 0.17.1)
@@ -288,7 +328,7 @@ Both commands add coarser levels until one is at most 128 voxels across.
 Parts of a surface that are thinner than a voxel of a level are missing
 from it. A painted level has the mean color of the voxels it covers.
 
-Files saved with `toPvdb` have only the full resolution. Add the levels with:
+Files saved with `Solid.toPvdb` have only the full resolution. Add the levels with:
 
 ```bash
 ./zig-out/bin/picovdb levels input.pvdb output.pvdb

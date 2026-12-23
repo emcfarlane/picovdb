@@ -1,7 +1,8 @@
 //! C ABI. Compiled to wasm32-freestanding for the browser (`zig build wasm`,
-//! consumed by stl.ts) and to Apple static libraries (`zig build xcframework`,
-//! consumed from Swift). Struct layouts must match include/picovdb.h and the
-//! offsets hardcoded in stl.ts; comptime asserts below pin them.
+//! consumed by stl.ts and edit.ts) and to Apple static libraries (`zig build
+//! xcframework`, consumed from Swift). Struct layouts must match
+//! include/picovdb.h and the offsets hardcoded in the TypeScript; comptime
+//! asserts below pin them.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -21,7 +22,7 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 // Error codes: 0 is success, negatives map to strings via picovdb_error_string.
 pub const ERROR_PARSE: i32 = -1;
@@ -31,8 +32,27 @@ pub const ERROR_NON_FINITE: i32 = -4;
 pub const ERROR_BAD_OPTIONS: i32 = -5;
 pub const ERROR_TOO_MANY_VOXELS: i32 = -6;
 pub const ERROR_BAD_GEOMETRY: i32 = -7;
+pub const ERROR_BAD_FILE: i32 = -8;
+pub const ERROR_NO_GRID: i32 = -9;
+pub const ERROR_UNSUPPORTED: i32 = -10;
 
-pub const ValueType = enum(u32) { f32, u8, u16, f16, _ };
+pub const ValueType = enum(u32) {
+    f32,
+    u8,
+    u16,
+    f16,
+    _,
+
+    fn format(self: ValueType) ?picovdb.Format {
+        return switch (self) {
+            .f32 => .f32,
+            .u8 => .u8,
+            .u16 => .u16,
+            .f16 => .f16,
+            _ => null,
+        };
+    }
+};
 
 pub const MeshInfo = extern struct {
     triangle_count: u32,
@@ -77,13 +97,23 @@ pub const Buffer = extern struct {
     stats: GridStats,
 };
 
+pub const BrushKind = enum(u32) { add, carve, paint, _ };
+
+pub const Brush = extern struct {
+    kind: BrushKind,
+    color: picovdb.Color,
+};
+
 comptime {
+    std.debug.assert(@sizeOf(Brush) == 8);
+    std.debug.assert(@sizeOf(picovdb.model.Dab) == 28);
     std.debug.assert(@sizeOf(MeshInfo) == 28);
     std.debug.assert(@sizeOf(MeshToGridOptions) == 40);
     std.debug.assert(@offsetOf(MeshToGridOptions, "voxels_per_unit") == 8);
     std.debug.assert(@offsetOf(MeshToGridOptions, "max_levels") == 32);
     if (builtin.target.cpu.arch == .wasm32) {
-        // stl.ts hardcodes these offsets.
+        // stl.ts and edit.ts hardcode these offsets.
+        std.debug.assert(@sizeOf(picovdb.model.Range) == 12);
         std.debug.assert(@offsetOf(Buffer, "stats") == 8);
         std.debug.assert(@sizeOf(Buffer) == 88);
     }
@@ -122,6 +152,9 @@ export fn picovdb_error_string(code: i32) [*:0]const u8 {
         ERROR_BAD_OPTIONS => "invalid options",
         ERROR_TOO_MANY_VOXELS => "too many voxels",
         ERROR_BAD_GEOMETRY => "vertex or triangle index out of range",
+        ERROR_BAD_FILE => "not a PicoVDB file, or a damaged one",
+        ERROR_NO_GRID => "the file has no such grid",
+        ERROR_UNSUPPORTED => "the file needs another version, or has a kind of grid that can't be edited",
         else => "unknown error",
     };
 }
@@ -182,7 +215,7 @@ fn validOptions(opts: *const MeshToGridOptions) bool {
     }
     return voxel_size > 0 and std.math.isFinite(voxel_size) and
         opts.half_width >= 0 and opts.half_width <= picovdb.mesh_to_grid.MAX_HALF_WIDTH and
-        std.enums.tagName(ValueType, opts.value_type) != null;
+        opts.value_type.format() != null;
 }
 
 fn rotate(vertices: []f32, rotate_deg: [3]f32) void {
@@ -213,12 +246,7 @@ fn meshToGrid(vertices: []const f32, triangles: []const u32, opts: *const MeshTo
     const stats = picovdb.mesh_to_grid.meshToGrid(gpa, &file, vertices, triangles, .{
         .voxel_size = 1.0 / opts.voxels_per_unit,
         .half_width = hw,
-        .format = switch (opts.value_type) {
-            .u8 => .u8,
-            .u16 => .u16,
-            .f16 => .f16,
-            else => .f32,
-        },
+        .format = opts.value_type.format().?,
     }) catch |err| return switch (err) {
         error.EmptyMesh, error.NoActiveVoxels => ERROR_EMPTY_MESH,
         error.NonFiniteVertex => ERROR_NON_FINITE,
@@ -227,15 +255,8 @@ fn meshToGrid(vertices: []const f32, triangles: []const u32, opts: *const MeshTo
         error.OutOfMemory => ERROR_OOM,
     };
 
-    picovdb.addLevels(gpa, &file, opts.max_levels) catch |err| return switch (err) {
-        error.GridTooLarge => ERROR_TOO_MANY_VOXELS,
-        error.OutOfMemory => ERROR_OOM,
-    };
-
-    const encoded = picovdb.encode(gpa, &file, .gzip) catch |err| return switch (err) {
-        error.FileTooLarge => ERROR_TOO_MANY_VOXELS,
-        error.OutOfMemory => ERROR_OOM,
-    };
+    picovdb.addLevels(gpa, &file, opts.max_levels) catch |err| return mapError(err);
+    const encoded = picovdb.encode(gpa, &file, .gzip) catch |err| return mapError(err);
     out.* = .{
         .data = encoded.ptr,
         .len = encoded.len,
@@ -259,6 +280,122 @@ fn mapStlError(err: picovdb.stl.Error) i32 {
         error.OutOfMemory => ERROR_OOM,
         else => ERROR_PARSE,
     };
+}
+
+fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadChannel }) i32 {
+    return switch (err) {
+        error.OutOfMemory => ERROR_OOM,
+        error.GridTooLarge, error.FileTooLarge => ERROR_TOO_MANY_VOXELS,
+        error.NotPicoVDB, error.InvalidData => ERROR_BAD_FILE,
+        error.UnsupportedVersion, error.UnsupportedGrid => ERROR_UNSUPPORTED,
+        error.BadDab, error.BadChannel => ERROR_BAD_OPTIONS,
+    };
+}
+
+/// Opens a grid of a file by its name, or the first one for null.
+export fn picovdb_model_open(bytes: [*]const u8, len: usize, name: ?[*:0]const u8, out: *?*picovdb.Model) i32 {
+    out.* = null;
+    var file = picovdb.decode(gpa, bytes[0..len]) catch |err| return mapError(err);
+    defer file.deinit(gpa);
+    const index = for (file.names.items, 0..) |own, i| {
+        if (name == null or std.mem.eql(u8, own, std.mem.span(name.?))) break i;
+    } else return ERROR_NO_GRID;
+    const model = gpa.create(picovdb.Model) catch return ERROR_OOM;
+    model.* = picovdb.Model.open(gpa, &file, index) catch |err| {
+        gpa.destroy(model);
+        return mapError(err);
+    };
+    out.* = model;
+    return 0;
+}
+
+export fn picovdb_model_create(half_width: f32, value_type: ValueType, out: *?*picovdb.Model) i32 {
+    out.* = null;
+    const format = value_type.format() orelse return ERROR_BAD_OPTIONS;
+    if (!(half_width >= 0 and half_width <= picovdb.mesh_to_grid.MAX_HALF_WIDTH)) return ERROR_BAD_OPTIONS;
+    const model = gpa.create(picovdb.Model) catch return ERROR_OOM;
+    model.* = picovdb.Model.create(gpa, format, if (half_width > 0) half_width else picovdb.LEVEL_SET_HALF_WIDTH) catch |err| {
+        gpa.destroy(model);
+        return mapError(err);
+    };
+    out.* = model;
+    return 0;
+}
+
+export fn picovdb_model_free(model: ?*picovdb.Model) void {
+    const own = model orelse return;
+    own.deinit();
+    gpa.destroy(own);
+}
+
+/// Writes models as the grids of one file, in this order.
+export fn picovdb_save(models: [*]const *const picovdb.Model, names: [*]const [*:0]const u8, count: u32, max_levels: u32, out: *?[*]u8, out_len: *usize) i32 {
+    out.* = null;
+    out_len.* = 0;
+    const encoded = save(models[0..count], names[0..count], max_levels) catch |err| return mapError(err);
+    out.* = encoded.ptr;
+    out_len.* = encoded.len;
+    return 0;
+}
+
+fn save(models: []const *const picovdb.Model, names: []const [*:0]const u8, max_levels: u32) ![]u8 {
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    for (models, names) |model, name| try model.save(&file, std.mem.span(name));
+    try picovdb.addLevels(gpa, &file, max_levels);
+    return picovdb.encode(gpa, &file, .gzip);
+}
+
+export fn picovdb_stroke(model: *picovdb.Model, brush: *const Brush, dabs: [*]const picovdb.model.Dab, count: u32) i32 {
+    const kind: picovdb.model.Brush.Kind = switch (brush.kind) {
+        .add => .add,
+        .carve => .carve,
+        .paint => .paint,
+        _ => return ERROR_BAD_OPTIONS,
+    };
+    model.stroke(.{ .kind = kind, .color = brush.color }, dabs[0..count]) catch |err| return mapError(err);
+    return 0;
+}
+
+export fn picovdb_stroke_end(model: *picovdb.Model) void {
+    model.endStroke();
+}
+
+/// Returns 1, 0 if there is nothing to undo, or an error.
+export fn picovdb_undo(model: *picovdb.Model) i32 {
+    return @intFromBool(model.undo() catch |err| return mapError(err));
+}
+
+export fn picovdb_redo(model: *picovdb.Model) i32 {
+    return @intFromBool(model.redo() catch |err| return mapError(err));
+}
+
+export fn picovdb_set_undo_limit(model: *picovdb.Model, bytes: usize) void {
+    model.setUndoLimit(bytes);
+}
+
+export fn picovdb_channel(model: *picovdb.Model, name: [*:0]const u8, value_type: ValueType, components: u32, fill: [*]const u8, out_array: *u32) i32 {
+    const format = value_type.format() orelse return ERROR_BAD_OPTIONS;
+    const numbers = std.math.cast(u8, components) orelse return ERROR_BAD_OPTIONS;
+    const size = picovdb.formatSize(format) * numbers;
+    out_array.* = model.channel(std.mem.span(name), format, numbers, fill[0..size]) catch |err| return mapError(err);
+    return 0;
+}
+
+/// Returns null if there is no such array.
+export fn picovdb_get_array(model: *picovdb.Model, array: u32, len: *usize) ?[*]u8 {
+    len.* = 0;
+    const bytes = model.bytesOf(@fromBackingInt(@intCast(array))) orelse return null;
+    len.* = bytes.len;
+    return bytes.ptr;
+}
+
+export fn picovdb_take_changes(model: *picovdb.Model, out: [*]picovdb.model.Range, capacity: u32) u32 {
+    return @intCast(model.takeChanges(out[0..capacity]));
+}
+
+export fn picovdb_take_changed_regions(model: *picovdb.Model, out: [*][3]i32, capacity: u32) u32 {
+    return @intCast(model.takeChangedRegions(out[0..capacity]));
 }
 
 // A minimal one-triangle binary STL: 80-byte header, u32 count, one 50-byte
@@ -372,4 +509,61 @@ test "error codes" {
     opts.max_voxels = 1 << 20;
     try std.testing.expectEqual(@as(i32, 0), picovdb_stl_to_grid(&stl_buf, stl_buf.len, &opts, &out));
     picovdb_buffer_free(&out);
+}
+
+test "models are edited and saved through C" {
+    var arms: ?*picovdb.Model = null;
+    try std.testing.expectEqual(0, picovdb_model_create(0, .u16, &arms));
+    defer picovdb_model_free(arms);
+    var body: ?*picovdb.Model = null;
+    try std.testing.expectEqual(0, picovdb_model_create(2, .u8, &body));
+    defer picovdb_model_free(body);
+
+    const dabs = [_]picovdb.model.Dab{.{ .from = .{ 0, 0, 0 }, .to = .{ 20, 0, 0 }, .radius = 10 }};
+    const add: Brush = .{ .kind = .add, .color = .{ 255, 0, 0, 255 } };
+    try std.testing.expectEqual(0, picovdb_stroke(arms.?, &add, &dabs, 1));
+    try std.testing.expectEqual(0, picovdb_stroke(body.?, &add, &dabs, 1));
+    picovdb_stroke_end(arms.?);
+    try std.testing.expectEqual(1, picovdb_undo(arms.?));
+    try std.testing.expectEqual(0, picovdb_undo(arms.?));
+    try std.testing.expectEqual(1, picovdb_redo(arms.?));
+    try std.testing.expectEqual(0, picovdb_redo(arms.?));
+    picovdb_set_undo_limit(arms.?, 0);
+    try std.testing.expectEqual(0, picovdb_undo(arms.?));
+
+    var gloss: u32 = 0;
+    try std.testing.expectEqual(0, picovdb_channel(arms.?, "gloss", .u16, 6, &@as([12]u8, @splat(1)), &gloss));
+    try std.testing.expectEqual(6, gloss);
+    var len: usize = 0;
+    try std.testing.expect(picovdb_get_array(arms.?, gloss, &len) != null);
+    try std.testing.expect(len > 0 and len % 12 == 0);
+    try std.testing.expectEqual(null, picovdb_get_array(arms.?, gloss + 1, &len));
+    var ranges: [16]picovdb.model.Range = undefined;
+    try std.testing.expect(picovdb_take_changes(arms.?, &ranges, ranges.len) >= 7);
+    var regions: [8][3]i32 = undefined;
+    try std.testing.expect(picovdb_take_changed_regions(arms.?, &regions, regions.len) > 0);
+
+    var bytes: ?[*]u8 = null;
+    try std.testing.expectEqual(0, picovdb_save(&.{ arms.?, body.? }, &.{ "arms", "body" }, 2, 0, &bytes, &len));
+    defer picovdb_free(bytes.?, len);
+    var again: ?*picovdb.Model = null;
+    try std.testing.expectEqual(0, picovdb_model_open(bytes.?, len, "body", &again));
+    try std.testing.expectEqual(2, again.?.file.grids.items[0].outside);
+    picovdb_model_free(again);
+    try std.testing.expectEqual(0, picovdb_model_open(bytes.?, len, null, &again));
+    try std.testing.expectEqual(3, again.?.file.grids.items[0].outside);
+    try std.testing.expectEqual(1, again.?.file.channels.items.len);
+    picovdb_model_free(again);
+
+    try std.testing.expectEqual(ERROR_NO_GRID, picovdb_model_open(bytes.?, len, "legs", &again));
+    try std.testing.expectEqual(null, again);
+    try std.testing.expectEqual(ERROR_BAD_FILE, picovdb_model_open(bytes.?, len / 2, null, &again));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_model_create(std.math.nan(f32), .u16, &again));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_model_create(3, @fromBackingInt(@intCast(9)), &again));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stroke(arms.?, &.{ .kind = @fromBackingInt(@intCast(9)), .color = @splat(0) }, &dabs, 1));
+    var bad = dabs;
+    bad[0].radius = std.math.nan(f32);
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stroke(arms.?, &add, &bad, 1));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_channel(arms.?, "gloss", .u8, 1, &.{0}, &gloss));
+    picovdb_model_free(null);
 }
