@@ -4,43 +4,12 @@ import { expect, test } from 'bun:test';
 import { existsSync } from 'node:fs';
 import { ARRAYS, Editor, type Brush, type Dab, type Model } from './edit.ts';
 import { hasWebGPU, requestDevice } from './gpu/device.ts';
-import { leafCoords } from './gpu/load.ts';
-import { mulberry32, traceRays, uploadFile, type Ray } from './gpu/test_util.ts';
+import { mulberry32, traceRays, uploadFile, voxelsOf, type Ray, type Voxel } from './gpu/test_util.ts';
 import { Space, capsule, color, sphere, type Vec3 } from './model.ts';
-import { LEAF_U32, NONE, decodePicoVDB, gridLeaves, gridType, type PicoVDBFile } from './picovdb.ts';
+import { NONE, decodePicoVDB, gridType, type PicoVDBFile } from './picovdb.ts';
 
 const gpu = await hasWebGPU();
 const wasm = existsSync(new URL('../zig-out/wasm/picovdb.wasm', import.meta.url));
-
-type Voxel = { value: number; surface: boolean; color: number };
-
-/** The voxels of a file with one grid that have a value, by place. */
-function voxelsOf(file: PicoVDBFile): Map<string, Voxel> {
-  const [grid] = file.grids;
-  const { format } = gridType(grid);
-  const { buffer, byteOffset, byteLength } = file.values;
-  const values = format === 'f32' ? new Float32Array(buffer, byteOffset, byteLength >> 2) : new Uint16Array(buffer, byteOffset, byteLength >> 1);
-  const colors = new Uint32Array(buffer, byteOffset, byteLength >> 2);
-  const { leafCount } = gridLeaves(file, 0);
-  const coords = leafCoords(file, 0, leafCount);
-  const voxels = new Map<string, Voxel>();
-  for (let i = 0; i < leafCount; i++) {
-    let [surfaceIndex, , valueIndex] = file.leaves.subarray(i * LEAF_U32);
-    for (let n = 0; n < 512; n++) {
-      const word = i * LEAF_U32 + 4 + (n >> 5) * 3;
-      if (((file.leaves[word + 1] >>> (n & 31)) & 1) === 0) continue;
-      const surface = ((file.leaves[word] >>> (n & 31)) & 1) === 1;
-      const place = [coords[i * 3] * 8 + (n >> 6), coords[i * 3 + 1] * 8 + ((n >> 3) & 7), coords[i * 3 + 2] * 8 + (n & 7)];
-      voxels.set(place.join(), {
-        value: grid.valueMin + grid.valueScale * values[valueIndex++],
-        surface,
-        color: surface && grid.colors !== NONE ? colors[grid.colors + surfaceIndex] : 0,
-      });
-      if (surface) surfaceIndex++;
-    }
-  }
-  return voxels;
-}
 
 test.skipIf(!gpu || !wasm)('edits match the GPU kernels', async () => {
   const space = new Space(await requestDevice());

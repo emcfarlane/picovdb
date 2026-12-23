@@ -35,7 +35,7 @@ function distSqPointSegment(p: V3, a: V3, b: V3): number {
   return dsq(sub(p, add(a, scale(ab, t))));
 }
 
-/** Mirrors distSqPointTriangle in src/mesh_to_grid.zig and wgsl/rasterize.wgsl. */
+/** Mirrors distSqPointTriangle in wgsl/rasterize.wgsl, and distancesSq in src/mesh_to_grid.zig. */
 export function distSqPointTriangle(p: V3, a: V3, b: V3, c: V3): number {
   const ab = sub(b, a);
   const ac = sub(c, a);
@@ -88,8 +88,8 @@ export interface RefBin {
 }
 
 /**
- * Reference of the binning contract in rasterizeTriangle from
- * src/mesh_to_grid.zig, with f32 arithmetic throughout.
+ * Reference of the binning in wgsl/mesh_to_grid.wgsl, with f32 arithmetic
+ * throughout.
  */
 export function refBin(
   points: Float32Array,
@@ -165,7 +165,7 @@ export function refRasterize(
 }
 
 /**
- * Reference of the sign stage, mirroring ColumnGrid from
+ * Reference of the sign stage, mirroring Columns from
  * src/mesh_to_grid.zig in f64, the same precision as the CPU. Returns one
  * inside mask per leaf in voxel bit order.
  */

@@ -22,11 +22,11 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
-pub const ABI_VERSION: u32 = 10;
+pub const ABI_VERSION: u32 = 11;
 
-/// For savers. Each save takes and gives back many large blocks. The malloc of
-/// macOS keeps those, so a program would grow by 50 MB with each save of a large
-/// model, up to 1 GB.
+/// For savers and imports. They take and give back many large blocks. The malloc
+/// of macOS keeps those, so a program would grow by 50 MB with each save of a
+/// large model, up to 1 GB.
 const pages: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm()) gpa else std.heap.page_allocator;
 
 // Error codes: 0 is success, negatives map to strings via picovdb_error_string.
@@ -70,7 +70,7 @@ pub const MeshInfo = extern struct {
 pub const MeshToGridOptions = extern struct {
     /// Fail with ERROR_TOO_MANY_VOXELS if the voxel estimate (mesh bbox
     /// dilated by the narrow band) exceeds this; 0 = unlimited. Peak memory is
-    /// roughly 8 bytes per estimated voxel.
+    /// at most about 16 bytes per estimated voxel, next to that of the mesh.
     max_voxels: u64,
     /// Grid resolution in voxels per world unit; required, > 0.
     voxels_per_unit: f32,
@@ -84,6 +84,10 @@ pub const MeshToGridOptions = extern struct {
     /// How many coarser levels to add at most, each at half the resolution of
     /// the one before. They stop when one is at most 128 voxels across.
     max_levels: u32,
+    /// Shares the work, as picovdb_set_jobs does. Null for the calling thread.
+    job_count: u32,
+    run: ?picovdb.Jobs.Run,
+    context: ?*anyopaque,
 };
 
 pub const GridStats = extern struct {
@@ -119,9 +123,10 @@ comptime {
     std.debug.assert(@sizeOf(picovdb.model.Dab) == 28);
     std.debug.assert(@sizeOf(picovdb.ray.Hit) == 32);
     std.debug.assert(@sizeOf(MeshInfo) == 28);
-    std.debug.assert(@sizeOf(MeshToGridOptions) == 40);
+    std.debug.assert(@sizeOf(MeshToGridOptions) == 40 + 2 * @sizeOf(usize));
     std.debug.assert(@offsetOf(MeshToGridOptions, "voxels_per_unit") == 8);
     std.debug.assert(@offsetOf(MeshToGridOptions, "max_levels") == 32);
+    std.debug.assert(@offsetOf(MeshToGridOptions, "run") == 40);
     if (builtin.target.cpu.arch == .wasm32) {
         // stl.ts and edit.ts hardcode these offsets.
         std.debug.assert(@sizeOf(picovdb.model.Range) == 12);
@@ -202,8 +207,8 @@ export fn picovdb_mesh_to_grid(
     const indices = triangles[0 .. @as(usize, triangle_count) * 3];
     if (std.mem.eql(f32, &opts.rotate_deg, &.{ 0, 0, 0 }))
         return meshToGrid(vertices, indices, opts, out);
-    const rotated = gpa.dupe(f32, vertices) catch return ERROR_OOM;
-    defer gpa.free(rotated);
+    const rotated = pages.dupe(f32, vertices) catch return ERROR_OOM;
+    defer pages.free(rotated);
     rotate(rotated, opts.rotate_deg);
     return meshToGrid(rotated, indices, opts, out);
 }
@@ -212,8 +217,8 @@ export fn picovdb_mesh_to_grid(
 export fn picovdb_stl_to_grid(bytes: [*]const u8, len: usize, opts: *const MeshToGridOptions, out: *Buffer) i32 {
     out.* = std.mem.zeroes(Buffer);
     if (!validOptions(opts)) return ERROR_BAD_OPTIONS;
-    var mesh = picovdb.stl.parse(gpa, bytes[0..len]) catch |err| return mapStlError(err);
-    defer mesh.deinit(gpa);
+    var mesh = picovdb.stl.parse(pages, bytes[0..len]) catch |err| return mapStlError(err);
+    defer mesh.deinit(pages);
     rotate(mesh.vertices, opts.rotate_deg);
     return meshToGrid(mesh.vertices, mesh.triangles, opts, out);
 }
@@ -251,10 +256,10 @@ fn meshToGrid(vertices: []const f32, triangles: []const u32, opts: *const MeshTo
         if (estimate > @as(f64, @floatFromInt(opts.max_voxels))) return ERROR_TOO_MANY_VOXELS;
     }
 
+    const jobs: picovdb.Jobs = .{ .run = opts.run, .context = opts.context, .count = @max(opts.job_count, 1) };
     var file: picovdb.File = .{};
-    defer file.deinit(gpa);
-
-    const stats = picovdb.mesh_to_grid.meshToGrid(gpa, &file, vertices, triangles, .{
+    defer file.deinit(pages);
+    const stats = picovdb.mesh_to_grid.meshToGrid(pages, jobs, &file, vertices, triangles, .{
         .voxel_size = 1.0 / opts.voxels_per_unit,
         .half_width = hw,
         .format = opts.value_type.format().?,
@@ -266,8 +271,10 @@ fn meshToGrid(vertices: []const f32, triangles: []const u32, opts: *const MeshTo
         error.OutOfMemory => ERROR_OOM,
     };
 
-    picovdb.addLevels(gpa, .{}, &file, opts.max_levels) catch |err| return mapError(err);
-    const encoded = picovdb.encode(gpa, &file, .gzip) catch |err| return mapError(err);
+    picovdb.addLevels(pages, jobs, &file, opts.max_levels) catch |err| return mapError(err);
+    const bytes = picovdb.encode(pages, jobs, &file, .gzip) catch |err| return mapError(err);
+    defer pages.free(bytes);
+    const encoded = gpa.dupe(u8, bytes) catch return ERROR_OOM; // for picovdb_buffer_free
     out.* = .{
         .data = encoded.ptr,
         .len = encoded.len,
@@ -493,6 +500,9 @@ const test_options = MeshToGridOptions{
     .value_type = .f32,
     .rotate_deg = .{ 0, 0, 0 },
     .max_levels = 0,
+    .job_count = 0,
+    .run = null,
+    .context = null,
 };
 
 test "info and convert roundtrip" {
@@ -518,6 +528,12 @@ test "levels of a mesh" {
     // A tetrahedron, 200 voxels across.
     const points = [_]f32{ 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 };
     const triangles = [_]u32{ 0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3 };
+    const Lent = struct {
+        fn run(calls: ?*anyopaque, job: picovdb.Jobs.Job, work: *anyopaque, count: u32) callconv(.c) void {
+            @as(*u32, @ptrCast(@alignCast(calls))).* += 1;
+            for (0..count) |i| job(work, @intCast(count - 1 - i));
+        }
+    };
     for ([_]u32{ 0, std.math.maxInt(u32) }, [_]usize{ 1, 2 }) |max_levels, count| {
         var options = test_options;
         options.voxels_per_unit = 200;
@@ -525,6 +541,15 @@ test "levels of a mesh" {
         var out: Buffer = undefined;
         try std.testing.expectEqual(0, picovdb_mesh_to_grid(&points, 4, &triangles, 4, &options, &out));
         defer picovdb_buffer_free(&out);
+        var calls: u32 = 0;
+        options.job_count = 4;
+        options.run = Lent.run;
+        options.context = &calls;
+        var with_jobs: Buffer = undefined;
+        try std.testing.expectEqual(0, picovdb_mesh_to_grid(&points, 4, &triangles, 4, &options, &with_jobs));
+        defer picovdb_buffer_free(&with_jobs);
+        try std.testing.expect(calls > 0);
+        try std.testing.expectEqualSlices(u8, out.data.?[0..out.len], with_jobs.data.?[0..with_jobs.len]);
         var file = try picovdb.decode(std.testing.allocator, out.data.?[0..out.len]);
         defer file.deinit(std.testing.allocator);
         try std.testing.expectEqual(count, file.grids.items.len);

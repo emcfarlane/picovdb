@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 // disjoint, so the CPU oracle applies.
 
 import { Scratch, hasWebGPU, requestDevice } from './device.ts';
-import { assertU32ArrayEqual, compareTreeToCpu, unpackGrid } from './test_util.ts';
+import { assertU32ArrayEqual, compareImports, unpackGrid } from './test_util.ts';
 import { parseBinarySTL, refCsgMerge } from './reference.ts';
 import { Binner, leafBounds } from './mesh_to_grid.ts';
 import { Rasterizer } from './rasterize.ts';
@@ -88,12 +88,12 @@ test.skipIf(!gpu || !stl || !wasm)('full pipeline: convert x2, merge, re-emit ma
   const tree = await emitter.reEmit(merged, { halfWidth });
 
   // Compare against the CPU tree.
-  const maxAbs = await compareTreeToCpu(device, tree, cpu);
+  const maxAbs = await compareImports(device, tree, cpu);
   console.log(
     `  pipeline: ${tree.leafCount} leaves / ${tree.lowerCount} lowers / ${tree.upperCount} uppers, ` +
     `${tree.activeVoxels} active, max |Δv| ${maxAbs.toExponential(2)}`
   );
-});
+}, 60_000);
 
 test.skipIf(!gpu || !stl)('overlapping solids: CSG merge deactivates swallowed band', async () => {
   const device = await requestDevice();

@@ -50,8 +50,8 @@ test {
     _ = picovdb;
     _ = file;
     _ = @import("laze.zig");
-    _ = @import("leaf_map.zig");
     _ = @import("levels.zig");
+    _ = @import("regions.zig");
     _ = @import("color.zig");
     _ = @import("room.zig");
     _ = @import("smooth.zig");

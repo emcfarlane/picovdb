@@ -98,6 +98,17 @@ pub const Area = struct {
         return found;
     }
 
+    /// Finds what is around a leaf, for its values. `sides.isInside` tells about
+    /// voxels of leaves that aren't here.
+    pub fn findAround(self: *const Area, place: *Place, sides: anytype) void {
+        place.around = self.around(place);
+        for (&place.around, 0..) |*block, n| {
+            if (block.* != NOTHING) continue;
+            const leaf = nextTo(place.leaf, n);
+            block.* = if (sides.isInside(.{ leaf[0] + 4, leaf[1] + 4, leaf[2] + 4 })) INSIDE else OUTSIDE;
+        }
+    }
+
     /// The leaf that is number n of those around one.
     pub fn nextTo(leaf: [3]i32, n: usize) [3]i32 {
         return .{ leaf[0] + (@as(i32, @intCast(n / 9)) - 1) * 8, leaf[1] + (@as(i32, @intCast(n / 3 % 3)) - 1) * 8, leaf[2] + (@as(i32, @intCast(n % 3)) - 1) * 8 };
@@ -116,6 +127,20 @@ pub const Area = struct {
     pub fn listWork(self: *Area, gpa: Allocator) Allocator.Error!void {
         try self.work.ensureTotalCapacity(gpa, self.leaves.items.len);
         for (self.leaves.items, 0..) |*place, block| if (place.is_work) self.work.appendAssumeCapacity(@intCast(block));
+    }
+
+    /// Makes the leaves with a change in them, or in one that shares a side with
+    /// them, the work. The others would get nothing new from another pass.
+    pub fn listChanged(self: *Area, has_changed: []const bool) void {
+        self.work.clearRetainingCapacity();
+        for (self.leaves.items, 0..) |*place, block| {
+            for ([_]usize{ 13, 4, 10, 12, 14, 16, 22 }) |n| {
+                const near = place.around[n];
+                if (near >= INSIDE or !has_changed[near]) continue;
+                self.work.appendAssumeCapacity(@intCast(block));
+                break;
+            }
+        }
     }
 
     /// Gives each voxel of the work the value that `with.next` works out for a

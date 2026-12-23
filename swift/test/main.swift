@@ -26,6 +26,7 @@ let stl = Data("solid a\n\(faces.joined(separator: "\n"))\nendsolid a\n".utf8)
 expect(try PicoVDB.stlInfo(stl).triangleCount == 4, "triangles")
 let (mesh, stats) = try PicoVDB.stlToGrid(stl, voxelsPerUnit: 5, valueType: .u8, maxLevels: 1)
 expect(stats.surfaceVoxels > 0, "surface voxels")
+expect(try PicoVDB.stlToGrid(stl, voxelsPerUnit: 5, valueType: .u8, maxLevels: 1, threads: 1).0 == mesh, "one thread gives the same file")
 
 let body = try PicoVDB.Model(opening: mesh, valueType: .u16)
 expect(body.bytes(of: PicoVDB.Arrays.grids)!.load(fromByteOffset: 12, as: UInt32.self) == 1, "it is u16 now")

@@ -1,5 +1,5 @@
 // Computes inside or outside parity per voxel from vertical ray
-// crossings, mirroring ColumnGrid in src/mesh_to_grid.zig.
+// crossings, mirroring Columns in src/mesh_to_grid.zig.
 //
 // Each triangle records a surface crossing height for every lattice column
 // its XY projection covers. The tie break matches the CPU, so an edge

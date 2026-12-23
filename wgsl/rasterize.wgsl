@@ -9,10 +9,10 @@
 // same as the float value and atomicMin on the bitcast is an exact float
 // min.
 //
-// The distance function mirrors distSqPointTriangle in src/mesh_to_grid.zig
+// The distance function mirrors distancesSq in src/mesh_to_grid.zig
 // with an explicit summation order. A voxel updates only when it lies in
 // the triangle's dilated bounds and its squared distance is within the
-// squared half width, the same gate the CPU uses.
+// squared half width.
 
 struct RasterParams {
     pair_count: u32,

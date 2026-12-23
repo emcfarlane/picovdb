@@ -337,9 +337,12 @@ const file = saver.save({ model }); // after each stroke, for example
 Apps in C or Swift have the same functions in
 [`include/picovdb.h`](include/picovdb.h). `zig build xcframework` builds the
 library for Apple platforms, and [`swift/PicoVDB.swift`](swift/PicoVDB.swift)
-wraps it for Swift. The library starts no threads, but `picovdb_set_jobs` lets
-smooth and move use those of the app, with the same result to the byte. There a
-save has two steps, so that editing goes on while the file is written:
+wraps it for Swift. The library starts no threads, but smooth, move, saves, and
+the mesh import can use those of the app, with the same result to the byte:
+`picovdb_set_jobs` lends them to a model, `picovdb_saver_set_jobs` to a saver, and
+the options of the import have the same fields.
+
+A save has two steps there, so that editing goes on while the file is written:
 `picovdb_saver_copy` copies the models, and `picovdb_saver_write` can run on
 another thread. Give that thread a low priority, or the brushes stall.
 

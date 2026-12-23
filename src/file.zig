@@ -356,9 +356,10 @@ const ValueReader = struct {
 pub const EncodeError = error{FileTooLarge} || Allocator.Error;
 
 /// Writes a file. All levels of a grid must have the same kind of values, the
-/// same channels, and all or none of them paint.
-pub fn encode(gpa: Allocator, file: *const picovdb.File, compression: Compression) EncodeError![]u8 {
-    var written = try encodeAfter(gpa, .{}, file, compression, &.{});
+/// same channels, and all or none of them paint. Jobs that run side by side
+/// allocate too, so `gpa` has to allow that.
+pub fn encode(gpa: Allocator, jobs: Jobs, file: *const picovdb.File, compression: Compression) EncodeError![]u8 {
+    var written = try encodeAfter(gpa, jobs, file, compression, &.{});
     written.blocks.deinit(gpa);
     return written.bytes;
 }
@@ -384,8 +385,7 @@ pub const Written = struct {
 };
 
 /// Writes a file as encode does, and takes the blocks that are the same as in
-/// another file with this compression from there. Jobs that run side by side
-/// allocate too, so `gpa` has to allow that.
+/// another file with this compression from there.
 pub fn encodeAfter(gpa: Allocator, jobs: Jobs, file: *const picovdb.File, compression: Compression, last: *const Written) EncodeError!Written {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -914,7 +914,7 @@ test "files read back" {
     var file = try randomFile(gpa, 1);
     defer file.deinit(gpa);
     for ([_]Compression{ .none, .gzip }) |compression| {
-        const bytes = try encode(gpa, &file, compression);
+        const bytes = try encode(gpa, .{}, &file, compression);
         defer gpa.free(bytes);
         var back = try decode(gpa, bytes);
         defer back.deinit(gpa);
@@ -986,7 +986,7 @@ test "an empty file and an empty grid read back" {
     var file: picovdb.File = .{};
     defer file.deinit(gpa);
     for (0..2) |_| {
-        const bytes = try encode(gpa, &file, .gzip);
+        const bytes = try encode(gpa, .{}, &file, .gzip);
         defer gpa.free(bytes);
         var back = try decode(gpa, bytes);
         defer back.deinit(gpa);
@@ -1000,9 +1000,9 @@ test "broken files are errors" {
     const gpa = testing.allocator;
     var file = try randomFile(gpa, 2);
     defer file.deinit(gpa);
-    const packed_bytes = try encode(gpa, &file, .gzip);
+    const packed_bytes = try encode(gpa, .{}, &file, .gzip);
     defer gpa.free(packed_bytes);
-    const bytes = try encode(gpa, &file, .none);
+    const bytes = try encode(gpa, .{}, &file, .none);
     defer gpa.free(bytes);
 
     try testing.expectError(error.NotPicoVDB, decode(gpa, ""));

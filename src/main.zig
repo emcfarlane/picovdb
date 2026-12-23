@@ -68,6 +68,26 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
+/// Shares the work of the library between the cores.
+fn jobsOf(io: *const std.Io) picovdb.Jobs {
+    return .{
+        .count = @intCast(std.Thread.getCpuCount() catch 1),
+        .context = @constCast(io),
+        .run = struct {
+            fn run(context: ?*anyopaque, job: picovdb.Jobs.Job, work: *anyopaque, count: u32) callconv(.c) void {
+                const own: *const std.Io = @ptrCast(@alignCast(context.?));
+                var group: std.Io.Group = .init;
+                for (0..count) |i| group.async(own.*, call, .{ job, work, @as(u32, @intCast(i)) });
+                group.await(own.*) catch unreachable; // nothing cancels it
+            }
+
+            fn call(job: picovdb.Jobs.Job, work: *anyopaque, index: u32) void {
+                job(work, index);
+            }
+        }.run,
+    };
+}
+
 fn printUsage() void {
     std.debug.print("Usage: picovdb <command> [args]\n", .{});
     std.debug.print("\nCommands:\n", .{});
@@ -132,7 +152,7 @@ fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []cons
     var file: picovdb.File = .{};
     defer file.deinit(allocator);
     convertNanoVDB(allocator, buffer, &file, format) catch |err| fatal("could not convert '{s}': {t}", .{ src_path, err });
-    picovdb.addLevels(allocator, .{}, &file, max_levels) catch |err| fatal("could not add levels to '{s}': {t}", .{ src_path, err });
+    picovdb.addLevels(allocator, jobsOf(&io), &file, max_levels) catch |err| fatal("could not add levels to '{s}': {t}", .{ src_path, err });
     try writeFile(io, allocator, dst_path, &file);
 }
 
@@ -156,7 +176,7 @@ fn levelsCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const
     defer allocator.free(buffer);
     var file = picovdb.decode(allocator, buffer) catch |err| fatal("could not read '{s}': {t}", .{ src_path, err });
     defer file.deinit(allocator);
-    picovdb.addLevels(allocator, .{}, &file, max_levels) catch |err| fatal("could not add levels to '{s}': {t}", .{ src_path, err });
+    picovdb.addLevels(allocator, jobsOf(&io), &file, max_levels) catch |err| fatal("could not add levels to '{s}': {t}", .{ src_path, err });
     try writeFile(io, allocator, dst_path, &file);
 }
 
@@ -246,7 +266,7 @@ fn meshCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const u
     var file: picovdb.File = .{};
     defer file.deinit(allocator);
 
-    const stats = picovdb.mesh_to_grid.meshToGrid(allocator, &file, mesh.vertices, mesh.triangles, .{
+    const stats = picovdb.mesh_to_grid.meshToGrid(allocator, jobsOf(&io), &file, mesh.vertices, mesh.triangles, .{
         .voxel_size = voxel,
         .half_width = half_width,
         .format = format,
@@ -254,7 +274,7 @@ fn meshCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const u
     }) catch |err| fatal("mesh conversion failed: {t}", .{err});
 
     std.debug.print("Voxelized: {} active voxels, {} surface voxels\n", .{ stats.active_voxels, stats.surface_voxels });
-    picovdb.addLevels(allocator, .{}, &file, max_levels) catch |err| fatal("could not add levels: {t}", .{err});
+    picovdb.addLevels(allocator, jobsOf(&io), &file, max_levels) catch |err| fatal("could not add levels: {t}", .{err});
     try writeFile(io, allocator, dst_path, &file);
 }
 
@@ -268,7 +288,7 @@ fn writeFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, file: *
         std.debug.print("Grid '{s}': {t}, voxels [{}, {}, {}] to [{}, {}, {}], {} coarser levels\n", .{ name, @as(picovdb.Kind, @fromBackingInt(@intCast(grid.kind))), min[0], min[1], min[2], max[0], max[1], max[2], levels });
     }
     std.debug.print("Tree: {} uppers, {} lowers, {} leaves, {} bytes of values\n", .{ file.uppers.items.len, file.lowers.items.len, file.leaves.items.len, file.values.items.len });
-    const bytes = try picovdb.encode(allocator, file, .gzip);
+    const bytes = try picovdb.encode(allocator, jobsOf(&io), file, .gzip);
     defer allocator.free(bytes);
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes }) catch |err| fatal("could not write '{s}': {t}", .{ path, err });
     std.debug.print("Wrote '{s}', {} bytes\n", .{ path, bytes.len });
@@ -524,7 +544,7 @@ test "voxels match NanoVDB in every format" {
         var file: picovdb.File = .{};
         defer file.deinit(allocator);
         try convertNanoVDB(allocator, buffer, &file, format);
-        const bytes = try picovdb.encode(allocator, &file, .none);
+        const bytes = try picovdb.encode(allocator, .{}, &file, .none);
         defer allocator.free(bytes);
         var back = try picovdb.decode(allocator, bytes);
         defer back.deinit(allocator);

@@ -1,7 +1,7 @@
 import { test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { Scratch, hasWebGPU, requestDevice } from './device.ts';
-import { compareTreeToCpu } from './test_util.ts';
+import { compareImports } from './test_util.ts';
 import { parseBinarySTL } from './reference.ts';
 import { Binner } from './mesh_to_grid.ts';
 import { Rasterizer } from './rasterize.ts';
@@ -38,9 +38,9 @@ test.skipIf(!gpu || !stl || !wasm)('GPU tree emission matches CPU converter', as
   const sign = await new Signer(device).sign(scratch, bin);
   const tree = await new Emitter(device).emit(bin, leafValues, sign, opts);
 
-  const maxAbs = await compareTreeToCpu(device, tree, cpu);
+  const maxAbs = await compareImports(device, tree, cpu);
   console.log(
     `  tree: ${tree.leafCount} leaves / ${tree.lowerCount} lowers / ${tree.upperCount} uppers, ` +
     `${tree.activeVoxels} active, ${tree.surfaceVoxels} surface, max |Δv| ${maxAbs.toExponential(2)}`
   );
-});
+}, 60_000);

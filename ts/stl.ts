@@ -39,7 +39,8 @@ export interface STLImportOptions {
   maxLevels?: number;
   /**
    * Fail if the voxel estimate (mesh bbox dilated by the narrow band) exceeds
-   * this, instead of voxelizing; peak memory is ~8 bytes per estimated voxel.
+   * this, instead of voxelizing; peak memory is at most about 16 bytes per
+   * estimated voxel, next to that of the mesh.
    * Default: unlimited.
    */
   maxVoxels?: number;
@@ -98,8 +99,8 @@ export async function importSTL(stl: Uint8Array, options: STLImportOptions): Pro
   const ex = await instantiate();
   const stlPtr = stage(ex, stl);
 
-  // picovdb_mesh_to_grid_options { max_voxels u64, voxels_per_unit, half_width, value_type, rotate_deg[3], max_levels }
-  const optsPtr = ex.picovdb_alloc(40);
+  // picovdb_mesh_to_grid_options { max_voxels u64, voxels_per_unit, half_width, value_type, rotate_deg[3], max_levels, job_count, run, context }
+  const optsPtr = ex.picovdb_alloc(48);
   {
     const view = new DataView(ex.memory.buffer);
     const maxVoxels = options.maxVoxels ?? 0;
@@ -109,6 +110,7 @@ export async function importSTL(stl: Uint8Array, options: STLImportOptions): Pro
     view.setUint32(optsPtr + 16, VALUE_TYPES.indexOf(options.valueType ?? 'f32'), true);
     for (let axis = 0; axis < 3; axis++) view.setFloat32(optsPtr + 20 + axis * 4, rotateDeg[axis], true);
     view.setUint32(optsPtr + 32, Math.min(options.maxLevels ?? Infinity, 0xffffffff), true);
+    for (let offset = 36; offset < 48; offset += 4) view.setUint32(optsPtr + offset, 0, true); // the module has one thread
   }
 
   const outPtr = ex.picovdb_alloc(88); // picovdb_buffer, wasm32 layout

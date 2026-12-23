@@ -146,6 +146,20 @@ pub const File = struct {
         inline for (comptime std.meta.fieldNames(File)) |name| @field(self, name).deinit(gpa);
     }
 
+    /// Removes what was added since a copy of it was made, other than names.
+    pub fn takeBack(self: *File, gpa: std.mem.Allocator, before: *const File) void {
+        while (self.channels.items.len > before.channels.items.len) {
+            var channel = self.channels.pop().?;
+            channel.deinit(gpa);
+        }
+        inline for (.{ "grids", "roots", "uppers", "lowers", "leaves", "values" }) |array| {
+            @field(self, array).shrinkRetainingCapacity(@field(before, array).items.len);
+        }
+        for (self.grids.items) |*grid| {
+            if (grid.coarser != NONE and grid.coarser >= self.grids.items.len) grid.coarser = NONE;
+        }
+    }
+
     /// The value at an index from Accessor.get.
     pub fn getValue(self: *const File, grid: *const Grid, index: u32) f32 {
         if (index < 2) return if (index == 1) grid.inside else grid.outside;
@@ -578,6 +592,12 @@ pub const Walk = struct {
         return here;
     }
 };
+
+/// The nodes of 2^bits voxels per axis that hold a box of voxels.
+pub fn nodesOf(min: [3]i32, max: [3]i32, comptime bits: u5) Walk {
+    const mask = ~@as(i32, (1 << bits) - 1);
+    return .init(.{ min[0] & mask, min[1] & mask, min[2] & mask }, .{ max[0] & mask, max[1] & mask, max[2] & mask }, null, 0, 1 << bits);
+}
 
 /// The children or surface voxels of a node, and the values it stores itself.
 pub const Counts = struct { children: u32, values: u32 };

@@ -2,11 +2,13 @@
 
 import assert from 'node:assert/strict';
 import * as gpu from '../gen/gpu.ts';
-import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, gridBytes, gridLeaves, type Format, type PicoVDBFile } from '../picovdb.ts';
+import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, gridBytes, gridLeaves, gridType, type Format, type PicoVDBFile } from '../picovdb.ts';
+import { readTree } from '../model.ts';
 import { picovdbWgsl } from '../shaders.ts';
 import { createU32Buffer, readBackU32 } from './device.ts';
 import type { EmitResult } from './emit.ts';
 import { Kernels, submitPass } from './kernels.ts';
+import { leafCoords } from './load.ts';
 import { emptyOpGrid, type OpGrid } from './opgrid.ts';
 
 /** Fast equality for large typed arrays. assert.deepEqual takes minutes at this size. */
@@ -59,6 +61,58 @@ export async function compareTreeToCpu(device: GPUDevice, tree: EmitResult, cpu:
   }
   if (maxAbs > 1e-3) throw new Error(`value divergence ${maxAbs}`);
   return maxAbs;
+}
+
+export type Voxel = { value: number; surface: boolean; color: number };
+
+/** The voxels of a file with one grid that have a value, by place. */
+export function voxelsOf(file: PicoVDBFile): Map<string, Voxel> {
+  const [grid] = file.grids;
+  const { format } = gridType(grid);
+  const { buffer, byteOffset, byteLength } = file.values;
+  const values = format === 'f32' ? new Float32Array(buffer, byteOffset, byteLength >> 2) : new Uint16Array(buffer, byteOffset, byteLength >> 1);
+  const colors = new Uint32Array(buffer, byteOffset, byteLength >> 2);
+  const { leafCount } = gridLeaves(file, 0);
+  const coords = leafCoords(file, 0, leafCount);
+  const voxels = new Map<string, Voxel>();
+  for (let i = 0; i < leafCount; i++) {
+    let [surfaceIndex, , valueIndex] = file.leaves.subarray(i * LEAF_U32);
+    for (let n = 0; n < 512; n++) {
+      const word = i * LEAF_U32 + 4 + (n >> 5) * 3;
+      if (((file.leaves[word + 1] >>> (n & 31)) & 1) === 0) continue;
+      const surface = ((file.leaves[word] >>> (n & 31)) & 1) === 1;
+      const place = [coords[i * 3] * 8 + (n >> 6), coords[i * 3 + 1] * 8 + ((n >> 3) & 7), coords[i * 3 + 2] * 8 + (n & 7)];
+      voxels.set(place.join(), {
+        value: grid.valueMin + grid.valueScale * values[valueIndex++],
+        surface,
+        color: surface && grid.colors !== NONE ? colors[grid.colors + surfaceIndex] : 0,
+      });
+      if (surface) surfaceIndex++;
+    }
+  }
+  return voxels;
+}
+
+/**
+ * Compares a tree of the GPU mesh import with a file of the CPU import, both f32
+ * with half width 3. The GPU measures all distances. The CPU does so up to a
+ * voxel, and further out it can take a triangle that isn't the nearest one.
+ * Returns the largest difference.
+ */
+export async function compareImports(device: GPUDevice, tree: EmitResult, cpu: PicoVDBFile): Promise<number> {
+  const exact = voxelsOf(await readTree(device, tree, ''));
+  const other = voxelsOf(cpu);
+  for (const place of other.keys()) assert.ok(exact.has(place), `only the CPU has a value at ${place}`);
+  let largest = 0;
+  for (const [place, { value, surface }] of exact) {
+    const own = other.get(place) ?? { value: Math.sign(value) * 3, surface: false };
+    const further = Math.abs(own.value) - Math.abs(value);
+    const allowed = Math.abs(value) <= 1 ? 1e-3 : 0.3;
+    assert.ok((own.value < 0) === (value < 0) && own.surface === surface, `side or surface at ${place}: ${value}, ${own.value}`);
+    assert.ok(further > -1e-3 && further < allowed, `value at ${place}: ${value}, ${own.value}`);
+    largest = Math.max(largest, further);
+  }
+  return largest;
 }
 
 export const FORMATS = gpu.Format.cases;

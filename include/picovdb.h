@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 10
+#define PICOVDB_ABI_VERSION 11
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -42,10 +42,14 @@ typedef struct {
     float bbox_max[3];
 } picovdb_mesh_info;
 
+/* Calls job(work, i) for each i below count, side by side if it can, and returns
+ * once all calls have. dispatch_apply does that. */
+typedef void (*picovdb_run)(void *context, void (*job)(void *work, uint32_t i), void *work, uint32_t count);
+
 typedef struct {
     /* Fail with PICOVDB_ERROR_TOO_MANY_VOXELS if the voxel estimate (mesh bbox
-     * dilated by the narrow band) exceeds this; 0 = unlimited. Peak memory is
-     * roughly 8 bytes per estimated voxel. */
+     * dilated by the narrow band) exceeds this; 0 = unlimited. Peak memory is at
+     * most about 16 bytes per estimated voxel, next to that of the mesh. */
     uint64_t max_voxels;
     float voxels_per_unit; /* grid resolution, voxels per world unit; > 0 */
     float half_width;      /* narrow band half-width in voxels; 0 => 3.0 */
@@ -54,6 +58,11 @@ typedef struct {
     /* How many coarser levels to add at most, each at half the resolution of
      * the one before. They stop when one is at most 128 voxels across. */
     uint32_t max_levels;
+    /* Shares the work between threads, as picovdb_set_jobs does. NULL => all of it
+     * is done in the calling thread. The file is the same to the byte. */
+    uint32_t job_count;
+    picovdb_run run;
+    void *context;
 } picovdb_mesh_to_grid_options;
 
 /* Counts of the full resolution. */
@@ -84,8 +93,9 @@ void picovdb_free(void *ptr, size_t len);
 
 int32_t picovdb_stl_info(const uint8_t *stl, size_t len, picovdb_mesh_info *out);
 
-/* Rasterize a triangle mesh into an encoded .pvdb narrow-band SDF grid.
- * points are xyz triples (world units), triangles are vertex index triples. */
+/* Turns a closed triangle mesh into an encoded .pvdb narrow-band SDF grid.
+ * points are xyz triples (world units), triangles are vertex index triples.
+ * Distances of up to a voxel are exact. Some further out are off a little. */
 int32_t picovdb_mesh_to_grid(const float *points, uint32_t point_count,
                              const uint32_t *triangles, uint32_t triangle_count,
                              const picovdb_mesh_to_grid_options *opts,
@@ -118,10 +128,6 @@ int32_t picovdb_model_create(float half_width, uint32_t value_type,
                              picovdb_model **out);
 
 void picovdb_model_free(picovdb_model *model);
-
-/* Calls job(work, i) for each i below count, side by side if it can, and returns
- * once all calls have. dispatch_apply does that. */
-typedef void (*picovdb_run)(void *context, void (*job)(void *work, uint32_t i), void *work, uint32_t count);
 
 /* Writes models as the grids of one file, in this order, and makes at most
  * max_levels coarser levels of each. Release *out with picovdb_free. */

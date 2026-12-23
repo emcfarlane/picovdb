@@ -1,9 +1,8 @@
 // Bins triangles into the 8^3 leaf blocks their dilated bounding boxes
 // touch.
 //
-// The bounds match rasterizeTriangle in src/mesh_to_grid.zig. A triangle
-// covers the voxels inside its index space bounds dilated by the half
-// width and touches the leaves containing them. count_pairs counts leaves
+// A triangle covers the voxels inside its index space bounds dilated by the
+// half width and touches the leaves containing them. count_pairs counts leaves
 // per triangle, the host scans the counts into write offsets, and
 // emit_pairs writes (leaf key, triangle) pairs. The host sorts them by key
 // and dedupes the keys into the leaf table.

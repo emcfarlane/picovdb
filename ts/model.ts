@@ -408,7 +408,7 @@ function copy(self: Solid): Solid {
 }
 
 /** A tree as a file in memory. */
-async function readTree(device: GPUDevice, tree: PicoVDBTree, name: string): Promise<PicoVDBFile> {
+export async function readTree(device: GPUDevice, tree: PicoVDBTree, name: string): Promise<PicoVDBFile> {
   const [roots, uppers, lowers, leaves, values] = await Promise.all([
     readBackU32(device, tree.roots, tree.upperCount * 2),
     readBackU32(device, tree.uppers, tree.upperCount * UPPER_U32),

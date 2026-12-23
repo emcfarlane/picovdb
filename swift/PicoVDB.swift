@@ -64,11 +64,14 @@ public enum PicoVDB {
     /// - Parameters:
     ///   - voxelsPerUnit: grid resolution in voxels per world unit.
     ///   - maxVoxels: fail instead of voxelizing when the voxel estimate (mesh
-    ///     bbox dilated by the narrow band) exceeds this; peak memory is ~8
-    ///     bytes per estimated voxel. 0 = unlimited.
+    ///     bbox dilated by the narrow band) exceeds this; peak memory is at most
+    ///     about 16 bytes per estimated voxel, next to that of the mesh. 0 =
+    ///     unlimited.
     ///   - rotateDeg: applied about x, then y, then z (e.g. (-90, 0, 0)
     ///     re-orients a Z-up mesh to Y-up).
     ///   - maxLevels: how many coarser levels to add at most.
+    ///   - threads: how many share the work at most. The result is the same with
+    ///     any number.
     public static func stlToGrid(
         _ stl: Data,
         voxelsPerUnit: Float,
@@ -76,7 +79,8 @@ public enum PicoVDB {
         halfWidth: Float = 0, // 0 selects the default (3.0)
         valueType: ValueType = .f32,
         rotateDeg: SIMD3<Float> = .zero,
-        maxLevels: UInt32 = 0
+        maxLevels: UInt32 = 0,
+        threads: Int = ProcessInfo.processInfo.activeProcessorCount
     ) throws -> (pvdb: Data, stats: GridStats) {
         var options = picovdb_mesh_to_grid_options(
             max_voxels: maxVoxels,
@@ -84,7 +88,10 @@ public enum PicoVDB {
             half_width: halfWidth,
             value_type: valueType.rawValue,
             rotate_deg: (rotateDeg.x, rotateDeg.y, rotateDeg.z),
-            max_levels: maxLevels
+            max_levels: maxLevels,
+            job_count: UInt32(max(threads, 1)),
+            run: sideBySide,
+            context: nil
         )
         var buffer = picovdb_buffer()
         let rc = stl.withUnsafeBytes { raw in
