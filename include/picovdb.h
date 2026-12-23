@@ -123,17 +123,19 @@ typedef enum {
     PICOVDB_ADD = 0,
     PICOVDB_CARVE = 1,
     PICOVDB_PAINT = 2,
-    PICOVDB_SMOOTH = 3
+    PICOVDB_SMOOTH = 3,
+    /* Takes the surface along from one end of a dab to the other. */
+    PICOVDB_MOVE = 4
 } picovdb_brush_kind;
 
 typedef struct {
     uint32_t kind; /* picovdb_brush_kind */
     /* sRGB, and how much the paint covers: what a paint brush paints, and the
-     * paint of new surface that add and carve make. A smooth brush keeps the
-     * paint that is there. */
+     * paint of new surface that add and carve make. The others keep the paint
+     * that is there, and a move brush takes it along. */
     uint8_t color[4];
-    /* How much a smooth brush does in one call, from 0 to 1. The others don't
-     * read it. */
+    /* How much a smooth brush does in one call, or how much of the way the
+     * surface goes with a move brush, from 0 to 1. The others don't read it. */
     float strength;
 } picovdb_brush;
 
@@ -144,8 +146,11 @@ typedef struct {
     float radius;
 } picovdb_dab;
 
-/* Applies a brush along some dabs, which act as one shape together. All calls
- * until picovdb_stroke_end are one step to undo. */
+/* Applies a brush along some dabs, which act as one shape together. A move brush
+ * takes them one after the other: give it the way since the last call, which can
+ * be at most 256 times the radius. All calls until picovdb_stroke_end are one
+ * step to undo. End a stroke when the hand lifts, as a move brush remembers its
+ * way until then. */
 int32_t picovdb_stroke(picovdb_model *model, const picovdb_brush *brush,
                        const picovdb_dab *dabs, uint32_t count);
 void picovdb_stroke_end(picovdb_model *model);

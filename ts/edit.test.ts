@@ -129,7 +129,7 @@ test.skipIf(!gpu || !wasm)('shaders draw a model while it is edited', async () =
     model.stroke({ kind: 'add', color: [1, 0.5, 0, 1] }, [{ from: [0, 0, 0], radius: 40 }]);
     mirror.follow(model);
     let hits = 0;
-    const kinds = ['add', 'carve', 'paint', 'smooth', 'carve', 'undo', 'add', 'smooth', 'undo', 'undo', 'redo'] as const;
+    const kinds = ['add', 'carve', 'paint', 'smooth', 'move', 'carve', 'undo', 'add', 'move', 'smooth', 'undo', 'undo', 'redo'] as const;
     for (const kind of kinds) {
       model.endStroke();
       if (kind === 'undo') expect(model.undo()).toBe(true);
@@ -143,7 +143,7 @@ test.skipIf(!gpu || !wasm)('shaders draw a model while it is edited', async () =
     }
     expect(hits).toBeGreaterThan(1000);
   }
-});
+}, 60_000);
 
 test.skipIf(!wasm)('models of one editor are saved together', async () => {
   const editor = await Editor.load();
@@ -167,6 +167,7 @@ test.skipIf(!wasm)('models of one editor are saved together', async () => {
   expect(() => editor.open(bytes, 'leg')).toThrow('no such grid');
   expect(() => editor.open(bytes.subarray(0, 100))).toThrow('damaged');
   expect(() => arm.stroke({ kind: 'add' }, [{ from: [0, 0, NaN], radius: 1 }])).toThrow('invalid options');
+  expect(() => arm.stroke({ kind: 'move' }, [{ from: [0, 0, 0], to: [600, 0, 0], radius: 2 }])).toThrow('invalid options');
   expect(() => arm.stroke({ kind: 'smooth', strength: 2 }, [{ from: [0, 0, 0], radius: 1 }])).toThrow('invalid options');
   expect(() => arm.array(99)).toThrow('no array');
   const other = (await Editor.load()).create();

@@ -288,11 +288,19 @@ model.undo();
 const file = editor.save({ model }); // with coarser levels
 ```
 
-`kind` is `add`, `carve`, `paint` or `smooth`. A smooth brush rounds off what is
-under it a little with each call and keeps the paint. Its `strength`, from 0 to
-1, can follow the pressure of a pen. The model is in the same arrays as a loaded
-file, with free room between the nodes, so the shaders draw it as it is. Copy
-what changed to the GPU before each frame:
+`kind` is one of these:
+
+- `add` and `carve` put a dab on, or take it away.
+- `paint` changes only the color.
+- `smooth` rounds off what is under it, a little with each call.
+- `move` takes the surface and its paint along from one end of a dab to the
+  other, like clay. Give it the way of the pointer since the last call.
+
+The `strength` of the last two, from 0 to 1, can follow the pressure of a pen.
+
+The model is in the same arrays as a loaded file, with free room between the
+nodes, so the shaders draw it as it is. Copy what changed to the GPU before each
+frame:
 
 ```ts
 for (const { array, size, offset, bytes } of model.takeChanges()) {

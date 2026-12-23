@@ -90,7 +90,7 @@ pub fn step(comptime n: comptime_int, value: @Vector(n, f32), around: *const [3]
 
 pub const Block = [512]f32;
 
-/// The leaves of a region that a brush smooths, with a border of one leaf. The
+/// The leaves of a region that a brush smooths or moves, with a border of one leaf. The
 /// values at the end of the border are wrong, but each pass takes that only one
 /// voxel further.
 pub const Tile = struct {
@@ -99,8 +99,9 @@ pub const Tile = struct {
     blocks: std.ArrayList(u32) = .empty,
     values: std.ArrayList(Block) = .empty,
     next: std.ArrayList(Block) = .empty,
+    /// What the passes need to know about each voxel besides its value.
     rest: std.ArrayList(Block) = .empty,
-    /// The blocks to smooth. The others are only read.
+    /// The blocks to change. The others are only read.
     work: std.ArrayList(Work) = .empty,
 
     pub const SIDE = 20;
@@ -123,6 +124,7 @@ pub const Tile = struct {
     pub fn clearRetainingCapacity(self: *Tile) void {
         self.blocks.clearRetainingCapacity();
         self.values.clearRetainingCapacity();
+        self.rest.clearRetainingCapacity();
         self.work.clearRetainingCapacity();
     }
 
@@ -156,28 +158,39 @@ pub const Tile = struct {
 
     /// Smooths the work. `region` is the first voxel of the region.
     pub fn smooth(self: *Tile, gpa: Allocator, region: [3]i32, dabs: []const Dab, strength: f32, outside: f32, inside: f32) Allocator.Error!void {
-        const count = self.values.items.len;
-        try self.next.resize(gpa, count);
-        try self.rest.resize(gpa, count);
-        @memcpy(self.next.items, self.values.items);
+        try self.rest.resize(gpa, self.values.items.len);
+        try self.prepare(gpa);
         var wide: Wide = undefined;
         for (self.work.items) |work| {
             self.widen(work.place, outside, inside, &wide);
             first(&wide, leafAt(region, work.place), dabs, strength, outside, inside, &self.next.items[work.block], &self.rest.items[work.block]);
         }
+        std.mem.swap(std.ArrayList(Block), &self.values, &self.next);
+        self.passes(step, outside, inside);
+    }
+
+    /// Makes sure that the blocks that are only read are in `next` too.
+    pub fn prepare(self: *Tile, gpa: Allocator) Allocator.Error!void {
+        try self.next.resize(gpa, self.values.items.len);
+        @memcpy(self.next.items, self.values.items);
+    }
+
+    /// Each pass gives a voxel the value that `next_value` works out from it,
+    /// its neighbors and `rest`.
+    pub fn passes(self: *Tile, comptime next_value: anytype, outside: f32, inside: f32) void {
+        var wide: Wide = undefined;
         for (0..PASSES) |_| {
-            std.mem.swap(std.ArrayList(Block), &self.values, &self.next);
             for (self.work.items) |work| {
                 self.widen(work.place, outside, inside, &wide);
                 const next = &self.next.items[work.block];
                 const rest = &self.rest.items[work.block];
                 for (0..64) |row| {
                     const at = rowOf(row);
-                    next[row * 8 ..][0..8].* = step(8, wide[at..][0..8].*, &neighbors(&wide, at), rest[row * 8 ..][0..8].*, outside, inside);
+                    next[row * 8 ..][0..8].* = next_value(8, wide[at..][0..8].*, &neighbors(&wide, at), rest[row * 8 ..][0..8].*, outside, inside);
                 }
             }
+            std.mem.swap(std.ArrayList(Block), &self.values, &self.next);
         }
-        std.mem.swap(std.ArrayList(Block), &self.values, &self.next);
     }
 
     /// Writes the smoothed values of a leaf, and what the passes leave out.

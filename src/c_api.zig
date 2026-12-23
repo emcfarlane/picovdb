@@ -97,7 +97,7 @@ pub const Buffer = extern struct {
     stats: GridStats,
 };
 
-pub const BrushKind = enum(u32) { add, carve, paint, smooth, _ };
+pub const BrushKind = enum(u32) { add, carve, paint, smooth, move, _ };
 
 pub const Brush = extern struct {
     kind: BrushKind,
@@ -353,6 +353,7 @@ export fn picovdb_stroke(model: *picovdb.Model, brush: *const Brush, dabs: [*]co
         .carve => .carve,
         .paint => .paint,
         .smooth => .smooth,
+        .move => .move,
         _ => return ERROR_BAD_OPTIONS,
     };
     model.stroke(.{ .kind = kind, .color = brush.color, .strength = brush.strength }, dabs[0..count]) catch |err| return mapError(err);
@@ -539,6 +540,12 @@ test "models are edited and saved through C" {
     try std.testing.expect(arms.?.in_stroke);
     smooth.strength = 2;
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stroke(arms.?, &smooth, &end, 1));
+    picovdb_stroke_end(arms.?);
+    const move: Brush = .{ .kind = .move, .color = @splat(0), .strength = 1 };
+    try std.testing.expectEqual(0, picovdb_stroke(arms.?, &move, &end, 1)); // it goes nowhere
+    try std.testing.expect(!arms.?.in_stroke);
+    try std.testing.expectEqual(0, picovdb_stroke(arms.?, &move, &.{.{ .from = .{ 30, 0, 0 }, .to = .{ 30, 4, 0 }, .radius = 8 }}, 1));
+    try std.testing.expect(arms.?.in_stroke);
     picovdb_stroke_end(arms.?);
     picovdb_set_undo_limit(arms.?, 0);
     try std.testing.expectEqual(0, picovdb_undo(arms.?));

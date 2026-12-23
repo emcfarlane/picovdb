@@ -23,17 +23,21 @@ type Vec3 = [number, number, number];
 /** The arrays of a model by number. Those of further channels follow. */
 export const ARRAYS = ['grids', 'roots', 'uppers', 'lowers', 'leaves', 'values'] as const;
 
-const BRUSHES = ['add', 'carve', 'paint', 'smooth'] as const;
+const BRUSHES = ['add', 'carve', 'paint', 'smooth', 'move'] as const;
 
 export interface Brush {
   kind: (typeof BRUSHES)[number];
   /**
    * sRGB from 0 to 1, and how much the paint covers: what a paint brush paints,
    * and the paint of new surface that add and carve make. They leave it bare by
-   * default. A smooth brush keeps the paint that is there.
+   * default. The others keep the paint that is there, and a move brush takes
+   * it along.
    */
   color?: [number, number, number, number];
-  /** How much a smooth brush does in one call, from 0 to 1. The default is 1. */
+  /**
+   * How much a smooth brush does in one call, or how much of the way the
+   * surface goes with a move brush, from 0 to 1. The default is 1.
+   */
   strength?: number;
 }
 
@@ -118,8 +122,11 @@ export class Model {
   }
 
   /**
-   * Applies a brush along some dabs, which act as one shape together. All calls
-   * until endStroke are one step to undo.
+   * Applies a brush along some dabs, which act as one shape together. A move
+   * brush takes them one after the other: give it the way since the last call,
+   * which can be at most 256 times the radius. All calls until endStroke are
+   * one step to undo. End a stroke when the hand lifts, as a move brush
+   * remembers its way until then.
    */
   stroke(brush: Brush, dabs: Dab[]): void {
     using memory = new Staged(this.ex);

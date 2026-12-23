@@ -52,6 +52,7 @@ test {
     _ = @import("color.zig");
     _ = @import("room.zig");
     _ = @import("smooth.zig");
+    _ = @import("move.zig");
     _ = model;
     _ = stl;
     _ = mesh_to_grid;
