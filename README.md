@@ -325,7 +325,8 @@ their voxels, and `channel` adds one.
 
 Apps in C or Swift have the same functions in
 [`include/picovdb.h`](include/picovdb.h). `zig build xcframework` builds the
-library for Apple platforms.
+library for Apple platforms, and [`swift/PicoVDB.swift`](swift/PicoVDB.swift)
+wraps it for Swift.
 
 ## Converting Files
 ```bash

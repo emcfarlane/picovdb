@@ -30,10 +30,20 @@ public struct GridStats {
 }
 
 public enum PicoVDB {
-    /// Grid value storage; raw values match picovdb_value_type in picovdb.h.
-    public enum ValueType: UInt32 {
+    /// How numbers are stored; raw values match picovdb_value_type in picovdb.h.
+    public enum ValueType: UInt32, Sendable {
         case f32 = 0
         case u8 = 1
+        case u16 = 2
+        case f16 = 3
+
+        var size: Int {
+            switch self {
+            case .u8: 1
+            case .u16, .f16: 2
+            case .f32: 4
+            }
+        }
     }
 
     /// Triangle count and world bounds, without voxelizing.
@@ -58,20 +68,23 @@ public enum PicoVDB {
     ///     bytes per estimated voxel. 0 = unlimited.
     ///   - rotateDeg: applied about x, then y, then z (e.g. (-90, 0, 0)
     ///     re-orients a Z-up mesh to Y-up).
+    ///   - maxLevels: how many coarser levels to add at most.
     public static func stlToGrid(
         _ stl: Data,
         voxelsPerUnit: Float,
         maxVoxels: UInt64 = 0,
         halfWidth: Float = 0, // 0 selects the default (3.0)
         valueType: ValueType = .f32,
-        rotateDeg: SIMD3<Float> = .zero
+        rotateDeg: SIMD3<Float> = .zero,
+        maxLevels: UInt32 = 0
     ) throws -> (pvdb: Data, stats: GridStats) {
         var options = picovdb_mesh_to_grid_options(
             max_voxels: maxVoxels,
             voxels_per_unit: voxelsPerUnit,
             half_width: halfWidth,
             value_type: valueType.rawValue,
-            rotate_deg: (rotateDeg.x, rotateDeg.y, rotateDeg.z)
+            rotate_deg: (rotateDeg.x, rotateDeg.y, rotateDeg.z),
+            max_levels: maxLevels
         )
         var buffer = picovdb_buffer()
         let rc = stl.withUnsafeBytes { raw in
@@ -90,4 +103,233 @@ public enum PicoVDB {
         )
         return (Data(bytes: data, count: buffer.len), stats)
     }
+}
+
+extension PicoVDB {
+    /// What a brush does under a dab.
+    public struct Brush: Sendable {
+        /// Raw values match picovdb_brush_kind in picovdb.h.
+        public enum Kind: UInt32, Sendable {
+            case add = 0
+            case carve = 1
+            case paint = 2
+            case smooth = 3
+            /// Takes the surface along from one end of a dab to the other.
+            case move = 4
+        }
+
+        public var kind: Kind
+        /// sRGB, and how much the paint covers: what a paint brush paints, and
+        /// the paint of new surface that add and carve make.
+        public var color: SIMD4<UInt8>
+        /// How much a smooth brush does in one call, or how much of the way the
+        /// surface goes with a move brush, from 0 to 1.
+        public var strength: Float
+
+        public init(_ kind: Kind, color: SIMD4<UInt8> = .zero, strength: Float = 1) {
+            self.kind = kind
+            self.color = color
+            self.strength = strength
+        }
+    }
+
+    /// A ball moved from one point to another, in voxels.
+    public struct Dab: Sendable {
+        public var from: SIMD3<Float>
+        public var to: SIMD3<Float>
+        public var radius: Float
+
+        public init(from: SIMD3<Float>, to: SIMD3<Float>? = nil, radius: Float) {
+            self.from = from
+            self.to = to ?? from
+            self.radius = radius
+        }
+    }
+
+    /// Where a ray meets the surface of a model.
+    public struct Hit: Sendable {
+        /// Along the ray, in voxels.
+        public let distance: Float
+        /// The voxel whose cell the surface passes through there.
+        public let voxel: SIMD3<Int32>
+        /// Its index among the surface voxels, for the colors and the channels.
+        public let surface: Int
+        /// Out of the surface, with a length of 1.
+        public let normal: SIMD3<Float>
+    }
+
+    /// Numbers of strokes, 1 for the first one that changes a model. So
+    /// `current - oldest` can be undone, and `newest - current` redone.
+    public struct History: Sendable, Equatable {
+        /// The last one that can't be undone any more, or 0. The undo limit raises it.
+        public let oldest: Int
+        /// The last one that is done. A stroke that changes nothing leaves it as it was.
+        public let current: Int
+        /// The last one that can be redone.
+        public let newest: Int
+    }
+
+    /// The arrays of a model, which shaders read. Those of further channels follow.
+    public enum Arrays {
+        public static let grids = 0
+        public static let roots = 1
+        public static let uppers = 2
+        public static let lowers = 3
+        public static let leaves = 4
+        /// The distances, and then the colors.
+        public static let values = 5
+    }
+
+    /// One grid of distances that can be edited. Use it from one thread at a
+    /// time. A call that throws leaves it as it was.
+    public final class Model {
+        private let model: OpaquePointer
+
+        /// A model with nothing in it. `halfWidth` is that of the narrow band, in voxels.
+        public init(halfWidth: Float = 3, valueType: ValueType = .u16) throws {
+            var out: OpaquePointer?
+            try check(picovdb_model_create(halfWidth, valueType.rawValue, &out))
+            model = out!
+        }
+
+        /// Opens a grid of a file by its name, or the first one. The model keeps
+        /// the value type of the file, or stores its distances in another one
+        /// from then on. Open `.u8` as `.u16` to sculpt.
+        public init(opening file: Data, name: String? = nil, valueType: ValueType? = nil) throws {
+            var out: OpaquePointer?
+            try file.withUnsafeBytes { raw in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                let type = valueType?.rawValue ?? PICOVDB_VALUE_KEEP
+                guard let base = bytes.baseAddress else { throw PicoVDBError(code: PICOVDB_ERROR_BAD_FILE) }
+                if let name {
+                    try check(picovdb_model_open(base, bytes.count, name, type, &out))
+                } else {
+                    try check(picovdb_model_open(base, bytes.count, nil, type, &out))
+                }
+            }
+            model = out!
+        }
+
+        deinit {
+            picovdb_model_free(model)
+        }
+
+        /// Applies a brush along some dabs, which act as one shape together. A
+        /// move brush takes them one after the other: give it the way since the
+        /// last call. All calls until endStroke are one step to undo.
+        public func stroke(_ brush: Brush, _ dabs: [Dab]) throws {
+            var own = picovdb_brush(kind: brush.kind.rawValue, color: (brush.color.x, brush.color.y, brush.color.z, brush.color.w), strength: brush.strength)
+            let list = dabs.map { picovdb_dab(from: ($0.from.x, $0.from.y, $0.from.z), to: ($0.to.x, $0.to.y, $0.to.z), radius: $0.radius) }
+            try check(picovdb_stroke(model, &own, list, UInt32(list.count)))
+        }
+
+        public func endStroke() {
+            picovdb_stroke_end(model)
+        }
+
+        /// Returns false if there is nothing to undo.
+        @discardableResult
+        public func undo() throws -> Bool {
+            try check(picovdb_undo(model)) == 1
+        }
+
+        /// Returns false if there is nothing to redo.
+        @discardableResult
+        public func redo() throws -> Bool {
+            try check(picovdb_redo(model)) == 1
+        }
+
+        public var history: History {
+            var own = picovdb_history()
+            picovdb_get_history(model, &own)
+            return History(oldest: Int(own.oldest), current: Int(own.current), newest: Int(own.newest))
+        }
+
+        /// The most bytes that steps to undo may take. The oldest go first. It
+        /// is 64 MiB to begin with.
+        public func setUndoLimit(_ bytes: Int) {
+            picovdb_set_undo_limit(model, bytes)
+        }
+
+        /// Finds the first surface along a ray, such as what is under the
+        /// pointer. A brush that adds should follow the surface from before its
+        /// stroke, or it climbs up what it adds.
+        public func trace(origin: SIMD3<Float>, direction: SIMD3<Float>, maxDistance: Float = .infinity, beforeStroke: Bool = false) throws -> Hit? {
+            var hit = picovdb_hit()
+            let when = beforeStroke ? PICOVDB_BEFORE_STROKE : PICOVDB_NOW
+            let found = try check(picovdb_trace(model, [origin.x, origin.y, origin.z], [direction.x, direction.y, direction.z], maxDistance, when.rawValue, &hit))
+            guard found == 1 else { return nil }
+            return Hit(
+                distance: hit.distance,
+                voxel: SIMD3(hit.voxel.0, hit.voxel.1, hit.voxel.2),
+                surface: Int(hit.surface),
+                normal: SIMD3(hit.normal.0, hit.normal.1, hit.normal.2)
+            )
+        }
+
+        /// Finds the channel of surface voxels with a name, or adds it, and
+        /// returns the number of its array. New surface gets the bytes in `fill`.
+        public func channel(_ name: String, _ valueType: ValueType, components: Int, fill: [UInt8]) throws -> Int {
+            guard components > 0, components < 256, fill.count == valueType.size * components else { throw PicoVDBError(code: PICOVDB_ERROR_BAD_OPTIONS) }
+            var array: UInt32 = 0
+            try check(picovdb_channel(model, name, valueType.rawValue, UInt32(components), fill, &array))
+            return Int(array)
+        }
+
+        /// The bytes of an array, or nil if there is none with this number. They
+        /// move when the array grows, so don't keep them. A program can write to
+        /// those of a channel.
+        public func bytes(of array: Int) -> UnsafeMutableRawBufferPointer? {
+            var count = 0
+            guard let bytes = picovdb_get_array(model, UInt32(array), &count) else { return nil }
+            return UnsafeMutableRawBufferPointer(start: bytes, count: count)
+        }
+
+        /// Calls `body` for each part of an array that changed since the last
+        /// call, to copy it to the GPU: with the number of the array, all of its
+        /// bytes, and those that changed. At first, and after an array grew,
+        /// that is all of it.
+        public func takeChanges(_ body: (_ array: Int, _ bytes: UnsafeRawBufferPointer, _ changed: Range<Int>) throws -> Void) rethrows {
+            var ranges = [picovdb_range](repeating: picovdb_range(), count: 256)
+            while true {
+                let count = Int(picovdb_take_changes(model, &ranges, UInt32(ranges.count)))
+                for range in ranges[..<count] {
+                    try body(Int(range.array), UnsafeRawBufferPointer(bytes(of: Int(range.array))!), range.offset ..< range.offset + range.len)
+                }
+                if count < ranges.count { return }
+            }
+        }
+
+        /// The 128³ regions whose shape changed since the last call, by their first voxels.
+        public func takeChangedRegions() -> [SIMD3<Int32>] {
+            var regions: [SIMD3<Int32>] = []
+            var part = [Int32](repeating: 0, count: 3 * 256)
+            while true {
+                let count = part.withUnsafeMutableBytes { raw in
+                    Int(picovdb_take_changed_regions(model, raw.assumingMemoryBound(to: (Int32, Int32, Int32).self).baseAddress, 256))
+                }
+                for i in 0 ..< count { regions.append(SIMD3(part[i * 3], part[i * 3 + 1], part[i * 3 + 2])) }
+                if count < 256 { return regions }
+            }
+        }
+
+        /// Writes models to one file, as grids with these names.
+        public static func save(_ models: [(name: String, model: Model)], maxLevels: UInt32 = .max) throws -> Data {
+            let names = models.map { strdup($0.name) }
+            defer { names.forEach { free($0) } }
+            var bytes: UnsafeMutablePointer<UInt8>?
+            var count = 0
+            _ = try withExtendedLifetime(models) {
+                try check(picovdb_save(models.map { $0.model.model }, names.map { UnsafePointer($0) }, UInt32(models.count), maxLevels, &bytes, &count))
+            }
+            defer { picovdb_free(bytes, count) }
+            return Data(bytes: bytes!, count: count)
+        }
+    }
+}
+
+@discardableResult
+private func check(_ code: Int32) throws -> Int32 {
+    guard code >= 0 else { throw PicoVDBError(code: code) }
+    return code
 }
