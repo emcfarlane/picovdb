@@ -317,6 +317,9 @@ for (const { array, size, offset, bytes } of model.takeChanges()) {
 }
 ```
 
+Call `makeRoom` between strokes. An array that is full would otherwise grow in
+the middle of one, and all of it has to be sent again.
+
 Sculpt in `u16`, the default for new models: a step is 0.0001 voxels, at half the
 size of `f32`. A step of `u8` is 0.02 voxels, more than a gentle smooth brush
 does in a call. A file opens in its own format unless `format` names another one,

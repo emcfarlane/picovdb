@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 8
+#define PICOVDB_ABI_VERSION 9
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -202,6 +202,12 @@ void picovdb_get_history(const picovdb_model *model, picovdb_history *out);
 /* The most bytes that steps to undo may take. The oldest go first, once a stroke
  * ends. It is 64 MiB to begin with. */
 void picovdb_set_undo_limit(picovdb_model *model, size_t bytes);
+
+/* Lets arrays that are nearly full grow. Returns 1 if one did, and 0 if all have
+ * enough room. An array that is full grows in the middle of a stroke,
+ * which moves all of it and may take 30 ms. Call this between strokes, when there
+ * is time, and that hardly ever happens. The changes have the whole array then. */
+int32_t picovdb_make_room(picovdb_model *model);
 
 /* Calls job(work, i) for each i below count, side by side if it can, and returns
  * once all calls have. dispatch_apply does that. */

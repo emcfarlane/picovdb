@@ -71,6 +71,9 @@ for kind in [PicoVDB.Brush.Kind.move, .smooth, .move] {
 }
 for array in 0 ... pigment { expect(threaded.bytes(of: array)!.elementsEqual(alone.bytes(of: array)!), "threads change array \(array)") }
 
+while try body.makeRoom() {}
+follow()
+
 let empty = try PicoVDB.Model()
 let file = try PicoVDB.Model.save([("body", body), ("Leer é", empty)], maxLevels: 0)
 let again = try PicoVDB.Model(opening: file, name: "body")

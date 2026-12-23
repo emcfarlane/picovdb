@@ -558,6 +558,20 @@ pub const Model = struct {
         @memmove(bytes[to * size ..][0 .. count * size], bytes[from * size ..][0 .. count * size]);
     }
 
+    /// Lets arrays that are nearly full grow, which takes longest where a stroke
+    /// has the least time for it. Returns false if all have enough room.
+    pub fn makeRoom(self: *Model) Error!bool {
+        const values_len = try self.values.roomier();
+        const surface_len = try self.surface.roomier();
+        const leaves_len = try self.leaves.roomier();
+        const lowers = &self.file.lowers;
+        const has_lowers = lowers.items.len - self.lower_count >= self.lower_count / 4;
+        if (values_len != null or surface_len != null) try self.layOut(values_len orelse self.values.len, surface_len orelse self.surface.len, self.grid().colors != NONE);
+        if (leaves_len) |len| try self.growLeaves(len);
+        if (!has_lowers) try self.growItems(Lower, .lowers, lowers, 2 * self.lower_count);
+        return values_len != null or surface_len != null or leaves_len != null or !has_lowers;
+    }
+
     /// Makes room for this many values and surface voxels. The colors follow
     /// the values.
     fn layOut(self: *Model, values_len: u32, surface_len: u32, painted: bool) Error!void {
@@ -3180,7 +3194,7 @@ fn testEdits(format: Format, seed: u64) !void {
     var regions: [2][3]i32 = undefined;
     for (0..24) |_| {
         const before = actual;
-        const action = random.uintLessThan(u32, 12);
+        const action = random.uintLessThan(u32, 13);
         if (action < 3) way.path.clear();
         switch (action) {
             0 => {
@@ -3198,6 +3212,11 @@ fn testEdits(format: Format, seed: u64) !void {
             2 => {
                 model.endStroke();
                 in_stroke = false;
+            },
+            3 => {
+                // Once is enough, also in a stroke.
+                _ = try model.makeRoom();
+                try testing.expect(!try model.makeRoom());
             },
             else => {
                 var brush = randomBrush(random);
@@ -3520,6 +3539,59 @@ fn testFailures(brush: Brush, dab: Dab) !void {
         try checkModel(&model);
     }
     try testing.expect(failures > 10);
+}
+
+fn sizesOf(model: *const Model) [4]usize {
+    return .{ model.values.len, model.surface.len, model.leaves.len, model.file.lowers.items.len };
+}
+
+test "room that is made in time is enough for the next stroke" {
+    const gpa = testing.allocator;
+    var model: Model = try .create(gpa, .u16, 3);
+    defer model.deinit();
+    _ = try model.channel("rough", .u8, 2, "ab");
+    var grew: usize = 0;
+    for (0..60) |i| {
+        const dab: Dab = ball(@as(f32, @floatFromInt(i)) * 2.5, 12);
+        const sizes = sizesOf(&model);
+        try model.stroke(.{ .kind = if (i % 5 == 4) .carve else .add, .color = .{ 1, 2, 3, 255 } }, &.{dab});
+        model.endStroke();
+        // At first there is so little that one stroke needs more than there is.
+        if (i > 12) try testing.expectEqual(sizes, sizesOf(&model));
+        const before: Slow = try .read(&model, Slow.UPPERS);
+        defer before.deinit();
+        grew += @intFromBool(try model.makeRoom());
+        const after: Slow = try .read(&model, Slow.UPPERS);
+        defer after.deinit();
+        try before.expectEqual(after);
+        try checkModel(&model);
+    }
+    try testing.expect(grew > 3 and grew < 40);
+
+    // Without memory all stays as it was.
+    while (try model.values.roomier() == null) {
+        // The undo steps keep what each of them replaces.
+        try model.stroke(.{ .kind = .carve }, &.{ball(100, 12)});
+        try model.stroke(.{ .kind = .add }, &.{ball(100, 12)});
+        model.endStroke();
+        try model.stroke(.{ .kind = .carve }, &.{ball(100, 12)});
+        model.endStroke();
+    }
+    var failures: usize = 0;
+    while (true) : (failures += 1) {
+        const before: Slow = try .read(&model, Slow.UPPERS);
+        defer before.deinit();
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = failures });
+        model.gpa = failing.allocator();
+        const result = model.makeRoom();
+        model.gpa = gpa;
+        const after: Slow = try .read(&model, Slow.UPPERS);
+        defer after.deinit();
+        try before.expectEqual(after);
+        try checkModel(&model);
+        if (result) |_| break else |err| try testing.expectEqual(error.OutOfMemory, err);
+    }
+    try testing.expect(failures > 1);
 }
 
 test "an undo that runs out of memory changes nothing" {

@@ -211,6 +211,15 @@ export class Model {
   }
 
   /**
+   * Lets arrays that are nearly full grow. Call it between strokes, when there
+   * is time: an array that is full grows in the middle of one, and all of it
+   * has to be sent to the GPU again. Returns false if all have enough room.
+   */
+  makeRoom(): boolean {
+    return check(this.ex, 'make room', this.ex.picovdb_make_room(this.ptr)) === 1;
+  }
+
+  /**
    * Finds the channel of surface voxels with a name, or adds it, and returns
    * the number of its array. New surface gets the bytes in fill.
    */

@@ -215,6 +215,7 @@ test.skipIf(!wasm)('steps to undo keep to their limit', async () => {
     return steps;
   };
   dig();
+  while (model.makeRoom());
   expect(count()).toBe(6);
   model.setUndoLimit(60_000);
   dig();

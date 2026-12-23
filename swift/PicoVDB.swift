@@ -251,6 +251,14 @@ extension PicoVDB {
             picovdb_set_undo_limit(model, bytes)
         }
 
+        /// Lets arrays that are nearly full grow. Call it between strokes, when
+        /// there is time: an array that is full grows in the middle of one, which
+        /// may take 30 ms. Returns false if all have enough room.
+        @discardableResult
+        public func makeRoom() throws -> Bool {
+            try check(picovdb_make_room(model)) == 1
+        }
+
         /// How many threads smooth and move share their work between at most. The
         /// result is the same with any number.
         public func setThreads(_ count: Int = ProcessInfo.processInfo.activeProcessorCount) {

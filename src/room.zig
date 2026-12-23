@@ -56,6 +56,13 @@ pub const Room = struct {
         return longer(self.len, self.end, count, self.step);
     }
 
+    /// How long the array should be, or null if it has enough room. What came
+    /// back counts half, as only a run of the same size can have it.
+    pub fn roomier(self: *const Room) error{GridTooLarge}!?u32 {
+        const came_back = self.end - self.used();
+        return withRoom(self.len, self.end - came_back / 2, self.step);
+    }
+
     /// Makes sure that grow can't fail.
     pub fn reserve(self: *Room, gpa: Allocator, len: u32) Allocator.Error!void {
         try self.next.ensureTotalCapacity(gpa, len / self.step);
@@ -156,6 +163,11 @@ pub const Runs = struct {
         return longer(self.len, end, count, self.step);
     }
 
+    /// How long the array should be, or null if it has enough room.
+    pub fn roomier(self: *const Runs) error{GridTooLarge}!?u32 {
+        return withRoom(self.len, self.used(), self.step);
+    }
+
     /// Makes sure that neither grow nor give can fail.
     pub fn reserve(self: *Runs, gpa: Allocator, len: u32) Allocator.Error!void {
         // There is a run in use between any two free ones.
@@ -180,6 +192,12 @@ pub const Runs = struct {
 /// at least a half, so that it doesn't grow often.
 fn longer(len: u32, end: u32, count: u32, step: u32) error{GridTooLarge}!u32 {
     return atStep(@max(@as(u64, end) + up(count, step), @as(u64, len) + len / 2), step);
+}
+
+/// The length that leaves two fifths of an array free, if less than a quarter is.
+fn withRoom(len: u32, used: u32, step: u32) error{GridTooLarge}!?u32 {
+    if (len - used >= len / 4) return null;
+    return try atStep(@as(u64, used) * 5 / 3, step);
 }
 
 /// The next multiple of a step.

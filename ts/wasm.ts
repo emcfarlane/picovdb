@@ -3,7 +3,7 @@
 
 import type { Format } from './picovdb.ts';
 
-const ABI_VERSION = 8;
+const ABI_VERSION = 9;
 
 /** picovdb_value_type, in order. */
 export const VALUE_TYPES: Format[] = ['f32', 'u8', 'u16', 'f16'];
@@ -29,6 +29,7 @@ export interface Exports {
   picovdb_redo(model: number): number;
   picovdb_get_history(model: number, out: number): void;
   picovdb_set_undo_limit(model: number, bytes: number): void;
+  picovdb_make_room(model: number): number;
   picovdb_channel(model: number, name: number, valueType: number, components: number, fill: number, outArray: number): number;
   picovdb_get_array(model: number, array: number, outLen: number): number;
   picovdb_take_changes(model: number, out: number, capacity: number): number;
