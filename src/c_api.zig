@@ -22,7 +22,7 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
-pub const ABI_VERSION: u32 = 6;
+pub const ABI_VERSION: u32 = 7;
 
 // Error codes: 0 is success, negatives map to strings via picovdb_error_string.
 pub const ERROR_PARSE: i32 = -1;
@@ -390,6 +390,10 @@ export fn picovdb_trace(model: *const picovdb.Model, origin: *const [3]f32, dire
     return 1;
 }
 
+export fn picovdb_get_history(model: *const picovdb.Model, out: *picovdb.Model.History) void {
+    out.* = model.history();
+}
+
 export fn picovdb_set_undo_limit(model: *picovdb.Model, bytes: usize) void {
     model.setUndoLimit(bytes);
 }
@@ -558,6 +562,9 @@ test "models are edited and saved through C" {
     picovdb_stroke_end(arms.?);
     try std.testing.expectEqual(1, picovdb_undo(arms.?));
     try std.testing.expectEqual(0, picovdb_undo(arms.?));
+    var history: picovdb.Model.History = undefined;
+    picovdb_get_history(arms.?, &history);
+    try std.testing.expectEqual(picovdb.Model.History{ .oldest = 0, .current = 0, .newest = 1 }, history);
     try std.testing.expectEqual(1, picovdb_redo(arms.?));
     try std.testing.expectEqual(0, picovdb_redo(arms.?));
     var smooth: Brush = .{ .kind = .smooth, .color = @splat(0), .strength = 0 };

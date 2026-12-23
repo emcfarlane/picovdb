@@ -218,7 +218,11 @@ test.skipIf(!wasm)('steps to undo keep to their limit', async () => {
   expect(count()).toBe(6);
   model.setUndoLimit(60_000);
   dig();
+  const { oldest, current, newest } = model.history();
+  expect([current, newest]).toEqual([6, 6]);
   const kept = count();
+  expect(kept).toBe(current - oldest);
+  expect(model.history()).toEqual({ oldest, current: oldest, newest });
   expect(kept).toBeGreaterThan(0);
   expect(kept).toBeLessThan(6);
 });

@@ -120,6 +120,8 @@ pub const Model = struct {
     /// The strokes that can be undone, then those that can be redone.
     steps: std.ArrayList(Step) = .empty,
     done: usize = 0,
+    /// The strokes that the undo limit dropped, of those that were done.
+    dropped: u32 = 0,
     /// The last step that was done gets more.
     in_stroke: bool = false,
     /// The next step is part of the same stroke as the last one.
@@ -227,10 +229,13 @@ pub const Model = struct {
 
     /// Ends a stroke, which is one to undo. The next edit starts another.
     pub fn endStroke(self: *Model) void {
+        const is_open = self.in_stroke or self.splits;
         self.endPath();
         self.endStep();
         self.splits = false;
-        self.trim();
+        // Not after an undo: a step can take more once it is undone, and then
+        // going back would drop steps that are still to undo.
+        if (is_open) self.trim();
     }
 
     /// Ends a step, but not the stroke.
@@ -269,6 +274,26 @@ pub const Model = struct {
         while (end < steps.len and steps[end].goes_on) end += 1;
         try self.goTo(end);
         return true;
+    }
+
+    /// Numbers of strokes, 1 for the first one that changes the model.
+    pub const History = extern struct {
+        /// The last one that can't be undone any more, or 0.
+        oldest: u32,
+        /// The last one that is done. A stroke that changes nothing gets no number.
+        current: u32,
+        /// The last one that can be redone.
+        newest: u32,
+    };
+
+    pub fn history(self: *const Model) History {
+        var numbers: History = .{ .oldest = self.dropped, .current = self.dropped, .newest = self.dropped };
+        for (self.steps.items, 0..) |*step, i| {
+            if (step.goes_on) continue;
+            numbers.newest += 1;
+            if (i < self.done) numbers.current += 1;
+        }
+        return numbers;
     }
 
     /// The most bytes that strokes to undo may take. The oldest go first, but
@@ -1940,6 +1965,7 @@ pub const Model = struct {
             if (self.done > 0) {
                 self.forget(0);
                 self.done -= 1;
+                self.dropped += 1;
                 while (self.done > 0 and self.steps.items[0].goes_on) : (self.done -= 1) self.forget(0);
             } else while (true) {
                 const goes_on = self.steps.getLast().goes_on;
@@ -2987,6 +3013,7 @@ fn testEdits(format: Format, seed: u64) !void {
         try states.items[now].expectEqual(actual);
         try checkModel(&model);
         try mirror.follow(&model);
+        try testing.expectEqual(Model.History{ .oldest = 0, .current = @intCast(now), .newest = @intCast(states.items.len - 1) }, model.history());
         try actual.checkRays(&model, .now, random);
         try states.items[now - @intFromBool(in_stroke)].checkRays(&model, .before_stroke, random);
 
@@ -3407,13 +3434,36 @@ test "the oldest steps go when the limit is reached" {
     model.setUndoLimit(limit);
     try testing.expect(model.kept <= limit and model.kept > 0);
     try checkModel(&model);
-    while (try model.redo()) {}
-    while (try model.undo()) try checkModel(&model);
+    var numbers = model.history();
+    try testing.expect(numbers.oldest > 0 and numbers.oldest < 7);
+    try testing.expectEqual(7, numbers.current);
+    try testing.expectEqual(12, numbers.newest);
+    var count = numbers.newest - numbers.current;
+    while (try model.redo()) count -= 1;
+    try testing.expectEqual(0, count);
+    count = model.history().current - numbers.oldest;
+    while (try model.undo()) : (count -= 1) try checkModel(&model);
+    try testing.expectEqual(0, count);
     try testing.expect(model.steps.items.len < 12);
+    // One that changes nothing has no number.
+    try model.stroke(.{ .kind = .carve }, &.{ball(100, 5)});
+    model.endStroke();
+    try testing.expectEqual(Model.History{ .oldest = numbers.oldest, .current = numbers.oldest, .newest = 12 }, model.history());
     // Steps that are undone take room too.
     model.setUndoLimit(0);
     try testing.expectEqual(0, model.steps.items.len);
+    try testing.expectEqual(Model.History{ .oldest = numbers.oldest, .current = numbers.oldest, .newest = numbers.oldest }, model.history());
     try checkModel(&model);
+    // A stroke of more steps than one is dropped as one.
+    try model.stroke(.{ .kind = .add }, &.{ball(2, 7)});
+    try model.stroke(.{ .kind = .move }, &.{.{ .from = .{ 4096, 0, -4096 }, .to = .{ 4096, 3, -4096 }, .radius = 8 }});
+    try testing.expectEqual(2, model.steps.items.len);
+    numbers.current = numbers.oldest + 1;
+    numbers.newest = numbers.current;
+    try testing.expectEqual(numbers, model.history());
+    model.endStroke();
+    numbers.oldest += 1;
+    try testing.expectEqual(numbers, model.history());
 }
 
 test "a shape larger than a region is inside all through" {

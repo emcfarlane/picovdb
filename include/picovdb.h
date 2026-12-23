@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 6
+#define PICOVDB_ABI_VERSION 7
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -187,8 +187,20 @@ int32_t picovdb_trace(const picovdb_model *model, const float origin[3],
 int32_t picovdb_undo(picovdb_model *model);
 int32_t picovdb_redo(picovdb_model *model);
 
-/* The most bytes that steps to undo may take. The oldest go first. It is 64 MiB
- * to begin with. */
+/* Numbers of strokes, 1 for the first one that changes the model. So
+ * current - oldest can be undone, and newest - current redone. For an app that
+ * keeps its own list of what to undo: a stroke that changes nothing leaves
+ * current as it was, and one that goes over the undo limit raises oldest. */
+typedef struct {
+    uint32_t oldest;  /* the last one that can't be undone any more, or 0 */
+    uint32_t current; /* the last one that is done */
+    uint32_t newest;  /* the last one that can be redone */
+} picovdb_history;
+
+void picovdb_get_history(const picovdb_model *model, picovdb_history *out);
+
+/* The most bytes that steps to undo may take. The oldest go first, once a stroke
+ * ends. It is 64 MiB to begin with. */
 void picovdb_set_undo_limit(picovdb_model *model, size_t bytes);
 
 /* The arrays of a model, which shaders read. Those of further channels follow. */

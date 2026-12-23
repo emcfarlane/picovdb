@@ -60,6 +60,19 @@ export interface Hit {
   normal: Vec3;
 }
 
+/**
+ * Numbers of strokes, 1 for the first one that changes a model. So
+ * `current - oldest` can be undone, and `newest - current` redone.
+ */
+export interface History {
+  /** The last one that can't be undone any more, or 0. The undo limit raises it. */
+  oldest: number;
+  /** The last one that is done. A stroke that changes nothing leaves it as it was. */
+  current: number;
+  /** The last one that can be redone. */
+  newest: number;
+}
+
 /** Part of an array that changed. */
 export interface Change {
   /** Its number, as in ARRAYS. */
@@ -182,6 +195,14 @@ export class Model {
   /** Returns false if there is nothing to redo. */
   redo(): boolean {
     return check(this.ex, 'redo', this.ex.picovdb_redo(this.ptr)) === 1;
+  }
+
+  history(): History {
+    using memory = new Staged(this.ex);
+    const out = memory.words([0, 0, 0]);
+    this.ex.picovdb_get_history(this.ptr, out);
+    const [oldest, current, newest] = new Uint32Array(this.ex.memory.buffer, out, 3);
+    return { oldest, current, newest };
   }
 
   /** Sets the most bytes that steps to undo may take. The oldest go first. It is 64 MiB to begin with. */
