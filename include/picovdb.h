@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 7
+#define PICOVDB_ABI_VERSION 8
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -202,6 +202,16 @@ void picovdb_get_history(const picovdb_model *model, picovdb_history *out);
 /* The most bytes that steps to undo may take. The oldest go first, once a stroke
  * ends. It is 64 MiB to begin with. */
 void picovdb_set_undo_limit(picovdb_model *model, size_t bytes);
+
+/* Calls job(work, i) for each i below count, side by side if it can, and returns
+ * once all calls have. dispatch_apply does that. */
+typedef void (*picovdb_run)(void *context, void (*job)(void *work, uint32_t i), void *work, uint32_t count);
+
+/* Lets smooth and move share their work between threads of the program: at most
+ * count jobs at a time, such as one for each core. The library starts no threads
+ * of its own. A NULL run, as at first, does all work in the calling thread. The
+ * results are the same to the byte. */
+void picovdb_set_jobs(picovdb_model *model, picovdb_run run, void *context, uint32_t count);
 
 /* The arrays of a model, which shaders read. Those of further channels follow. */
 typedef enum {

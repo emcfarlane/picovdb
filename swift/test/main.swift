@@ -62,6 +62,15 @@ follow()
 expect(try body.redo() && !body.redo(), "one to redo")
 follow()
 
+// Threads make no difference to the result.
+let threaded = try PicoVDB.Model(opening: PicoVDB.Model.save([("", body)]))
+let alone = try PicoVDB.Model(opening: PicoVDB.Model.save([("", body)]))
+threaded.setThreads()
+for kind in [PicoVDB.Brush.Kind.move, .smooth, .move] {
+    for model in [threaded, alone] { try model.stroke(.init(kind, strength: 0.8), [.init(from: [20, 20, 0], to: [24, 26, -3], radius: 25)]) }
+}
+for array in 0 ... pigment { expect(threaded.bytes(of: array)!.elementsEqual(alone.bytes(of: array)!), "threads change array \(array)") }
+
 let empty = try PicoVDB.Model()
 let file = try PicoVDB.Model.save([("body", body), ("Leer é", empty)], maxLevels: 0)
 let again = try PicoVDB.Model(opening: file, name: "body")

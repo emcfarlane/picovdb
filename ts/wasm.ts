@@ -3,7 +3,7 @@
 
 import type { Format } from './picovdb.ts';
 
-const ABI_VERSION = 7;
+const ABI_VERSION = 8;
 
 /** picovdb_value_type, in order. */
 export const VALUE_TYPES: Format[] = ['f32', 'u8', 'u16', 'f16'];

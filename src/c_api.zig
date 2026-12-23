@@ -22,7 +22,7 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
-pub const ABI_VERSION: u32 = 7;
+pub const ABI_VERSION: u32 = 8;
 
 // Error codes: 0 is success, negatives map to strings via picovdb_error_string.
 pub const ERROR_PARSE: i32 = -1;
@@ -396,6 +396,10 @@ export fn picovdb_get_history(model: *const picovdb.Model, out: *picovdb.Model.H
 
 export fn picovdb_set_undo_limit(model: *picovdb.Model, bytes: usize) void {
     model.setUndoLimit(bytes);
+}
+
+export fn picovdb_set_jobs(model: *picovdb.Model, run: ?picovdb.Jobs.Run, context: ?*anyopaque, count: u32) void {
+    model.jobs = .{ .run = run, .context = context, .count = @max(count, 1) };
 }
 
 export fn picovdb_channel(model: *picovdb.Model, name: [*:0]const u8, value_type: ValueType, components: u32, fill: [*]const u8, out_array: *u32) i32 {

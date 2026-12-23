@@ -3,6 +3,7 @@
 //! file.zig reads and writes them as .pvdb files.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const gpu = @import("gen/gpu.zig");
 const pvdb = @import("gen/file.zig");
@@ -24,12 +25,12 @@ pub const NONE = std.math.maxInt(u32);
 /// The lesser of each two. @min also looks for floats that aren't numbers, and
 /// wasm has no instruction for that: smoothing took three times as long.
 pub inline fn lesser(comptime n: comptime_int, a: @Vector(n, f32), b: @Vector(n, f32)) @Vector(n, f32) {
-    return @select(f32, a < b, a, b);
+    return if (comptime builtin.target.cpu.arch.isWasm()) @select(f32, a < b, a, b) else @min(a, b);
 }
 
 /// The greater of each two, like lesser.
 pub inline fn greater(comptime n: comptime_int, a: @Vector(n, f32), b: @Vector(n, f32)) @Vector(n, f32) {
-    return @select(f32, a > b, a, b);
+    return if (comptime builtin.target.cpu.arch.isWasm()) @select(f32, a > b, a, b) else @max(a, b);
 }
 
 /// Where the values of the first grid start, in bytes. Value indices 0 and 1

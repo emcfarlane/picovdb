@@ -251,6 +251,17 @@ extension PicoVDB {
             picovdb_set_undo_limit(model, bytes)
         }
 
+        /// How many threads smooth and move share their work between at most. The
+        /// result is the same with any number.
+        public func setThreads(_ count: Int = ProcessInfo.processInfo.activeProcessorCount) {
+            picovdb_set_jobs(model, { _, job, work, count in
+                // They are done with both before this returns.
+                nonisolated(unsafe) let work = work
+                nonisolated(unsafe) let job = job!
+                DispatchQueue.concurrentPerform(iterations: Int(count)) { job(work, UInt32($0)) }
+            }, nil, UInt32(max(count, 1)))
+        }
+
         /// Finds the first surface along a ray, such as what is under the
         /// pointer. A brush that adds should follow the surface from before its
         /// stroke, or it climbs up what it adds.

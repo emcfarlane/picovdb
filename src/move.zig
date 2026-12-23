@@ -20,6 +20,9 @@ const greater = picovdb.greater;
 const Dab = @import("model.zig").Dab;
 const Block = smooth.Block;
 
+/// No voxel that valueAt reads is further from the point.
+pub const STENCIL = 2 * @sqrt(3.0);
+
 pub const PASSES = smooth.PASSES;
 
 /// The way that a brush went, in legs that are short next to its radius.
@@ -30,6 +33,8 @@ pub const Path = struct {
     strength: f32 = 0,
     /// The area between the last leg and the dabs that it stands for.
     area: f32 = 0,
+    /// The legs from here on are new since the last takeNew.
+    known: usize = 0,
 
     /// Following a path takes longer the more legs it has. From here on it is
     /// better to start another one.
@@ -57,6 +62,7 @@ pub const Path = struct {
     pub fn clear(self: *Path) void {
         self.legs.clearRetainingCapacity();
         self.last = null;
+        self.known = 0;
     }
 
     pub fn isLong(self: *const Path) bool {
@@ -75,6 +81,7 @@ pub const Path = struct {
                 lengthOf(&whole) <= dab.radius / 4 and area <= TOLERANCE * dab.radius;
             if (joins) {
                 self.legs.items.len -= 1;
+                self.known = @min(self.known, self.legs.items.len);
                 self.area = area;
             } else whole.from = dab.from;
         }
@@ -95,6 +102,17 @@ pub const Path = struct {
             self.legs.appendAssumeCapacity(leg);
         }
         return true;
+    }
+
+    /// Lists the new legs, as dabs. A point that a leg moves comes from inside
+    /// its dab: at the end of the brush it moves by next to nothing.
+    pub fn takeNew(self: *Path, gpa: Allocator, dabs: *std.ArrayList(Dab)) Allocator.Error!void {
+        for (self.legs.items[self.known..]) |*leg| {
+            var dab: Dab = .{ .from = undefined, .to = leg.end, .radius = leg.radius };
+            for (&dab.from, leg.half, leg.end) |*from, half, end| from.* = 2 * half - end;
+            try dabs.append(gpa, dab);
+        }
+        self.known = self.legs.items.len;
     }
 
     /// Where the points were before the path, and how much the surface was
@@ -153,7 +171,7 @@ fn areaBetween(a: *const Dab, b: *const Dab) f32 {
 /// The value at a point between voxels, from the 4³ around it by a cubic
 /// spline through them. `source.rowsAt(first)` returns something whose
 /// `row(x, y)` is four voxels along z.
-pub fn valueAt(source: anytype, point: [3]f32, outside: f32, inside: f32) !f32 {
+pub fn valueAt(source: anytype, point: [3]f32, outside: f32, inside: f32) f32 {
     var first: [3]i32 = undefined;
     var weights: [3][4]f32 = undefined;
     for (&first, &weights, point) |*to, *weight, v| {
@@ -162,7 +180,7 @@ pub fn valueAt(source: anytype, point: [3]f32, outside: f32, inside: f32) !f32 {
         const t = v - below;
         weight.* = .{ ((-0.5 * t + 1) * t - 0.5) * t, (1.5 * t - 2.5) * t * t + 1, ((-1.5 * t + 2) * t + 0.5) * t, (0.5 * t - 0.5) * t * t };
     }
-    const rows = try source.rowsAt(first);
+    const rows = source.rowsAt(first);
     // Between voxels at the end of the band it is at the end too.
     var low: @Vector(4, f32) = @splat(outside);
     var high: @Vector(4, f32) = @splat(inside);
@@ -229,44 +247,6 @@ pub fn sourceOf(voxels: anytype, point: [3]f32, on: picovdb.Voxels) @TypeOf(voxe
     return source;
 }
 
-/// The leaves before a path, unpacked as they are needed. Each has only one
-/// place that it can be in, so there are never many.
-pub const Past = struct {
-    places: std.ArrayList(Place) = .empty,
-    blocks: std.ArrayList(Block) = .empty,
-
-    pub const Holds = enum { nothing, outside, inside, values };
-    pub const Place = struct { leaf: [3]i32, holds: Holds, block: u32 };
-
-    const SIDE = 16;
-    const NO_BLOCK = std.math.maxInt(u32);
-
-    pub fn deinit(self: *Past, gpa: Allocator) void {
-        self.places.deinit(gpa);
-        self.blocks.deinit(gpa);
-    }
-
-    pub fn clear(self: *Past) void {
-        self.places.clearRetainingCapacity();
-        self.blocks.clearRetainingCapacity();
-    }
-
-    /// The place of a leaf. It may hold another one.
-    pub fn placeOf(self: *Past, gpa: Allocator, leaf: [3]i32) Allocator.Error!*Place {
-        if (self.places.items.len == 0) try self.places.appendNTimes(gpa, .{ .leaf = undefined, .holds = .nothing, .block = NO_BLOCK }, SIDE * SIDE * SIDE);
-        return &self.places.items[picovdb.lowerCoordToOffset(leaf)];
-    }
-
-    /// The values of a place.
-    pub fn blockOf(self: *Past, gpa: Allocator, place: *Place) Allocator.Error!*Block {
-        if (place.block == NO_BLOCK) {
-            _ = try self.blocks.addOne(gpa);
-            place.block = @intCast(self.blocks.items.len - 1);
-        }
-        return &self.blocks.items[place.block];
-    }
-};
-
 const One = @Vector(1, f32);
 
 fn traceOne(path: *const Path, p: [3]f32) [3]f32 {
@@ -294,6 +274,51 @@ test "the middle of a brush takes the surface along" {
     // It has an end.
     path.clear();
     try testing.expect(!try path.add(gpa, &.{ .from = from, .to = .{ 1e4, 0, 0 }, .radius = 2 }, 1));
+}
+
+test "a value comes from inside the dabs or a leg" {
+    const gpa = testing.allocator;
+    var random: std.Random.DefaultPrng = .init(5);
+    const r = random.random();
+    for (0..200) |_| {
+        var path: Path = .{};
+        defer path.deinit(gpa);
+        var swept: std.ArrayList(Dab) = .empty;
+        defer swept.deinit(gpa);
+        const strength = if (r.boolean()) 1 else r.float(f32);
+        var dab: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 10 };
+        for (0..12) |_| {
+            // Some are short enough to be joined.
+            const length: f32 = if (r.boolean()) 2 else 20;
+            dab.from = dab.to;
+            for (&dab.to) |*v| v.* += length * (r.float(f32) - 0.5);
+            try testing.expect(try path.add(gpa, &dab, strength));
+            try swept.append(gpa, dab);
+            try path.takeNew(gpa, &swept);
+            for (path.legs.items) |*leg| {
+                for (swept.items) |*own| {
+                    if (std.meta.eql(own.to, leg.end) and own.distance(1, .{ @splat(leg.half[0]), @splat(leg.half[1]), @splat(leg.half[2]) })[0] < 1e-3 - own.radius) break;
+                } else return error.TestLegIsMissing;
+            }
+            for (0..50) |_| {
+                // Mostly at the end of the brush, where it is closest.
+                const along = r.float(f32);
+                var way: [3]f32 = undefined;
+                var sum: f32 = 0;
+                for (&way) |*v| {
+                    v.* = r.floatNorm(f32);
+                    sum += v.* * v.*;
+                }
+                const away = dab.radius * @sqrt(r.float(f32)) * 0.9999 / @sqrt(sum);
+                var p: [3]f32 = undefined;
+                for (&p, dab.from, dab.to, way) |*v, from, to, w| v.* = from + (to - from) * along + w * away;
+                const from = traceOne(&path, p);
+                var nearest = std.math.inf(f32);
+                for (swept.items) |*own| nearest = @min(nearest, own.distance(1, .{ @splat(from[0]), @splat(from[1]), @splat(from[2]) })[0]);
+                try testing.expect(nearest < 1e-3);
+            }
+        }
+    }
 }
 
 test "dabs that are joined move the surface as they do one by one" {
@@ -344,7 +369,7 @@ test "values between voxels follow a curve through them" {
                 return out;
             }
         };
-        fn rowsAt(_: @This(), first: [3]i32) !Rows {
+        fn rowsAt(_: @This(), first: [3]i32) Rows {
             return .{ .first = first };
         }
     };
@@ -354,10 +379,10 @@ test "values between voxels follow a curve through them" {
         var p: [3]f32 = undefined;
         for (&p) |*v| v.* = 8 * random.float(f32) - 4;
         if (@abs(Curve.at(p)) > 2) continue;
-        try testing.expectApproxEqAbs(Curve.at(p), try valueAt(Curve{}, p, 3, -3), 1e-4);
+        try testing.expectApproxEqAbs(Curve.at(p), valueAt(Curve{}, p, 3, -3), 1e-4);
     }
     // On a voxel it is that of the voxel, and further out the end of the band.
-    try testing.expectEqual(Curve.at(.{ 2, -1, 3 }), try valueAt(Curve{}, .{ 2, -1, 3 }, 3, -3));
-    try testing.expectEqual(3, try valueAt(Curve{}, .{ 20.5, 0.5, 0.5 }, 3, -3));
-    try testing.expectEqual(-3, try valueAt(Curve{}, .{ -20.5, 0.5, 0.5 }, 3, -3));
+    try testing.expectEqual(Curve.at(.{ 2, -1, 3 }), valueAt(Curve{}, .{ 2, -1, 3 }, 3, -3));
+    try testing.expectEqual(3, valueAt(Curve{}, .{ 20.5, 0.5, 0.5 }, 3, -3));
+    try testing.expectEqual(-3, valueAt(Curve{}, .{ -20.5, 0.5, 0.5 }, 3, -3));
 }

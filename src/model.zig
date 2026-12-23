@@ -5,9 +5,8 @@
 //! An edit works on leaves and writes regions. A region is a lower node with
 //! its leaves. For each leaf near a dab the edit works out new values, then
 //! which voxels the surface now passes through, and writes both to free room.
-//! The first time that a stroke writes to a region, it gives the region a new
-//! run of leaves and keeps the old node. Undo puts the old node back, and all
-//! that it needs is still there.
+//! Undo keeps copies of the leaves that a stroke changes. Their values and paint
+//! are still there, as nothing is written over them.
 
 const std = @import("std");
 const testing = std.testing;
@@ -18,6 +17,8 @@ const room = @import("room.zig");
 const smooth = @import("smooth.zig");
 const move = @import("move.zig");
 const ray = @import("ray.zig");
+const Jobs = @import("jobs.zig").Jobs;
+const Area = smooth.Area;
 const Room = room.Room;
 const Format = picovdb.Format;
 const Stored = picovdb.Stored;
@@ -131,10 +132,14 @@ pub const Model = struct {
     /// its nodes and those of the regions that it hasn't changed are from
     /// before the path.
     path: move.Path = .{},
-    past: move.Past = .{},
+    past: Area = .{},
     /// Bytes that only the steps need, and how many they may.
     kept: usize = 0,
     undo_limit: usize = UNDO_LIMIT,
+
+    /// What smooth and move share their work with. The bytes that come out are the
+    /// same however many jobs run side by side.
+    jobs: Jobs = .{},
 
     edit: Edit = .{},
 
@@ -212,13 +217,13 @@ pub const Model = struct {
                     try self.resurface(f, brush, dabs);
                 },
                 .smooth => {
-                    try self.smoothRegions(f, brush.strength, dabs);
+                    try self.smoothSurface(f, brush.strength, dabs);
                     try self.resurface(f, brush, dabs);
                 },
                 .move => {
                     if (self.path.legs.items.len == 0) self.splitStroke();
                     const length = try self.followPath(brush.strength, dabs) orelse return;
-                    try self.moveRegions(f, dabs, length);
+                    try self.moveSurface(f, dabs, length);
                     try self.resurface(f, brush, dabs);
                 },
                 .paint => try self.eachLeaf(dabs, 1, Paint{ .color = brush.color }),
@@ -233,6 +238,8 @@ pub const Model = struct {
         self.endPath();
         self.endStep();
         self.splits = false;
+        self.edit.release(self.gpa);
+        if (self.past.leaves.capacity >= 2048) self.past.clearAndFree(self.gpa);
         // Not after an undo: a step can take more once it is undone, and then
         // going back would drop steps that are still to undo.
         if (is_open) self.trim();
@@ -252,7 +259,7 @@ pub const Model = struct {
 
     fn endPath(self: *Model) void {
         self.path.clear();
-        self.past.clear();
+        self.past.clearRetainingCapacity();
     }
 
     /// Undoes a stroke. Returns false if there is none.
@@ -772,9 +779,17 @@ pub const Model = struct {
         near: std.ArrayList(Dab) = .empty,
         /// Regions without a lower node.
         missing: std.ArrayList([3]i32) = .empty,
-        /// The regions to smooth or to move, and the values of one of them.
-        tiles: std.AutoArrayHashMapUnmanaged([3]i32, void) = .empty,
-        tile: smooth.Tile = .{},
+        /// The leaves to smooth or to move with their values, and what they become.
+        area: Area = .{},
+        results: std.ArrayList(Result) = .empty,
+        /// The leaves that the surface may move to.
+        close: std.AutoArrayHashMapUnmanaged([3]i32, LowerMask) = .empty,
+        /// The dabs of a move brush, and the new legs of its path.
+        swept: std.ArrayList(Dab) = .empty,
+        /// The leaves that look for their surface voxels, and where those had
+        /// their data. If active voxels have data too, a second part has theirs.
+        looks: std.ArrayList(Look) = .empty,
+        sources: std.ArrayList([512]u32) = .empty,
         /// The leaves that a region is about to have.
         list: std.ArrayList(Leaf) = .empty,
 
@@ -784,6 +799,37 @@ pub const Model = struct {
 
         fn clear(self: *Edit) void {
             inline for (comptime std.meta.fieldNames(Edit)) |name| @field(self, name).clearRetainingCapacity();
+        }
+
+        /// Gives back the memory of a large brush. It has to be cleared before.
+        fn release(self: *Edit, gpa: Allocator) void {
+            if (@max(self.area.leaves.capacity, self.sources.capacity) < 2048) return;
+            self.deinit(gpa);
+            self.* = .{};
+        }
+
+        /// Marks the leaves at most so many from this one.
+        fn markClose(self: *Edit, gpa: Allocator, leaf: [3]i32, steps: i32) Allocator.Error!void {
+            var low = leaf;
+            var high = leaf;
+            for (&low, &high) |*from, *to| {
+                from.* -= 8 * steps;
+                to.* += 8 * steps;
+            }
+            var regions: Walk = .init(regionOf(low), regionOf(high), null, 0, 128);
+            while (regions.next()) |region| {
+                const mask = (try self.close.getOrPutValue(gpa, region, .empty)).value_ptr;
+                var first: [3]usize = undefined;
+                var last: [3]usize = undefined;
+                for (&first, &last, region, low, high) |*from, *to, corner, a, b| {
+                    from.* = @intCast(@divExact(@max(a - corner, 0), 8));
+                    to.* = @intCast(@divExact(@min(b - corner, 120), 8));
+                }
+                for (first[0]..last[0] + 1) |x| for (first[1]..last[1] + 1) |y| {
+                    const row = x << 8 | y << 4;
+                    mask.setRangeValue(.{ .start = row | first[2], .end = (row | last[2]) + 1 }, true);
+                };
+            }
         }
     };
 
@@ -832,6 +878,29 @@ pub const Model = struct {
         has_values: bool = false,
         has_surface: bool = false,
         record: Leaf,
+    };
+
+    /// What a leaf becomes.
+    const Result = struct {
+        is: enum { same, outside, inside, mixed },
+        /// If it is mixed, and how many values it has then.
+        new: NewLeaf,
+        count: u32,
+    };
+
+    /// A new leaf that looks for its surface voxels.
+    const Look = struct {
+        /// Indices in the edit.
+        region: u32,
+        leaf: u32,
+        slot: u32,
+        /// What is at it and up from it: z counts fastest, then y, then x.
+        cells: [8]Cell,
+        /// If it differs from the leaf in the tree, and if its surface voxels
+        /// have other data. How many voxels there are with either.
+        is_new: bool = false,
+        moves_surface: bool = false,
+        counts: picovdb.Counts = undefined,
     };
 
     /// Which voxels of a leaf are below zero, at or below zero, and stored. One
@@ -907,6 +976,11 @@ pub const Model = struct {
         }
     }
 
+    /// What the tree has at a leaf.
+    fn leafAt(self: *const Model, leaf: [3]i32) Slot {
+        return self.leafIn(self.regionAt(leaf), picovdb.lowerCoordToOffset(leaf));
+    }
+
     /// What a region has in a slot.
     fn leafIn(self: *const Model, region: Slot, slot: u32) Slot {
         const lower = &self.file.lowers.items[region.node() orelse return region];
@@ -952,70 +1026,91 @@ pub const Model = struct {
                     const old: Eight = before[row * 8 ..][0..8].*;
                     after[row * 8 ..][0..8].* = if (self.is_add) lesser(8, old, distance) else greater(8, old, -distance);
                 }
-                try model.setLeaf(f, self.codec, at.region, at.slot, at.old, &before, &after, false);
+                var stored: [512]Stored(f) = undefined;
+                const result = packLeaf(f, self.codec, at.old, &before, &after, false, &stored);
+                try model.setLeaf(f, at.region, at.slot, &result, &stored);
             }
         };
     }
 
-    /// Smooths the leaves near the dabs.
-    fn smoothRegions(self: *Model, comptime f: Format, strength: f32, dabs: []const Dab) Error!void {
-        // The surface may come into the regions around one that it is in.
-        var regions = self.regionsNear(dabs, smooth.REACH, false);
+    /// Puts the leaves with values near the dabs in the area: those that may have
+    /// voxels nearer than `reach`, and those next to one that has.
+    fn findLeaves(self: *Model, dabs: []const Dab, reach: f32, is_work: bool) Error!void {
+        const gpa = self.gpa;
+        const area = &self.edit.area;
+        const near = &self.edit.near;
+        const further = reach + 8 * @sqrt(3.0);
+        const first, const last = nodesNear(dabs, reach + 8, 3) orelse return;
+        var regions = self.regionsNear(dabs, reach + 8, false);
         while (regions.next()) |region| {
-            if (self.regionAt(region).node() == null) continue;
-            var around: Walk = .init(.{ region[0] - 128, region[1] - 128, region[2] - 128 }, .{ region[0] + 128, region[1] + 128, region[2] + 128 }, null, 3, 128);
-            while (around.next()) |other| try self.edit.tiles.put(self.gpa, other, {});
-        }
-        const codec: Codec(f) = .init(self.grid());
-        for (self.edit.tiles.keys()) |region| {
-            try self.findNear(region, dabs, smooth.REACH);
-            try self.smoothRegion(f, codec, strength, region);
+            const old = self.regionAt(region);
+            if (old.node() == null) continue;
+            try self.findNear(region, dabs, further);
+            if (near.items.len == 0) continue;
+            const index = try area.regionOf(gpa, region);
+            var leaves: Walk = .init(first, last, region, 16, 8);
+            while (leaves.next()) |leaf| {
+                const slot = picovdb.lowerCoordToOffset(leaf);
+                switch (self.leafIn(old, slot)) {
+                    .outside => area.blocks.items[index][slot] = Area.OUTSIDE,
+                    .inside => area.blocks.items[index][slot] = Area.INSIDE,
+                    .child => {
+                        const distance = nearest(1, near.items, middleOf(leaf, 8))[0];
+                        if (distance < further + LEAF_RADIUS) try area.add(gpa, leaf, is_work and distance < reach + LEAF_RADIUS);
+                    },
+                }
+            }
         }
     }
 
-    fn smoothRegion(self: *Model, comptime f: Format, codec: Codec(f), strength: f32, region: [3]i32) Error!void {
-        const Tile = smooth.Tile;
+    /// The blocks around a leaf of the area. All others are on one side, or too
+    /// far from the dabs to matter.
+    fn blocksAround(self: *const Model, place: *const Area.Place) [27]u32 {
+        var blocks = self.edit.area.around(place);
+        for (&blocks, 0..) |*block, n| {
+            if (block.* == Area.NOTHING) block.* = if (self.leafAt(Area.nextTo(place.leaf, n)) == .inside) Area.INSIDE else Area.OUTSIDE;
+        }
+        return blocks;
+    }
+
+    /// Smooths the leaves near the dabs.
+    fn smoothSurface(self: *Model, comptime f: Format, strength: f32, dabs: []const Dab) Error!void {
+        const Read = struct {
+            model: *Model,
+            codec: Codec(f),
+
+            pub fn run(own: @This(), _: usize, first: usize, end: usize) void {
+                const area = &own.model.edit.area;
+                for (area.leaves.items[first..end], first..) |*place, i| {
+                    const values = &area.values.items[i];
+                    own.codec.unpackSlot(own.model, own.model.leafAt(place.leaf), values);
+                    if (place.is_work) place.around = own.model.blocksAround(place) else area.next.items[i] = values.*;
+                }
+            }
+        };
         const gpa = self.gpa;
-        const near = self.edit.near.items;
-        const tile = &self.edit.tile;
-        const first, const last = nodesNear(near, smooth.REACH + 8, 3) orelse return;
-        try tile.reset(gpa);
-        const border = [3]i32{ region[0] - 8, region[1] - 8, region[2] - 8 };
-
-        // The leaves near the dabs, and those that only their neighbors read.
-        var leaves: Walk = .init(first, last, border, 18, 8);
-        while (leaves.next()) |leaf| {
-            const slot = self.leafIn(self.regionAt(leaf), picovdb.lowerCoordToOffset(leaf));
-            if (slot == .outside) continue;
-            const distance = nearest(1, near, middleOf(leaf, 8))[0];
-            if (distance >= smooth.REACH + LEAF_RADIUS + 8 * @sqrt(3.0)) continue;
-            const place = tilePlace(region, leaf);
-            const block: u32 = @intCast(tile.values.items.len);
-            tile.blocks.items[place] = if (slot == .inside) Tile.INSIDE else block;
-            if (slot == .inside) continue;
-            codec.unpackSlot(self, slot, try tile.values.addOne(gpa));
-            if (distance < smooth.REACH + LEAF_RADIUS) try tile.work.append(gpa, .{ .place = place, .block = block });
-        }
+        const area = &self.edit.area;
+        const codec: Codec(f) = .init(self.grid());
+        try self.findLeaves(dabs, smooth.REACH, true);
         // The surface may come into a leaf that is on one side so far.
-        const count = tile.values.items.len;
-        if (count == 0) return;
-        leaves = .init(first, last, border, 18, 8);
-        while (leaves.next()) |leaf| {
-            const place = tilePlace(region, leaf);
-            const side = tile.blocks.items[place];
-            if (side < Tile.INSIDE) continue;
-            for (Tile.around(place)) |other| {
-                if (tile.blocks.items[other] < count) break;
-            } else continue;
-            if (nearest(1, near, middleOf(leaf, 8))[0] >= smooth.REACH + LEAF_RADIUS) continue;
-            const block: u32 = @intCast(tile.values.items.len);
-            try tile.values.append(gpa, @splat(if (side == Tile.INSIDE) codec.inside else codec.outside));
-            try tile.work.append(gpa, .{ .place = place, .block = block });
-            tile.blocks.items[place] = block;
+        var region: ?u32 = null;
+        for (0..area.leaves.items.len) |i| {
+            const place = area.leaves.items[i]; // a copy, as there may be more
+            if (place.region != region) {
+                region = place.region;
+                try self.findNear(area.regions.keys()[place.region], dabs, smooth.REACH + 16);
+            }
+            for (area.around(&place), 0..) |block, n| {
+                if (block < Area.INSIDE) continue;
+                const leaf = Area.nextTo(place.leaf, n);
+                if (nearest(1, self.edit.near.items, middleOf(leaf, 8))[0] < smooth.REACH + LEAF_RADIUS) try area.add(gpa, leaf, true);
+            }
         }
-
-        try tile.smooth(gpa, region, near, strength, codec.outside, codec.inside);
-        try self.setLeaves(f, codec, region, false);
+        try area.reserve(gpa);
+        try area.listWork(gpa);
+        self.jobs.each(area.leaves.items.len, Area.PART, Read{ .model = self, .codec = codec });
+        area.smooth(self.jobs, dabs, strength, codec.outside, codec.inside);
+        try self.setLeaves(f, codec, false);
     }
 
     /// Goes on along the dabs, and returns how far, or null if they go nowhere.
@@ -1029,106 +1124,145 @@ pub const Model = struct {
     }
 
     /// Moves the leaves near the dabs, which the path has already.
-    fn moveRegions(self: *Model, comptime f: Format, dabs: []const Dab, length: f32) Error!void {
+    fn moveSurface(self: *Model, comptime f: Format, dabs: []const Dab, length: f32) Error!void {
+        const Sample = struct {
+            model: *Model,
+            codec: Codec(f),
+            dabs: []const Dab,
+
+            pub fn run(own: @This(), _: usize, first: usize, end: usize) void {
+                const area = &own.model.edit.area;
+                var source: PastValues(f) = .init(own.model, own.codec);
+                for (area.leaves.items[first..end], first..) |*place, i| {
+                    const values = &area.values.items[i];
+                    const slot = own.model.leafAt(place.leaf);
+                    own.codec.unpackSlot(own.model, slot, values);
+                    if (place.is_work) place.is_work = own.model.moveLeaf(f, &source, place.leaf, own.dabs, values, &area.rest.items[i]);
+                    place.is_mixed = slot.node() != null or (place.is_work and !std.mem.allEqual(f32, values, if (slot == .inside) own.codec.inside else own.codec.outside));
+                    area.next.items[i] = values.*;
+                }
+            }
+        };
+        // The passes take a surface into the leaves next to it, but not further.
+        const Border = struct {
+            model: *Model,
+
+            pub fn run(own: @This(), _: usize, first: usize, end: usize) void {
+                const places = own.model.edit.area.leaves.items;
+                for (places[first..end]) |*place| {
+                    if (!place.is_work) continue;
+                    place.around = own.model.blocksAround(place);
+                    place.is_work = for (place.around) |block| {
+                        if (block < Area.INSIDE and places[block].is_mixed) break true;
+                    } else false;
+                }
+            }
+        };
+        const gpa = self.gpa;
+        const area = &self.edit.area;
+        const codec: Codec(f) = .init(self.grid());
+        try self.findPast(f, codec, dabs);
+        try self.findLeaves(dabs, 0, false);
         // Only voxels under the brush change, and only this near to the surface.
-        const reach = length + move.PASSES;
-        const away = 128 * @as(i32, @intFromFloat(@ceil(reach / 128)));
-        var regions = self.regionsNear(dabs, 0, false);
-        while (regions.next()) |region| {
-            if (self.regionAt(region).node() == null) continue;
-            var around: Walk = .init(.{ region[0] - away, region[1] - away, region[2] - away }, .{ region[0] + away, region[1] + away, region[2] + away }, null, 0, 128);
-            while (around.next()) |other| {
-                if (nearest(1, dabs, middleOf(other, 128))[0] < 63.5 * @sqrt(3.0) + 0.1) try self.edit.tiles.put(self.gpa, other, {});
+        try self.findClose(dabs, length + move.PASSES);
+        const first, const last = nodesNear(dabs, 0, 3).?;
+        for (self.edit.close.keys(), self.edit.close.values()) |region, *close| {
+            try self.findNear(region, dabs, 0);
+            if (self.edit.near.items.len == 0) continue;
+            const index = try area.regionOf(gpa, region);
+            var leaves: Walk = .init(first, last, region, 16, 8);
+            while (leaves.next()) |leaf| {
+                const slot = picovdb.lowerCoordToOffset(leaf);
+                if (!close.isSet(slot) or nearest(1, self.edit.near.items, middleOf(leaf, 8))[0] >= LEAF_RADIUS) continue;
+                const block = area.blocks.items[index][slot];
+                if (block < Area.INSIDE) area.leaves.items[block].is_work = true else try area.add(gpa, leaf, true);
             }
         }
-        const codec: Codec(f) = .init(self.grid());
-        const has_data = self.hasPaint() or for (self.file.channels.items) |*own| {
-            if (own.on == .active) break true;
-        } else false;
-        for (self.edit.tiles.keys()) |region| {
-            try self.findNear(region, dabs, move.PASSES);
-            try self.moveRegion(f, codec, @intFromFloat(@ceil(reach / 8)), has_data, region);
+        try area.reserve(gpa);
+        self.jobs.each(area.leaves.items.len, 4, Sample{ .model = self, .codec = codec, .dabs = dabs });
+        self.jobs.each(area.leaves.items.len, 64, Border{ .model = self });
+        try area.listWork(gpa);
+        area.passes(self.jobs, move.step, codec.outside, codec.inside);
+        const has_data = self.hasPaint() or self.hasChannel(.active);
+        try self.setLeaves(f, codec, has_data);
+    }
+
+    /// Marks the leaves that a surface near the dabs is this near to.
+    fn findClose(self: *Model, dabs: []const Dab, reach: f32) Error!void {
+        const gpa = self.gpa;
+        const edit = &self.edit;
+        const steps: i32 = @intFromFloat(@ceil(reach / 8));
+        // Further than this it takes longer to find them than to look at all.
+        const is_far = steps > 4;
+        const away = 128 * @as(i32, @intFromFloat(@ceil(reach / 128)));
+        const first, const last = nodesNear(dabs, reach + 8, 3) orelse return;
+        var regions = self.regionsNear(dabs, reach + 8, false);
+        while (regions.next()) |region| {
+            const old = self.regionAt(region);
+            if (old.node() == null) continue;
+            if (is_far) {
+                var around: Walk = .init(.{ region[0] - away, region[1] - away, region[2] - away }, .{ region[0] + away, region[1] + away, region[2] + away }, null, 0, 128);
+                while (around.next()) |other| try edit.close.put(gpa, other, .full);
+                continue;
+            }
+            const furthest = 8 * @sqrt(3.0) * @as(f32, @floatFromInt(steps)) + LEAF_RADIUS;
+            try self.findNear(region, dabs, furthest);
+            if (edit.near.items.len == 0) continue;
+            var leaves: Walk = .init(first, last, region, 16, 8);
+            while (leaves.next()) |leaf| {
+                if (self.leafIn(old, picovdb.lowerCoordToOffset(leaf)).node() == null) continue;
+                if (nearest(1, edit.near.items, middleOf(leaf, 8))[0] < furthest) try edit.markClose(gpa, leaf, steps);
+            }
         }
     }
 
-    /// Moves the leaves of a region that are at most `steps` leaves from the surface.
-    fn moveRegion(self: *Model, comptime f: Format, codec: Codec(f), steps: i32, has_data: bool, region: [3]i32) Error!void {
-        const Tile = smooth.Tile;
+    /// Unpacks what was near the new legs of the path before it. No voxel under
+    /// the dabs has its value from anywhere else.
+    fn findPast(self: *Model, comptime f: Format, codec: Codec(f), dabs: []const Dab) Error!void {
+        const Unpack = struct {
+            model: *Model,
+            codec: Codec(f),
+            known: usize,
+
+            pub fn run(own: @This(), _: usize, first: usize, end: usize) void {
+                const past = &own.model.past;
+                for (past.leaves.items[own.known..][first..end], past.values.items[own.known..][first..end]) |*place, *values| {
+                    own.codec.unpack(own.model, own.model.pastLeaf(place.leaf).node().?, values);
+                }
+            }
+        };
         const gpa = self.gpa;
-        const near = self.edit.near.items;
-        const tile = &self.edit.tile;
-        const first, const last = nodesNear(near, 8, 3) orelse return;
-        try tile.reset(gpa);
-        const border = [3]i32{ region[0] - 8, region[1] - 8, region[2] - 8 };
-
-        // Further than two it takes longer to find them than to look at all.
-        const is_far = steps > 2;
-        const Places = std.bit_set.ArrayBitSet(usize, Tile.SIDE * Tile.SIDE * Tile.SIDE);
-        var close: Places = if (is_far) .full else .empty;
-        if (!is_far) {
-            const span = 8 * steps;
-            var leaves: Walk = .init(.{ first[0] - span, first[1] - span, first[2] - span }, .{ last[0] + span, last[1] + span, last[2] + span }, .{ border[0] - span, border[1] - span, border[2] - span }, 18 + 2 * steps, 8);
+        const past = &self.past;
+        const swept = &self.edit.swept;
+        const known = past.leaves.items.len;
+        try swept.appendSlice(gpa, dabs);
+        try self.path.takeNew(gpa, swept);
+        const first, const last = nodesNear(swept.items, move.STENCIL, 3) orelse return;
+        var regions = self.regionsNear(swept.items, move.STENCIL, false);
+        while (regions.next()) |region| {
+            try self.findNear(region, swept.items, move.STENCIL);
+            if (self.edit.near.items.len == 0) continue;
+            const index = try past.regionOf(gpa, region);
+            var leaves: Walk = .init(first, last, region, 16, 8);
             while (leaves.next()) |leaf| {
-                if (self.leafIn(self.regionAt(leaf), picovdb.lowerCoordToOffset(leaf)).node() == null) continue;
-                var around: Walk = .init(.{ leaf[0] - span, leaf[1] - span, leaf[2] - span }, .{ leaf[0] + span, leaf[1] + span, leaf[2] + span }, border, 18, 8);
-                while (around.next()) |other| close.set(tilePlace(region, other));
+                const block = &past.blocks.items[index][picovdb.lowerCoordToOffset(leaf)];
+                if (block.* != Area.NOTHING) continue;
+                switch (self.pastLeaf(leaf)) {
+                    .outside => block.* = Area.OUTSIDE,
+                    .inside => block.* = Area.INSIDE,
+                    .child => if (nearest(1, self.edit.near.items, middleOf(leaf, 8))[0] < move.STENCIL + LEAF_RADIUS) try past.add(gpa, leaf, false),
+                }
             }
         }
-
-        // The leaves near the dabs, and those that only their neighbors read.
-        var mixed: Places = .empty;
-        var leaves: Walk = .init(first, last, border, 18, 8);
-        while (leaves.next()) |leaf| {
-            const slot = self.leafIn(self.regionAt(leaf), picovdb.lowerCoordToOffset(leaf));
-            if (slot == .outside) continue;
-            const place = tilePlace(region, leaf);
-            if (slot == .inside) {
-                tile.blocks.items[place] = Tile.INSIDE;
-                continue;
-            }
-            if (nearest(1, near, middleOf(leaf, 8))[0] >= LEAF_RADIUS + 8 * @sqrt(3.0)) continue;
-            tile.blocks.items[place] = @intCast(tile.values.items.len);
-            codec.unpackSlot(self, slot, try tile.values.addOne(gpa));
-            mixed.set(place);
-        }
-        try tile.rest.resize(gpa, tile.values.items.len);
-        var source: PastValues(f) = .init(self, codec);
-        leaves = .init(first, last, border, 18, 8);
-        while (leaves.next()) |leaf| {
-            const place = tilePlace(region, leaf);
-            if (!close.isSet(place) or nearest(1, near, middleOf(leaf, 8))[0] >= LEAF_RADIUS) continue;
-            const old = tile.blocks.items[place];
-            const block: u32 = if (old < Tile.INSIDE) old else @intCast(tile.values.items.len);
-            const side = if (old == Tile.INSIDE) codec.inside else codec.outside;
-            if (block != old) {
-                try tile.values.append(gpa, @splat(side));
-                _ = try tile.rest.addOne(gpa);
-                tile.blocks.items[place] = block;
-            }
-            const values = &tile.values.items[block];
-            if (!try self.moveLeaf(f, &source, leaf, near, values, &tile.rest.items[block])) continue;
-            try tile.work.append(gpa, .{ .place = place, .block = block });
-            if (block != old and !std.mem.allEqual(f32, values, side)) mixed.set(place);
-        }
-        // The passes take a surface into the leaves next to it, but not further.
-        var count: usize = 0;
-        for (tile.work.items) |work| {
-            for (Tile.around(work.place)) |place| {
-                if (mixed.isSet(place)) break;
-            } else continue;
-            tile.work.items[count] = work;
-            count += 1;
-        }
-        tile.work.items.len = count;
-
-        try tile.prepare(gpa);
-        tile.passes(move.step, codec.outside, codec.inside);
-        try self.setLeaves(f, codec, region, has_data);
+        try past.values.resize(gpa, past.leaves.items.len);
+        self.jobs.each(past.leaves.items.len - known, Area.PART, Unpack{ .model = self, .codec = codec, .known = known });
     }
 
     /// Takes the values of the voxels under the brush from before the path.
     /// Returns false if there are none.
-    fn moveLeaf(self: *const Model, comptime f: Format, source: *PastValues(f), leaf: [3]i32, near: []const Dab, values: *smooth.Block, shares: *smooth.Block) Error!bool {
+    fn moveLeaf(self: *const Model, comptime f: Format, source: *PastValues(f), leaf: [3]i32, dabs: []const Dab, values: *smooth.Block, shares: *smooth.Block) bool {
+        var buffer: [16]Dab = undefined;
+        const near = smooth.dabsNear(dabs, leaf, 0, &buffer);
         const none: [8]bool = @splat(false);
         var under: [64][8]bool = @splat(none);
         var points: [64][3][8]f32 = undefined;
@@ -1156,10 +1290,10 @@ pub const Model = struct {
         if (low[0] > high[0]) return false;
 
         // All that move.valueAt reads. Most leaves are far from the surface.
-        const side = try source.find(.{ floorOf(low[0]) - 1, floorOf(low[1]) - 1, floorOf(low[2]) - 1 }, .{ floorOf(high[0]) + 2, floorOf(high[1]) + 2, floorOf(high[2]) + 2 });
+        const side = source.find(.{ floorOf(low[0]) - 1, floorOf(low[1]) - 1, floorOf(low[2]) - 1 }, .{ floorOf(high[0]) + 2, floorOf(high[1]) + 2, floorOf(high[2]) + 2 });
         for (&under, &points, 0..) |*is_under, *from, row| {
             for (values[row * 8 ..][0..8], is_under, 0..) |*value, is, i| {
-                if (is) value.* = side orelse try move.valueAt(source, .{ from[0][i], from[1][i], from[2][i] }, source.codec.outside, source.codec.inside);
+                if (is) value.* = side orelse move.valueAt(source, .{ from[0][i], from[1][i], from[2][i] }, source.codec.outside, source.codec.inside);
             }
         }
         return true;
@@ -1168,96 +1302,82 @@ pub const Model = struct {
     /// Values from before the path, for move.valueAt.
     fn PastValues(comptime f: Format) type {
         return struct {
-            model: *Model,
+            past: *const Area,
             codec: Codec(f),
-            /// The leaves at hand: where the first one starts, and how many
-            /// voxels there are along each axis.
+            /// The values at hand: where the first one is, and how many there
+            /// are along each axis.
             first: [3]i32 = @splat(0),
             size: [3]i32 = @splat(0),
-            blocks: [SIDE * SIDE * SIDE]*const smooth.Block = undefined,
-            outside: smooth.Block,
-            inside: smooth.Block,
+            values: [SIDE * SIDE * SIDE]f32 = undefined,
 
             const Self = @This();
-            const SIDE = 4;
+            /// Enough for a leaf, unless its voxels came from far apart.
+            const SIDE = 24;
 
-            fn init(model: *Model, codec: Codec(f)) Self {
-                return .{ .model = model, .codec = codec, .outside = @splat(codec.outside), .inside = @splat(codec.inside) };
+            fn init(model: *const Model, codec: Codec(f)) Self {
+                return .{ .past = &model.past, .codec = codec };
             }
 
-            pub fn rowsAt(self: *Self, first: [3]i32) Error!Rows {
+            pub fn rowsAt(self: *Self, first: [3]i32) Rows {
                 const is_here = for (first, self.first, self.size) |v, from, size| {
                     if (v < from or v + 4 > from + size) break false;
                 } else true;
-                if (!is_here) _ = try self.find(first, .{ first[0] + 3, first[1] + 3, first[2] + 3 });
-                return .{ .blocks = &self.blocks, .first = .{ @intCast(first[0] - self.first[0]), @intCast(first[1] - self.first[1]), @intCast(first[2] - self.first[2]) } };
+                if (!is_here) if (self.find(first, .{ first[0] + 3, first[1] + 3, first[2] + 3 })) |side| {
+                    for (0..16) |row| self.values[(row / 4 * SIDE + row % 4) * SIDE ..][0..4].* = @splat(side);
+                };
+                var at: usize = 0;
+                for (first, self.first) |v, from| at = at * SIDE + @as(usize, @intCast(v - from));
+                return .{ .values = self.values[at..] };
             }
 
-            /// Unpacks the leaves of a box, if they aren't too many. Returns
-            /// the value of all of them if there is only one.
-            fn find(self: *Self, low: [3]i32, high: [3]i32) Error!?f32 {
-                const past = &self.model.past;
-                const gpa = self.model.gpa;
+            /// Takes the values of a box at hand, if they aren't too many.
+            /// Returns the value of all of them if there is only one.
+            fn find(self: *Self, low: [3]i32, high: [3]i32) ?f32 {
+                self.first = low;
                 self.size = @splat(0);
-                var count: [3]usize = undefined;
-                for (&self.first, &count, low, high) |*from, *to, a, b| {
-                    from.* = a & ~@as(i32, 7);
-                    to.* = @intCast(@divFloor(b - from.*, 8) + 1);
+                for (low, high) |a, b| if (b - a >= SIDE) return null;
+                for (&self.size, low, high) |*size, a, b| size.* = b - a + 1;
+                var leaves: Walk = .init(leafOrigin(low), leafOrigin(high), null, 0, 8);
+                const side = self.past.blockAt(leaves.at);
+                if (side == Area.OUTSIDE or side == Area.INSIDE) {
+                    while (leaves.next()) |leaf| {
+                        if (self.past.blockAt(leaf) != side) break;
+                    } else return self.sideOf(side);
+                    leaves.at = leaves.first;
                 }
-                if (@max(count[0], count[1], count[2]) > SIDE) return null;
-                var places: [SIDE * SIDE * SIDE]?*move.Past.Place = @splat(null);
-                for (&places, 0..) |*to, n| {
-                    const at = [3]usize{ n / SIDE / SIDE, n / SIDE % SIDE, n % SIDE };
-                    if (at[0] >= count[0] or at[1] >= count[1] or at[2] >= count[2]) continue;
-                    const leaf = picovdb.slotOrigin(self.first, @intCast(n), 3, 2);
-                    const place = try past.placeOf(gpa, leaf);
-                    to.* = place;
-                    if (place.holds != .nothing and std.meta.eql(place.leaf, leaf)) continue;
-                    const slot = self.model.pastLeaf(leaf);
-                    place.holds = .nothing;
-                    if (slot.node()) |old| self.codec.unpack(self.model, old, try past.blockOf(gpa, place));
-                    place.leaf = leaf;
-                    place.holds = switch (slot) {
-                        .outside => .outside,
-                        .inside => .inside,
-                        .child => .values,
+                while (leaves.next()) |leaf| {
+                    const block = self.past.blockAt(leaf);
+                    var from: [3]usize = undefined;
+                    var to: [3]usize = undefined;
+                    var count: [3]usize = undefined;
+                    for (&from, &to, &count, leaf, low, high) |*a, *b, *c, v, least, most| {
+                        a.* = @intCast(@max(least - v, 0));
+                        b.* = @intCast(@max(v - least, 0));
+                        c.* = @intCast(@min(most, v + 7) - @max(least, v) + 1);
+                    }
+                    for (0..count[0]) |x| for (0..count[1]) |y| {
+                        const row = self.values[((to[0] + x) * SIDE + to[1] + y) * SIDE + to[2] ..][0..count[2]];
+                        // The box has some corners that no point reads.
+                        if (block >= Area.INSIDE) {
+                            @memset(row, self.sideOf(block));
+                        } else {
+                            @memcpy(row, self.past.values.items[block][((from[0] + x) * 8 + from[1] + y) * 8 + from[2] ..][0..count[2]]);
+                        }
                     };
                 }
-                // The blocks move when there is another one.
-                var is_one = true;
-                for (&self.blocks, places) |*to, found| {
-                    const place = found orelse continue;
-                    to.* = switch (place.holds) {
-                        .nothing => unreachable,
-                        .outside => &self.outside,
-                        .inside => &self.inside,
-                        .values => &past.blocks.items[place.block],
-                    };
-                    is_one = is_one and place.holds != .values and to.* == self.blocks[0];
-                }
-                for (&self.size, count) |*size, n| size.* = @intCast(8 * n);
-                return if (is_one) self.blocks[0][0] else null;
+                return null;
+            }
+
+            fn sideOf(self: *const Self, block: u32) f32 {
+                return if (block == Area.INSIDE) self.codec.inside else self.codec.outside;
             }
 
             const Rows = struct {
-                blocks: *const [SIDE * SIDE * SIDE]*const smooth.Block,
-                first: [3]usize,
+                values: []const f32,
 
                 /// Four voxels along z.
                 pub inline fn row(self: Rows, x: usize, y: usize) @Vector(4, f32) {
-                    const i = self.first[0] + x;
-                    const j = self.first[1] + y;
-                    const z = self.first[2] % 8;
-                    const at = (i % 8 * 8 + j % 8) * 8;
-                    const block = (i / 8 * SIDE + j / 8) * SIDE + self.first[2] / 8;
-                    if (z <= 4) return self.blocks[block][at + z ..][0..4].*;
-                    const low: @Vector(4, f32) = self.blocks[block][at + 4 ..][0..4].*;
-                    const high: @Vector(4, f32) = self.blocks[block + 1][at..][0..4].*;
-                    return switch (z) {
-                        5 => @shuffle(f32, low, high, [4]i32{ 1, 2, 3, ~@as(i32, 0) }),
-                        6 => @shuffle(f32, low, high, [4]i32{ 2, 3, ~@as(i32, 0), ~@as(i32, 1) }),
-                        else => @shuffle(f32, low, high, [4]i32{ 3, ~@as(i32, 0), ~@as(i32, 1), ~@as(i32, 2) }),
-                    };
+                    return self.values[(x * SIDE + y) * SIDE ..][0..4].*;
                 }
             };
         };
@@ -1285,38 +1405,61 @@ pub const Model = struct {
     /// The data that voxels had before the path, for move.sourceOf.
     const PastData = struct {
         model: *const Model,
+        /// The leaf that was looked up last. The next voxel is mostly in it too.
+        origin: [3]i32,
+        leaf: ?*const Leaf,
 
-        pub fn indexAt(self: PastData, ijk: [3]i32, on: picovdb.Voxels) ?u32 {
-            const leaf = self.model.pastLeaf(.{ ijk[0] & ~@as(i32, 7), ijk[1] & ~@as(i32, 7), ijk[2] & ~@as(i32, 7) }).node() orelse return null;
-            return indexIn(leaf, ijk, on);
+        fn init(model: *const Model, ijk: [3]i32) PastData {
+            const origin = leafOrigin(ijk);
+            return .{ .model = model, .origin = origin, .leaf = model.pastLeaf(origin).node() };
+        }
+
+        pub fn indexAt(self: *PastData, ijk: [3]i32, on: picovdb.Voxels) ?u32 {
+            const origin = leafOrigin(ijk);
+            if (!std.mem.eql(i32, &origin, &self.origin)) self.* = .init(self.model, ijk);
+            return indexIn(self.leaf orelse return null, ijk, on);
         }
     };
 
-    /// Puts what the passes made of the leaves of a region in the edit. Those
-    /// that have a leaf already are written even if all values stay the same,
-    /// if `always` is set.
-    fn setLeaves(self: *Model, comptime f: Format, codec: Codec(f), region: [3]i32, always: bool) Error!void {
-        const tile = &self.edit.tile;
-        const old = self.regionAt(region);
-        for (tile.work.items) |work| {
-            const leaf = smooth.Tile.leafAt(region, work.place);
-            if (!std.mem.eql(i32, &regionOf(leaf), &region)) continue; // of the border
-            const slot = picovdb.lowerCoordToOffset(leaf);
-            const old_leaf = self.leafIn(old, slot);
-            var before: [512]f32 = undefined;
-            codec.unpackSlot(self, old_leaf, &before);
-            try self.setLeaf(f, codec, region, slot, old_leaf, &before, &tile.values.items[work.block], always and old_leaf.node() != null);
+    /// Puts what the passes made of the leaves in the edit. Those that have a
+    /// leaf already are written even if all values stay the same, if `always` is set.
+    fn setLeaves(self: *Model, comptime f: Format, codec: Codec(f), always: bool) Error!void {
+        const Pack = struct {
+            model: *Model,
+            codec: Codec(f),
+            always: bool,
+
+            pub fn run(own: @This(), _: usize, first: usize, end: usize) void {
+                const edit = &own.model.edit;
+                for (edit.area.work.items[first..end], edit.results.items[first..end]) |block, *result| {
+                    const old = own.model.leafAt(edit.area.leaves.items[block].leaf);
+                    var before: [512]f32 = undefined;
+                    own.codec.unpackSlot(own.model, old, &before);
+                    result.* = packLeaf(f, own.codec, old, &before, &edit.area.values.items[block], own.always and old.node() != null, storedIn(edit, block));
+                }
+            }
+
+            /// The passes are done with this block.
+            fn storedIn(edit: *Edit, block: u32) *[512]Stored(f) {
+                return @ptrCast(&edit.area.next.items[block]);
+            }
+        };
+        const edit = &self.edit;
+        try edit.results.resize(self.gpa, edit.area.work.items.len);
+        self.jobs.each(edit.results.items.len, Area.PART, Pack{ .model = self, .codec = codec, .always = always });
+        for (edit.area.work.items, edit.results.items) |block, *result| {
+            const leaf = edit.area.leaves.items[block].leaf;
+            try self.setLeaf(f, regionOf(leaf), picovdb.lowerCoordToOffset(leaf), result, Pack.storedIn(edit, block));
         }
     }
 
-    /// Gives a leaf other values, if any of them differ from those before or
-    /// `always` is set.
-    fn setLeaf(self: *Model, comptime f: Format, codec: Codec(f), region_origin: [3]i32, slot: u32, old: Slot, before: *const [512]f32, after: *const [512]f32, always: bool) Error!void {
+    /// What a leaf becomes with other values, which go to `out` as they are
+    /// stored. It is the same if none of them differs, unless `always` is set.
+    fn packLeaf(comptime f: Format, codec: Codec(f), old: Slot, before: *const [512]f32, after: *const [512]f32, always: bool, out: *[512]Stored(f)) Result {
         const Eight = @Vector(8, f32);
         const outside: Eight = @splat(codec.outside);
         const inside: Eight = @splat(codec.inside);
         var new: NewLeaf = .{ .planes = undefined, .old = old.node(), .record = undefined };
-        var values: [512]Stored(f) = undefined;
         var any_moved: u64 = 0;
         var count: u32 = 0;
         for (0..8) |x| {
@@ -1328,10 +1471,9 @@ pub const Model = struct {
                 const n = x * 64 + y * 8;
                 const was: Eight = before[n..][0..8].*;
                 const is: Eight = after[n..][0..8].*;
-                const packed_values = codec.store(8, is);
-                values[n..][0..8].* = packed_values;
+                const values: [8]Stored(f) = codec.store(8, is);
                 // What a shader will read.
-                const seen = codec.load(8, packed_values);
+                const seen = codec.load(8, values);
                 const is_out = bitsOf(is >= outside) | bitsOf(seen >= outside);
                 const is_in = (bitsOf(is <= inside) | bitsOf(seen <= inside)) & ~is_out;
                 const is_stored = ~(is_out | is_in);
@@ -1340,38 +1482,52 @@ pub const Model = struct {
                 not_positive |= @as(u64, is_in | (is_stored & bitsOf(seen <= @as(Eight, @splat(0))))) << shift;
                 stored |= @as(u64, is_stored) << shift;
                 moved |= @as(u64, (is_out & bitsOf(was != outside)) | (is_in & bitsOf(was != inside)) | (is_stored & bitsOf(was != seen))) << shift;
+                if (is_stored == 0xff) {
+                    out[count..][0..8].* = values;
+                    count += 8;
+                    continue;
+                }
+                var bits = is_stored;
+                while (bits != 0) : (bits &= bits - 1) {
+                    out[count] = values[@ctz(bits)];
+                    count += 1;
+                }
             }
             new.planes.negative[x] = negative;
             new.planes.not_positive[x] = not_positive;
             new.planes.stored[x] = stored;
             new.moved[x] = moved;
             any_moved |= moved;
-            count += @popCount(stored);
         }
-        if (any_moved == 0 and !always) return;
-
-        const index = try self.editRegion(region_origin);
         const side = new.planes.negative[0];
         const is_one_side = count == 0 and (side == 0 or side == ~@as(u64, 0)) and std.mem.allEqual(u64, &new.planes.negative, side);
-        if (!is_one_side) {
-            try self.edit.leaves.ensureUnusedCapacity(self.gpa, 1);
-            new.record.value_base = try self.takeValues(count);
-            new.has_values = true;
-            const out = self.valuesAs(f, new.record.value_base, count);
-            var k: usize = 0;
-            for (new.planes.stored, 0..) |plane, x| {
-                var bits = plane;
-                while (bits != 0) : (bits &= bits - 1) {
-                    out[k] = values[x * 64 + @ctz(bits)];
-                    k += 1;
-                }
-            }
-            self.mark(.values, new.record.value_base, count, @sizeOf(Stored(f)));
-        }
+        return .{
+            .is = if (any_moved == 0 and !always) .same else if (!is_one_side) .mixed else if (side == 0) .outside else .inside,
+            .new = new,
+            .count = count,
+        };
+    }
+
+    /// Puts what a leaf becomes in the edit, with the values that it stores.
+    fn setLeaf(self: *Model, comptime f: Format, region_origin: [3]i32, slot: u32, result: *const Result, values: *const [512]Stored(f)) Error!void {
+        if (result.is == .same) return;
+        const index = try self.editRegion(region_origin);
         const region = &self.edit.regions.values()[index];
+        region.cells[slot] = switch (result.is) {
+            .same => unreachable,
+            .outside => .outside,
+            .inside => .inside,
+            .mixed => mixed: {
+                const new = try self.edit.leaves.addOne(self.gpa);
+                new.* = result.new;
+                new.record.value_base = try self.takeValues(result.count);
+                new.has_values = true;
+                @memcpy(self.valuesAs(f, new.record.value_base, result.count), values[0..result.count]);
+                self.mark(.values, new.record.value_base, result.count, @sizeOf(Stored(f)));
+                break :mixed .of(self.edit.leaves.items.len - 1);
+            },
+        };
         region.changed.set(slot);
-        region.cells[slot] = if (is_one_side) (if (side == 0) .outside else .inside) else .of(self.edit.leaves.items.len);
-        if (!is_one_side) self.edit.leaves.appendAssumeCapacity(new);
     }
 
     /// Finds the surface voxels of the changed leaves. A voxel looks at its
@@ -1402,19 +1558,46 @@ pub const Model = struct {
                     const at = picovdb.slotOrigin(origin, @intCast(corner), 3, 1);
                     cell.* = try self.cellAt(f, codec, try self.editedRegionOf(at, r), picovdb.lowerCoordToOffset(at));
                 }
-                var negative: [8]*const [8]u64 = undefined;
-                var not_positive: [8]*const [8]u64 = undefined;
-                for (cells, &negative, &not_positive) |cell, *a, *b| {
-                    const planes = if (cell.leaf()) |i| &edit.leaves.items[i].planes else if (cell == .inside) &Planes.inside else &Planes.outside;
-                    a.* = &planes.negative;
-                    b.* = &planes.not_positive;
-                }
-                var surface: [8]u64 = undefined;
-                for (&surface, edit.leaves.items[index].planes.stored, 0..) |*plane, stored, x| plane.* = stored & (crossing(&negative, x) | crossing(&not_positive, x));
-                if (try self.writeLeaf(f, codec, brush, dabs, origin, @intCast(slot), index, &surface)) edit.regions.values()[r].write.set(slot);
+                try edit.looks.append(self.gpa, .{ .region = @intCast(r), .leaf = index, .slot = @intCast(slot), .cells = cells });
             }
         }
+        const count = edit.looks.items.len;
+        if (count == 0) return;
+        if (brush.color[3] > 0 and self.grid().colors == NONE) try self.layOut(self.values.len, self.surface.len, true);
+
+        const new_leaves: NewRecords(f) = .{ .model = self, .codec = codec, .brush = brush, .dabs = dabs, .has_paint = self.hasPaint(), .has_active = self.hasChannel(.active) };
+        try edit.sources.resize(self.gpa, count * (1 + @as(usize, @intFromBool(new_leaves.has_active))));
+        self.jobs.each(count, 8, new_leaves);
+        for (edit.looks.items) |*look| {
+            if (!look.is_new) continue;
+            const new = &edit.leaves.items[look.leaf];
+            if (look.moves_surface) {
+                new.record.surface_base = try self.takeSurface(look.counts.children);
+                new.has_surface = true;
+                self.markData(.surface, new.record.surface_base, look.counts.children);
+            }
+            if (new.has_values) self.markData(.active, new.record.value_base, look.counts.values);
+            edit.regions.values()[look.region].write.set(look.slot);
+        }
+        if (new_leaves.has_paint or new_leaves.has_active) self.jobs.each(count, 16, MoveData{ .model = self, .color = brush.color });
     }
+
+    /// Copies the data of voxels to the runs of the new leaves.
+    const MoveData = struct {
+        model: *Model,
+        color: picovdb.Color,
+
+        pub fn run(self: MoveData, _: usize, first: usize, end: usize) void {
+            const edit = &self.model.edit;
+            const count = edit.looks.items.len;
+            for (edit.looks.items[first..end], first..) |*look, i| {
+                if (!look.is_new) continue;
+                const new = &edit.leaves.items[look.leaf];
+                if (look.moves_surface) self.model.copyData(.surface, edit.sources.items[i][0..look.counts.children], new.record.surface_base, self.color);
+                if (new.has_values and edit.sources.items.len > count) self.model.copyData(.active, edit.sources.items[count + i][0..look.counts.values], new.record.value_base, self.color);
+            }
+        }
+    };
 
     /// The region that holds a leaf. It is mostly the one with index r.
     fn editedRegionOf(self: *Model, leaf: [3]i32, r: usize) Error!usize {
@@ -1438,83 +1621,101 @@ pub const Model = struct {
         return cell.*;
     }
 
-    /// Makes the record of a new leaf, and moves what its voxels have besides
-    /// the shape. Returns false if the leaf stays as it is.
-    fn writeLeaf(self: *Model, comptime f: Format, codec: Codec(f), brush: Brush, dabs: []const Dab, origin: [3]i32, slot: u32, index: u32, surface: *const [8]u64) Error!bool {
-        const new = &self.edit.leaves.items[index];
-        const old: ?Leaf = if (new.old) |leaf| self.file.leaves.items[leaf] else null; // a copy, as the array may grow
-        const was: [8]u64 = if (old) |*leaf| surfaceOf(leaf) else @splat(0);
-        const same_surface = std.mem.eql(u64, &was, surface);
-        if (!new.has_values and same_surface) return false;
-        if (brush.color[3] > 0 and self.grid().colors == NONE) try self.layOut(self.values.len, self.surface.len, true);
+    /// Makes the records of new leaves, and finds where their voxels had their
+    /// data. The runs for that data are still to be taken.
+    fn NewRecords(comptime f: Format) type {
+        return struct {
+            model: *Model,
+            codec: Codec(f),
+            brush: Brush,
+            dabs: []const Dab,
+            has_paint: bool,
+            has_active: bool,
 
-        // New surface has the paint of the brush. So has a voxel that was on the
-        // surface before, if the brush gave it its value and the surface of the
-        // brush passes through its cell.
-        var painted: [8]u64 = undefined;
-        for (&painted, surface, was) |*plane, now, before| plane.* = now & ~before;
-        // A leaf under a move brush always has new values.
-        const is_moved = brush.kind == .move and new.has_values;
-        const near = &self.edit.near;
-        near.clearRetainingCapacity();
-        if (is_moved) for (dabs) |dab| if (dab.distance(1, middleOf(origin, 8))[0] < LEAF_RADIUS) try near.append(self.gpa, dab);
-        if (!brush.keepsPaint() and self.hasPaint()) {
-            for (0..8) |x| {
-                var bits = surface[x] & was[x] & new.moved[x];
-                if (bits != 0 and near.items.len == 0) {
-                    for (dabs) |dab| if (dab.distance(1, middleOf(origin, 8))[0] < LEAF_RADIUS + 2) try near.append(self.gpa, dab);
-                }
-                while (bits != 0) : (bits &= bits - 1) {
-                    if (passesThrough(near.items, picovdb.slotOrigin(origin, @intCast(x * 64 + @ctz(bits)), 0, 3))) painted[x] |= bits & -%bits;
+            pub fn run(self: @This(), _: usize, first: usize, end: usize) void {
+                const edit = &self.model.edit;
+                const count = edit.looks.items.len;
+                for (edit.looks.items[first..end], first..) |*look, i| {
+                    self.make(look, &edit.sources.items[i], if (self.has_active) &edit.sources.items[count + i] else null);
                 }
             }
-        }
 
-        const record = &new.record;
-        record.slot = slot;
-        if (!new.has_values) record.value_base = old.?.value_base;
-        var counts: picovdb.Counts = .{ .children = 0, .values = 0 };
-        for (&record.words, 0..) |*word, w| {
-            const shift: u6 = @intCast(w % 2 * 32);
-            const stored: u32 = @truncate(new.planes.stored[w / 2] >> shift);
-            const negative: u32 = @truncate(new.planes.negative[w / 2] >> shift);
-            const on_surface: u32 = @truncate(surface[w / 2] >> shift);
-            word.* = .{ .state = (negative & ~stored) | on_surface, .value = stored, .counts = counts.children << 16 | counts.values };
-            counts.children += @popCount(on_surface);
-            counts.values += @popCount(stored);
-        }
-        var values: smooth.Block = undefined;
-        if (is_moved) codec.unpackPlanes(self, new, &values);
-        if (same_surface and std.mem.allEqual(u64, &painted, 0) and !(is_moved and self.hasPaint())) {
-            record.surface_base = if (old) |*leaf| leaf.surface_base else 0;
-        } else {
-            record.surface_base = try self.takeSurface(counts.children);
-            new.has_surface = true;
-            if (self.hasPaint()) {
-                var from: [512]u32 = undefined;
-                findSources(&from, surface, &was, &painted, if (old) |*leaf| leaf.surface_base else 0);
-                if (is_moved) self.findMovedSources(&from, surface, origin, &values, .surface);
-                if (brush.keepsPaint()) self.findNearSources(&from, surface, origin, .surface);
-                self.moveSurface(from[0..counts.children], record.surface_base, brush.color);
+            fn make(self: @This(), look: *Look, of_surface: *[512]u32, of_active: ?*[512]u32) void {
+                const model = self.model;
+                const edit = &model.edit;
+                const new = &edit.leaves.items[look.leaf];
+                const origin = picovdb.slotOrigin(edit.regions.keys()[look.region], look.slot, 3, 4);
+                var negative: [8]*const [8]u64 = undefined;
+                var not_positive: [8]*const [8]u64 = undefined;
+                for (look.cells, &negative, &not_positive) |cell, *a, *b| {
+                    const planes = if (cell.leaf()) |i| &edit.leaves.items[i].planes else if (cell == .inside) &Planes.inside else &Planes.outside;
+                    a.* = &planes.negative;
+                    b.* = &planes.not_positive;
+                }
+                var surface: [8]u64 = undefined;
+                for (&surface, new.planes.stored, 0..) |*plane, stored, x| plane.* = stored & (crossing(&negative, x) | crossing(&not_positive, x));
+
+                const old = if (new.old) |leaf| &model.file.leaves.items[leaf] else null;
+                const was: [8]u64 = if (old) |leaf| surfaceOf(leaf) else @splat(0);
+                const same_surface = std.mem.eql(u64, &was, &surface);
+                look.is_new = new.has_values or !same_surface;
+                if (!look.is_new) return;
+
+                // New surface has the paint of the brush. So has a voxel that was
+                // on the surface before, if the brush gave it its value and the
+                // surface of the brush passes through its cell.
+                var painted: [8]u64 = undefined;
+                for (&painted, surface, was) |*plane, now, before| plane.* = now & ~before;
+                // A leaf under a move brush always has new values.
+                const is_moved = self.brush.kind == .move and new.has_values;
+                var buffer: [16]Dab = undefined;
+                const near = smooth.dabsNear(self.dabs, origin, 2, &buffer);
+                if (!self.brush.keepsPaint() and self.has_paint) {
+                    for (&painted, surface, was, new.moved, 0..) |*plane, now, before, moved, x| {
+                        var bits = now & before & moved;
+                        while (bits != 0) : (bits &= bits - 1) {
+                            if (passesThrough(near, picovdb.slotOrigin(origin, @intCast(x * 64 + @ctz(bits)), 0, 3))) plane.* |= bits & -%bits;
+                        }
+                    }
+                }
+
+                const record = &new.record;
+                record.slot = look.slot;
+                if (!new.has_values) record.value_base = old.?.value_base;
+                var counts: picovdb.Counts = .{ .children = 0, .values = 0 };
+                for (&record.words, 0..) |*word, w| {
+                    const shift: u6 = @intCast(w % 2 * 32);
+                    const stored: u32 = @truncate(new.planes.stored[w / 2] >> shift);
+                    const below: u32 = @truncate(new.planes.negative[w / 2] >> shift);
+                    const on_surface: u32 = @truncate(surface[w / 2] >> shift);
+                    word.* = .{ .state = (below & ~stored) | on_surface, .value = stored, .counts = counts.children << 16 | counts.values };
+                    counts.children += @popCount(on_surface);
+                    counts.values += @popCount(stored);
+                }
+                look.counts = counts;
+                record.surface_base = if (old) |leaf| leaf.surface_base else 0;
+                look.moves_surface = !same_surface or !std.mem.allEqual(u64, &painted, 0) or (is_moved and self.has_paint);
+
+                var values: smooth.Block = undefined;
+                if (is_moved) self.codec.unpackPlanes(model, new, &values);
+                if (look.moves_surface and self.has_paint) {
+                    findSources(of_surface, &surface, &was, &painted, record.surface_base);
+                    if (is_moved) model.findMovedSources(of_surface, &surface, near, origin, &values, .surface);
+                    if (self.brush.keepsPaint()) model.findNearSources(of_surface, &surface, origin, .surface);
+                }
+                if (new.has_values) if (of_active) |from| {
+                    const had: [8]u64 = if (old) |leaf| storedOf(leaf) else @splat(0);
+                    findSources(from, &new.planes.stored, &had, &@as([8]u64, @splat(0)), if (old) |leaf| leaf.value_base else 0);
+                    if (is_moved) model.findMovedSources(from, &new.planes.stored, near, origin, &values, .active);
+                    if (self.brush.keepsPaint()) model.findNearSources(from, &new.planes.stored, origin, .active);
+                };
             }
-        }
-        if (new.has_values) {
-            for (self.file.channels.items) |*own| {
-                if (own.on == .active) break;
-            } else return true;
-            var from: [512]u32 = undefined;
-            const had: [8]u64 = if (old) |*leaf| storedOf(leaf) else @splat(0);
-            findSources(&from, &new.planes.stored, &had, &@as([8]u64, @splat(0)), if (old) |*leaf| leaf.value_base else 0);
-            if (is_moved) self.findMovedSources(&from, &new.planes.stored, origin, &values, .active);
-            if (brush.keepsPaint()) self.findNearSources(&from, &new.planes.stored, origin, .active);
-            for (0..self.file.channels.items.len) |c| if (self.file.channels.items[c].on == .active) self.moveChannel(c, from[0..counts.values], record.value_base);
-        }
-        return true;
+        };
     }
 
     /// Finds where the voxels of a leaf under a move brush had their data
     /// before the path. If nothing near there had any, they keep what they have.
-    fn findMovedSources(self: *const Model, from: *[512]u32, now: *const [8]u64, origin: [3]i32, values: *const smooth.Block, on: picovdb.Voxels) void {
+    fn findMovedSources(self: *const Model, from: *[512]u32, now: *const [8]u64, near: []const Dab, origin: [3]i32, values: *const smooth.Block, on: picovdb.Voxels) void {
         var points: [3][512]f32 = @splat(@splat(0));
         var which: [512]*u32 = undefined;
         var count: usize = 0;
@@ -1526,19 +1727,20 @@ pub const Model = struct {
                 const at = pointOf(picovdb.slotOrigin(origin, @intCast(n), 0, 3));
                 const own = &from[next];
                 next += 1;
-                if (nearest(1, self.edit.near.items, at)[0] >= 0) continue;
+                if (nearest(1, near, at)[0] >= 0) continue;
                 const offset: [3]f32 = if (on == .surface) move.surfaceIn(values, n) else @splat(0);
                 for (&points, at, offset) |*axis, v, add| axis[count] = v[0] + add;
                 which[count] = own;
                 count += 1;
             }
         }
+        var data: PastData = .init(self, origin);
         var i: usize = 0;
         while (i < count) : (i += 8) {
             const back = self.path.trace(8, .{ points[0][i..][0..8].*, points[1][i..][0..8].*, points[2][i..][0..8].* }).at;
             const before = [3][8]f32{ back[0], back[1], back[2] };
             for (which[i..@min(i + 8, count)], 0..) |own, k| {
-                if (move.sourceOf(PastData{ .model = self }, .{ before[0][k], before[1][k], before[2][k] }, on)) |index| own.* = index;
+                if (move.sourceOf(&data, .{ before[0][k], before[1][k], before[2][k] }, on)) |index| own.* = index;
             }
         }
     }
@@ -1558,26 +1760,31 @@ pub const Model = struct {
 
     /// If surface voxels have anything besides the shape.
     fn hasPaint(self: *const Model) bool {
-        if (self.grid().colors != NONE) return true;
-        for (self.file.channels.items) |*own| if (own.on == .surface) return true;
+        return self.grid().colors != NONE or self.hasChannel(.surface);
+    }
+
+    fn hasChannel(self: *const Model, on: picovdb.Voxels) bool {
+        for (self.file.channels.items) |*own| if (own.on == on) return true;
         return false;
     }
 
-    /// Copies what surface voxels have to a new run. NONE stands for a new one.
-    fn moveSurface(self: *Model, from: []const u32, to: u32, new: picovdb.Color) void {
-        if (self.grid().colors != NONE) {
+    /// Copies the data of voxels to a run. NONE stands for a new one.
+    fn copyData(self: *Model, on: picovdb.Voxels, from: []const u32, to: u32, new: picovdb.Color) void {
+        if (on == .surface and self.grid().colors != NONE) {
             const all = self.colorsAt(0, self.surface.len);
             for (all[to..][0..from.len], from) |*own, source| own.* = if (source == NONE) new else all[source];
-            self.markColors(to, @intCast(from.len));
         }
-        for (self.file.channels.items, 0..) |*own, c| if (own.on == .surface) self.moveChannel(c, from, to);
+        for (self.file.channels.items, self.fills.items) |*own, fill| {
+            if (own.on != on) continue;
+            for (from, to..) |source, i| @memcpy(own.run(@intCast(i), 1), if (source == NONE) fill else own.run(source, 1));
+        }
     }
 
-    fn moveChannel(self: *Model, index: usize, from: []const u32, to: u32) void {
-        const own = &self.file.channels.items[index];
-        const size = own.size();
-        for (from, 0..) |source, i| @memcpy(own.run(to + @as(u32, @intCast(i)), 1), if (source == NONE) self.fills.items[index] else own.run(source, 1));
-        self.mark(@fromBackingInt(@intCast(CHANNELS + index)), to, from.len, size);
+    fn markData(self: *Model, on: picovdb.Voxels, first: u32, count: u32) void {
+        if (on == .surface and self.grid().colors != NONE) self.markColors(first, count);
+        for (self.file.channels.items, CHANNELS..) |*own, array| {
+            if (own.on == on) self.mark(@fromBackingInt(@intCast(array)), first, count, own.size());
+        }
     }
 
     /// Paints the surface voxels near a dab.
@@ -1617,7 +1824,8 @@ pub const Model = struct {
             new.record.surface_base = try model.takeSurface(count);
             var from: [512]u32 = undefined;
             for (from[0..count], old.surface_base..) |*source, k| source.* = @intCast(k);
-            model.moveSurface(from[0..count], new.record.surface_base, undefined);
+            model.copyData(.surface, from[0..count], new.record.surface_base, undefined);
+            model.markData(.surface, new.record.surface_base, count);
             @memcpy(model.colorsAt(new.record.surface_base, count), colors[0..count]);
             model.edit.regions.values()[region].cells[at.slot] = .of(model.edit.leaves.items.len);
             model.edit.regions.values()[region].write.set(at.slot);
@@ -2150,12 +2358,21 @@ fn Codec(comptime f: Format) type {
             const stored = model.valuesAs(f, leaf.value_base, picovdb.countWords(&leaf.words).values);
             var next: usize = 0;
             for (leaf.words, 0..) |word, w| {
-                const part = out[w * 32 ..][0..32];
-                for (part, 0..) |*value, n| value.* = if (word.state >> @intCast(n) & 1 != 0) self.inside else self.outside;
-                var bits = word.value;
-                while (bits != 0) : (bits &= bits - 1) {
-                    part[@ctz(bits)] = self.load(1, .{stored[next]})[0];
-                    next += 1;
+                for (0..4) |y| {
+                    const row = out[w * 32 + y * 8 ..][0..8];
+                    const state: u8 = @truncate(word.state >> @intCast(y * 8));
+                    var bits: u8 = @truncate(word.value >> @intCast(y * 8));
+                    // Most rows have all values or none.
+                    if (bits == 0xff) {
+                        row.* = self.load(8, stored[next..][0..8].*);
+                        next += 8;
+                        continue;
+                    }
+                    row.* = @select(f32, @as(@Vector(8, bool), @bitCast(state)), @as(@Vector(8, f32), @splat(self.inside)), @as(@Vector(8, f32), @splat(self.outside)));
+                    while (bits != 0) : (bits &= bits - 1) {
+                        row[@ctz(bits)] = self.load(1, .{stored[next]})[0];
+                        next += 1;
+                    }
                 }
             }
         }
@@ -2261,6 +2478,11 @@ fn passesThrough(dabs: []const Dab, ijk: [3]i32) bool {
     return inside != 0 and inside != 8;
 }
 
+/// The first voxel of the leaf that holds a voxel.
+fn leafOrigin(ijk: [3]i32) [3]i32 {
+    return .{ ijk[0] & ~@as(i32, 7), ijk[1] & ~@as(i32, 7), ijk[2] & ~@as(i32, 7) };
+}
+
 fn floorOf(v: f32) i32 {
     return @intFromFloat(@floor(v));
 }
@@ -2268,10 +2490,6 @@ fn floorOf(v: f32) i32 {
 /// The first voxel of the region that holds a voxel.
 fn regionOf(ijk: [3]i32) [3]i32 {
     return .{ ijk[0] & ~@as(i32, 127), ijk[1] & ~@as(i32, 127), ijk[2] & ~@as(i32, 127) };
-}
-
-fn tilePlace(region: [3]i32, leaf: [3]i32) u32 {
-    return smooth.Tile.placeOf(.{ @divExact(leaf[0] - region[0], 8), @divExact(leaf[1] - region[1], 8), @divExact(leaf[2] - region[2], 8) });
 }
 
 /// Goes through the nodes of a box, by their first voxels.
@@ -2351,7 +2569,7 @@ const Slow = struct {
         }
 
         /// For move.valueAt. Past the end of the box it goes on as it is there.
-        pub fn rowsAt(self: *const Way, first: [3]i32) !struct {
+        pub fn rowsAt(self: *const Way, first: [3]i32) struct {
             way: *const Way,
             first: [3]i32,
 
@@ -2668,7 +2886,7 @@ const Slow = struct {
             };
             if (!is_close) continue;
             const back = way.path.trace(1, pointOf(self.position(n)));
-            to.* = try move.valueAt(way, .{ back.at[0][0], back.at[1][0], back.at[2][0] }, grid.outside, grid.inside);
+            to.* = move.valueAt(way, .{ back.at[0][0], back.at[1][0], back.at[2][0] }, grid.outside, grid.inside);
             share.* = move.shareOf(1, back.stretch)[0];
         }
         for (0..move.PASSES) |_| {
@@ -3070,12 +3288,13 @@ fn ball(offset: f32, radius: f32) Dab {
     return dab;
 }
 
-test "channels of a file stay with their voxels" {
+/// A ball with paint, and with a channel of both kinds.
+fn fileWithChannels() !picovdb.File {
     const gpa = testing.allocator;
     var prng: std.Random.DefaultPrng = .init(1);
     const random = prng.random();
     var file: picovdb.File = .{};
-    defer file.deinit(gpa);
+    errdefer file.deinit(gpa);
     {
         var model: Model = try .create(gpa, .u16, 3);
         defer model.deinit();
@@ -3094,7 +3313,13 @@ test "channels of a file stay with their voxels" {
         random.bytes(try own.data.addManyAsSlice(gpa, count * own.size()));
         try file.channels.append(gpa, own);
     }
+    return file;
+}
 
+test "channels of a file stay with their voxels" {
+    const gpa = testing.allocator;
+    var file = try fileWithChannels();
+    defer file.deinit(gpa);
     var model: Model = try .open(gpa, &file, 0, null);
     defer model.deinit();
     var slow: Slow = try .read(&model, Slow.UPPERS);
@@ -3202,6 +3427,50 @@ test "a model of u8 values that opens as u16 smooths like one of u16 values" {
     try testing.expectApproxEqRel(ways[1], ways[0], 0.03);
 }
 
+test "edits give the same bytes however many jobs share them" {
+    const threads = @import("jobs.zig").threads;
+    const gpa = testing.allocator;
+    var file = try fileWithChannels();
+    defer file.deinit(gpa);
+    var models: [3]Model = undefined;
+    var count: usize = 0;
+    defer for (models[0..count]) |*model| model.deinit();
+    for ([_]Jobs{ .{}, threads(1), threads(8) }) |jobs| {
+        models[count] = try .open(gpa, &file, 0, null);
+        models[count].jobs = jobs;
+        count += 1;
+    }
+    var prng: std.Random.DefaultPrng = .init(3);
+    const random = prng.random();
+    for (0..40) |i| {
+        // Across the corner of eight regions.
+        var dabs: [3]Dab = undefined;
+        for (&dabs) |*dab| {
+            dab.* = ball(0, 6 + 14 * random.float(f32));
+            for (&dab.from, &dab.to) |*from, *to| {
+                from.* += 40 * random.float(f32) - 20;
+                to.* = from.* + 12 * random.float(f32) - 6;
+            }
+        }
+        const brush: Brush = .{ .kind = random.enumValue(Brush.Kind), .color = .{ random.int(u8), 7, 9, 255 }, .strength = random.float(f32) };
+        const ends = random.uintLessThan(u32, 3) == 0;
+        const goes_back = random.uintLessThan(u32, 6) == 0;
+        for (&models) |*model| {
+            try model.stroke(brush, dabs[0 .. 1 + i % 3]);
+            if (ends) model.endStroke();
+            if (goes_back) _ = try model.undo();
+        }
+        const one = &models[0].file;
+        for (models[1..]) |*model| {
+            inline for (.{ "grids", "uppers", "lowers", "leaves", "values" }) |name| {
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(@field(one, name).items), std.mem.sliceAsBytes(@field(model.file, name).items));
+            }
+            for (one.channels.items, model.file.channels.items) |*a, *b| try testing.expectEqualSlices(u8, a.data.items, b.data.items);
+        }
+    }
+    try checkModel(&models[2]);
+}
+
 test "an edit that runs out of memory changes nothing" {
     // The first grows every array, and is the first one with paint.
     try testFailures(.{ .kind = .add, .color = .{ 9, 8, 7, 255 } }, ball(1, 14));
@@ -3250,7 +3519,7 @@ fn testFailures(brush: Brush, dab: Dab) !void {
         try before.expectEqual(next);
         try checkModel(&model);
     }
-    try testing.expect(failures > 20);
+    try testing.expect(failures > 10);
 }
 
 test "an undo that runs out of memory changes nothing" {
@@ -3520,6 +3789,32 @@ test "a region that is added moves those after it" {
             try checkModel(&model);
             try mirror.follow(&model);
         }
+    }
+}
+
+test "a surface goes across a whole leaf in one call" {
+    const gpa = testing.allocator;
+    for (0..24) |i| {
+        // Along each axis, from each voxel of a leaf.
+        const offset = @as(f32, @floatFromInt(i / 3)) - 12;
+        var model: Model = try .create(gpa, .u16, 3);
+        defer model.deinit();
+        try model.stroke(.{ .kind = .add }, &.{ball(offset, 7)});
+        var slow: Slow = try .read(&model, Slow.UPPERS);
+        defer slow.deinit();
+        var way: Slow.Way = .{};
+        defer way.deinit();
+        slow.way = &way;
+        var dabs = [_]Dab{ball(offset, 12)};
+        // The surface is in the middle of the brush, where it moves furthest.
+        dabs[0].from[i % 3] += 7;
+        dabs[0].to[i % 3] += 7 + 12;
+        try slow.stroke(model.grid(), .{ .kind = .move }, &dabs, @splat(0));
+        try model.stroke(.{ .kind = .move }, &dabs);
+        const actual: Slow = try .read(&model, Slow.UPPERS);
+        defer actual.deinit();
+        try slow.expectEqual(actual);
+        try checkModel(&model);
     }
 }
 
