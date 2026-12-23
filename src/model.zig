@@ -32,6 +32,7 @@ const Stored = picovdb.Stored;
 const Leaf = picovdb.Leaf;
 const Lower = picovdb.Lower;
 const LowerMask = picovdb.LowerMask;
+const Walk = picovdb.Walk;
 const NONE = picovdb.NONE;
 const lesser = picovdb.lesser;
 const greater = picovdb.greater;
@@ -2312,39 +2313,6 @@ fn floorOf(v: f32) i32 {
 fn regionOf(ijk: [3]i32) [3]i32 {
     return .{ ijk[0] & ~@as(i32, 127), ijk[1] & ~@as(i32, 127), ijk[2] & ~@as(i32, 127) };
 }
-
-/// Goes through the nodes of a box, by their first voxels.
-const Walk = struct {
-    first: [3]i32,
-    last: [3]i32,
-    at: [3]i32,
-    /// Voxels of a node per axis.
-    size: i32,
-
-    /// The nodes from first to last. If there is a corner, only those of the
-    /// `side` nodes per axis that start there.
-    fn init(first: [3]i32, last: [3]i32, corner: ?[3]i32, side: i32, size: i32) Walk {
-        var walk: Walk = .{ .first = first, .last = last, .at = undefined, .size = size };
-        if (corner) |from| for (&walk.first, &walk.last, from) |*low, *high, v| {
-            low.* = @max(low.*, v);
-            high.* = @min(high.*, v + (side - 1) * size);
-        };
-        walk.at = walk.first;
-        return walk;
-    }
-
-    fn next(self: *Walk) ?[3]i32 {
-        for (self.at, self.last) |at, last| if (at > last) return null;
-        const here = self.at;
-        self.at[2] += self.size;
-        for ([2]usize{ 2, 1 }) |axis| {
-            if (self.at[axis] <= self.last[axis]) break;
-            self.at[axis] = self.first[axis];
-            self.at[axis - 1] += self.size;
-        }
-        return here;
-    }
-};
 
 /// The first and the last node of 2^bits voxels per axis that can have voxels
 /// this near to a dab, by their first voxels.

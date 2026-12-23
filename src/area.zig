@@ -45,6 +45,8 @@ pub const Area = struct {
 
     /// A leaf with a border of one voxel.
     pub const Wide = [10 * 10 * 10]f32;
+    /// Leaves that are all outside, and all inside.
+    pub const Sides = [2]Block;
 
     pub fn deinit(self: *Area, gpa: Allocator) void {
         inline for (comptime std.meta.fieldNames(Area)) |name| @field(self, name).deinit(gpa);
@@ -129,9 +131,10 @@ pub const Area = struct {
 
             pub fn run(own: @This(), _: usize, first: usize, end: usize) void {
                 const area = own.area;
+                const sides: Sides = .{ @splat(own.outside), @splat(own.inside) };
                 var wide: Wide = undefined;
                 for (area.work.items[first..end]) |block| {
-                    area.widen(block, own.outside, own.inside, &wide);
+                    area.widen(block, &sides, &wide);
                     const next = &area.next.items[block];
                     const rest = &area.rest.items[block];
                     for (0..64) |row| {
@@ -158,8 +161,7 @@ pub const Area = struct {
     }
 
     /// The values of a block with a border from those around it.
-    pub fn widen(self: *const Area, own: u32, outside: f32, inside: f32, wide: *Wide) void {
-        const sides = [2]Block{ @splat(outside), @splat(inside) };
+    pub fn widen(self: *const Area, own: u32, sides: *const Sides, wide: *Wide) void {
         var blocks: [27]*const Block = undefined;
         for (&blocks, self.leaves.items[own].around) |*to, from| to.* = switch (from) {
             OUTSIDE => &sides[0],

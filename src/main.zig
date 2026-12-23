@@ -132,7 +132,7 @@ fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []cons
     var file: picovdb.File = .{};
     defer file.deinit(allocator);
     convertNanoVDB(allocator, buffer, &file, format) catch |err| fatal("could not convert '{s}': {t}", .{ src_path, err });
-    picovdb.addLevels(allocator, &file, max_levels) catch |err| fatal("could not add levels to '{s}': {t}", .{ src_path, err });
+    picovdb.addLevels(allocator, .{}, &file, max_levels) catch |err| fatal("could not add levels to '{s}': {t}", .{ src_path, err });
     try writeFile(io, allocator, dst_path, &file);
 }
 
@@ -156,7 +156,7 @@ fn levelsCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const
     defer allocator.free(buffer);
     var file = picovdb.decode(allocator, buffer) catch |err| fatal("could not read '{s}': {t}", .{ src_path, err });
     defer file.deinit(allocator);
-    picovdb.addLevels(allocator, &file, max_levels) catch |err| fatal("could not add levels to '{s}': {t}", .{ src_path, err });
+    picovdb.addLevels(allocator, .{}, &file, max_levels) catch |err| fatal("could not add levels to '{s}': {t}", .{ src_path, err });
     try writeFile(io, allocator, dst_path, &file);
 }
 
@@ -254,7 +254,7 @@ fn meshCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const u
     }) catch |err| fatal("mesh conversion failed: {t}", .{err});
 
     std.debug.print("Voxelized: {} active voxels, {} surface voxels\n", .{ stats.active_voxels, stats.surface_voxels });
-    picovdb.addLevels(allocator, &file, max_levels) catch |err| fatal("could not add levels: {t}", .{err});
+    picovdb.addLevels(allocator, .{}, &file, max_levels) catch |err| fatal("could not add levels: {t}", .{err});
     try writeFile(io, allocator, dst_path, &file);
 }
 

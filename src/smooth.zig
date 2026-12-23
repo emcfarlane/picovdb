@@ -152,9 +152,10 @@ const First = struct {
     inside: f32,
 
     pub fn run(self: First, _: usize, first: usize, end: usize) void {
+        const sides: Area.Sides = .{ @splat(self.outside), @splat(self.inside) };
         var wide: Area.Wide = undefined;
         for (self.area.work.items[first..end]) |block| {
-            self.area.widen(block, self.outside, self.inside, &wide);
+            self.area.widen(block, &sides, &wide);
             self.leaf(&wide, self.area.leaves.items[block].leaf, &self.area.next.items[block], &self.area.rest.items[block]);
         }
     }

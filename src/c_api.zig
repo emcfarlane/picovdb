@@ -261,7 +261,7 @@ fn meshToGrid(vertices: []const f32, triangles: []const u32, opts: *const MeshTo
         error.OutOfMemory => ERROR_OOM,
     };
 
-    picovdb.addLevels(gpa, &file, opts.max_levels) catch |err| return mapError(err);
+    picovdb.addLevels(gpa, .{}, &file, opts.max_levels) catch |err| return mapError(err);
     const encoded = picovdb.encode(gpa, &file, .gzip) catch |err| return mapError(err);
     out.* = .{
         .data = encoded.ptr,
@@ -349,7 +349,7 @@ fn save(models: []const *const picovdb.Model, names: []const [*:0]const u8, max_
     var file: picovdb.File = .{};
     defer file.deinit(gpa);
     for (models, names) |model, name| try model.save(&file, std.mem.span(name));
-    try picovdb.addLevels(gpa, &file, max_levels);
+    try picovdb.addLevels(gpa, .{}, &file, max_levels);
     return picovdb.encode(gpa, &file, .gzip);
 }
 

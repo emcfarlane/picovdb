@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
 const gpu = @import("gen/gpu.zig");
+const codec = @import("codec.zig");
 const pvdb = @import("gen/file.zig");
 
 pub const Format = gpu.Format;
@@ -479,12 +480,16 @@ pub const Box = struct {
 
     /// Adds the voxels of a leaf that have a value.
     pub fn addLeaf(self: *Box, origin: [3]i32, leaf: *const Leaf) void {
+        self.addVoxels(origin, &codec.storedOf(leaf));
+    }
+
+    /// Adds voxels of a leaf: one word per x, with 8 bits per y.
+    pub fn addVoxels(self: *Box, origin: [3]i32, voxels: *const [8]u64) void {
         // One bit per y and z, then one per z.
         var plane: u64 = 0;
         var low: i32 = 8;
         var high: i32 = -1;
-        for (0..8) |x| {
-            const values = leaf.words[2 * x].value | @as(u64, leaf.words[2 * x + 1].value) << 32;
+        for (voxels, 0..) |values, x| {
             if (values == 0) continue;
             plane |= values;
             low = @min(low, @as(i32, @intCast(x)));
@@ -498,6 +503,39 @@ pub const Box = struct {
             .{ origin[0] + low, origin[1] + @ctz(plane) / 8, origin[2] + @ctz(row) },
             .{ origin[0] + high, origin[1] + (63 - @clz(plane)) / 8, origin[2] + (63 - @clz(row)) },
         );
+    }
+};
+
+/// Goes through the nodes of a box, by their first voxels.
+pub const Walk = struct {
+    first: [3]i32,
+    last: [3]i32,
+    at: [3]i32,
+    /// Voxels of a node per axis.
+    size: i32,
+
+    /// The nodes from first to last. If there is a corner, only those of the
+    /// `side` nodes per axis that start there.
+    pub fn init(first: [3]i32, last: [3]i32, corner: ?[3]i32, side: i32, size: i32) Walk {
+        var walk: Walk = .{ .first = first, .last = last, .at = undefined, .size = size };
+        if (corner) |from| for (&walk.first, &walk.last, from) |*low, *high, v| {
+            low.* = @max(low.*, v);
+            high.* = @min(high.*, v + (side - 1) * size);
+        };
+        walk.at = walk.first;
+        return walk;
+    }
+
+    pub fn next(self: *Walk) ?[3]i32 {
+        for (self.at, self.last) |at, last| if (at > last) return null;
+        const here = self.at;
+        self.at[2] += self.size;
+        for ([2]usize{ 2, 1 }) |axis| {
+            if (self.at[axis] <= self.last[axis]) break;
+            self.at[axis] = self.first[axis];
+            self.at[axis - 1] += self.size;
+        }
+        return here;
     }
 };
 
