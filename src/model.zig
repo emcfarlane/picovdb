@@ -94,6 +94,9 @@ const CHANNELS = std.enums.values(Array).len;
 /// Bytes of an array that changed.
 pub const Range = extern struct { array: u32, offset: usize, len: usize };
 
+/// The most bytes that steps to undo take, if the caller doesn't say.
+pub const UNDO_LIMIT = 64 << 20;
+
 pub const Model = struct {
     gpa: Allocator,
     /// The arrays, with one grid. Only this file writes to them, as changes are
@@ -103,9 +106,9 @@ pub const Model = struct {
     fills: std.ArrayList([]u8) = .empty,
 
     /// Room for the values, for what surface voxels have, and for leaves.
-    values: Room = .init(16, 0),
-    surface: Room = .init(8, 0),
-    leaves: Room = .init(64, 0),
+    values: Room = .{ .step = 16 },
+    surface: Room = .{ .step = 8 },
+    leaves: room.Runs = .{ .step = 32 },
     /// Lower nodes in use. The array holds more.
     lower_count: u32 = 0,
 
@@ -128,7 +131,7 @@ pub const Model = struct {
     past: move.Past = .{},
     /// Bytes that only the steps need, and how many they may.
     kept: usize = 0,
-    undo_limit: usize = std.math.maxInt(usize),
+    undo_limit: usize = UNDO_LIMIT,
 
     edit: Edit = .{},
 
@@ -167,7 +170,7 @@ pub const Model = struct {
         for (self.changes.items) |*changes| changes.deinit(gpa);
         self.changes.deinit(gpa);
         self.changed_regions.deinit(gpa);
-        for (self.steps.items) |*step| step.regions.deinit(gpa);
+        for (self.steps.items) |*step| step.deinit(gpa);
         self.steps.deinit(gpa);
         self.path.deinit(gpa);
         self.past.deinit(gpa);
@@ -232,9 +235,7 @@ pub const Model = struct {
     fn endStep(self: *Model) void {
         if (!self.in_stroke) return;
         self.in_stroke = false;
-        const step = &self.steps.items[self.done - 1];
-        step.size = self.sizeOf(step);
-        self.kept += step.size;
+        self.measure(&self.steps.items[self.done - 1]);
     }
 
     fn endPath(self: *Model) void {
@@ -248,11 +249,7 @@ pub const Model = struct {
         if (self.done == 0) return false;
         var first = self.done - 1;
         while (self.steps.items[first].goes_on) first -= 1;
-        try self.reserveRegions(first, self.done);
-        while (self.done > first) {
-            self.done -= 1;
-            self.exchange(self.done);
-        }
+        try self.goTo(first);
         return true;
     }
 
@@ -263,8 +260,7 @@ pub const Model = struct {
         if (self.done == steps.len) return false;
         var end = self.done + 1;
         while (end < steps.len and steps[end].goes_on) end += 1;
-        try self.reserveRegions(self.done, end);
-        while (self.done < end) : (self.done += 1) self.exchange(self.done);
+        try self.goTo(end);
         return true;
     }
 
@@ -376,21 +372,68 @@ pub const Model = struct {
         try self.changes.items[@backingInt(Array.grids)].reserve(gpa, @sizeOf(picovdb.Grid));
         self.changes.items[@backingInt(Array.grids)].all(@sizeOf(picovdb.Grid));
         self.lower_count = @intCast(file.lowers.items.len);
-        self.values = .init(self.values.step, std.math.cast(u32, values_end) orelse return error.GridTooLarge);
-        self.surface = .init(self.surface.step, surface_end);
-        self.leaves = .init(self.leaves.step, @intCast(file.leaves.items.len));
 
+        // The runs of a file have no room between them. Here each one starts
+        // at a step.
+        var ends: [3]u64 = .{ picovdb.VALUES_START, 0, 0 };
+        for (file.leaves.items) |*leaf| {
+            const counts = picovdb.countWords(&leaf.words);
+            ends[0] = std.mem.alignForward(u64, ends[0], self.values.step) + counts.values;
+            ends[1] = std.mem.alignForward(u64, ends[1], self.surface.step) + counts.children;
+        }
+        for (file.lowers.items) |*lower| ends[2] = std.mem.alignForward(u64, ends[2], self.leaves.step) + childCount(lower);
         // A quarter more than there is, so that the first edits needn't grow anything.
-        const quarter = struct {
-            fn quarter(of: *const Room) !u32 {
-                return of.rounded(@as(u64, of.end) + of.end / 4);
-            }
-        }.quarter;
-        try self.layOut(try quarter(&self.values), try quarter(&self.surface), painted);
-        try self.growLeaves(try quarter(&self.leaves));
+        self.values.end = std.math.cast(u32, values_end) orelse return error.GridTooLarge;
+        self.surface.end = surface_end;
+        try self.layOut(try room.atStep(ends[0] + ends[0] / 4, self.values.step), try room.atStep(ends[1] + ends[1] / 4, self.surface.step), painted);
+        try self.growLeaves(try room.atStep(ends[2] + ends[2] / 4, self.leaves.step));
+        self.spread(ends);
         try self.growItems(Lower, .lowers, &file.lowers, self.lower_count + self.lower_count / 4 + 1);
         try self.growItems(picovdb.Upper, .uppers, &file.uppers, file.uppers.items.len + 1);
         try self.growItems(picovdb.Root, .roots, &file.roots, file.uppers.items.len);
+    }
+
+    /// Moves the runs that a file has to where they are in a model. `ends` is
+    /// where the last ones end then.
+    fn spread(self: *Model, ends: [3]u64) void {
+        const file = &self.file;
+        self.values.end = @intCast(std.mem.alignForward(u64, ends[0], self.values.step));
+        self.surface.end = @intCast(std.mem.alignForward(u64, ends[1], self.surface.step));
+        const size = picovdb.formatSize(self.format());
+        // From the last one down, as every run moves up.
+        var value = self.values.end;
+        var surface = self.surface.end;
+        const leaf_count = if (self.lower_count == 0) 0 else file.lowers.items[self.lower_count - 1].leaf_base + childCount(&file.lowers.items[self.lower_count - 1]);
+        var i = leaf_count;
+        while (i > 0) {
+            i -= 1;
+            const leaf = &file.leaves.items[i];
+            const counts = picovdb.countWords(&leaf.words);
+            value -= std.mem.alignForward(u32, counts.values, self.values.step);
+            surface -= std.mem.alignForward(u32, counts.children, self.surface.step);
+            moveRun(file.values.items, size, leaf.value_base, value, counts.values);
+            if (self.grid().colors != NONE) moveRun(file.values.items[@as(usize, self.grid().colors) * 4 ..], 4, leaf.surface_base, surface, counts.children);
+            for (file.channels.items) |*own| {
+                if (own.on == .active) moveRun(own.data.items, own.size(), leaf.value_base, value, counts.values) else moveRun(own.data.items, own.size(), leaf.surface_base, surface, counts.children);
+            }
+            leaf.value_base = value;
+            leaf.surface_base = surface;
+        }
+        var end: u32 = @intCast(std.mem.alignForward(u64, ends[2], self.leaves.step));
+        _ = self.leaves.take(end);
+        i = self.lower_count;
+        while (i > 0) {
+            i -= 1;
+            const lower = &file.lowers.items[i];
+            const count = childCount(lower);
+            end -= std.mem.alignForward(u32, count, self.leaves.step);
+            moveRun(std.mem.sliceAsBytes(file.leaves.items), @sizeOf(Leaf), lower.leaf_base, end, count);
+            lower.leaf_base = end;
+        }
+    }
+
+    fn moveRun(bytes: []u8, size: usize, from: u32, to: u32, count: u32) void {
+        @memmove(bytes[to * size ..][0 .. count * size], bytes[from * size ..][0 .. count * size]);
     }
 
     /// Makes room for this many values and surface voxels. The colors follow
@@ -469,11 +512,33 @@ pub const Model = struct {
         };
     }
 
-    fn takeLeaves(self: *Model, count: u32) Error!u32 {
-        return self.leaves.take(count) orelse {
-            try self.growLeaves(try self.leaves.grown(count));
-            return self.leaves.take(count).?;
+    /// Finds a run for the leaves that a lower node has, and for this many. It
+    /// is the caller's until moveLeaves, and then too long until it is dropped.
+    fn resizeLeaves(self: *Model, index: u32, count: u32) Error!room.Runs.Run {
+        const run = runOf(&self.file.lowers.items[index]);
+        const most = @max(run.count, count);
+        const first = self.leaves.resize(run, most) orelse grown: {
+            try self.growLeaves(try self.leaves.grown(most));
+            break :grown self.leaves.resize(run, most).?;
         };
+        return .{ .start = first, .count = most };
+    }
+
+    fn moveLeaves(self: *Model, index: u32, to: room.Runs.Run) void {
+        const lower = &self.file.lowers.items[index];
+        const run = runOf(lower);
+        if (run.start == to.start) return;
+        const leaves = self.file.leaves.items;
+        @memcpy(leaves[to.start..][0..run.count], leaves[run.start..][0..run.count]);
+        self.mark(.leaves, to.start, run.count, @sizeOf(Leaf));
+        self.leaves.give(run.start, run.count);
+        lower.leaf_base = to.start;
+    }
+
+    /// Takes back what a run has more than the leaves of its lower node need,
+    /// or all of it if they haven't moved there.
+    fn dropLeaves(self: *Model, index: u32, run: room.Runs.Run) void {
+        self.leaves.drop(run, runOf(&self.file.lowers.items[index]));
     }
 
     fn mark(self: *Model, array: Array, first: usize, count: usize, size: usize) void {
@@ -595,6 +660,8 @@ pub const Model = struct {
         /// The regions to smooth or to move, and the values of one of them.
         tiles: std.AutoArrayHashMapUnmanaged([3]i32, void) = .empty,
         tile: smooth.Tile = .{},
+        /// The leaves that a region is about to have.
+        list: std.ArrayList(Leaf) = .empty,
 
         fn deinit(self: *Edit, gpa: Allocator) void {
             inline for (comptime std.meta.fieldNames(Edit)) |name| @field(self, name).deinit(gpa);
@@ -614,9 +681,9 @@ pub const Model = struct {
         changed: LowerMask = .empty,
         look: LowerMask = .empty,
         write: LowerMask = .empty,
-        /// The node to be, and if it gets a run of leaves of its own.
+        /// The node to be, and the run for its leaves.
         words: [128]picovdb.MaskWord = undefined,
-        run: ?u32 = null,
+        run: ?room.Runs.Run = null,
     };
 
     /// What a leaf is after the edit.
@@ -1033,7 +1100,7 @@ pub const Model = struct {
                     if (place.holds != .nothing and std.meta.eql(place.leaf, leaf)) continue;
                     const slot = self.model.pastLeaf(leaf);
                     place.holds = .nothing;
-                    if (slot.node() != null) self.codec.unpackSlot(self.model, slot, try past.blockOf(gpa, place));
+                    if (slot.node()) |old| self.codec.unpack(self.model, old, try past.blockOf(gpa, place));
                     place.leaf = leaf;
                     place.holds = switch (slot) {
                         .outside => .outside,
@@ -1082,13 +1149,17 @@ pub const Model = struct {
     }
 
     /// What was at a leaf before the path.
-    fn pastLeaf(self: *const Model, leaf: [3]i32) Slot {
+    fn pastLeaf(self: *const Model, leaf: [3]i32) SlotOf(*const Leaf) {
         const region = regionOf(leaf);
         const slot = picovdb.lowerCoordToOffset(leaf);
         if (self.in_stroke) {
-            if (self.steps.items[self.done - 1].regions.getPtr(region)) |lower| return slotIn(&lower.words, lower.leaf_base, slot);
+            if (self.steps.items[self.done - 1].regions.getPtr(region)) |kept| if (kept.find(slot)) |found| return found;
         }
-        return self.leafIn(self.regionAt(region), slot);
+        return switch (self.leafIn(self.regionAt(region), slot)) {
+            .outside => .outside,
+            .inside => .inside,
+            .child => |index| .{ .child = &self.file.leaves.items[index] },
+        };
     }
 
     /// The data that voxels had before the path, for move.sourceOf.
@@ -1096,8 +1167,7 @@ pub const Model = struct {
         model: *const Model,
 
         pub fn indexAt(self: PastData, ijk: [3]i32, on: picovdb.Voxels) ?u32 {
-            const slot = self.model.pastLeaf(.{ ijk[0] & ~@as(i32, 7), ijk[1] & ~@as(i32, 7), ijk[2] & ~@as(i32, 7) });
-            const leaf = &self.model.file.leaves.items[slot.node() orelse return null];
+            const leaf = self.model.pastLeaf(.{ ijk[0] & ~@as(i32, 7), ijk[1] & ~@as(i32, 7), ijk[2] & ~@as(i32, 7) }).node() orelse return null;
             const n = picovdb.leafCoordToOffset(ijk);
             const word = leaf.words[n >> 5];
             const bit = @as(u32, 1) << @intCast(n & 31);
@@ -1451,8 +1521,8 @@ pub const Model = struct {
             }
             if (new.has_surface) self.surface.give(new.record.surface_base, picovdb.countWords(&new.record.words).children);
         }
-        for (self.edit.regions.values()) |*region| {
-            if (region.run) |run| self.leaves.give(run, countSlots(&region.words));
+        for (self.edit.regions.keys(), self.edit.regions.values()) |origin, *region| {
+            if (region.run) |run| self.dropLeaves(self.regionAt(origin).node().?, run);
         }
     }
 
@@ -1471,28 +1541,30 @@ pub const Model = struct {
 
         try self.steps.ensureUnusedCapacity(gpa, 1);
         var new_step: Step = .{ .goes_on = self.splits, .bounds = .{ .min = self.grid().bounds_min, .max = self.grid().bounds_max } };
-        errdefer new_step.regions.deinit(gpa);
+        errdefer new_step.deinit(gpa);
         const open_step = if (self.in_stroke) &self.steps.items[self.done - 1] else &new_step;
         try open_step.regions.ensureUnusedCapacity(gpa, count);
         try self.changed_regions.ensureUnusedCapacity(gpa, count);
         try self.addRegions(self.edit.missing.items);
         for (regions.keys(), regions.values()) |origin, *region| {
             if (region.write.findFirstSet() == null) continue;
-            const lower = &self.file.lowers.items[self.regionAt(origin).node().?];
-            region.words = lower.words;
-            var same_leaves = true;
+            const index = self.regionAt(origin).node().?;
+            region.words = self.file.lowers.items[index].words;
             var slots = region.write.iterator(.{});
             while (slots.next()) |slot| {
                 const word = &region.words[slot >> 5];
                 const bit = @as(u32, 1) << @intCast(slot & 31);
                 const cell = region.cells[slot];
                 const is_leaf = cell.leaf() != null;
-                same_leaves = same_leaves and is_leaf == (word.value & bit != 0);
                 word.value = if (is_leaf) word.value | bit else word.value & ~bit;
                 word.state = if (is_leaf or cell == .inside) word.state | bit else word.state & ~bit;
             }
             const leaf_count = countSlots(&region.words);
-            if (!same_leaves or !open_step.regions.contains(origin)) region.run = try self.takeLeaves(leaf_count);
+            try self.edit.list.ensureTotalCapacity(gpa, leaf_count);
+            const kept = open_step.regions.getOrPutAssumeCapacity(origin);
+            if (!kept.found_existing) kept.value_ptr.* = .{ .words = self.file.lowers.items[index].words };
+            try kept.value_ptr.reserve(gpa, &region.write);
+            region.run = try self.resizeLeaves(index, leaf_count);
         }
 
         // Nothing fails from here on.
@@ -1521,46 +1593,62 @@ pub const Model = struct {
     }
 
     fn writeRegion(self: *Model, step: *Step, origin: [3]i32, region: *const Region, bounds: *picovdb.Box) void {
-        const file = &self.file;
         const index = self.regionAt(origin).node().?;
-        const lower = &file.lowers.items[index];
-        const old = lower.*;
-        const entry = step.regions.getOrPutAssumeCapacity(origin);
-        if (!entry.found_existing) entry.value_ptr.* = old;
-        const kept: *const Lower = entry.value_ptr;
+        const lower = &self.file.lowers.items[index];
+        self.moveLeaves(index, region.run.?);
+        const kept = step.regions.getPtr(origin).?;
+        self.keep(kept, lower, &region.write);
+        var slots = region.write.iterator(.{});
+        while (slots.next()) |slot| {
+            const after = if (region.cells[slot].leaf()) |new| &self.edit.leaves.items[new].record else null;
+            if (after) |leaf| bounds.addLeaf(picovdb.slotOrigin(origin, @intCast(slot), 3, 4), leaf);
+            // The step may still need what the leaf has, and the new one may have it too.
+            if (self.leafOf(lower, @intCast(slot))) |before| self.giveLeaf(before, .{ after, kept.find(@intCast(slot)).?.node() });
+        }
+        self.listLeaves(index, &region.words, &region.write, NewLeaves{ .edit = &self.edit, .region = region });
+        self.putLeaves(index, &region.words);
+        self.dropLeaves(index, region.run.?);
+    }
 
-        lower.leaf_base = region.run orelse old.leaf_base;
-        lower.words = region.words;
-        var to = lower.leaf_base;
-        var from = old.leaf_base;
-        for (region.words, old.words, region.write.masks, 0..) |word, old_word, write, w| {
-            const is = word.state & word.value;
-            const was = old_word.state & old_word.value;
-            var bits = is | was;
+    /// The leaves of an edit, for listLeaves.
+    const NewLeaves = struct {
+        edit: *const Edit,
+        region: *const Region,
+
+        fn leafAt(self: NewLeaves, slot: u32) *const Leaf {
+            return &self.edit.leaves.items[self.region.cells[slot].leaf().?].record;
+        }
+    };
+
+    /// Lists the leaves that a region is about to have: those of `source` in
+    /// the slots that changed, and its own in the others.
+    fn listLeaves(self: *Model, index: u32, words: *const [128]picovdb.MaskWord, changed: *const LowerMask, source: anytype) void {
+        const list = &self.edit.list;
+        list.clearRetainingCapacity();
+        const lower = &self.file.lowers.items[index];
+        const leaves = self.file.leaves.items[lower.leaf_base..][0..childCount(lower)];
+        for (words, &lower.words, changed.masks, 0..) |word, old, change, w| {
+            var bits = word.state & word.value;
             while (bits != 0) : (bits &= bits - 1) {
                 const bit = bits & -%bits;
-                const slot: u32 = @intCast(w * 32 + @ctz(bits));
-                const leaf: ?Leaf = if (was & bit != 0) file.leaves.items[from] else null;
-                from += @intFromBool(was & bit != 0);
-                var record: ?Leaf = leaf;
-                if (write & bit != 0) {
-                    record = if (region.cells[slot].leaf()) |new| self.edit.leaves.items[new].record else null;
-                    // The step may still need what the leaf had, and the new one may have it too.
-                    if (leaf) |*before| self.giveLeaf(before, .{ if (record) |*after| after else null, self.leafOf(kept, slot) });
-                }
-                if (record) |*after| {
-                    after.lower = index;
-                    if (region.run != null or write & bit != 0) {
-                        file.leaves.items[to] = after.*;
-                        self.mark(.leaves, to, 1, @sizeOf(Leaf));
-                    }
-                    if (write & bit != 0) bounds.addLeaf(picovdb.slotOrigin(origin, slot, 3, 4), after);
-                    to += 1;
-                }
+                const leaf = list.addOneAssumeCapacity();
+                leaf.* = if (change & bit != 0) source.leafAt(@intCast(w * 32 + @ctz(bits))).* else leaves[(old.counts >> 16) + @popCount(old.state & old.value & (bit - 1))];
+                leaf.lower = index;
             }
         }
-        if (region.run != null and entry.found_existing) self.leaves.give(old.leaf_base, childCount(&old));
+    }
+
+    /// Gives a region the leaves of the list.
+    fn putLeaves(self: *Model, index: u32, words: *const [128]picovdb.MaskWord) void {
+        const lower = &self.file.lowers.items[index];
+        const list = self.edit.list.items;
+        lower.words = words.*;
         self.mark(.lowers, index, 1, @sizeOf(Lower));
+        for (self.file.leaves.items[lower.leaf_base..][0..list.len], list, lower.leaf_base..) |*to, *from, i| {
+            if (std.mem.eql(u8, std.mem.asBytes(to), std.mem.asBytes(from))) continue;
+            to.* = from.*;
+            self.mark(.leaves, i, 1, @sizeOf(Leaf));
+        }
     }
 
     /// The leaf of a lower node in a slot, if it has one.
@@ -1571,24 +1659,27 @@ pub const Model = struct {
     /// Takes back the values and surface voxels of a leaf that none of the others has.
     fn giveLeaf(self: *Model, leaf: *const Leaf, others: [2]?*const Leaf) void {
         const counts = picovdb.countWords(&leaf.words);
-        var has_values = false;
-        var has_surface = false;
-        for (others) |maybe| {
-            const other = maybe orelse continue;
-            const other_counts = picovdb.countWords(&other.words);
-            has_values = has_values or other_counts.values > 0 and other.value_base == leaf.value_base;
-            has_surface = has_surface or other_counts.children > 0 and other.surface_base == leaf.surface_base;
-        }
-        if (!has_values) self.values.give(leaf.value_base, counts.values);
-        if (!has_surface) self.surface.give(leaf.surface_base, counts.children);
+        const a = sharedOf(leaf, others[0]);
+        const b = sharedOf(leaf, others[1]);
+        if (!a.values and !b.values) self.values.give(leaf.value_base, counts.values);
+        if (!a.surface and !b.surface) self.surface.give(leaf.surface_base, counts.children);
+    }
+
+    /// What two versions of a leaf both have. The base of an empty run says nothing.
+    fn sharedOf(leaf: *const Leaf, maybe: ?*const Leaf) struct { values: bool, surface: bool } {
+        const other = maybe orelse return .{ .values = false, .surface = false };
+        const counts = picovdb.countWords(&other.words);
+        return .{
+            .values = counts.values > 0 and other.value_base == leaf.value_base,
+            .surface = counts.children > 0 and other.surface_base == leaf.surface_base,
+        };
     }
 
     // Undo
 
     const Step = struct {
-        /// The nodes that the regions of the step don't have now: those before
-        /// the step, or those after it once it is undone.
-        regions: std.AutoArrayHashMapUnmanaged([3]i32, Lower) = .empty,
+        /// What the step changed.
+        regions: std.AutoArrayHashMapUnmanaged([3]i32, Kept) = .empty,
         bounds: picovdb.Box,
         /// If it did more than paint.
         is_shape: bool = false,
@@ -1596,13 +1687,114 @@ pub const Model = struct {
         goes_on: bool,
         /// Bytes that only the step needs, once it has ended.
         size: usize = 0,
+
+        fn deinit(self: *Step, gpa: Allocator) void {
+            for (self.regions.values()) |*kept| kept.leaves.deinit(gpa);
+            self.regions.deinit(gpa);
+        }
     };
 
-    /// Makes sure that the steps from first to end can report their regions.
-    fn reserveRegions(self: *Model, first: usize, end: usize) Error!void {
-        var count: usize = 0;
-        for (self.steps.items[first..end]) |*step| count += step.regions.count();
-        try self.changed_regions.ensureUnusedCapacity(self.gpa, count);
+    /// What a region doesn't have now: the slots that a step changed as they
+    /// were before it, or as they were after it once the step is undone.
+    const Kept = struct {
+        /// All slots of the region. The counts are those of `leaves`.
+        words: [128]picovdb.MaskWord,
+        changed: LowerMask = .empty,
+        /// The leaves in the slots that changed, in order.
+        leaves: std.ArrayList(KeptLeaf) = .empty,
+
+        /// Makes room for more slots, also for the leaves that they have on
+        /// the other side of the step.
+        fn reserve(self: *Kept, gpa: Allocator, slots: *const LowerMask) Allocator.Error!void {
+            try self.leaves.ensureTotalCapacityPrecise(gpa, self.changed.unionWith(slots.*).count());
+        }
+
+        /// What was in a slot, or null if the step didn't change it.
+        fn find(self: *const Kept, slot: u32) ?SlotOf(*const Leaf) {
+            if (!self.changed.isSet(slot)) return null;
+            return switch (slotIn(&self.words, 0, slot)) {
+                .outside => .outside,
+                .inside => .inside,
+                .child => .{ .child = &self.leaves.items[self.indexOf(slot)].leaf },
+            };
+        }
+
+        fn indexOf(self: *const Kept, slot: u32) usize {
+            const word = self.words[slot >> 5];
+            return word.counts + @popCount(word.state & word.value & self.changed.masks[slot >> 5] & ((@as(u32, 1) << @intCast(slot & 31)) - 1));
+        }
+
+        /// For listLeaves.
+        fn leafAt(self: *const Kept, slot: u32) *const Leaf {
+            return &self.leaves.items[self.indexOf(slot)].leaf;
+        }
+    };
+
+    const KeptLeaf = struct {
+        leaf: Leaf,
+        /// If the version of the leaf on the other side of the step has other
+        /// values, and other data of surface voxels. Known once the step has ended.
+        has_values: bool = false,
+        has_surface: bool = false,
+    };
+
+    /// Adds what a region has in some slots, but not in those that changed before.
+    fn keep(self: *const Model, kept: *Kept, lower: *const Lower, slots: *const LowerMask) void {
+        const before = kept.changed;
+        var from = kept.leaves.items.len;
+        kept.changed.setUnion(slots.*);
+        var to: u32 = 0;
+        for (&kept.words, kept.changed.masks) |*word, changed| {
+            word.counts = to;
+            to += @popCount(word.state & word.value & changed);
+        }
+        kept.leaves.items.len = to;
+        // From the last one down, as they move up.
+        var changed = kept.changed.iterator(.{ .direction = .reverse });
+        while (changed.next()) |slot| {
+            const word = kept.words[slot >> 5];
+            if (word.state & word.value & @as(u32, 1) << @intCast(slot & 31) == 0) continue;
+            to -= 1;
+            if (before.isSet(slot)) {
+                from -= 1;
+                kept.leaves.items[to] = kept.leaves.items[from];
+            } else kept.leaves.items[to] = .{ .leaf = self.leafOf(lower, @intCast(slot)).?.* };
+        }
+    }
+
+    /// Undoes or redoes steps until this many are done, or none of them.
+    fn goTo(self: *Model, done: usize) Error!void {
+        const gpa = self.gpa;
+        // Each region gets one run for all the leaves that it has on the way.
+        var runs: std.AutoArrayHashMapUnmanaged(u32, room.Runs.Run) = .empty;
+        defer runs.deinit(gpa);
+        var most: u32 = 0;
+        for (self.steps.items[@min(self.done, done)..@max(self.done, done)]) |*step| {
+            for (step.regions.keys(), step.regions.values()) |origin, *kept| {
+                const run = try runs.getOrPutValue(gpa, self.regionAt(origin).node().?, .{ .start = 0, .count = 0 });
+                run.value_ptr.count = @max(run.value_ptr.count, countOf(&kept.words));
+                most = @max(most, run.value_ptr.count);
+            }
+        }
+        try self.edit.list.ensureTotalCapacity(gpa, most);
+        try self.changed_regions.ensureUnusedCapacity(gpa, runs.count());
+        {
+            var count: usize = 0;
+            errdefer for (runs.keys()[0..count], runs.values()[0..count]) |index, run| self.dropLeaves(index, run);
+            for (runs.keys(), runs.values()) |index, *run| {
+                run.* = try self.resizeLeaves(index, run.count);
+                count += 1;
+            }
+        }
+
+        // Nothing fails from here on.
+        for (runs.keys(), runs.values()) |index, run| self.moveLeaves(index, run);
+        while (self.done > done) {
+            self.done -= 1;
+            self.exchange(self.done);
+        }
+        while (self.done < done) : (self.done += 1) self.exchange(self.done);
+        for (runs.keys(), runs.values()) |index, run| self.dropLeaves(index, run);
     }
 
     /// Undoes or redoes a step. It must be next to the current state.
@@ -1611,41 +1803,46 @@ pub const Model = struct {
         const bounds: picovdb.Box = .{ .min = self.grid().bounds_min, .max = self.grid().bounds_max };
         self.setBounds(step.bounds);
         step.bounds = bounds;
-        for (step.regions.keys(), step.regions.values()) |origin, *other| {
+        for (step.regions.keys(), step.regions.values()) |origin, *kept| {
             const i = self.regionAt(origin).node().?;
             const lower = &self.file.lowers.items[i];
-            std.mem.swap(u32, &lower.leaf_base, &other.leaf_base);
-            std.mem.swap([128]picovdb.MaskWord, &lower.words, &other.words);
-            self.linkLeaves(i); // it may have moved since
-            self.mark(.lowers, i, 1, @sizeOf(Lower));
+            var words = kept.words;
+            _ = countSlots(&words);
+            const changed = kept.changed;
+            self.listLeaves(i, &words, &changed, kept);
+            kept.words = lower.words;
+            kept.changed = .empty;
+            kept.leaves.clearRetainingCapacity();
+            self.keep(kept, lower, &changed);
+            self.putLeaves(i, &words);
             if (step.is_shape) self.changed_regions.putAssumeCapacity(origin, {});
         }
         self.kept -= step.size;
-        step.size = self.sizeOf(step);
-        self.kept += step.size;
+        self.measure(step);
     }
 
-    /// The bytes that a step next to the current state needs for itself.
-    fn sizeOf(self: *const Model, step: *const Step) usize {
+    /// Finds what a step needs for itself. It must be next to the current state.
+    fn measure(self: *Model, step: *Step) void {
         var per_value: usize = picovdb.formatSize(self.format());
         var per_surface: usize = if (self.grid().colors == NONE) 0 else @sizeOf(picovdb.Color);
         for (self.file.channels.items) |*own| {
             const to = if (own.on == .active) &per_value else &per_surface;
             to.* += own.size();
         }
-        var size: usize = 0;
+        step.size = 0;
         for (step.regions.keys(), step.regions.values()) |origin, *kept| {
-            const current = &self.file.lowers.items[self.regionAt(origin).node().?];
-            const leaves = self.file.leaves.items[kept.leaf_base..][0..childCount(kept)];
-            size += @sizeOf(Lower) + leaves.len * @sizeOf(Leaf);
-            for (leaves) |*leaf| {
-                const counts = picovdb.countWords(&leaf.words);
-                const other = self.leafOf(current, leaf.slot);
-                if (other == null or other.?.value_base != leaf.value_base) size += counts.values * per_value;
-                if (other == null or other.?.surface_base != leaf.surface_base) size += counts.children * per_surface;
+            const lower = &self.file.lowers.items[self.regionAt(origin).node().?];
+            step.size += @sizeOf(Kept) + kept.leaves.items.len * @sizeOf(KeptLeaf);
+            for (kept.leaves.items) |*own| {
+                const counts = picovdb.countWords(&own.leaf.words);
+                const shared = sharedOf(&own.leaf, self.leafOf(lower, own.leaf.slot));
+                own.has_values = !shared.values;
+                own.has_surface = !shared.surface;
+                if (own.has_values) step.size += counts.values * per_value;
+                if (own.has_surface) step.size += counts.children * per_surface;
             }
         }
-        return size;
+        self.kept += step.size;
     }
 
     fn trim(self: *Model) void {
@@ -1664,31 +1861,17 @@ pub const Model = struct {
     }
 
     /// Drops the first or the last step, and takes back what only it needs.
-    /// Each node of a step differs from the next one towards the current
-    /// state, and no later one can have what that one lacks.
     fn forget(self: *Model, index: usize) void {
-        var step = self.steps.items[index];
-        for (step.regions.keys(), step.regions.values()) |origin, *kept| {
-            const other = self.towardsNow(index, origin);
-            for (self.file.leaves.items[kept.leaf_base..][0..childCount(kept)]) |*leaf| self.giveLeaf(leaf, .{ self.leafOf(other, leaf.slot), null });
-            self.leaves.give(kept.leaf_base, childCount(kept));
-        }
-        self.kept -= step.size;
-        step.regions.deinit(self.gpa);
-        _ = self.steps.orderedRemove(index);
-    }
-
-    fn towardsNow(self: *const Model, index: usize, origin: [3]i32) *const Lower {
-        if (index < self.done) {
-            for (self.steps.items[index + 1 .. self.done]) |*step| if (step.regions.getPtr(origin)) |lower| return lower;
-        } else {
-            var i = index;
-            while (i > self.done) {
-                i -= 1;
-                if (self.steps.items[i].regions.getPtr(origin)) |lower| return lower;
+        var step = self.steps.orderedRemove(index);
+        for (step.regions.values()) |*kept| {
+            for (kept.leaves.items) |*own| {
+                const counts = picovdb.countWords(&own.leaf.words);
+                if (own.has_values) self.values.give(own.leaf.value_base, counts.values);
+                if (own.has_surface) self.surface.give(own.leaf.surface_base, counts.children);
             }
         }
-        return &self.file.lowers.items[self.regionAt(origin).node().?];
+        self.kept -= step.size;
+        step.deinit(self.gpa);
     }
 };
 
@@ -1696,18 +1879,22 @@ pub const Model = struct {
 const LEAF_RADIUS = 3.5 * @sqrt(3.0) + 0.01;
 
 /// What a node has in a slot. No slot of a model has a constant value.
-const Slot = union(enum) {
-    outside,
-    inside,
-    child: u32,
+fn SlotOf(comptime Child: type) type {
+    return union(enum) {
+        outside,
+        inside,
+        child: Child,
 
-    fn node(self: Slot) ?u32 {
-        return switch (self) {
-            .child => |index| index,
-            else => null,
-        };
-    }
-};
+        fn node(self: @This()) ?Child {
+            return switch (self) {
+                .child => |child| child,
+                else => null,
+            };
+        }
+    };
+}
+
+const Slot = SlotOf(u32);
 
 fn slotIn(words: []const picovdb.MaskWord, base: u32, slot: u32) Slot {
     const word = words[slot >> 5];
@@ -1718,6 +1905,17 @@ fn slotIn(words: []const picovdb.MaskWord, base: u32, slot: u32) Slot {
 
 fn childCount(lower: *const Lower) u32 {
     return picovdb.countWords(&lower.words).children;
+}
+
+fn runOf(lower: *const Lower) room.Runs.Run {
+    return .{ .start = lower.leaf_base, .count = childCount(lower) };
+}
+
+/// How many children the words of a node have, whatever their counts are.
+fn countOf(words: []const picovdb.MaskWord) u32 {
+    var children: u32 = 0;
+    for (words) |word| children += @popCount(word.state & word.value);
+    return children;
 }
 
 /// Counts the children of an upper or lower node.
@@ -2377,33 +2575,50 @@ fn checkModel(model: *const Model) !void {
         for (grid.bounds_min, grid.bounds_max, box.min, box.max) |low, high, min, max| try testing.expect(low <= min and high >= max);
     }
 
-    // The owner of each step: 0 for nobody, 1 if it is free, else the run.
+    // The owner of each place: 0 for nobody, 1 if it is free, else the run.
     var owners: [3][]u32 = undefined;
-    const rooms = [3]*const Room{ &model.values, &model.surface, &model.leaves };
-    for (&owners, rooms) |*own, of| {
-        own.* = try gpa.alloc(u32, of.len);
+    for (&owners, [_]u32{ model.values.len, model.surface.len, model.leaves.len }) |*own, len| {
+        own.* = try gpa.alloc(u32, len);
         @memset(own.*, 0);
-        for (of.first, 0..) |first, size| {
-            var run = first;
-            while (run != NONE) : (run = of.next.items[run]) {
-                const steps = own.*[run * of.step ..][0 .. size * of.step];
-                try testing.expect(std.mem.allEqual(u32, steps, 0));
-                @memset(steps, 1);
-            }
-        }
     }
     defer for (owners) |own| gpa.free(own);
-    for (file.lowers.items[0..model.lower_count]) |*lower| try claimRegion(model, &owners, lower);
-    for (model.steps.items) |*step| for (step.regions.values()) |*lower| try claimRegion(model, &owners, lower);
+    for ([_]*const Room{ &model.values, &model.surface }, owners[0..2]) |of, own| {
+        for (of.first, 0..) |first, steps| {
+            var run = first;
+            while (run != NONE) : (run = of.next.items[run]) try claimFree(own, run * of.step, @intCast(steps * of.step));
+        }
+    }
+    for (model.leaves.free.items) |run| try claimFree(owners[2], run.start, run.count);
+
+    for (file.lowers.items[0..model.lower_count]) |*lower| {
+        const count = childCount(lower);
+        try claim(owners[2], lower.leaf_base, count, lower.leaf_base + 2);
+        for (file.leaves.items[lower.leaf_base..][0..count]) |*leaf| try claimLeaf(&owners, leaf);
+    }
+    for (model.steps.items) |*step| for (step.regions.values()) |*kept| {
+        var slots = kept.changed.iterator(.{});
+        var count: usize = 0;
+        while (slots.next()) |slot| {
+            const leaf = kept.find(@intCast(slot)).?.node() orelse continue;
+            try testing.expectEqual(slot, leaf.slot);
+            try testing.expectEqual(leaf, &kept.leaves.items[count].leaf);
+            try claimLeaf(&owners, leaf);
+            count += 1;
+        }
+        try testing.expectEqual(kept.leaves.items.len, count);
+        try testing.expect(kept.leaves.capacity >= kept.changed.count());
+    };
 }
 
-fn claimRegion(model: *const Model, owners: *const [3][]u32, lower: *const Lower) !void {
-    try claim(owners[2], lower.leaf_base, childCount(lower), lower.leaf_base + 2);
-    for (model.file.leaves.items[lower.leaf_base..][0..childCount(lower)]) |*leaf| {
-        const counts = picovdb.countWords(&leaf.words);
-        try claim(owners[0], leaf.value_base, counts.values, leaf.value_base + 2);
-        try claim(owners[1], leaf.surface_base, counts.children, leaf.surface_base + 2);
-    }
+fn claimLeaf(owners: *const [3][]u32, leaf: *const Leaf) !void {
+    const counts = picovdb.countWords(&leaf.words);
+    try claim(owners[0], leaf.value_base, counts.values, leaf.value_base + 2);
+    try claim(owners[1], leaf.surface_base, counts.children, leaf.surface_base + 2);
+}
+
+fn claimFree(owners: []u32, start: u32, count: u32) !void {
+    try testing.expect(std.mem.allEqual(u32, owners[start..][0..count], 0));
+    @memset(owners[start..][0..count], 1);
 }
 
 fn claim(owners: []u32, start: u32, count: u32, owner: u32) !void {
@@ -2412,6 +2627,33 @@ fn claim(owners: []u32, start: u32, count: u32, owner: u32) !void {
         if (own.* != 0) try testing.expectEqual(owner, own.*);
         own.* = owner;
     }
+}
+
+/// Checks that without its history a model has only the runs that it needs.
+fn checkUsed(model: *Model) !void {
+    model.setUndoLimit(0);
+    model.endStroke();
+    try testing.expectEqual(0, model.steps.items.len);
+    try testing.expectEqual(0, model.kept);
+    try checkModel(model);
+    var used = [3]u32{ model.values.step, 0, 0 }; // no index is of the first values
+    for (model.file.lowers.items[0..model.lower_count]) |*lower| {
+        used[2] += std.mem.alignForward(u32, childCount(lower), model.leaves.step);
+        for (model.file.leaves.items[lower.leaf_base..][0..childCount(lower)]) |*leaf| {
+            const counts = picovdb.countWords(&leaf.words);
+            used[0] += std.mem.alignForward(u32, counts.values, model.values.step);
+            used[1] += std.mem.alignForward(u32, counts.children, model.surface.step);
+        }
+    }
+    try testing.expectEqual(used, .{ model.values.used(), model.surface.used(), model.leaves.used() });
+}
+
+/// Leaves only as much free room as the leaves of one region ever need.
+fn leaveRoom(model: *Model, origin: [3]i32) !void {
+    while (model.leaves.take(1)) |_| {}
+    var most: u32 = 0;
+    for (model.steps.items) |*step| most = @max(most, countOf(&(step.regions.getPtr(origin) orelse continue).words));
+    try model.growLeaves(try room.atStep(model.leaves.len + most, model.leaves.step));
 }
 
 /// Copies of the arrays that get only the changes, as on a GPU.
@@ -2575,22 +2817,7 @@ fn testEdits(format: Format, seed: u64) !void {
         }
     }
 
-    // Without its history a model has only the runs that it needs.
-    model.setUndoLimit(0);
-    model.endStroke();
-    try testing.expectEqual(0, model.steps.items.len);
-    try testing.expectEqual(0, model.kept);
-    try checkModel(&model);
-    var used = [3]u32{ std.mem.alignForward(u32, model.values.packed_end, 16), 0, 0 };
-    for (model.file.lowers.items[0..model.lower_count]) |*lower| {
-        used[2] += Room.up(childCount(lower), 64) * 64;
-        for (model.file.leaves.items[lower.leaf_base..][0..childCount(lower)]) |*leaf| {
-            const counts = picovdb.countWords(&leaf.words);
-            used[0] += Room.up(counts.values, 16) * 16;
-            used[1] += Room.up(counts.children, 8) * 8;
-        }
-    }
-    try testing.expectEqual(used, .{ model.values.used(), model.surface.used(), model.leaves.used() });
+    try checkUsed(&model);
 
     // A saved model opens as it was.
     var file: picovdb.File = .{};
@@ -2740,6 +2967,167 @@ fn testFailures(brush: Brush, dab: Dab) !void {
         try checkModel(&model);
     }
     try testing.expect(failures > 20);
+}
+
+test "an undo that runs out of memory changes nothing" {
+    const gpa = testing.allocator;
+    var model: Model = try .create(gpa, .u16, 3);
+    defer model.deinit();
+    var states: [4]Slow = undefined;
+    var count: usize = 0;
+    defer for (states[0..count]) |state| state.deinit();
+    // The last stroke has steps that shrink a list of leaves and let it grow again,
+    // in one region and in the one next to it.
+    var dab = ball(30, 14);
+    dab.to[0] += 9;
+    var beside = dab;
+    beside.from[0] += 128;
+    beside.to[0] += 128;
+    const strokes = [states.len][]const struct { Brush.Kind, f32 }{
+        &.{.{ .add, 4 }},
+        &.{.{ .add, 24 }},
+        &.{.{ .carve, 20 }},
+        &.{ .{ .add, 25 }, .{ .move, 14 }, .{ .carve, 28 }, .{ .move, 14 }, .{ .add, 26 }, .{ .move, 14 } },
+    };
+    for (strokes) |stroke| {
+        for (stroke) |part| {
+            var dabs = [2]Dab{ dab, beside };
+            for (&dabs) |*d| {
+                d.radius = part[1];
+                if (part[0] != .move) d.to = d.from;
+            }
+            try model.stroke(.{ .kind = part[0] }, &dabs);
+        }
+        model.endStroke();
+        states[count] = try .read(&model, Slow.UPPERS);
+        count += 1;
+    }
+    try testing.expect(model.steps.items.len > states.len);
+
+    var failures: usize = 0;
+    var at: usize = states.len - 1;
+    for ([_]bool{ true, true, true, false, false, false }) |is_undo| {
+        const next = if (is_undo) at - 1 else at + 1;
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            // There is room for the leaves of one region, but not for both.
+            try leaveRoom(&model, .{ 4096, 0, -4096 });
+            const done = model.done;
+            const used = model.leaves.used();
+            var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = i });
+            model.gpa = failing.allocator();
+            const result = if (is_undo) model.undo() else model.redo();
+            model.gpa = gpa;
+            const actual: Slow = try .read(&model, Slow.UPPERS);
+            defer actual.deinit();
+            try checkModel(&model);
+            if (result) |is_done| {
+                try testing.expect(is_done);
+                try states[next].expectEqual(actual);
+                break;
+            } else |err| try testing.expectEqual(error.OutOfMemory, err);
+            failures += 1;
+            try testing.expectEqual(done, model.done);
+            try testing.expectEqual(used, model.leaves.used());
+            try states[at].expectEqual(actual);
+        }
+        at = next;
+    }
+    try testing.expect(failures > 3);
+}
+
+test "a region grows back after another one took its room" {
+    const gpa = testing.allocator;
+    var model: Model = try .create(gpa, .u8, 3);
+    defer model.deinit();
+    const Part = struct { Brush.Kind, f32, f32 };
+    // Two balls, each in a region. A stroke makes the first one small and the
+    // other one large, and then the reverse. The move starts a second step.
+    const strokes = [2][]const Part{
+        &.{ .{ .add, 64, 50 }, .{ .add, 192, 10 } },
+        &.{ .{ .carve, 64, 58 }, .{ .add, 64, 10 }, .{ .add, 192, 40 }, .{ .move, 64, 6 }, .{ .add, 64, 51 }, .{ .carve, 192, 48 }, .{ .add, 192, 10 } },
+    };
+    var counts: [2][2]u32 = undefined;
+    for (strokes, &counts) |parts, *count| {
+        for (parts) |part| {
+            const from = [3]f32{ part[1], 64, 64 };
+            const to = [3]f32{ part[1], if (part[0] == .move) 65 else 64, 64 };
+            try model.stroke(.{ .kind = part[0] }, &.{.{ .from = from, .to = to, .radius = part[2] }});
+        }
+        model.endStroke();
+        for (count, model.file.lowers.items[0..2]) |*n, *lower| n.* = childCount(lower);
+    }
+    try testing.expectEqual(2, model.lower_count);
+    try testing.expectEqual(3, model.steps.items.len);
+    for (counts) |count| try testing.expect(count[0] > 10 * count[1]);
+    for ([_]bool{ true, false, true, false }) |is_undo| {
+        // There is only as much free room as the second ball needs when it is large.
+        try leaveRoom(&model, .{ 128, 0, 0 });
+        const is_used = try gpa.alloc(bool, model.leaves.len);
+        defer gpa.free(is_used);
+        @memset(is_used, false);
+        for (model.file.lowers.items[0..2]) |*lower| @memset(is_used[lower.leaf_base..][0..childCount(lower)], true);
+        const marker: Leaf = std.mem.bytesToValue(Leaf, &@as([@sizeOf(Leaf)]u8, @splat(0xaa)));
+        for (is_used, model.file.leaves.items) |used, *leaf| {
+            if (!used) leaf.* = marker;
+        }
+        for (model.leaves.free.items) |run| @memset(is_used[run.start..][0..run.count], true);
+        try testing.expect(if (is_undo) try model.undo() else try model.redo());
+        for (counts[@intFromBool(!is_undo)], model.file.lowers.items[0..2]) |n, *lower| try testing.expectEqual(n, childCount(lower));
+        // Nothing went to room that the model doesn't know to be free.
+        for (is_used, model.file.leaves.items[0..is_used.len]) |used, leaf| {
+            if (!used) try testing.expectEqualDeep(marker, leaf);
+        }
+        try checkModel(&model);
+    }
+}
+
+test "many strokes take little more room for leaves than the model needs" {
+    const gpa = testing.allocator;
+    var model: Model = try .create(gpa, .u8, 3);
+    defer model.deinit();
+    var prng: std.Random.DefaultPrng = .init(1);
+    const random = prng.random();
+    var mirror: Mirror = .{};
+    defer mirror.deinit();
+    // The model grows from nothing, and most of it stays the same in each stroke.
+    for (0..300) |i| {
+        var dab: Dab = .{ .from = undefined, .to = undefined, .radius = 4 };
+        for (&dab.from) |*v| v.* = 100 * random.float(f32);
+        dab.to = dab.from;
+        const kinds = [_]Brush.Kind{ .add, .add, .carve, .paint };
+        try model.stroke(.{ .kind = kinds[i % 4], .color = .{ 1, 2, 3, 255 } }, &.{dab});
+        model.endStroke();
+        try mirror.follow(&model);
+    }
+    var count: u32 = 0;
+    for (model.file.lowers.items[0..model.lower_count]) |*lower| count += childCount(lower);
+    try testing.expect(count > 1000);
+    // Most are of one region, whose list is there twice when it has to move.
+    try testing.expect(model.leaves.len < 3 * count);
+    // A dab is in at most 27 leaves, and changes the surface in some around it.
+    try testing.expect(model.kept / model.steps.items.len < 40_000);
+    try checkModel(&model);
+    while (try model.undo()) {}
+    for (model.file.lowers.items[0..model.lower_count]) |*lower| try testing.expectEqual(0, childCount(lower));
+    try testing.expectEqual(0, model.leaves.used());
+    try mirror.follow(&model);
+    try checkUsed(&model);
+}
+
+test "a leaf that loses its surface gives back its room" {
+    const gpa = testing.allocator;
+    var model: Model = try .create(gpa, .u16, 3);
+    defer model.deinit();
+    // The surface moves out of the first leaf, which still has values then.
+    for ([_]f32{ 1.5, 8.5 }) |radius| {
+        try model.stroke(.{ .kind = .add }, &.{.{ .from = @splat(3.5), .to = @splat(3.5), .radius = radius }});
+        model.endStroke();
+        const leaf = &model.file.leaves.items[model.leafIn(model.regionAt(@splat(0)), 0).node().?];
+        try testing.expect(picovdb.countWords(&leaf.words).values > 0);
+        try testing.expectEqual(radius > 2, picovdb.countWords(&leaf.words).children == 0);
+    }
+    try checkUsed(&model);
 }
 
 test "the oldest steps go when the limit is reached" {

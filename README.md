@@ -283,7 +283,7 @@ using model = editor.open(bytes); // a .pvdb file, or editor.create() for an emp
 // A dab is a ball, or one moved from one point to another. The new surface is red.
 model.stroke({ kind: 'carve', color: [0.8, 0.1, 0.1, 1] }, [{ from: [0, 0, 0], to: [30, 0, 0], radius: 12 }]);
 model.endStroke(); // all since the last end are one step to undo
-model.undo();
+model.undo(); // steps take at most 64 MiB, or what setUndoLimit says
 
 const file = editor.save({ model }); // with coarser levels
 ```

@@ -95,11 +95,14 @@ test.skipIf(!gpu || !wasm)('edits match the GPU kernels', async () => {
 class Mirror {
   readonly buffers: GPUBuffer[] = [];
   copied = 0;
+  /** Which arrays changed. */
+  readonly changed = new Set<string>();
 
   constructor(readonly device: GPUDevice) {}
 
   follow(model: Model): GPUBuffer[] {
     this.copied = 0;
+    this.changed.clear();
     for (const { array, size, offset, bytes } of model.takeChanges()) {
       if (this.buffers[array]?.size !== size) {
         this.buffers[array]?.destroy();
@@ -107,6 +110,7 @@ class Mirror {
       }
       this.device.queue.writeBuffer(this.buffers[array], offset, bytes);
       this.copied += bytes.length;
+      this.changed.add(ARRAYS[array]);
     }
     return this.buffers.slice(0, ARRAYS.length);
   }
@@ -139,7 +143,11 @@ test.skipIf(!gpu || !wasm)('shaders draw a model while it is edited', async () =
       const saved = await traceRays(device, uploadFile(device, await decodePicoVDB(editor.save({ '': model }, { maxLevels: 0 }))), rays);
       expect(drawn).toEqual(saved);
       hits += drawn.filter((hit) => hit.distance > 0).length;
-      if (kind === 'undo') expect(mirror.copied).toBeLessThan(150_000);
+      if (kind === 'undo') {
+        // The leaves are written again. The values never went away.
+        expect([...mirror.changed].sort()).toEqual(['grids', 'leaves', 'lowers']);
+        expect(mirror.copied).toBeLessThan(250_000);
+      }
     }
     expect(hits).toBeGreaterThan(1000);
   }

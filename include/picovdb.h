@@ -160,8 +160,8 @@ void picovdb_stroke_end(picovdb_model *model);
 int32_t picovdb_undo(picovdb_model *model);
 int32_t picovdb_redo(picovdb_model *model);
 
-/* The most bytes that steps to undo may take. The oldest go first. There is no
- * limit to begin with. */
+/* The most bytes that steps to undo may take. The oldest go first. It is 64 MiB
+ * to begin with. */
 void picovdb_set_undo_limit(picovdb_model *model, size_t bytes);
 
 /* The arrays of a model, which shaders read. Those of further channels follow. */

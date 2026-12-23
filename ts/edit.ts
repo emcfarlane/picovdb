@@ -151,7 +151,7 @@ export class Model {
     return check(this.ex, 'redo', this.ex.picovdb_redo(this.ptr)) === 1;
   }
 
-  /** Sets the most bytes that steps to undo may take. The oldest go first. */
+  /** Sets the most bytes that steps to undo may take. The oldest go first. It is 64 MiB to begin with. */
   setUndoLimit(bytes: number): void {
     this.ex.picovdb_set_undo_limit(this.ptr, Math.min(bytes, 0xffffffff));
   }
