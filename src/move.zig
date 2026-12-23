@@ -15,6 +15,7 @@ const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const picovdb = @import("picovdb.zig");
 const smooth = @import("smooth.zig");
+const windows = @import("window.zig");
 const lesser = picovdb.lesser;
 const greater = picovdb.greater;
 const Dab = @import("model.zig").Dab;
@@ -120,14 +121,15 @@ pub const Path = struct {
     pub fn trace(self: *const Path, comptime n: comptime_int, points: [3]@Vector(n, f32)) struct { at: [3]@Vector(n, f32), stretch: @Vector(n, f32) } {
         const Many = @Vector(n, f32);
         var at = points;
-        var stretch: Many = @splat(0);
+        const none: Many = @splat(0);
+        var stretch = none;
         var i = self.legs.items.len;
         while (i > 0) {
             i -= 1;
             const leg = &self.legs.items[i];
             const rest = restAt(n, leg.end, leg.radius, at);
             // A point may be under the brush only at one of the two.
-            if (@reduce(.Max, rest) == 0 and @reduce(.Max, restAt(n, leg.half, leg.radius, at)) == 0) continue;
+            if (@reduce(.And, rest == none) and @reduce(.And, restAt(n, leg.half, leg.radius, at) == none)) continue;
             var halfway = at;
             for (&halfway, leg.shift) |*v, shift| v.* -= rest * rest * @as(Many, @splat(0.5 * shift));
             const half_rest = restAt(n, leg.half, leg.radius, halfway);
@@ -168,36 +170,13 @@ fn areaBetween(a: *const Dab, b: *const Dab) f32 {
     return @sqrt(sum) / 2;
 }
 
-/// The value at a point between voxels, from the 4³ around it by a cubic
-/// spline through them. `source.rowsAt(first)` returns something whose
-/// `row(x, y)` is four voxels along z.
+/// The value at a point between voxels. `source.rowsAt(first)` returns the rows of
+/// the 4³ around it, for windows.between.
 pub fn valueAt(source: anytype, point: [3]f32, outside: f32, inside: f32) f32 {
-    var first: [3]i32 = undefined;
-    var weights: [3][4]f32 = undefined;
-    for (&first, &weights, point) |*to, *weight, v| {
-        const below = @floor(v);
-        to.* = @as(i32, @intFromFloat(below)) - 1;
-        const t = v - below;
-        weight.* = .{ ((-0.5 * t + 1) * t - 0.5) * t, (1.5 * t - 2.5) * t * t + 1, ((-1.5 * t + 2) * t + 0.5) * t, (0.5 * t - 0.5) * t * t };
-    }
-    const rows = source.rowsAt(first);
-    // Between voxels at the end of the band it is at the end too.
-    var low: @Vector(4, f32) = @splat(outside);
-    var high: @Vector(4, f32) = @splat(inside);
-    for ([_][2]usize{ .{ 1, 1 }, .{ 1, 2 }, .{ 2, 1 }, .{ 2, 2 } }) |xy| {
-        const row = rows.row(xy[0], xy[1]);
-        low = lesser(4, low, row);
-        high = greater(4, high, row);
-    }
-    if (low[1] >= outside and low[2] >= outside) return outside;
-    if (high[1] <= inside and high[2] <= inside) return inside;
-    var sum: @Vector(4, f32) = @splat(0);
-    for (0..4) |x| {
-        var by_y: @Vector(4, f32) = @splat(0);
-        for (0..4) |y| by_y += rows.row(x, y) * @as(@Vector(4, f32), @splat(weights[1][y]));
-        sum += by_y * @as(@Vector(4, f32), @splat(weights[0][x]));
-    }
-    return @min(@max(@reduce(.Add, sum * @as(@Vector(4, f32), weights[2])), inside), outside);
+    const v: @Vector(4, f32) = point ++ .{0};
+    const below = @floor(v);
+    const cell: @Vector(4, i32) = @intFromFloat(below);
+    return windows.between(source.rowsAt(.{ cell[0] - 1, cell[1] - 1, cell[2] - 1 }), v - below, outside, inside);
 }
 
 /// How much of a pass a voxel needs. One that only moved is still a distance.
@@ -359,7 +338,7 @@ test "values between voxels follow a curve through them" {
         }
         const Rows = struct {
             first: [3]i32,
-            fn row(self: Rows, x: usize, y: usize) @Vector(4, f32) {
+            pub fn row(self: Rows, x: usize, y: usize) @Vector(4, f32) {
                 var out: [4]f32 = undefined;
                 for (0..4) |z| {
                     var p: [3]f32 = undefined;

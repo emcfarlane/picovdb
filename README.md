@@ -305,6 +305,24 @@ before it began, or a brush that adds climbs up its own clay:
 const hit = model.trace(eye, direction, { beforeStroke: true }); // distance, voxel, surface index, normal
 ```
 
+Models can also be joined as a whole, with each other and with shapes. These
+calls change the model and return it. Each is a step to undo:
+
+```ts
+import { box, color, shape, sphere, triplanar } from '@emcfarlane/picovdb/edit';
+
+using bolt = editor.create().union(sphere([0, 0, 0], 20)).subtract(box([0, 0, 0], [30, 4, 4]));
+model.union(bolt, { scale: 0.5, rotation: [0, 0, 0.7071, 0.7071], move: [0, 40, 0] });
+model.intersect(shape((x, y, z) => Math.hypot(x, z) - 60, { min: [-60, -Infinity, -60], max: [60, Infinity, 60] }));
+model.paint(triplanar(image, 64)); // or color([0.8, 0.1, 0.1]), or a function of the point and the normal
+```
+
+A voxel keeps the paint of the one that its surface comes from, so a cut shows
+the paint of what it was cut with. A model that only moves by whole voxels, or
+turns by quarters, keeps its exact distances. Otherwise they are taken from
+between its voxels, which rounds off details of a voxel or two each time. So
+keep the original, and place that again: `copy` makes another model.
+
 The model is in the same arrays as a loaded file, with free room between the
 nodes, so the shaders draw it as it is. Copy what changed to the GPU before each
 frame:
@@ -337,8 +355,9 @@ const file = saver.save({ model }); // after each stroke, for example
 Apps in C or Swift have the same functions in
 [`include/picovdb.h`](include/picovdb.h). `zig build xcframework` builds the
 library for Apple platforms, and [`swift/PicoVDB.swift`](swift/PicoVDB.swift)
-wraps it for Swift. The library starts no threads, but smooth, move, saves, and
-the mesh import can use those of the app, with the same result to the byte:
+wraps it for Swift. The library starts no threads, but smooth, move, the edits of
+whole models, saves, and the mesh import can use those of the app, with the same
+result to the byte:
 `picovdb_set_jobs` lends them to a model, `picovdb_saver_set_jobs` to a saver, and
 the options of the import have the same fields.
 

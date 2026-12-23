@@ -33,6 +33,9 @@ pub const copyGrid = picovdb.copyGrid;
 
 pub const model = @import("model.zig");
 pub const Model = model.Model;
+pub const Shape = model.Shape;
+pub const Placement = model.Placement;
+pub const Paint = model.Paint;
 pub const Saver = @import("saver.zig").Saver;
 pub const ray = @import("ray.zig");
 pub const Jobs = @import("jobs.zig").Jobs;
@@ -56,6 +59,8 @@ test {
     _ = @import("room.zig");
     _ = @import("smooth.zig");
     _ = @import("move.zig");
+    _ = @import("solid.zig");
+    _ = @import("paint.zig");
     _ = model;
     _ = @import("saver.zig");
     _ = stl;

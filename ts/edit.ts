@@ -7,6 +7,11 @@
 //   model.endStroke();
 //   model.undo();
 //
+// Edits of a whole model change it, and return it:
+//
+//   using bolt = editor.create().union(sphere([0, 0, 0], 20)).subtract(box([0, 0, 0], [30, 4, 4]));
+//   model.union(bolt, { scale: 0.5, move: [0, 40, 0] }).paint(color([0.8, 0.1, 0.1]));
+//
 // A model is in the arrays that the shaders bind. Copy what changed before a
 // frame is drawn:
 //
@@ -16,12 +21,15 @@
 //   }
 
 import type { Format } from './picovdb.ts';
-import { VALUE_KEEP, VALUE_TYPES, check, instantiate, stage, type Exports } from './wasm.ts';
+import { VALUE_KEEP, VALUE_TYPES, check, instantiate, runWith, stage, type Exports } from './wasm.ts';
 
 type Vec3 = [number, number, number];
 
 /** The arrays of a model by number. Those of further channels follow. */
 export const ARRAYS = ['grids', 'roots', 'uppers', 'lowers', 'leaves', 'values'] as const;
+
+/** sRGB from 0 to 1, and how much it covers of what is below. */
+export type Color = [number, number, number, number];
 
 const BRUSHES = ['add', 'carve', 'paint', 'smooth', 'move'] as const;
 
@@ -33,7 +41,7 @@ export interface Brush {
    * default. The others keep the paint that is there, and a move brush takes
    * it along.
    */
-  color?: [number, number, number, number];
+  color?: Color;
   /**
    * How much a smooth brush does in one call, or how much of the way the
    * surface goes with a move brush, from 0 to 1. The default is 1.
@@ -46,6 +54,85 @@ export interface Dab {
   from: Vec3;
   to?: Vec3;
   radius: number;
+}
+
+const OPS = ['union', 'subtract', 'intersect'] as const;
+
+/**
+ * Where a model goes: it is scaled, then turned, then moved. Its values stay as
+ * they are if it is only moved by whole voxels and turned by quarters.
+ * Otherwise they are taken from between its voxels.
+ */
+export interface Placement {
+  /** The same along all axes. */
+  scale?: number;
+  /** A quaternion with a length of 1: x, y, z, w. */
+  rotation?: [number, number, number, number];
+  /** In voxels. */
+  move?: Vec3;
+}
+
+/** A solid to join a model with, or to cut from it. */
+export type Shape =
+  | { kind: 'sphere'; center: Vec3; radius: number }
+  | { kind: 'box'; center: Vec3; half: Vec3; radius: number }
+  | { kind: 'capsule' | 'cylinder'; from: Vec3; to: Vec3; radius: number }
+  | { kind: 'custom'; distance: (x: number, y: number, z: number) => number; min: Vec3; max: Vec3 };
+
+export function sphere(center: Vec3, radius: number): Shape {
+  return { kind: 'sphere', center, radius };
+}
+
+/** half is half the size along each axis. The radius makes the edges round, and adds to that. */
+export function box(center: Vec3, half: Vec3, radius = 0): Shape {
+  return { kind: 'box', center, half, radius };
+}
+
+/** A ball moved from one point to another. */
+export function capsule(from: Vec3, to: Vec3, radius: number): Shape {
+  return { kind: 'capsule', from, to, radius };
+}
+
+/** Its ends are flat. */
+export function cylinder(from: Vec3, to: Vec3, radius: number): Shape {
+  return { kind: 'cylinder', from, to, radius };
+}
+
+/**
+ * A shape of your own: a function that gives the distance of a point from the
+ * surface in voxels, negative inside. That can be too near to zero but not too
+ * far from it, as what is far from the surface is left out. min and max are a
+ * box that the surface is in. They can be infinite for a cut or an intersection.
+ */
+export function shape(distance: (x: number, y: number, z: number) => number, { min, max }: { min: Vec3; max: Vec3 }): Shape {
+  return { kind: 'custom', distance, min, max };
+}
+
+/** A color for all of the surface, or a function of a point on it, in voxels, and of the way that it faces there. */
+export type Paint =
+  | { kind: 'color'; color: Color }
+  | { kind: 'image'; image: Pixels; size: number }
+  | ((point: Vec3, normal: Vec3) => Color);
+
+/** sRGB with alpha, row by row from the top, such as ImageData. */
+export interface Pixels {
+  data: Uint8Array | Uint8ClampedArray;
+  width: number;
+  height: number;
+}
+
+/** One color. alpha is how much it covers of what is below. */
+export function color(rgb: Vec3, alpha = 1): Paint {
+  return { kind: 'color', color: [...rgb, alpha] };
+}
+
+/**
+ * An image that is projected onto the surface along each axis, so it needs no
+ * texture coordinates. It repeats every `size` voxels. Its top is up (+y) on the
+ * sides, and to the back (-z) on faces up and down.
+ */
+export function triplanar(image: Pixels, size: number): Paint {
+  return { kind: 'image', image, size };
 }
 
 /** Where a ray meets the surface of a model. */
@@ -189,7 +276,13 @@ export class Model {
   /** @internal */
   get ptr(): number {
     if (!this.pointer) throw new Error('the model was freed');
+    checkIdle(this.ex);
     return this.pointer;
+  }
+
+  /** Another model like this one, with nothing to undo. */
+  copy(): Model {
+    return new Model(this.ex, (out) => check(this.ex, 'copy', this.ex.picovdb_model_copy(this.ptr, out)));
   }
 
   /**
@@ -201,15 +294,96 @@ export class Model {
    */
   stroke(brush: Brush, dabs: Dab[]): void {
     using memory = new Staged(this.ex);
-    const color = (brush.color ?? [0, 0, 0, 0]).map((v) => Math.round(Math.min(Math.max(v, 0), 1) * 255));
     const strength = new Uint8Array(new Float32Array([brush.strength ?? 1]).buffer);
-    const brushPtr = memory.bytes(new Uint8Array([BRUSHES.indexOf(brush.kind), 0, 0, 0, ...color, ...strength]));
-    const dabsPtr = memory.bytes(new Uint8Array(new Float32Array(dabs.flatMap(({ from, to, radius }) => [...from, ...(to ?? from), radius])).buffer));
+    const brushPtr = memory.bytes(new Uint8Array([BRUSHES.indexOf(brush.kind), 0, 0, 0, ...toBytes(brush.color), ...strength]));
+    const dabsPtr = memory.floats(dabs.flatMap(({ from, to, radius }) => [...from, ...(to ?? from), radius]));
     check(this.ex, 'stroke', this.ex.picovdb_stroke(this.ptr, brushPtr, dabsPtr, dabs.length));
   }
 
   endStroke(): void {
     this.ex.picovdb_stroke_end(this.ptr);
+  }
+
+  /**
+   * Adds another model, or a shape. This one can be the other one too. To turn a
+   * model, add it to one with nothing in it. As with the two below:
+   *
+   * It ends the stroke, and is one step to undo if it changes anything. A voxel
+   * has the paint and the channels of the solid that gave it its surface, so a
+   * cut shows the paint of the one that cuts. A shape has the color, or is bare
+   * without one. A channel that only the other model has is left out: add it with
+   * `channel` first.
+   */
+  union(other: Model, placement?: Placement): this;
+  union(shape: Shape, options?: { color?: Color }): this;
+  union(other: Model | Shape, options?: Placement & { color?: Color }): this {
+    return this.combine('union', other, options);
+  }
+
+  /** Cuts another model or a shape off. */
+  subtract(other: Model, placement?: Placement): this;
+  subtract(shape: Shape, options?: { color?: Color }): this;
+  subtract(other: Model | Shape, options?: Placement & { color?: Color }): this {
+    return this.combine('subtract', other, options);
+  }
+
+  /** Keeps only what is also in another model or a shape. */
+  intersect(other: Model, placement?: Placement): this;
+  intersect(shape: Shape, options?: { color?: Color }): this;
+  intersect(other: Model | Shape, options?: Placement & { color?: Color }): this {
+    return this.combine('intersect', other, options);
+  }
+
+  private combine(what: (typeof OPS)[number], other: Model | Shape, { scale = 1, rotation = [0, 0, 0, 1], move = [0, 0, 0], color }: Placement & { color?: Color } = {}): this {
+    const { ex, ptr } = this;
+    using memory = new Staged(ex);
+    const op = OPS.indexOf(what);
+    if (other instanceof Model) {
+      if (other.ex !== ex) throw new Error('a model of another editor');
+      check(ex, what, ex.picovdb_combine(ptr, other.ptr, memory.floats([scale, ...rotation, ...move]), op));
+      return this;
+    }
+    const out = memory.words(new Array(16).fill(0));
+    const colorPtr = memory.bytes(toBytes(color));
+    const call = () => ex.picovdb_combine_shape(ptr, out, colorPtr, op);
+    switch (other.kind) {
+      case 'sphere':
+        ex.picovdb_sphere(out, memory.floats(other.center), other.radius);
+        break;
+      case 'box':
+        ex.picovdb_box(out, memory.floats(other.center), memory.floats(other.half), other.radius);
+        break;
+      case 'capsule':
+        ex.picovdb_capsule(out, memory.floats(other.from), memory.floats(other.to), other.radius);
+        break;
+      case 'cylinder':
+        ex.picovdb_cylinder(out, memory.floats(other.from), memory.floats(other.to), other.radius);
+        break;
+      case 'custom':
+        ex.picovdb_browser_shape(out, memory.floats(other.min), memory.floats(other.max));
+        check(ex, what, runWith(ex, distancesOf(ex, other.distance), call));
+        return this;
+    }
+    check(ex, what, call());
+    return this;
+  }
+
+  /** Paints all of the surface. It ends the stroke, and is one step to undo. */
+  paint(paint: Paint): this {
+    const { ex, ptr } = this;
+    using memory = new Staged(ex);
+    let code: number;
+    if (typeof paint === 'function') {
+      code = runWith(ex, colorsOf(ex, paint), () => ex.picovdb_browser_paint(ptr));
+    } else if (paint.kind === 'color') {
+      code = ex.picovdb_paint_color(ptr, memory.bytes(toBytes(paint.color)));
+    } else {
+      const { data, width, height } = paint.image;
+      if (data.length !== width * height * 4) throw new Error(`an image of ${width} by ${height} pixels with ${data.length} bytes`);
+      code = ex.picovdb_paint_image(ptr, memory.bytes(data), width, height, paint.size);
+    }
+    check(ex, 'paint', code);
+    return this;
   }
 
   /**
@@ -220,7 +394,7 @@ export class Model {
    */
   trace(origin: Vec3, direction: Vec3, { maxDistance = Infinity, beforeStroke = false }: { maxDistance?: number; beforeStroke?: boolean } = {}): Hit | null {
     using memory = new Staged(this.ex);
-    const ray = memory.bytes(new Uint8Array(new Float32Array([...origin, ...direction]).buffer));
+    const ray = memory.floats([...origin, ...direction]);
     const out = memory.words(new Array(8).fill(0));
     if (check(this.ex, 'trace', this.ex.picovdb_trace(this.ptr, ray, ray + 12, maxDistance, beforeStroke ? 1 : 0, out)) === 0) return null;
     const floats = new Float32Array(this.ex.memory.buffer, out, 8);
@@ -297,7 +471,7 @@ export class Model {
 
   /** Gives back the memory of the model. */
   free(): void {
-    if (this.pointer) this.ex.picovdb_model_free(this.pointer);
+    if (this.pointer) this.ex.picovdb_model_free(this.ptr);
     this.pointer = 0;
   }
 
@@ -329,16 +503,45 @@ export class Model {
   }
 }
 
+/** The functions of a shape and a paint run in the middle of an edit. */
+function checkIdle(ex: Exports): void {
+  if (ex.caller.run) throw new Error("the function of a shape or a paint can't use its editor");
+}
+
+function toBytes(color: Color = [0, 0, 0, 0]): Uint8Array {
+  return Uint8Array.from(color, (v) => Math.round(Math.min(Math.max(v, 0), 1) * 255));
+}
+
+/** Fills the distances that the library asks a shape for. */
+function distancesOf(ex: Exports, distance: (x: number, y: number, z: number) => number): (origin: number, step: number, out: number) => void {
+  return (origin, step, out) => {
+    const [x, y, z] = new Float32Array(ex.memory.buffer, origin, 3);
+    const distances = new Float32Array(ex.memory.buffer, out, 512);
+    for (let n = 0; n < 512; n++) distances[n] = distance(x + step * (n >> 6), y + step * ((n >> 3) & 7), z + step * (n & 7));
+  };
+}
+
+/** Fills the colors that the library asks a paint for. */
+function colorsOf(ex: Exports, paint: (point: Vec3, normal: Vec3) => Color): (count: number, points: number, normals: number, out: number) => void {
+  return (count, points, normals, out) => {
+    const p = new Float32Array(ex.memory.buffer, points, count * 3);
+    const n = new Float32Array(ex.memory.buffer, normals, count * 3);
+    const colors = new Uint8Array(ex.memory.buffer, out, count * 4);
+    for (let i = 0; i < count; i++) colors.set(toBytes(paint([p[3 * i], p[3 * i + 1], p[3 * i + 2]], [n[3 * i], n[3 * i + 1], n[3 * i + 2]])), 4 * i);
+  };
+}
+
 /** What a call reads and writes in the memory of the library. */
 class Staged {
   private readonly ex: Exports;
   private readonly runs: [number, number][] = [];
 
   constructor(ex: Exports) {
+    checkIdle(ex);
     this.ex = ex;
   }
 
-  bytes(bytes: Uint8Array): number {
+  bytes(bytes: Uint8Array | Uint8ClampedArray): number {
     const ptr = stage(this.ex, bytes);
     this.runs.push([ptr, bytes.length]);
     return ptr;
@@ -346,6 +549,10 @@ class Staged {
 
   words(words: number[]): number {
     return this.bytes(new Uint8Array(new Uint32Array(words).buffer));
+  }
+
+  floats(floats: number[]): number {
+    return this.bytes(new Uint8Array(new Float32Array(floats).buffer));
   }
 
   string(text: string): number {

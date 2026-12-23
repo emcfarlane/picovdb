@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const picovdb = @import("picovdb");
+const Op = picovdb.model.Op;
 
 // The default panic handler pulls in std.debug.SelfInfo, which references
 // _dyld_get_image_header_containing_address and fails to link against the iOS
@@ -22,7 +23,7 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
-pub const ABI_VERSION: u32 = 11;
+pub const ABI_VERSION: u32 = 12;
 
 /// For savers and imports. They take and give back many large blocks. The malloc
 /// of macOS keeps those, so a program would grow by 50 MB with each save of a
@@ -40,6 +41,7 @@ pub const ERROR_BAD_GEOMETRY: i32 = -7;
 pub const ERROR_BAD_FILE: i32 = -8;
 pub const ERROR_NO_GRID: i32 = -9;
 pub const ERROR_UNSUPPORTED: i32 = -10;
+pub const ERROR_STOPPED: i32 = -11;
 
 pub const ValueType = enum(u32) {
     f32,
@@ -122,6 +124,8 @@ comptime {
     std.debug.assert(@sizeOf(Brush) == 12);
     std.debug.assert(@sizeOf(picovdb.model.Dab) == 28);
     std.debug.assert(@sizeOf(picovdb.ray.Hit) == 32);
+    std.debug.assert(@sizeOf(picovdb.Placement) == 32);
+    std.debug.assert(@sizeOf(picovdb.Shape) == 56 + 2 * @sizeOf(usize));
     std.debug.assert(@sizeOf(MeshInfo) == 28);
     std.debug.assert(@sizeOf(MeshToGridOptions) == 40 + 2 * @sizeOf(usize));
     std.debug.assert(@offsetOf(MeshToGridOptions, "voxels_per_unit") == 8);
@@ -130,6 +134,7 @@ comptime {
     if (builtin.target.cpu.arch == .wasm32) {
         // stl.ts and edit.ts hardcode these offsets.
         std.debug.assert(@sizeOf(picovdb.model.Range) == 12);
+        std.debug.assert(@offsetOf(picovdb.Shape, "min") == 40);
         std.debug.assert(@offsetOf(Buffer, "stats") == 8);
         std.debug.assert(@sizeOf(Buffer) == 88);
     }
@@ -170,6 +175,7 @@ export fn picovdb_error_string(code: i32) [*:0]const u8 {
         ERROR_BAD_GEOMETRY => "vertex or triangle index out of range",
         ERROR_BAD_FILE => "not a PicoVDB file, or a damaged one",
         ERROR_NO_GRID => "the file has no such grid",
+        ERROR_STOPPED => "a function of the caller stopped it",
         ERROR_UNSUPPORTED => "the file needs another version, or has a kind of grid that can't be edited",
         else => "unknown error",
     };
@@ -300,13 +306,14 @@ fn mapStlError(err: picovdb.stl.Error) i32 {
     };
 }
 
-fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay }) i32 {
+fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadShape, BadPlacement, BadImage, Stopped }) i32 {
     return switch (err) {
         error.OutOfMemory => ERROR_OOM,
         error.GridTooLarge, error.FileTooLarge => ERROR_TOO_MANY_VOXELS,
         error.NotPicoVDB, error.InvalidData => ERROR_BAD_FILE,
         error.UnsupportedVersion, error.UnsupportedGrid => ERROR_UNSUPPORTED,
-        error.BadDab, error.BadBrush, error.BadChannel, error.BadRay => ERROR_BAD_OPTIONS,
+        error.BadDab, error.BadBrush, error.BadChannel, error.BadRay, error.BadShape, error.BadPlacement, error.BadImage => ERROR_BAD_OPTIONS,
+        error.Stopped => ERROR_STOPPED,
     };
 }
 
@@ -338,6 +345,17 @@ export fn picovdb_model_create(half_width: f32, value_type: ValueType, out: *?*p
         return mapError(err);
     };
     out.* = model;
+    return 0;
+}
+
+export fn picovdb_model_copy(model: *const picovdb.Model, out: *?*picovdb.Model) i32 {
+    out.* = null;
+    const other = gpa.create(picovdb.Model) catch return ERROR_OOM;
+    other.* = model.copy() catch |err| {
+        gpa.destroy(other);
+        return mapError(err);
+    };
+    out.* = other;
     return 0;
 }
 
@@ -418,6 +436,78 @@ export fn picovdb_stroke(model: *picovdb.Model, brush: *const Brush, dabs: [*]co
 
 export fn picovdb_stroke_end(model: *picovdb.Model) void {
     model.endStroke();
+}
+
+/// Leaves the other model where it is if there is no placement.
+export fn picovdb_combine(model: *picovdb.Model, other: *const picovdb.Model, placement: ?*const picovdb.Placement, op: u32) i32 {
+    model.combine(other, placement orelse &.{}, std.enums.fromInt(Op, op) orelse return ERROR_BAD_OPTIONS) catch |err| return mapError(err);
+    return 0;
+}
+
+export fn picovdb_combine_shape(model: *picovdb.Model, shape: *const picovdb.Shape, color: *const picovdb.Color, op: u32) i32 {
+    model.combineShape(shape, color.*, std.enums.fromInt(Op, op) orelse return ERROR_BAD_OPTIONS) catch |err| return mapError(err);
+    return 0;
+}
+
+export fn picovdb_sphere(center: *const [3]f32, radius: f32) picovdb.Shape {
+    return .sphere(center.*, radius);
+}
+
+export fn picovdb_box(center: *const [3]f32, half: *const [3]f32, radius: f32) picovdb.Shape {
+    return .box(center.*, half.*, radius);
+}
+
+export fn picovdb_capsule(from: *const [3]f32, to: *const [3]f32, radius: f32) picovdb.Shape {
+    return .capsule(from.*, to.*, radius);
+}
+
+export fn picovdb_cylinder(from: *const [3]f32, to: *const [3]f32, radius: f32) picovdb.Shape {
+    return .cylinder(from.*, to.*, radius);
+}
+
+export fn picovdb_paint(model: *picovdb.Model, paint: *const picovdb.Paint) i32 {
+    model.paint(paint) catch |err| return mapError(err);
+    return 0;
+}
+
+export fn picovdb_paint_color(model: *picovdb.Model, color: *const picovdb.Color) i32 {
+    return picovdb_paint(model, &.one(color));
+}
+
+export fn picovdb_paint_image(model: *picovdb.Model, pixels: [*]const picovdb.Color, width: u32, height: u32, size: f32) i32 {
+    var image = picovdb.model.Image.init(gpa, pixels[0 .. @as(usize, width) * height], width, height, size) catch |err| return mapError(err);
+    defer image.deinit(gpa);
+    return picovdb_paint(model, &image.paint());
+}
+
+/// Functions of a program in the browser. wasm can't point to those, so the
+/// module imports two that stand for the ones of the call that is running.
+const browser = struct {
+    extern "env" fn picovdb_distances(origin: *const [3]f32, step: f32, out: *[512]f32) i32;
+    extern "env" fn picovdb_colors(count: u32, points: [*]const [3]f32, normals: [*]const [3]f32, out: [*]picovdb.Color) i32;
+
+    fn distances(_: *const picovdb.Shape, origin: *const [3]f32, step: f32, out: *[512]f32) callconv(.c) i32 {
+        return picovdb_distances(origin, step, out);
+    }
+
+    fn colors(_: ?*anyopaque, count: u32, points: [*]const [3]f32, normals: [*]const [3]f32, out: [*]picovdb.Color) callconv(.c) i32 {
+        return picovdb_colors(count, points, normals, out);
+    }
+
+    fn picovdb_browser_shape(min: *const [3]f32, max: *const [3]f32) callconv(.c) picovdb.Shape {
+        return .{ .distances = &distances, .min = min.*, .max = max.* };
+    }
+
+    fn picovdb_browser_paint(model: *picovdb.Model) callconv(.c) i32 {
+        return picovdb_paint(model, &.{ .colors = &colors });
+    }
+};
+
+comptime {
+    if (builtin.target.cpu.arch.isWasm()) {
+        @export(&browser.picovdb_browser_shape, .{ .name = "picovdb_browser_shape" });
+        @export(&browser.picovdb_browser_paint, .{ .name = "picovdb_browser_paint" });
+    }
 }
 
 /// Returns 1, 0 if there is nothing to undo, or an error.
@@ -715,4 +805,57 @@ test "models are edited and saved through C" {
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_channel(arms.?, "gloss", .u8, 1, &.{0}, &gloss));
     picovdb_model_free(null);
     picovdb_saver_free(null);
+}
+
+test "whole models are joined, copied and painted through C" {
+    const join, const cut, const both = .{ 0, 1, 2 };
+    var body: ?*picovdb.Model = null;
+    try std.testing.expectEqual(0, picovdb_model_create(0, .u16, &body));
+    defer picovdb_model_free(body);
+    const red: picovdb.Color = .{ 255, 0, 0, 255 };
+    const bare: picovdb.Color = @splat(0);
+    try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_box(&.{ 0, 0, 0 }, &.{ 20, 4, 9 }, 1), &bare, join));
+    try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_sphere(&.{ 20, 0, 0 }, 9), &red, join));
+    try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_cylinder(&.{ 0, -9, 0 }, &.{ 0, 9, 0 }, 3), &red, cut));
+    try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_capsule(&.{ -9, 0, 0 }, &.{ 30, 0, 0 }, 12), &bare, both));
+    var hit: picovdb.ray.Hit = undefined;
+    try std.testing.expectEqual(1, picovdb_trace(body.?, &.{ 20, 50, 0 }, &.{ 0, -1, 0 }, 100, .now, &hit));
+    try std.testing.expectApproxEqAbs(41, hit.distance, 0.01);
+    try std.testing.expectEqual(0, picovdb_trace(body.?, &.{ 0.5, 50, 0.5 }, &.{ 0, -1, 0 }, 100, .now, &hit));
+
+    var other: ?*picovdb.Model = null;
+    try std.testing.expectEqual(0, picovdb_model_copy(body.?, &other));
+    defer picovdb_model_free(other);
+    // Half as large, turned about z so that x is up, and off to the side.
+    const placement: picovdb.Placement = .{ .scale = 0.5, .rotation = .{ 0, 0, 0.70710678, 0.70710678 }, .move = .{ 0, 0, 100 } };
+    try std.testing.expectEqual(0, picovdb_combine(body.?, other.?, &placement, join));
+    try std.testing.expectEqual(1, picovdb_trace(body.?, &.{ 0, 50, 100 }, &.{ 0, -1, 0 }, 100, .now, &hit));
+    try std.testing.expectApproxEqAbs(50 - 14.5, hit.distance, 0.05);
+    try std.testing.expectEqual(0, picovdb_combine(body.?, other.?, null, cut));
+    try std.testing.expectEqual(0, picovdb_trace(body.?, &.{ 20, 50, 0 }, &.{ 0, -1, 0 }, 100, .now, &hit));
+
+    const Halves = struct {
+        fn color(context: ?*anyopaque, count: u32, points: [*]const [3]f32, _: [*]const [3]f32, out: [*]picovdb.Color) callconv(.c) i32 {
+            const limit = @as(*const f32, @ptrCast(@alignCast(context orelse return 7))).*;
+            for (points[0..count], out[0..count]) |p, *to| to.* = if (p[0] < limit) .{ 1, 2, 3, 255 } else .{ 4, 5, 6, 255 };
+            return 0;
+        }
+    };
+    const limit: f32 = 20;
+    try std.testing.expectEqual(ERROR_STOPPED, picovdb_paint(other.?, &.{ .colors = Halves.color }));
+    try std.testing.expectEqual(0, picovdb_paint(other.?, &.{ .colors = Halves.color, .context = @constCast(&limit) }));
+    try std.testing.expectEqual(1, picovdb_trace(other.?, &.{ 24, 50, 0 }, &.{ 0, -1, 0 }, 100, .now, &hit));
+    const file = &other.?.file;
+    try std.testing.expectEqual(picovdb.Color{ 4, 5, 6, 255 }, file.colorsOf(&file.grids.items[0], hit.surface, 1)[0]);
+    try std.testing.expectEqual(0, picovdb_paint_color(other.?, &red));
+    try std.testing.expectEqual(1, picovdb_trace(other.?, &.{ 24, 50, 0 }, &.{ 0, -1, 0 }, 100, .now, &hit));
+    try std.testing.expectEqual(red, file.colorsOf(&file.grids.items[0], hit.surface, 1)[0]);
+    try std.testing.expectEqual(0, picovdb_paint_image(other.?, &.{ .{ 9, 9, 9, 255 }, .{ 9, 9, 9, 255 } }, 2, 1, 30));
+    try std.testing.expectEqual(1, picovdb_trace(other.?, &.{ 24, 50, 0 }, &.{ 0, -1, 0 }, 100, .now, &hit));
+    try std.testing.expectEqual(picovdb.Color{ 9, 9, 9, 255 }, file.colorsOf(&file.grids.items[0], hit.surface, 1)[0]);
+
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_paint_image(other.?, &.{red}, 1, 1, 0));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine(body.?, other.?, null, 3));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine(body.?, other.?, &.{ .scale = 0 }, join));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine_shape(body.?, &picovdb_sphere(&.{ 0, 0, 0 }, std.math.nan(f32)), &red, join));
 }

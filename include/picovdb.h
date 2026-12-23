@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 11
+#define PICOVDB_ABI_VERSION 12
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -23,6 +23,7 @@ extern "C" {
 #define PICOVDB_ERROR_BAD_FILE (-8)
 #define PICOVDB_ERROR_NO_GRID (-9)
 #define PICOVDB_ERROR_UNSUPPORTED (-10)
+#define PICOVDB_ERROR_STOPPED (-11)
 
 /* How distances are stored. */
 typedef enum {
@@ -127,6 +128,9 @@ int32_t picovdb_model_open(const uint8_t *file, size_t len, const char *name,
 int32_t picovdb_model_create(float half_width, uint32_t value_type,
                              picovdb_model **out);
 
+/* Another model like this one, with nothing to undo. */
+int32_t picovdb_model_copy(const picovdb_model *model, picovdb_model **out);
+
 void picovdb_model_free(picovdb_model *model);
 
 /* Writes models as the grids of one file, in this order, and makes at most
@@ -194,6 +198,87 @@ int32_t picovdb_stroke(picovdb_model *model, const picovdb_brush *brush,
                        const picovdb_dab *dabs, uint32_t count);
 void picovdb_stroke_end(picovdb_model *model);
 
+/* Edits of a whole model. Each call ends the stroke, and is one step to undo if it
+ * changes anything. */
+
+typedef enum {
+    PICOVDB_UNION = 0,     /* what is in either of them */
+    PICOVDB_SUBTRACT = 1,  /* what is in the model and not in the other one */
+    PICOVDB_INTERSECT = 2  /* what is in both */
+} picovdb_combine_op;
+
+/* Where the other model goes: it is scaled, then turned, then moved. Its values
+ * stay as they are if it is only moved by whole voxels and turned by quarters.
+ * Otherwise they are taken from between its voxels. */
+typedef struct {
+    float scale;       /* the same along all axes; > 0 */
+    float rotation[4]; /* a quaternion with a length of 1: x, y, z, w */
+    float move[3];     /* voxels */
+} picovdb_placement;
+
+/* Joins a model with another one, which can be the same. NULL leaves the other
+ * one where it is. To turn a model, join it to one with nothing in it. A voxel
+ * has the paint and the channels of the model that gave it its surface, so a cut
+ * shows the paint of the one that cuts. A channel that only the other model has is
+ * left out: add it with picovdb_channel first. */
+int32_t picovdb_combine(picovdb_model *model, const picovdb_model *other,
+                        const picovdb_placement *placement, uint32_t op);
+
+typedef struct picovdb_shape picovdb_shape;
+
+/* Fills the distances from the surface in voxels, negative inside, at
+ * origin + step * (x, y, z) for x, y and z from 0 to 7. z counts fastest. They can
+ * be too near to zero but not too far from it, as the library leaves out what is
+ * far from the surface. The jobs of picovdb_set_jobs call this side by side. It
+ * must not use the model. Return 0, or something else to stop: the edit then does
+ * nothing, and returns PICOVDB_ERROR_STOPPED. */
+typedef int32_t (*picovdb_distances)(const picovdb_shape *shape, const float origin[3],
+                                     float step, float out[512]);
+
+struct picovdb_shape {
+    picovdb_distances distances;
+    void *context; /* for your function, as are the args */
+    float args[8];
+    /* A box that the surface is in. Further out the function isn't asked. It can be
+     * infinite, but not for PICOVDB_UNION. */
+    float min[3];
+    float max[3];
+};
+
+picovdb_shape picovdb_sphere(const float center[3], float radius);
+/* half is half the size along each axis. The radius makes the edges round, and
+ * adds to that. */
+picovdb_shape picovdb_box(const float center[3], const float half[3], float radius);
+/* A ball moved from one point to another. */
+picovdb_shape picovdb_capsule(const float from[3], const float to[3], float radius);
+/* Its ends are flat. */
+picovdb_shape picovdb_cylinder(const float from[3], const float to[3], float radius);
+
+/* Joins a model with a shape. The surface that it makes gets this color, with how
+ * much the paint covers at the end. */
+int32_t picovdb_combine_shape(picovdb_model *model, const picovdb_shape *shape,
+                              const uint8_t color[4], uint32_t op);
+
+/* Gives points of the surface a color, from where they are in voxels and which way
+ * the surface faces there. A color is sRGB, and how much of what is below it
+ * covers. Jobs call this side by side. Return 0, or something else to stop. */
+typedef int32_t (*picovdb_colors)(void *context, uint32_t count, const float (*points)[3],
+                                  const float (*normals)[3], uint8_t (*out)[4]);
+
+typedef struct {
+    picovdb_colors colors;
+    void *context; /* for your function */
+} picovdb_paint_source;
+
+/* Paint all of the surface: as a function says, with one color, or with an image.
+ * That is sRGB with alpha, row by row from the top. It is projected along each
+ * axis, and repeats every `size` voxels from left to right. Its top is up (+y) on
+ * the sides, and to the back (-z) on faces up and down. */
+int32_t picovdb_paint(picovdb_model *model, const picovdb_paint_source *paint);
+int32_t picovdb_paint_color(picovdb_model *model, const uint8_t color[4]);
+int32_t picovdb_paint_image(picovdb_model *model, const uint8_t (*pixels)[4],
+                            uint32_t width, uint32_t height, float size);
+
 typedef enum {
     PICOVDB_NOW = 0,
     PICOVDB_BEFORE_STROKE = 1 /* the same as now if no stroke is open */
@@ -242,10 +327,10 @@ void picovdb_set_undo_limit(picovdb_model *model, size_t bytes);
  * is time, and that hardly ever happens. The changes have the whole array then. */
 int32_t picovdb_make_room(picovdb_model *model);
 
-/* Lets smooth and move share their work between threads of the program: at most
- * count jobs at a time, such as one for each core. The library starts no threads
- * of its own. A NULL run, as at first, does all work in the calling thread. The
- * results are the same to the byte. */
+/* Lets smooth, move and the edits of whole models share their work between threads
+ * of the program: at most count jobs at a time, such as one for each core. The
+ * library starts no threads of its own. A NULL run, as at first, does all work in
+ * the calling thread. The results are the same to the byte. */
 void picovdb_set_jobs(picovdb_model *model, picovdb_run run, void *context, uint32_t count);
 
 /* The arrays of a model, which shaders read. Those of further channels follow. */

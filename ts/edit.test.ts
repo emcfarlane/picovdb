@@ -4,7 +4,7 @@ import { expect, test } from 'bun:test';
 import { existsSync } from 'node:fs';
 import { ARRAYS, Editor, type Brush, type Dab, type Model } from './edit.ts';
 import { hasWebGPU, requestDevice } from './gpu/device.ts';
-import { mulberry32, traceRays, uploadFile, voxelsOf, type Ray, type Voxel } from './gpu/test_util.ts';
+import { compareEdits, mulberry32, traceRays, uploadFile, voxelsOf, type Ray } from './gpu/test_util.ts';
 import { Space, capsule, color, sphere, type Vec3 } from './model.ts';
 import { NONE, decodePicoVDB, gridType, type PicoVDBFile } from './picovdb.ts';
 
@@ -35,24 +35,7 @@ test.skipIf(!gpu || !wasm)('edits match the GPU kernels', async () => {
     }
     const expected = voxelsOf(await decodePicoVDB(await solid.toPvdb()));
     const actual = voxelsOf(await decodePicoVDB(editor.save({ '': model })));
-    // The two may round to different sides of a limit: the end of the band, or
-    // zero at a corner of a cell.
-    const isNear = (voxel: Voxel | undefined, limit: number) => voxel !== undefined && Math.abs(Math.abs(voxel.value) - limit) < 1e-4;
-    let recolored = 0;
-    for (const place of new Set([...expected.keys(), ...actual.keys()])) {
-      const [a, b] = [expected.get(place), actual.get(place)];
-      if (!a || !b) {
-        expect(isNear(a ?? b, 3)).toBe(true);
-        continue;
-      }
-      expect(Math.abs(a.value - b.value)).toBeLessThan(1e-4);
-      if (a.surface !== b.surface) {
-        const [x, y, z] = place.split(',').map(Number);
-        expect([0, 1, 2, 3, 4, 5, 6, 7].some((k) => isNear(expected.get([x + (k >> 2), y + ((k >> 1) & 1), z + (k & 1)].join()), 0))).toBe(true);
-      } else if (a.color !== b.color) {
-        recolored++; // the same for the cells of the brush
-      }
-    }
+    const recolored = compareEdits(expected, actual);
     expect(expected.size).toBeGreaterThan(20_000);
     expect([...actual.values()].some((voxel) => voxel.color !== 0)).toBe(true);
     expect(recolored).toBeLessThan(10);

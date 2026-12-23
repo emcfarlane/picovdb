@@ -12,6 +12,7 @@ const picovdb = @import("picovdb.zig");
 const color = @import("color.zig");
 const codecs = @import("codec.zig");
 const areas = @import("area.zig");
+const bands = @import("band.zig");
 const jobs_file = @import("jobs.zig");
 const regions = @import("regions.zig");
 const Jobs = jobs_file.Jobs;
@@ -19,11 +20,10 @@ const Area = areas.Area;
 const Block = areas.Block;
 const Eight = areas.Eight;
 const Part = regions.Part;
+const Reach = bands.Reach;
 const Planes = codecs.Planes;
 const Codec = codecs.Codec;
 const Error = picovdb.Builder.Error;
-const lesser = picovdb.lesser;
-const greater = picovdb.greater;
 
 /// A grid that is at most this many voxels across gets no coarser level.
 pub const SMALLEST = 128;
@@ -35,7 +35,8 @@ pub fn addLevels(gpa: Allocator, jobs: Jobs, file: *picovdb.File, max_levels: u3
     return addLevelsAbove(gpa, jobs, file, max_levels, SMALLEST);
 }
 
-fn addLevelsAbove(gpa: Allocator, jobs: Jobs, file: *picovdb.File, max_levels: u32, smallest: i64) Error!void {
+/// The same for grids that are more than `smallest` voxels across.
+pub fn addLevelsAbove(gpa: Allocator, jobs: Jobs, file: *picovdb.File, max_levels: u32, smallest: i64) Error!void {
     const before = file.*; // for the sizes of its arrays
     errdefer file.takeBack(gpa, &before);
     // The next level of every grid, then the one after that, as in a file
@@ -77,7 +78,9 @@ fn coarsen(gpa: Allocator, jobs: Jobs, file: *picovdb.File, fine: *const picovdb
     var channels: std.ArrayList(picovdb.Channel) = .empty;
     for (file.channels.items) |channel| if (channel.grid == index) try channels.append(arena, channel);
 
-    const reach: Reach = if (is_distance) .of(@max(fine.outside, -fine.inside)) else .{ .voxels = 1, .passes = 0 };
+    // The samples fill half of the band.
+    const limit = @max(fine.outside, -fine.inside);
+    const reach: Reach = if (is_distance) .of(limit, limit / 2) else .{ .voxels = 1, .passes = 0 };
     const origins = try regionsOf(arena, file, fine, reach.voxels);
     const parts = try regions.partsOf(gpa, origins);
     defer regions.free(gpa, parts);
@@ -118,28 +121,6 @@ fn coarsen(gpa: Allocator, jobs: Jobs, file: *picovdb.File, fine: *const picovdb
     }
     return builder.grid;
 }
-
-/// How far the band of a level goes on from the samples, which only fill half
-/// of it.
-const Reach = struct {
-    /// The furthest that a voxel in the band is from a sample, along an axis.
-    voxels: i32,
-    /// How often each value is worked out from those around it.
-    passes: i32,
-
-    fn of(half_width: f32) Reach {
-        // Half the band, and a voxel at both ends may be off by half its diagonal.
-        const furthest = half_width / 2 + @sqrt(3.0);
-        // A pass goes one step along an axis. The way to the furthest voxel has
-        // no more steps than this.
-        return .{ .voxels = @intFromFloat(furthest), .passes = @intFromFloat(@ceil(furthest * @sqrt(3.0))) };
-    }
-
-    /// The voxels around a region that its values can come from, in whole leaves.
-    fn margin(self: Reach) i32 {
-        return (self.passes + 7) & ~@as(i32, 7);
-    }
-};
 
 /// The regions of a level that may have values.
 fn regionsOf(arena: Allocator, file: *const picovdb.File, fine: *const picovdb.Grid, reach: i32) Error![]const [3]i32 {
@@ -235,7 +216,7 @@ const Maker = struct {
             takeSamples(f, &codec, &lane.fine, place.leaf, limit, values, is_sample);
             area.findAround(place, Sides{ .fine = &lane.fine });
         }
-        try self.widen(area, limit);
+        try bands.widen(self.gpa, area, limit, self.reach.passes);
 
         const planes = try self.gpa.alloc(Planes, area.leaves.items.len);
         defer self.gpa.free(planes);
@@ -330,21 +311,6 @@ const Maker = struct {
     fn isNear(leaf: [3]i32, low: [3]i32, high: [3]i32) bool {
         for (leaf, low, high) |v, min, max| if (v + 7 < min or v > max) return false;
         return true;
-    }
-
-    /// Works out the distances from half the limit up to it, going outward from
-    /// the samples: each pass goes one voxel further.
-    fn widen(self: *const Maker, area: *Area, limit: f32) Allocator.Error!void {
-        const has_changed = try self.gpa.alloc(bool, area.leaves.items.len);
-        defer self.gpa.free(has_changed);
-        try area.listWork(self.gpa);
-        for (0..@intCast(self.reach.passes)) |_| {
-            area.pass(.{}, limit, -limit, Outward{ .limit = limit });
-            @memset(has_changed, false);
-            for (area.work.items) |block| has_changed[block] = !std.mem.eql(u8, std.mem.asBytes(&area.values.items[block]), std.mem.asBytes(&area.next.items[block]));
-            area.listChanged(has_changed);
-            if (area.work.items.len == 0) break;
-        }
     }
 
     /// Adds what fog there is in the region: the mean of each voxel and its
@@ -466,35 +432,6 @@ fn takeSamples(comptime f: picovdb.Format, codec: *const Codec(f), fine: *picovd
         };
     }
 }
-
-/// The distance of a voxel from those of its neighbors: the one that makes the
-/// slope of the field 1. Samples keep theirs.
-const Outward = struct {
-    limit: f32,
-
-    pub fn next(self: Outward, value: Eight, near: *const [3][2]Eight, is_sample: Eight) Eight {
-        const limit: Eight = @splat(self.limit);
-        const zero: Eight = @splat(0);
-        const one: Eight = @splat(1);
-        const two: Eight = @splat(2);
-        const three: Eight = @splat(3);
-        const x = lesser(8, @abs(near[0][0]), @abs(near[0][1]));
-        const y = lesser(8, @abs(near[1][0]), @abs(near[1][1]));
-        const z = lesser(8, @abs(near[2][0]), @abs(near[2][1]));
-        const a = lesser(8, lesser(8, x, y), z);
-        if (@reduce(.Min, a) >= self.limit) return value; // no neighbor has a distance yet
-        const c = greater(8, greater(8, x, y), z);
-        const b = greater(8, lesser(8, x, y), lesser(8, greater(8, x, y), z));
-
-        var distance = a + one;
-        const of_two = (a + b + @sqrt(two - (a - b) * (a - b))) / two;
-        distance = @select(f32, distance > b, of_two, distance);
-        const sum = a + b + c;
-        const of_three = (sum + @sqrt(sum * sum - three * (a * a + b * b + c * c - one))) / three;
-        distance = lesser(8, @select(f32, distance > c, of_three, distance), limit);
-        return @select(f32, is_sample != zero, value, @select(f32, value < zero, -distance, distance));
-    }
-};
 
 /// Adds the densities of leaves of the finer grid to the samples around them.
 fn Spread(comptime f: picovdb.Format) type {
@@ -699,7 +636,7 @@ test "a region of a level has the values of the whole level" {
         var fine: picovdb.Accessor = .init(&file, &file.grids.items[0]);
         const whole: Whole = try .init(&fine);
         defer whole.deinit();
-        for (0..@intCast(Reach.of(half_width).passes)) |_| try whole.widen(half_width);
+        for (0..@intCast(Reach.of(half_width, half_width / 2).passes)) |_| try whole.widen(half_width);
 
         try addLevelsAbove(gpa, .{}, &file, 1, 32);
         var level: picovdb.Accessor = .init(&file, &file.grids.items[1]);

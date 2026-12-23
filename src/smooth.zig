@@ -98,7 +98,8 @@ fn pullAway(comptime n: comptime_int, value: @Vector(n, f32)) @Vector(n, f32) {
 /// it there if no more than pullAway is left out.
 fn isFlat(comptime n: comptime_int, value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), outside: f32, inside: f32) bool {
     const low, const high = rangeOf(n, around);
-    return @reduce(.Min, lesser(n, low, value)) >= outside or @reduce(.Max, greater(n, high, value)) <= inside;
+    const Many = @Vector(n, f32);
+    return @reduce(.And, lesser(n, low, value) >= @as(Many, @splat(outside))) or @reduce(.And, greater(n, high, value) <= @as(Many, @splat(inside)));
 }
 
 /// What a pass leaves out: the pull on the value before, by as much as the
@@ -135,7 +136,7 @@ pub fn passes(area: *Area, jobs: Jobs, comptime next_value: anytype, outside: f3
 
         pub fn next(self: @This(), value: Eight, near: *const [3][2]Eight, left_out: Eight) Eight {
             // Many rows are out of the band, and stay as they are.
-            if (isFlat(8, value, near, self.outside, self.inside) and @reduce(.Max, @abs(left_out)) <= self.least) return value;
+            if (isFlat(8, value, near, self.outside, self.inside) and @reduce(.And, @abs(left_out) <= @as(Eight, @splat(self.least)))) return value;
             return next_value(8, value, near, left_out, self.outside, self.inside);
         }
     };

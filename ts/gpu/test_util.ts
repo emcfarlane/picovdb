@@ -94,6 +94,33 @@ export function voxelsOf(file: PicoVDBFile): Map<string, Voxel> {
 }
 
 /**
+ * Compares the voxels of an edit by the GPU kernels with those of the same edit
+ * by the library, both f32 with half width 3. Returns how many have another
+ * color: cells that the two don't agree on.
+ */
+export function compareEdits(expected: Map<string, Voxel>, actual: Map<string, Voxel>): number {
+  // They may round to different sides of a limit: the end of the band, or zero
+  // at a corner of a cell.
+  const isNear = (voxel: Voxel | undefined, limit: number) => voxel !== undefined && Math.abs(Math.abs(voxel.value) - limit) < 1e-4;
+  let recolored = 0;
+  for (const place of new Set([...expected.keys(), ...actual.keys()])) {
+    const [a, b] = [expected.get(place), actual.get(place)];
+    if (!a || !b) {
+      assert.ok(isNear(a ?? b, 3), `only one has a value at ${place}`);
+      continue;
+    }
+    assert.ok(Math.abs(a.value - b.value) < 1e-4, `${b.value} instead of ${a.value} at ${place}`);
+    if (a.surface !== b.surface) {
+      const [x, y, z] = place.split(',').map(Number);
+      assert.ok([0, 1, 2, 3, 4, 5, 6, 7].some((k) => isNear(expected.get([x + (k >> 2), y + ((k >> 1) & 1), z + (k & 1)].join()), 0)), `only one has surface at ${place}`);
+    } else if (a.color !== b.color) {
+      recolored++;
+    }
+  }
+  return recolored;
+}
+
+/**
  * Compares a tree of the GPU mesh import with a file of the CPU import, both f32
  * with half width 3. The GPU measures all distances. The CPU does so up to a
  * voxel, and further out it can take a triangle that isn't the nearest one.

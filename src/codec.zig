@@ -19,6 +19,19 @@ pub const Planes = struct {
     pub const outside: Planes = .{ .negative = @splat(0), .not_positive = @splat(0), .stored = @splat(0) };
     pub const inside: Planes = .{ .negative = @splat(~@as(u64, 0)), .not_positive = @splat(~@as(u64, 0)), .stored = @splat(0) };
 
+    /// Those of distances that all count as stored.
+    pub fn of(values: *const [512]f32) Planes {
+        const zero: @Vector(8, f32) = @splat(0);
+        var planes: Planes = .{ .negative = @splat(0), .not_positive = @splat(0), .stored = @splat(~@as(u64, 0)) };
+        for (0..64) |row| {
+            const distances: @Vector(8, f32) = values[row * 8 ..][0..8].*;
+            const shift: u6 = @intCast(row % 8 * 8);
+            planes.negative[row / 8] |= @as(u64, bitsOf(distances < zero)) << shift;
+            planes.not_positive[row / 8] |= @as(u64, bitsOf(distances <= zero)) << shift;
+        }
+        return planes;
+    }
+
     /// The voxels that are stored and have the surface in their cell, from the
     /// planes of the leaf and its neighbors one up: z counts fastest, then y,
     /// then x.

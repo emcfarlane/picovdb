@@ -34,7 +34,7 @@ pub fn over(below: Color, paint: Color, cover: f32) Color {
     return mixed;
 }
 
-fn toByte(value: f32) u8 {
+pub fn toByte(value: f32) u8 {
     return @intFromFloat(@round(std.math.clamp(value, 0, 1) * 255));
 }
 
