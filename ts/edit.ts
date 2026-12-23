@@ -23,7 +23,7 @@
 import type { Format } from './picovdb.ts';
 import { Staged, VALUE_KEEP, VALUE_TYPES, check, checkIdle, instantiate, runWith, stage, type Exports } from './wasm.ts';
 
-type Vec3 = [number, number, number];
+export type Vec3 = [number, number, number];
 
 /** The arrays of a model by number. Those of further channels follow. */
 export const ARRAYS = ['grids', 'roots', 'uppers', 'lowers', 'leaves', 'values'] as const;

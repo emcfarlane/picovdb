@@ -1,46 +1,33 @@
-// The CPU editor: the same edits as the GPU kernels, and arrays that shaders
-// can draw while they are edited.
+// The editor: brushes, undo and files, and arrays that shaders can draw while
+// they are edited.
 import { expect, test } from 'bun:test';
-import { existsSync } from 'node:fs';
-import { ARRAYS, Editor, type Brush, type Dab, type Model } from './edit.ts';
+import { ARRAYS, Editor, type Dab, type Model, type Vec3 } from './edit.ts';
 import { hasWebGPU, requestDevice } from './gpu/device.ts';
-import { compareEdits, mulberry32, traceRays, uploadFile, voxelsOf, type Ray } from './gpu/test_util.ts';
-import { Space, capsule, color, sphere, type Vec3 } from './model.ts';
-import { NONE, decodePicoVDB, gridType, type PicoVDBFile } from './picovdb.ts';
+import { around, ballField, capsuleField, checkField, mulberry32, traceRays, uploadFile, wasm, type Field, type Ray } from './gpu/test_util.ts';
+import { decodePicoVDB, gridType } from './picovdb.ts';
 
 const gpu = await hasWebGPU();
-const wasm = existsSync(new URL('../zig-out/wasm/picovdb.wasm', import.meta.url));
 
-test.skipIf(!gpu || !wasm)('edits match the GPU kernels', async () => {
-  const space = new Space(await requestDevice());
+test.skipIf(!wasm)('edits have the distances of their dabs', async () => {
   const editor = await Editor.load();
-  const red: [number, number, number, number] = [204 / 255, 26 / 255, 13 / 255, 1];
   // Across the corner of eight upper nodes.
-  const steps: [Brush, Dab][] = [
-    [{ kind: 'add', color: red }, { from: [3.2, -1.7, 4.4], radius: 21.3 }],
-    [{ kind: 'add' }, { from: [-20.5, 4, 2], to: [31, 18.25, -9], radius: 9.5 }],
-    [{ kind: 'carve' }, { from: [8, 8, 30], to: [2, -3, 5], radius: 7.25 }],
-    [{ kind: 'carve' }, { from: [-16, 0, 0], radius: 11 }],
-    [{ kind: 'add' }, { from: [2.5, 2.5, 6.5], radius: 5 }],
+  const dabs: ['add' | 'carve', Dab][] = [
+    ['add', { from: [3.2, -1.7, 4.4], radius: 21.3 }],
+    ['add', { from: [-20.5, 4, 2], to: [31, 18.25, -9], radius: 9.5 }],
+    ['carve', { from: [8, 8, 30], to: [2, -3, 5], radius: 7.25 }],
+    ['carve', { from: [-16, 0, 0], radius: 11 }],
+    ['add', { from: [2.5, 2.5, 6.5], radius: 5 }],
   ];
   using model = editor.create({ format: 'f32' });
-  let solid = await space.solid(sphere(steps[0][1].from, steps[0][1].radius)).paint(color([red[0], red[1], red[2]]));
-  for (const [i, [brush, dab]] of steps.entries()) {
-    model.stroke(brush, [dab]);
-    if (i > 0) {
-      const shape = capsule(dab.from, dab.to ?? dab.from, dab.radius);
-      const next = await (brush.kind === 'add' ? solid.union(shape) : solid.subtract(shape));
-      solid.destroy();
-      solid = next;
-    }
-    const expected = voxelsOf(await decodePicoVDB(await solid.toPvdb()));
-    const actual = voxelsOf(await decodePicoVDB(editor.save({ '': model })));
-    const recolored = compareEdits(expected, actual);
-    expect(expected.size).toBeGreaterThan(20_000);
-    expect([...actual.values()].some((voxel) => voxel.color !== 0)).toBe(true);
-    expect(recolored).toBeLessThan(10);
+  let field: Field = () => Infinity;
+  for (const [kind, dab] of dabs) {
+    model.stroke({ kind }, [dab]);
+    const { from, to, radius } = dab;
+    const [before, own] = [field, to ? capsuleField(from, to, radius) : ballField(from, radius)];
+    field = kind === 'add' ? (p) => Math.min(before(p), own(p)) : (p) => Math.max(before(p), -own(p));
+    const voxels = await checkField(editor, model, field, [around([0, 0, 0], 48)]);
+    expect(voxels.size).toBeGreaterThan(20_000);
   }
-  solid.destroy();
 });
 
 /** Buffers that follow a model. */

@@ -20,8 +20,8 @@ Compact sparse volumetric data format optimized for WebGPU real-time rendering.
 - **Paint.** A surface can have a color per voxel, which edits carry along
 - **Fog.** Smoke and clouds are grids of density in the same tree, and a shader marches through them voxel by voxel
 
-This repository includes, WGSL shader library, Typescript loader, GPU Modelling
-API, an editor for sculpting, converter from NanoVDB and STL files.
+This repository includes a WGSL shader library, a TypeScript loader, an editor
+for modelling and sculpting, and a converter from NanoVDB and STL files.
 
 ## How It Works
 
@@ -174,124 +174,101 @@ stream takes its regions from that.
 
 ## Modelling
 
-Grids can be edited with Constructive Solid Geometry (CSG). Modelling
-`Op`'s apply to a `Solid` within a `Space`. Build solids from
-primitives, then union, intersect, subtract, or offset them. See
-`ts/model.ts` for the API.
+An `Editor` makes models and changes them: as a whole, or under a brush many times
+a second. It is the Zig library as a wasm module, so it needs no GPU and no
+`await`:
 
 ```ts
-import { fetchPicoVDB } from '@emcfarlane/picovdb';
-import { Space, box, cylinder, gridLimits, sphere } from '@emcfarlane/picovdb/model';
+import { Editor, box, cylinder, sphere } from '@emcfarlane/picovdb/edit';
 
-// The kernels need more than the default device limits.
-const adapter = await navigator.gpu.requestAdapter();
-const device = await adapter.requestDevice({ requiredLimits: gridLimits(adapter) });
-const space = new Space(device, { halfWidth: 3 });
+const editor = await Editor.load();
 
 // A bolt: a ball and a cylinder with a slot cut out.
-using bolt = await space.solid(sphere([0, 0, 0], 20))
+using bolt = editor.create()
+  .union(sphere([0, 0, 0], 20))
   .union(cylinder([0, -30, 0], [0, 30, 0], 6))
   .subtract(box([0, 0, 0], [30, 4, 4]));
 
-// A hollow bunny: grow by two voxels, subtract the original, and move it.
-using bunny = space.fromPvdb(await fetchPicoVDB('bunny.pvdb'));
-using shell = await bunny.offset(2).subtract(bunny).translate([0, 0, -10]);
+using model = editor.open(bytes, { format: 'u16' }); // a .pvdb file
+model.union(bolt, { scale: 0.5, rotation: [0, 0, 0.7071, 0.7071], move: [0, 40, 0] });
 
-const bytes = await shell.toPvdb('shell'); // a .pvdb file
+using core = model.copy().offset(-2); // the same, but two voxels smaller on every side
+model.subtract(core); // so what is left is a shell
+
+const file = editor.save({ model, bolt }); // with coarser levels
 ```
 
-Shapes are WGSL distance functions. `sphere`, `box`, `capsule`, and
-`cylinder` name the built-in ones. Add your own to a `Space` and use
-them by name:
+These calls change the model and return it. Each is one step for `undo` and `redo`,
+and an error leaves the model as it was. All sizes and places are in voxels.
+
+`union`, `subtract` and `intersect` take a model or a shape. A shape can be any
+function that gives the distance of a point from its surface, negative inside, with
+a box that the surface is in:
 
 ```ts
-const space = new Space(device, {
-  shapes: /* wgsl */ `
-    fn torus(p: vec3<f32>) -> f32 {
-      let d = p - args[0].xyz;
-      let q = vec2<f32>(length(d.xz) - args[1].x, d.y);
-      return length(q) - args[1].y;
-    }
-  `,
-});
-using ring = await space.solid({
-  fn: 'torus',
-  args: [0, 0, 0, 0, 18, 6], // args[0] = center, args[1].xy = ring and tube radius
-  bounds: { min: [-24, -6, -24], max: [24, 6, 24] },
-});
+import { shape } from '@emcfarlane/picovdb/edit';
+
+const torus = shape((x, y, z) => Math.hypot(Math.hypot(x, z) - 18, y) - 6, { min: [-24, -6, -24], max: [24, 6, 24] });
+model.intersect(shape((x, y, z) => Math.hypot(x, z) - 60, { min: [-60, -Infinity, -60], max: [60, Infinity, 60] }));
 ```
 
-A function takes absolute voxel coordinates, reads its arguments from
-`args`, an `array<vec4f, 8>`, and returns the signed distance in voxels.
-Adding needs bounds. Carving does not, but bounds make it faster.
+A model that only moves by whole voxels, or turns by quarters, keeps its exact
+distances. Otherwise they are taken from between its voxels, which rounds off details
+of a voxel or two each time. So keep the original, and place that again: `copy` makes
+another model. To turn a model, add it to an empty one.
+
+`offset` moves all of the surface out by some voxels, or in. Out makes edges
+round and closes gaps, and in removes what is thin. Round shapes stay right within a
+few hundredths of a voxel. Where sides meet it can be off by about half of one, and by
+more at a sharp rim.
+
+**Try it in the demo.** The [live demo](https://emcfarlane.github.io/picovdb/demo/)
+has `scene.model` in the browser console, a promise of the loaded model. Its edits
+show with the next frame. `sphere` and the other functions are there too. This makes
+a half shell out of the model:
+
+```js
+const model = await scene.model;
+const core = model.copy();
+await kernels.offset(model, 2); // on the GPU, or model.offset(2)
+model.subtract(core).subtract(box([4000, 0, 0], [4000, 4000, 4000]));
+```
+
+Assign another one to see it: `scene.model = (await scene.editor).create().union(sphere([0, 200, 0], 90))`.
+Add `?budget=16` to the address to see a file stream into 16 MB of GPU memory.
 
 ### Paint
 
-`paint` gives each voxel of the surface a color. The color stays with the
-surface through later edits, and what an edit adds or cuts has the paint of
-the solid that did it:
+Each voxel of the surface can have a color. It stays with the surface through later
+edits. What an edit adds or cuts has the paint of the solid that did it, so a cut
+shows the paint of what it was cut with:
 
 ```ts
-import { Space, color, sphere, triplanar } from '@emcfarlane/picovdb/model';
+import { color, sphere, triplanar } from '@emcfarlane/picovdb/edit';
 
-using stone = await bunny.paint(triplanar(texture, 200)); // an image, repeated every 200 voxels
-using cutter = await space.solid(sphere([0, 300, 200], 80)).paint(color([0.8, 0.1, 0.1]));
-using bitten = await stone.subtract(cutter); // the bite is red
+model.paint(triplanar(image, 200)); // pixels such as ImageData, repeated every 200 voxels
+model.subtract(sphere([0, 300, 200], 80), { color: [0.8, 0.1, 0.1, 1] }); // the bite is red
 ```
 
 `triplanar` projects an image along each axis, so a volume needs no texture
-coordinates. Give the texture mip levels when it has more texels than the
-surface has voxels. A shape that is not made into a solid first is bare.
+coordinates. A shape without a color leaves bare surface.
 
-A paint is a WGSL function as well. It gets a point on the surface and the
-normal there, and returns a linear color, with how much it covers in alpha:
+A paint can also be a function. It gets a point on the surface and the normal there,
+and returns an sRGB color, with how much that covers in alpha:
 
 ```ts
-const space = new Space(device, {
-  paints: /* wgsl */ `
-    fn snow(p: vec3f, n: vec3f) -> vec4f {
-      return vec4f(1.0, 1.0, 1.0, smoothstep(args[0].x, 1.0, n.y));
-    }
-  `,
-});
-using winter = await space.solid(sphere([0, 0, 0], 40)).paint(color([0.3, 0.25, 0.2])).paint({ fn: 'snow', args: [0.5] });
+model.paint(color([0.3, 0.25, 0.2])).paint((point, [, up]) => [1, 1, 1, Math.max(up, 0)]); // snow
 ```
-
-It reads its arguments from `args` and its image from `image`. See `Paint` in
-[`ts/gpu/paint.ts`](ts/gpu/paint.ts).
-
-**Try it in the demo.** The [live demo](https://emcfarlane.github.io/picovdb/demo/)
-exposes `space`, `scene.solid`, and the shape and paint functions in the browser
-console. `scene.solid` is a promise of the loaded model. Assign a solid or an op to render it.
-The following makes a half shell out of the model:
-
-```js
-const model = await scene.solid;
-scene.solid = model.offset(2)
-  .subtract(model)
-  .subtract(box([4000, 0, 0], [4000, 4000, 4000]));
-```
-
-Add `?budget=16` to the address to see it stream into 16 MB of GPU memory.
 
 ### Sculpting
 
-An `Editor` changes a model under a brush, for tools that edit it many times a
-second. It runs on the CPU, in the Zig library as a wasm module, and only
-touches the voxels near the brush:
+A brush only touches the voxels near it, so it keeps up with the hand:
 
 ```ts
-import { Editor } from '@emcfarlane/picovdb/edit';
-
-const editor = await Editor.load();
-using model = editor.open(bytes, { format: 'u16' }); // a .pvdb file, or editor.create() for an empty model
-
 // A dab is a ball, or one moved from one point to another. The new surface is red.
 model.stroke({ kind: 'carve', color: [0.8, 0.1, 0.1, 1] }, [{ from: [0, 0, 0], to: [30, 0, 0], radius: 12 }]);
 model.endStroke(); // all since the last end are one step to undo
 model.undo(); // steps take at most 64 MiB, or what setUndoLimit says
-
-const file = editor.save({ model }); // with coarser levels
 ```
 
 `kind` is one of these:
@@ -311,50 +288,15 @@ before it began, or a brush that adds climbs up its own clay:
 const hit = model.trace(eye, direction, { beforeStroke: true }); // distance, voxel, surface index, normal
 ```
 
-Models can also be joined as a whole, with each other and with shapes. These
-calls change the model and return it. Each is a step to undo:
+Sculpt in `u16`, the default for new models: a step is 0.0001 voxels, at half the
+size of `f32`. A step of `u8` is 0.02 voxels, more than a gentle smooth brush
+does in a call. A file opens in its own format unless `format` names another one,
+which is then also the one that it is saved in. Other channels of a file stay with
+their voxels, and `channel` adds one.
 
-```ts
-import { box, color, shape, sphere, triplanar } from '@emcfarlane/picovdb/edit';
+### Draw a model while it changes
 
-using bolt = editor.create().union(sphere([0, 0, 0], 20)).subtract(box([0, 0, 0], [30, 4, 4]));
-model.union(bolt, { scale: 0.5, rotation: [0, 0, 0.7071, 0.7071], move: [0, 40, 0] });
-model.intersect(shape((x, y, z) => Math.hypot(x, z) - 60, { min: [-60, -Infinity, -60], max: [60, Infinity, 60] }));
-model.paint(triplanar(image, 64)); // or color([0.8, 0.1, 0.1]), or a function of the point and the normal
-
-using core = model.copy().offset(-2); // the same, but two voxels smaller on every side
-model.subtract(core); // so what is left is a shell
-```
-
-A voxel keeps the paint of the one that its surface comes from, so a cut shows
-the paint of what it was cut with. A model that only moves by whole voxels, or
-turns by quarters, keeps its exact distances. Otherwise they are taken from
-between its voxels, which rounds off details of a voxel or two each time. So
-keep the original, and place that again: `copy` makes another model.
-
-`offset` moves all of the surface out by some voxels, or in. Out makes edges
-round and closes gaps, and in removes what is thin. New surface takes the paint
-nearest to it. Round shapes stay right within a few hundredths of a voxel. Where
-sides meet it can be off by about half of one, and by more at a sharp rim.
-
-These edits can take seconds for a large model, as the library has one thread in a
-browser. A GPU works the distances out faster. The library then does all the rest,
-and the result is the same but for rounding:
-
-```ts
-import { FillKernels } from '@emcfarlane/picovdb/kernels';
-import { importSTL } from '@emcfarlane/picovdb/stl';
-
-const kernels = new FillKernels(device);
-await kernels.offset(model, 2);
-await kernels.union(model, bolt, { scale: 0.5 }); // or subtract, or intersect
-const { bytes } = await importSTL(stl, { voxelsPerUnit: 8, kernels });
-```
-
-Neither model can change until such a call is done. An error leaves it as it was.
-Shapes and brushes stay with the library, where they are quick.
-
-The model is in the same arrays as a loaded file, with free room between the
+A model is in the same arrays as a loaded file, with free room between the
 nodes, so the shaders draw it as it is. Copy what changed to the GPU before each
 frame:
 
@@ -369,11 +311,26 @@ for (const { array, size, offset, bytes } of model.takeChanges()) {
 Call `makeRoom` between strokes. An array that is full would otherwise grow in
 the middle of one, and all of it has to be sent again.
 
-Sculpt in `u16`, the default for new models: a step is 0.0001 voxels, at half the
-size of `f32`. A step of `u8` is 0.02 voxels, more than a gentle smooth brush
-does in a call. A file opens in its own format unless `format` names another one,
-which is then also the one that it is saved in. Other channels of a file stay with
-their voxels, and `channel` adds one.
+### Faster with a GPU
+
+Edits of a whole model and mesh imports can take seconds when they are large, as the
+library has one thread in a browser. A GPU works the distances out faster. The library
+then does all the rest, and the result is the same but for rounding:
+
+```ts
+import { FillKernels } from '@emcfarlane/picovdb/kernels';
+import { importSTL } from '@emcfarlane/picovdb/stl';
+
+const kernels = new FillKernels(device); // the default limits are enough
+await kernels.offset(model, 2);
+await kernels.union(model, bolt, { scale: 0.5 }); // or subtract, or intersect
+const { bytes } = await importSTL(stl, { voxelsPerUnit: 8, kernels });
+```
+
+Neither model can change until such a call is done. Shapes and brushes stay with the
+library, where they are quick.
+
+### Save often
 
 An app that saves often keeps a `Saver`. It takes the parts that are the same as
 in its last file from there, and only compresses the rest:
@@ -383,7 +340,9 @@ using saver = editor.saver();
 const file = saver.save({ model }); // after each stroke, for example
 ```
 
-Apps in C or Swift have the same functions in
+### In C and Swift
+
+Apps have the same functions in
 [`include/picovdb.h`](include/picovdb.h). `zig build xcframework` builds the
 library for Apple platforms, and [`swift/PicoVDB.swift`](swift/PicoVDB.swift)
 wraps it for Swift. The library starts no threads, but smooth, move, the edits of
@@ -418,7 +377,7 @@ Both commands add coarser levels until one is at most 128 voxels across.
 Parts of a surface that are thinner than a voxel of a level are missing
 from it. A painted level has the mean color of the voxels it covers.
 
-Files saved with `Solid.toPvdb` have only the full resolution. Add the levels with:
+Files with only the full resolution get their levels with:
 
 ```bash
 ./zig-out/bin/picovdb levels input.pvdb output.pvdb
@@ -426,12 +385,14 @@ Files saved with `Solid.toPvdb` have only the full resolution. Add the levels wi
 
 ## Development
 
-The TypeScript library and demo use [Bun](https://bun.sh).
+The TypeScript library and demo use [Bun](https://bun.sh), and the wasm module of
+the Zig library.
 
 ```bash
 bun install
+zig build wasm     # zig-out/wasm/picovdb.wasm
 bun run check      # type check
-bun test           # GPU tests (WebGPU via Dawn; skipped without an adapter)
+bun test           # those with a GPU run on Dawn, and skip without an adapter
 bun run build      # bundle the library to dist/
 bun run dev        # build the demo, watch, and serve at http://localhost:8000
 bun run gen        # generate the structs again after a change in laze/
@@ -439,9 +400,8 @@ bun run gen        # generate the structs again after a change in laze/
 
 The generated code is in the repository, so only `bun run gen` needs `laze`.
 
-Some tests compare against the CPU converter and need `zig build wasm`
-first (for `zig-out/wasm/picovdb.wasm`) and the fixtures in `data/`; they skip
-when those are missing.
+`zig build test` runs the tests of the library. Tests that need the wasm module or a
+model in `data/` skip without it.
 
 ## Related Projects
 

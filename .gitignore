@@ -3,6 +3,7 @@ docs/
 dist/
 demo/node_modules/
 demo/index.js
+demo/picovdb.wasm
 demo/models/
 zig-pkg/
 *.pvdb

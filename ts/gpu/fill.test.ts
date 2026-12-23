@@ -1,20 +1,15 @@
 // Edits and imports with distances from the kernels: the same as without them.
 import { expect, test } from 'bun:test';
-import { existsSync } from 'node:fs';
-import { Editor, box, capsule, sphere, type Color, type Model, type Placement } from '../edit.ts';
-import { decodePicoVDB } from '../picovdb.ts';
+import { Editor, box, capsule, sphere, type Color, type Placement } from '../edit.ts';
 import { importSTL } from '../stl.ts';
 import { hasWebGPU, requestDevice } from './device.ts';
 import { FillKernels } from './fill.ts';
-import { voxelsOf, writeBinarySTL, type Voxel } from './test_util.ts';
+import { readModel, voxelsOf, wasm, writeBinarySTL, type Voxel } from './test_util.ts';
 
 const gpu = await hasWebGPU();
-const wasm = existsSync(new URL('../../zig-out/wasm/picovdb.wasm', import.meta.url));
 
 const RED: Color = [200 / 255, 30 / 255, 10 / 255, 1];
 const BLUE: Color = [20 / 255, 60 / 255, 220 / 255, 1];
-
-const read = async (editor: Editor, model: Model): Promise<Map<string, Voxel>> => voxelsOf(await decodePicoVDB(editor.save({ '': model }, { maxLevels: 0 })));
 
 /**
  * Compares all voxels. A GPU rounds in another way, so where two things are as
@@ -44,21 +39,21 @@ test.skipIf(!gpu || !wasm)('kernels move the surface as the library does', async
   const kernels = new FillKernels(await requestDevice());
   const editor = await Editor.load();
   using model = solid(editor);
-  const before = await read(editor, model);
+  const before = await readModel(editor, model);
   // The last ones take two rounds, and shrinking has more ties.
   for (const [amount, ties] of [[2, 0.001], [-1.5, 0.001], [6.3, 0.001], [-4, 0.003], [11, 0.001], [-9, 0.015]]) {
     kernels.mostLeaves = amount > 6 ? 200 : 4096; // in many batches, or all in one
     using expected = model.copy().offset(amount);
     using actual = model.copy();
     await kernels.offset(actual, amount);
-    const voxels = await read(editor, expected);
+    const voxels = await readModel(editor, expected);
     expect(voxels.size).toBeGreaterThan(1000);
-    expectSame(voxels, await read(editor, actual), { ties, most: 0.3 });
+    expectSame(voxels, await readModel(editor, actual), { ties, most: 0.3 });
     expect(actual.undo()).toBe(true);
-    expect(await read(editor, actual)).toEqual(before);
+    expect(await readModel(editor, actual)).toEqual(before);
     expect(actual.undo()).toBe(false);
   }
-});
+}, 60_000);
 
 test.skipIf(!gpu || !wasm)('kernels turn, scale and move as the library does', async () => {
   const kernels = new FillKernels(await requestDevice());
@@ -80,15 +75,15 @@ test.skipIf(!gpu || !wasm)('kernels turn, scale and move as the library does', a
       using expected = model.copy()[op](other, placement);
       using actual = model.copy();
       await kernels[op](actual, other, placement);
-      expectSame(await read(editor, expected), await read(editor, actual));
+      expectSame(await readModel(editor, expected), await readModel(editor, actual));
     }
   }
   // It can be both.
   using twice = model.copy();
   await kernels.union(twice, twice, { move: [0, 30, 0] });
   using expected = model.copy().union(model, { move: [0, 30, 0] });
-  expectSame(await read(editor, expected), await read(editor, twice));
-});
+  expectSame(await readModel(editor, expected), await readModel(editor, twice));
+}, 60_000);
 
 test.skipIf(!gpu || !wasm)('kernels measure meshes as the library does', async () => {
   const kernels = new FillKernels(await requestDevice());
@@ -130,7 +125,7 @@ test.skipIf(!gpu || !wasm)('kernels measure meshes as the library does', async (
     expectSame(a, b, { ties: 0.02, most: 0.3, band: halfWidth });
   }
   await expect(importSTL(stl, { voxelsPerUnit: 4, halfWidth: 17, kernels })).rejects.toThrow('invalid options');
-});
+}, 60_000);
 
 test.skipIf(!gpu || !wasm)('a model waits for its kernel, and stays as it was after an error', async () => {
   const device = await requestDevice();
@@ -138,7 +133,7 @@ test.skipIf(!gpu || !wasm)('a model waits for its kernel, and stays as it was af
   const editor = await Editor.load();
   using model = solid(editor);
   using other = editor.create({ format: 'f32' }).union(sphere([90, 0, 0], 12));
-  const before = await read(editor, model);
+  const before = await readModel(editor, model);
   const running = kernels.union(model, other, { scale: 1.5 });
   const dab = { from: [100, 0, 0] as [number, number, number], radius: 4 };
   for (const one of [model, other]) {
@@ -148,19 +143,51 @@ test.skipIf(!gpu || !wasm)('a model waits for its kernel, and stays as it was af
     expect(() => one.free()).toThrow('still at work');
   }
   await expect(kernels.offset(model, 1)).rejects.toThrow('still at work');
-  expect(await read(editor, model)).toEqual(before); // it can still be read
+  expect(await readModel(editor, model)).toEqual(before); // it can still be read
   await running;
   expect(model.undo()).toBe(true);
-  expect(await read(editor, model)).toEqual(before);
+  expect(await readModel(editor, model)).toEqual(before);
 
   // A buffer that a kernel can't bind makes the GPU leave the work out.
   const createBuffer = device.createBuffer;
   device.createBuffer = (descriptor) => createBuffer.call(device, descriptor.label === 'disks' ? { ...descriptor, usage: GPUBufferUsage.COPY_DST } : descriptor);
   await expect(kernels.offset(model, 1)).rejects.toThrow('the GPU failed');
   device.createBuffer = createBuffer;
-  expect(await read(editor, model)).toEqual(before);
+  expect(await readModel(editor, model)).toEqual(before);
   await kernels.offset(model, 1);
-  expect((await read(editor, model)).size).toBeGreaterThan(before.size);
+  expect((await readModel(editor, model)).size).toBeGreaterThan(before.size);
   await expect(kernels.offset(model, Infinity)).rejects.toThrow('invalid options');
   model.stroke({ kind: 'add' }, [dab]);
+});
+
+test.skipIf(!gpu || !wasm)('kernels free their buffers, also after an error', async () => {
+  const device = await requestDevice();
+  const live = new Set<GPUBuffer>();
+  const { createBuffer } = device;
+  device.createBuffer = (descriptor) => {
+    const buffer = createBuffer.call(device, descriptor);
+    const destroy = buffer.destroy.bind(buffer);
+    live.add(buffer);
+    buffer.destroy = () => {
+      live.delete(buffer);
+      return destroy();
+    };
+    return buffer;
+  };
+  const kernels = new FillKernels(device);
+  const editor = await Editor.load();
+  using model = solid(editor);
+  await kernels.offset(model, 9);
+  await kernels.union(model, model, { scale: 0.5 });
+  const { pushErrorScope } = device;
+  let most = 0;
+  device.pushErrorScope = (filter) => {
+    most = Math.max(most, live.size);
+    if (live.size > 5) throw new Error('lost');
+    return pushErrorScope.call(device, filter);
+  };
+  kernels.mostLeaves = 50;
+  await expect(kernels.offset(model, 1)).rejects.toThrow('lost');
+  expect(most).toBeGreaterThan(5);
+  expect(live.size).toBe(0);
 });

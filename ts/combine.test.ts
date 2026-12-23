@@ -1,54 +1,13 @@
-// Edits of whole models by the library: against the distances that they should
-// have, and against the same edits by the GPU kernels.
+// Edits of whole models: joins, cuts, offsets and paint.
 import { expect, test } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
-import { Editor, box, capsule, color, cylinder, shape, sphere, triplanar, type Color, type Model, type Paint, type Shape } from './edit.ts';
-import { hasWebGPU, requestDevice } from './gpu/device.ts';
-import { compareEdits, voxelsOf, type Voxel } from './gpu/test_util.ts';
-import * as gpuModel from './model.ts';
+import { Editor, box, capsule, color, cylinder, shape, sphere, triplanar, type Color, type Model, type Shape, type Vec3 } from './edit.ts';
+import { around, ballField, boxField, capsuleField, checkField, cylinderField, readModel, wasm, type Box, type Field } from './gpu/test_util.ts';
 import { decodePicoVDB, gridLeaves } from './picovdb.ts';
-
-const gpu = await hasWebGPU();
-const wasm = existsSync(new URL('../zig-out/wasm/picovdb.wasm', import.meta.url));
-
-type Vec3 = [number, number, number];
-type Field = (p: Vec3) => number;
-type Box = { min: Vec3; max: Vec3 };
 
 const RED: Color = [200 / 255, 30 / 255, 10 / 255, 1];
 const BLUE: Color = [20 / 255, 60 / 255, 220 / 255, 1];
 const packed = (color: Color) => color.reduce((sum, v, i) => (sum | (Math.round(v * 255) << (8 * i))) >>> 0, 0);
-
-const ballField = (c: Vec3, r: number): Field => (p) => Math.hypot(p[0] - c[0], p[1] - c[1], p[2] - c[2]) - r;
-const boxField = (c: Vec3, h: Vec3): Field => (p) => {
-  const q = p.map((x, i) => Math.abs(x - c[i]) - h[i]);
-  return Math.hypot(...q.map((x) => Math.max(x, 0))) + Math.min(Math.max(q[0], q[1], q[2]), 0);
-};
-const around = (c: Vec3, r: number): Box => ({ min: c.map((v) => Math.floor(v - r)) as Vec3, max: c.map((v) => Math.ceil(v + r)) as Vec3 });
-
-const read = async (editor: Editor, model: Model): Promise<Map<string, Voxel>> => voxelsOf(await decodePicoVDB(editor.save({ '': model }, { maxLevels: 0 })));
-
-/** Checks every voxel of some boxes, and that there are none elsewhere. */
-async function checkField(editor: Editor, model: Model, field: Field, boxes: Box[], tolerance = 3e-4): Promise<Map<string, Voxel>> {
-  const voxels = await read(editor, model);
-  let found = 0;
-  for (const { min, max } of boxes) {
-    for (let x = min[0]; x <= max[0]; x++) {
-      for (let y = min[1]; y <= max[1]; y++) {
-        for (let z = min[2]; z <= max[2]; z++) {
-          const voxel = voxels.get(`${x},${y},${z}`);
-          const distance = field([x, y, z]);
-          if (voxel) found++;
-          const value = voxel ? voxel.value : Math.sign(distance) * 3;
-          const off = Math.abs(value - Math.min(Math.max(distance, -3), 3));
-          if (off > tolerance) throw new Error(`${value} instead of ${distance} at ${x}, ${y}, ${z}`);
-        }
-      }
-    }
-  }
-  expect(voxels.size).toBe(found);
-  return voxels;
-}
 
 test.skipIf(!wasm)('booleans have the distances of their shapes, near and far', async () => {
   const editor = await Editor.load();
@@ -99,6 +58,26 @@ test.skipIf(!wasm)('booleans have the distances of their shapes, near and far', 
   await checkField(editor, a, fa, [near]); // none of them changed it
 });
 
+test.skipIf(!wasm)('models and shapes join and cut one after the other', async () => {
+  const editor = await Editor.load();
+  using part = editor.create({ format: 'f32' }).union(box([3.2, -1.7, 4.4], [14, 8.5, 11], 2));
+  const move: Vec3 = [9, -4, 6];
+  const [there, moved] = [boxField([3.2, -1.7, 4.4], [14, 8.5, 11], 2), boxField([12.2, -5.7, 10.4], [14, 8.5, 11], 2)];
+  const [bar, ball] = [cylinderField([-10, 3.3, 2], [12.7, -4, 6], 9.2), ballField([-14, 2.1, 1.3], 7)];
+  using model = editor.create({ format: 'f32' }).union(cylinder([-10, 3.3, 2], [12.7, -4, 6], 9.2));
+  const steps: [() => unknown, Field][] = [
+    [() => 0, bar],
+    [() => model.union(part, { move }), (p) => Math.min(bar(p), moved(p))],
+    [() => model.subtract(part), (p) => Math.max(Math.min(bar(p), moved(p)), -there(p))],
+    [() => model.union(sphere([-14, 2.1, 1.3], 7)), (p) => Math.min(Math.max(Math.min(bar(p), moved(p)), -there(p)), ball(p))],
+    [() => model.intersect(part, { move }), (p) => Math.max(Math.min(Math.max(Math.min(bar(p), moved(p)), -there(p)), ball(p)), moved(p))],
+  ];
+  for (const [edit, field] of steps) {
+    edit();
+    expect((await checkField(editor, model, field, [around([4, 0, 5], 36)])).size).toBeGreaterThan(4000);
+  }
+});
+
 test.skipIf(!wasm)('empty models and shapes without a length are fine', async () => {
   const editor = await Editor.load();
   const c: Vec3 = [100.3, 97.2, 88.9];
@@ -115,7 +94,7 @@ test.skipIf(!wasm)('empty models and shapes without a length are fine', async ()
   ]) {
     using model = editor.create();
     edit(model);
-    expect((await read(editor, model)).size).toBe(0);
+    expect((await readModel(editor, model)).size).toBe(0);
   }
   empty.union(a);
   await checkField(editor, empty, ballField(c, 12), [around(c, 20)]);
@@ -166,10 +145,8 @@ test.skipIf(!wasm)('a turned model has the shape that its placement says', async
   const editor = await Editor.load();
   // A block that is longest along x, with a pin that points along y.
   using part = editor.create().union(box([0, 0, 0], [24, 6, 10])).union(cylinder([15, 0, 0], [15, 20, 0], 4));
-  const field: Field = (p) => {
-    const [x, y] = [Math.hypot(p[0] - 15, p[2]) - 4, Math.abs(p[1] - 10) - 10];
-    return Math.min(boxField([0, 0, 0], [24, 6, 10])(p), Math.hypot(Math.max(x, 0), Math.max(y, 0)) + Math.min(Math.max(x, y), 0));
-  };
+  const [block, pin] = [boxField([0, 0, 0], [24, 6, 10]), cylinderField([15, 0, 0], [15, 20, 0], 4)];
+  const field: Field = (p) => Math.min(block(p), pin(p));
   const half = Math.SQRT1_2;
   // A quarter turn about z takes x to y, and y to -x.
   using turned = editor.create().union(part, { rotation: [0, 0, half, half], move: [100, 7, -40] });
@@ -191,34 +168,41 @@ test.skipIf(!wasm)('each voxel has the color of the model that made its surface'
   using a = editor.create().union(sphere(ca, 20), { color: RED });
   using b = editor.create().union(sphere(cb, 14)).paint(color(BLUE.slice(0, 3) as Vec3));
   using bare = editor.create().union(sphere(cb, 14));
+  using bareA = editor.create().union(sphere(ca, 20));
   const [da, db] = [ballField(ca, 20), ballField(cb, 14)];
   const crosses = (f: Field, [x, y, z]: Vec3) => {
     const values = [0, 1, 2, 3, 4, 5, 6, 7].map((k) => f([x + (k >> 2), y + ((k >> 1) & 1), z + (k & 1)]));
     return Math.min(...values) < 0 && Math.max(...values) >= 0;
   };
+  const pairs: [Model, Model | Shape, number, number][] = [
+    [a, b, packed(RED), packed(BLUE)],
+    [a, bare, packed(RED), 0],
+    [a, sphere(cb, 14), packed(RED), 0],
+    [bareA, b, 0, packed(BLUE)],
+  ];
   const first = { union: (x: number, y: number) => x <= y, intersect: (x: number, y: number) => x >= y, subtract: (x: number, y: number) => x >= -y };
   for (const op of ['union', 'intersect', 'subtract'] as const) {
-    for (const [other, ofB] of [[b, packed(BLUE)], [bare, 0], [sphere(cb, 14), 0]] as [Model | Shape, number][]) {
-      using out = a.copy();
-      if (other === b || other === bare) out[op](other as Model);
-      else out[op](other as Shape);
+    for (const [self, other, ofA, ofB] of pairs) {
+      using out = self.copy();
+      if ('kind' in other) out[op](other);
+      else out[op](other);
       let wrong = 0;
       const seen = new Set<number>();
-      for (const [place, voxel] of await read(editor, out)) {
+      for (const [place, voxel] of await readModel(editor, out)) {
         if (!voxel.surface) continue;
         const ijk = place.split(',').map(Number) as Vec3;
-        const expected = crosses(da, ijk) && (!crosses(db, ijk) || first[op](da(ijk), db(ijk))) ? packed(RED) : ofB;
+        const expected = crosses(da, ijk) && (!crosses(db, ijk) || first[op](da(ijk), db(ijk))) ? ofA : ofB;
         if (voxel.color !== expected) wrong++;
         seen.add(voxel.color);
       }
-      expect(seen).toEqual(new Set([packed(RED), ofB]));
+      expect(seen).toEqual(new Set([ofA, ofB]));
       // The model rounds its distances to 16 bits.
       expect(wrong).toBeLessThan(5);
     }
   }
   // Where both have the same surface, the first one keeps its color.
   using same = a.copy().union(sphere(ca, 20), { color: BLUE });
-  for (const voxel of (await read(editor, same)).values()) if (voxel.surface) expect(voxel.color).toBe(packed(RED));
+  for (const voxel of (await readModel(editor, same)).values()) if (voxel.surface) expect(voxel.color).toBe(packed(RED));
 });
 
 test.skipIf(!wasm)('a paint gets points on the surface and their normals', async () => {
@@ -232,17 +216,17 @@ test.skipIf(!wasm)('a paint gets points on the surface and their normals', async
     const length = Math.hypot(...out);
     return [Math.abs(length - r) < 0.03 ? 1 : 0, out.reduce((sum, v, i) => sum + (v * n[i]) / length, 0) > 0.999 ? 1 : 0, 0, 1];
   });
-  const voxels = [...(await read(editor, model)).values()].filter((voxel) => voxel.surface);
+  const voxels = [...(await readModel(editor, model)).values()].filter((voxel) => voxel.surface);
   expect(points).toBe(voxels.length);
   for (const voxel of voxels) expect(voxel.color).toBe(packed([1, 1, 0, 1]));
   // Where alpha is 0 the paint below stays, and thin paint mixes as light.
   model.paint(color([0, 1, 0])).paint(([x]) => [1, 0, 0, x < c[0] ? 128 / 255 : 0]);
-  for (const [place, voxel] of await read(editor, model)) {
+  for (const [place, voxel] of await readModel(editor, model)) {
     const x = Number(place.split(',')[0]) + 0.5 - c[0];
     if (voxel.surface && Math.abs(x) > 1) expect(voxel.color).toBe(x < 0 ? packed([188 / 255, 187 / 255, 0, 1]) : packed([0, 1, 0, 1]));
   }
   expect(model.undo() && model.undo() && model.undo()).toBe(true);
-  for (const voxel of (await read(editor, model)).values()) expect(voxel.color).toBe(0);
+  for (const voxel of (await readModel(editor, model)).values()) expect(voxel.color).toBe(0);
 });
 
 test.skipIf(!wasm)('an offset moves the surface, and is one step to undo', async () => {
@@ -254,6 +238,11 @@ test.skipIf(!wasm)('an offset moves the surface, and is one step to undo', async
     expect(model.history().newest).toBe(2);
     expect(model.undo()).toBe(true);
     await checkField(editor, model, ballField(c, 20), [around(c, 24)]);
+  }
+  const [from, to]: [Vec3, Vec3] = [[80, 104, 91], [126, 92.8, 105]];
+  for (const amount of [0.6, -2, 5]) {
+    using model = editor.create({ format: 'f32' }).union(capsule(from, to, 13)).offset(amount);
+    await checkField(editor, model, capsuleField(from, to, 13 + amount), [around(c, 50)], 0.04);
   }
   // A hollow box: the walls are two voxels thick on the inside.
   using model = editor.create({ format: 'f32' }).union(box(c, [20, 16, 12]));
@@ -267,9 +256,9 @@ test.skipIf(!wasm)('an offset moves the surface, and is one step to undo', async
   for (const amount of [NaN, Infinity, -Infinity]) expect(() => ball.offset(amount)).toThrow('invalid options');
   expect(() => ball.offset(1e9)).toThrow('too many voxels');
   await checkField(editor, ball, ballField(c, 9), [around(c, 14)]);
-  expect((await read(editor, ball.offset(-30))).size).toBe(0);
+  expect((await readModel(editor, ball.offset(-30))).size).toBe(0);
   using empty = editor.create().offset(3);
-  expect((await read(editor, empty)).size).toBe(0);
+  expect((await readModel(editor, empty)).size).toBe(0);
 });
 
 test.skipIf(!wasm)('an offset takes the nearest color', async () => {
@@ -280,7 +269,7 @@ test.skipIf(!wasm)('an offset takes the nearest color', async () => {
     for (const amount of [0.4, 2, -2, 5, -5.5]) {
       using model = editor.create().union(solid).paint(([x, y, z]) => [+(x > c[0]), +(y > c[1]), +(z > c[2]), 1]).offset(amount);
       let count = 0;
-      for (const [place, voxel] of await read(editor, model)) {
+      for (const [place, voxel] of await readModel(editor, model)) {
         if (!voxel.surface) continue;
         count++;
         expect(voxel.color >>> 24).toBe(255);
@@ -301,7 +290,7 @@ test.skipIf(!wasm)('an image is upright and not mirrored on every side', async (
   const editor = await Editor.load();
   // One copy of the image per side: a cube from 0 to 64.
   using cube = editor.create().union(box([32, 32, 32], [32, 32, 32])).paint(triplanar({ data: texels, width: 4, height: 4 }, 64));
-  const voxels = await read(editor, cube);
+  const voxels = await readModel(editor, cube);
   // For each side: the voxel at right and down of its top left corner, seen from outside.
   const sides: ((right: number, down: number) => Vec3)[] = [
     (r, d) => [r, 63 - d, 63], // +z
@@ -325,68 +314,9 @@ test.skipIf(!wasm)('an image is upright and not mirrored on every side', async (
   expect(() => cube.paint(triplanar({ data: texels, width: 5, height: 4 }, 9))).toThrow('5 by 4 pixels');
 });
 
-test.skipIf(!gpu || !wasm)('edits of whole models match the GPU kernels', async () => {
-  const device = await requestDevice();
-  const space = new gpuModel.Space(device);
-  const editor = await Editor.load();
-  const image = device.createTexture({ size: [4, 4], format: 'rgba8unorm-srgb', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-  device.queue.writeTexture({ texture: image }, texels, { bytesPerRow: 16 }, [4, 4]);
-  using part = editor.create({ format: 'f32' }).union(box([3.2, -1.7, 4.4], [14, 8.5, 11], 2)).paint(triplanar({ data: texels, width: 4, height: 4 }, 23));
-  using gpuPart = await space.solid(gpuModel.box([3.2, -1.7, 4.4], [14, 8.5, 11], 2)).paint(gpuModel.triplanar(image, 23));
-  using moved = await gpuPart.translate([9, -4, 6]);
-  using model = editor.create({ format: 'f32' }).union(cylinder([-10, 3.3, 2], [12.7, -4, 6], 9.2)).paint(color([0.8, 0.1, 0.05]));
-  let solid = await space.solid(gpuModel.cylinder([-10, 3.3, 2], [12.7, -4, 6], 9.2)).paint(gpuModel.color([0.8, 0.1, 0.05]));
-  const steps: [() => unknown, () => PromiseLike<gpuModel.Solid>][] = [
-    [() => model.union(part, { move: [9, -4, 6] }), () => solid.union(moved)],
-    [() => model.subtract(part), () => solid.subtract(gpuPart)],
-    [() => model.union(sphere([-14, 2.1, 1.3], 7)), () => solid.union(gpuModel.sphere([-14, 2.1, 1.3], 7))],
-    [() => model.intersect(part, { move: [9, -4, 6] }), () => solid.intersect(moved)],
-  ];
-  for (const [edit, same] of [[() => 0, null] as const, ...steps]) {
-    edit();
-    if (same) {
-      const next = await same();
-      solid.destroy();
-      solid = next;
-    }
-    const [expected, actual] = [voxelsOf(await decodePicoVDB(await solid.toPvdb())), await read(editor, model)];
-    // Rounding a color either way counts as the same one.
-    for (const [place, voxel] of actual) {
-      const other = expected.get(place);
-      if (other && [0, 8, 16, 24].every((shift) => Math.abs(((other.color >>> shift) & 255) - ((voxel.color >>> shift) & 255)) < 3)) voxel.color = other.color;
-    }
-    expect(compareEdits(expected, actual)).toBeLessThan(10);
-    expect(actual.size).toBeGreaterThan(4000);
-  }
-  solid.destroy();
-});
-
-test.skipIf(!gpu || !wasm)('an offset is that of the GPU kernel where it is round', async () => {
-  // The kernel cuts edges off by up to a voxel, and the library doesn't.
-  const space = new gpuModel.Space(await requestDevice(), { paints: 'fn halves(p: vec3f, n: vec3f) -> vec4f { return vec4f(f32(p.x > 1.3), 0.0, 1.0, 1.0); }' });
-  const editor = await Editor.load();
-  const [from, to]: [Vec3, Vec3] = [[-20.3, 7, 2], [25.7, -4.2, 16]];
-  using model = editor.create({ format: 'f32' }).union(capsule(from, to, 13)).paint(([x]) => [+(x > 1.3), 0, 1, 1]);
-  using solid = await space.solid(gpuModel.capsule(from, to, 13)).paint({ fn: 'halves' });
-  for (const amount of [0.6, 2, -2, 5, -5]) {
-    using own = model.copy().offset(amount);
-    using other = await solid.offset(amount);
-    const [expected, actual] = [voxelsOf(await decodePicoVDB(await other.toPvdb())), await read(editor, own)];
-    let recolored = 0;
-    for (const place of new Set([...expected.keys(), ...actual.keys()])) {
-      const [a, b] = [expected.get(place), actual.get(place)];
-      const off = Math.abs((a?.value ?? Math.sign(b!.value) * 3) - (b?.value ?? Math.sign(a!.value) * 3));
-      if (off > 0.12) throw new Error(`${b?.value} instead of ${a?.value} at ${place}`);
-      if (a?.surface && b?.surface && a.color !== b.color) recolored++;
-    }
-    expect(actual.size).toBeGreaterThan(15000);
-    expect(recolored).toBeLessThan(150); // where the two colors meet
-  }
-});
-
 const bunny = new URL('../data/bunny.pvdb', import.meta.url);
 
-test.skipIf(!wasm || !existsSync(bunny))('a scanned model joins at any size and angle', async () => {
+test.skipIf(!wasm || !existsSync(bunny))('a scanned model joins at any size and angle, and gets hollow', async () => {
   const editor = await Editor.load();
   using model = editor.open(readFileSync(bunny), { format: 'u16' });
   const count = async (own: Model) => gridLeaves(await decodePicoVDB(editor.save({ '': own }, { maxLevels: 0 })), 0).surfaceVoxels;
@@ -396,6 +326,9 @@ test.skipIf(!wasm || !existsSync(bunny))('a scanned model joins at any size and 
   // The area goes with the square of the size. Turning changes little.
   expect(Math.abs((await count(half)) / before - 0.25)).toBeLessThan(0.02);
   expect(Math.abs((await count(turned)) / before - 1)).toBeLessThan(0.05);
+  // A shell has a surface on both sides.
+  using shell = model.copy().offset(1.5).subtract(model);
+  expect(Math.abs((await count(shell)) / before - 2)).toBeLessThan(0.1);
   // Without itself nothing is left.
   using none = model.copy().subtract(model);
   expect(await count(none)).toBeLessThan(before / 100);

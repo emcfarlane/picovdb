@@ -1,13 +1,13 @@
 // The fog march of the renderer library: what a ray adds up in density grids,
 // against the integral of a ball of fog.
 import { expect, test } from 'bun:test';
+import { sphere } from './edit.ts';
 import { hasWebGPU, requestDevice } from './gpu/device.ts';
-import { FORMATS, asFog, joinLevels, marchRays, mulberry32, storedAs, uploadFile, type Ray } from './gpu/test_util.ts';
-import { Space, sphere } from './model.ts';
+import { FORMATS, asFog, joinLevels, makeFile, marchRays, mulberry32, storedAs, uploadFile, wasm, type Ray } from './gpu/test_util.ts';
 import { NONE, decodePicoVDB, encodePicoVDB, memoryRange, type PicoVDBFile } from './picovdb.ts';
 import { PicoVDBStream } from './stream.ts';
 
-const gpu = await hasWebGPU();
+const gpu = wasm && (await hasWebGPU());
 
 type P = [number, number, number];
 const C: P = [100, 90, 110];
@@ -15,16 +15,8 @@ const R = 50;
 const SCALES = [1, 2, 4];
 
 /** The levels of a ball as distances. The full resolution is in 8 regions. */
-async function ballLevels(): Promise<PicoVDBFile[]> {
-  const space = new Space(await requestDevice());
-  const levels: PicoVDBFile[] = [];
-  for (const scale of SCALES) {
-    using ball = await space.solid(sphere(C.map((v) => v / scale) as P, R / scale));
-    levels.push(await decodePicoVDB(await ball.toPvdb('ball')));
-  }
-  return levels;
-}
-const balls = gpu ? await ballLevels() : [];
+const balls: PicoVDBFile[] = [];
+if (gpu) for (const scale of SCALES) balls.push(await makeFile((model) => model.union(sphere(C.map((v) => v / scale) as P, R / scale)), 'ball'));
 const fogFile = () => asFog(joinLevels(balls));
 
 /** The density of a voxel of a level. */

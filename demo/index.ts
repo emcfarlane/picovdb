@@ -2,11 +2,13 @@ import { vec3, mat4 } from 'wgpu-matrix';
 import DisplayShader from "./blit.wgsl" with { type: "text" };
 import ComputeShader from "./compute.wgsl" with { type: "text" };
 import { picovdbWgsl as PicoVDBShader } from "../ts/shaders.ts";
-import { fetchPicoVDB, gridBytes, type PicoVDBGrid } from '../ts/picovdb.ts';
+import { ARRAYS, Editor, box, capsule, color, cylinder, shape, sphere, triplanar, type Model } from '../ts/edit.ts';
+import { Grid } from '../ts/gen/gpu.ts';
+import { FillKernels } from '../ts/gpu/fill.ts';
+import { Reader } from '../ts/laze.ts';
 import { PicoVDBStream, frustumPlanes } from '../ts/stream.ts';
-import { gridLimits } from '../ts/gpu/device.ts';
-import { destroyTree } from '../ts/gpu/emit.ts';
-import { Space, Op, box, capsule, color, cylinder, sphere, triplanar, type Solid, type PicoVDBTree } from '../ts/model.ts';
+import { initWasm } from '../ts/wasm.ts';
+import wasmURL from '../zig-out/wasm/picovdb.wasm' with { type: 'file' };
 import { createOrbitCamera } from './lib/camera.ts';
 import { createInputHandler } from "./lib/input.ts";
 import { initGUI } from './lib/gui.ts';
@@ -98,7 +100,13 @@ const supportsTimestampQueries = adapter?.features.has(timestampQueryFeature);
 const requiredFeatures: GPUFeatureName[] = [];
 if (supportsTimestampQueries) { requiredFeatures.push(timestampQueryFeature); }
 
-const device = await adapter.requestDevice({ requiredFeatures: requiredFeatures, requiredLimits: gridLimits(adapter) });
+// Large models need larger buffers than the default, and the kernels larger
+// workgroups than a compatibility adapter has to have.
+const { maxBufferSize, maxStorageBufferBindingSize, maxStorageBuffersPerShaderStage, maxComputeWorkgroupSizeX, maxComputeInvocationsPerWorkgroup } = adapter.limits;
+const device = await adapter.requestDevice({
+  requiredFeatures,
+  requiredLimits: { maxBufferSize, maxStorageBufferBindingSize, maxStorageBuffersPerShaderStage, maxComputeWorkgroupSizeX, maxComputeInvocationsPerWorkgroup },
+});
 device.addEventListener('uncapturederror', event => {
   console.log(event.error);
 });
@@ -158,8 +166,11 @@ let currentModelConfig: ModelConfig = models[0];
 let stream: PicoVDBStream | null = null;
 /** Frees what is rendered. */
 let freeScene = () => {};
-/** The rendered model as a solid, for the modelling console. */
-let sceneSolid: Solid | null = null;
+/** The model from the modelling console, while it is what is rendered, and its arrays. */
+let model: Model | null = null;
+let modelBuffers: GPUBuffer[] = [];
+/** Where that is edited. Each loaded model gets another one, so the memory of the last goes. */
+let editor: Editor | null = null;
 /** Counts scene changes, so a slow one that has been superseded is dropped. */
 let sceneVersion = 0;
 
@@ -233,18 +244,18 @@ function upload(label: string, bytes: Uint8Array<ArrayBuffer> | Uint32Array<Arra
 }
 
 // Renders the first grids of these arrays from now on, in place of the scene before.
-function setScene(b: PicoVDBStream['buffers'], gridCount: number, free: () => void) {
+function setScene(arrays: GPUBuffer[], gridCount: number, free: () => void) {
   freeScene();
   freeScene = free;
   createObjects(gridCount);
   dataBindGroup = device.createBindGroup({
     label: 'Data bind group',
     layout: dataBindGroupLayout,
-    entries: [b.grids, b.roots, b.uppers, b.lowers, b.leaves, b.values].map((buffer, binding) => ({ binding, resource: { buffer } })),
+    entries: arrays.map((buffer, binding) => ({ binding, resource: { buffer } })),
   });
 }
 
-function showInfo(title: string, grid: PicoVDBGrid, detail: string) {
+function showInfo(title: string, grid: Grid, detail: string) {
   const size = grid.boundsMax.map((v, a) => v - grid.boundsMin[a] + 1);
   infoTextElement.textContent = `PicoVDB
 ${title}
@@ -258,16 +269,31 @@ function showStream(name: string, { grids, status }: PicoVDBStream) {
   showInfo(name, grids[0], `Loaded: ${megabytes(status.loadedBytes)} of ${megabytes(status.totalBytes)} MB, ${status.loaded} of ${status.total} regions`);
 }
 
-// Renders an emitted tree in place of the loaded model, keeping its transform.
-function showTree(tree: PicoVDBTree, name: string) {
-  const { grid, roots, uppers, lowers, leaves, values } = tree;
-  const grids = upload('PicoVDB Grids', gridBytes([grid]));
-  setScene({ grids, roots, uppers, lowers, leaves, values }, 1, () => {
-    grids.destroy();
-    destroyTree(tree);
-  });
+// Renders a model of the console in place of the scene, at the same place.
+function showModel(shown: Model) {
+  shown.takeChanges(); // they are in the arrays
+  const buffers = ARRAYS.map((name, array) => upload(`PicoVDB ${name}`, shown.array(array)));
+  setScene(buffers, 1, () => buffers.forEach((buffer) => buffer.destroy()));
   stream = null;
-  showInfo(name, grid, `Voxels: ${tree.activeVoxels}`);
+  model = shown;
+  modelBuffers = buffers;
+  showModelInfo(shown);
+}
+
+function showModelInfo(shown: Model) {
+  const bytes = modelBuffers.reduce((sum, { size }) => sum + size, 0);
+  showInfo('Edited', Grid.read(new Reader(shown.array(0)), 0), `Memory: ${megabytes(bytes)} MB`);
+}
+
+// Brings the arrays up to date with the edits since the last frame.
+function updateModel() {
+  if (!model) return;
+  // Those of further channels are of no use to the shader.
+  const changes = model.takeChanges().filter(({ array }) => array < ARRAYS.length);
+  if (changes.length === 0) return;
+  if (changes.some(({ array, size }) => modelBuffers[array]?.size !== size)) return showModel(model); // one grew
+  for (const { array, offset, bytes } of changes) device.queue.writeBuffer(modelBuffers[array], offset, bytes);
+  showModelInfo(model);
 }
 
 // Opens a model. Its coarsest level comes first, and each frame asks for what is in view.
@@ -293,10 +319,10 @@ async function loadModel(config: ModelConfig) {
     return;
   }
   currentModelConfig = config;
-  setScene(opened.buffers, opened.names.length, () => opened.destroy());
+  setScene(Object.values(opened.buffers), opened.names.length, () => opened.destroy());
   stream = opened;
-  sceneSolid?.destroy();
-  sceneSolid = null;
+  model = null;
+  editor = null;
   showStream(config.name, opened);
 }
 
@@ -555,54 +581,47 @@ createGPUResources();
 await loadModel(initialModel);
 
 // Modelling console. Try in devtools:
-//   const model = await scene.solid;
-//   scene.solid = model.offset(2).subtract(model).subtract(box([4000, 0, 0], [4000, 4000, 4000]));
-// The space is made on first use, since a device that renders may lack the
-// limits that modelling needs.
-let consoleSpace: Space | null = null;
-Object.defineProperty(globalThis, 'space', { get: () => (consoleSpace ??= new Space(device)) });
-Object.assign(globalThis, { sphere, box, capsule, cylinder, color, triplanar });
+//   const model = await scene.model;
+//   const core = model.copy();
+//   await kernels.offset(model, 2);
+//   model.subtract(core).subtract(box([4000, 0, 0], [4000, 4000, 4000]));
+Object.assign(globalThis, { sphere, box, capsule, cylinder, shape, color, triplanar });
+let consoleKernels: FillKernels | null = null;
+Object.defineProperty(globalThis, 'kernels', { get: () => (consoleKernels ??= new FillKernels(device)) });
+
+async function loadEditor(): Promise<Editor> {
+  await initWasm({ wasmURL });
+  const loaded = await Editor.load();
+  return (editor ??= loaded);
+}
+
 globalThis.scene = {
-  /** The rendered model as a solid. An edit needs all of it, so the first read fetches the whole file. */
-  get solid(): Promise<Solid> {
+  /** Makes other models, to join with the rendered one. */
+  get editor(): Promise<Editor> {
+    return loadEditor();
+  },
+  /** The rendered model. Its edits show with the next frame. They need all of it, so the first read fetches the whole file. */
+  get model(): Promise<Model> {
     return (async () => {
+      if (model) return model;
       const version = sceneVersion;
-      if (!sceneSolid) {
-        const file = await fetchPicoVDB(currentModelConfig.url);
-        if (version !== sceneVersion) throw new Error('the model changed while it was loading');
-        sceneSolid ??= space.fromPvdb(file);
-      }
-      return sceneSolid;
+      const response = await fetch(currentModelConfig.url);
+      if (!response.ok) throw new Error(`${currentModelConfig.url}: ${response.status}`);
+      const [file, own] = [new Uint8Array(await response.arrayBuffer()), await loadEditor()];
+      if (version !== sceneVersion) throw new Error('the model changed while it was loading');
+      if (!model) showModel(own.open(file, { format: 'u16' }));
+      return model!;
     })();
   },
-  /** Renders a solid, or the result of an op, in place of the loaded model. */
-  set solid(value: Solid | Op) {
-    const version = ++sceneVersion;
-    (async () => {
-      const t0 = performance.now();
-      const solid = await value;
-      const tree = await solid.toTree();
-      if (version !== sceneVersion) {
-        destroyTree(tree);
-        if (value instanceof Op) solid.destroy();
-        return;
-      }
-      showTree(tree, value instanceof Op ? 'op' : 'solid');
-      if (sceneSolid !== solid) sceneSolid?.destroy();
-      sceneSolid = solid;
-      console.log(`scene: ${tree.leafCount} leaves, ${tree.activeVoxels} active, ${tree.surfaceVoxels} surface in ${(performance.now() - t0).toFixed(0)} ms`);
-    })().catch(console.error);
+  /** Renders another model in its place. */
+  set model(value: Model) {
+    sceneVersion++;
+    showModel(value);
   },
 };
 declare global {
-  var space: Space;
-  var scene: { get solid(): Promise<Solid>; set solid(value: Solid | Op) };
-  var color: typeof import('../ts/model.ts').color;
-  var triplanar: typeof import('../ts/model.ts').triplanar;
-  var sphere: typeof import('../ts/model.ts').sphere;
-  var box: typeof import('../ts/model.ts').box;
-  var capsule: typeof import('../ts/model.ts').capsule;
-  var cylinder: typeof import('../ts/model.ts').cylinder;
+  var kernels: FillKernels;
+  var scene: { readonly editor: Promise<Editor>; get model(): Promise<Model>; set model(value: Model) };
 }
 
 // Wire up model switching — update URL and load
@@ -636,6 +655,7 @@ function requestFrame() {
   // A pause or a hidden tab must not turn into one large camera step.
   const deltaTime = Math.min((beginTime - lastFrameMS) / 1000, 0.1);
   lastFrameMS = beginTime;
+  updateModel();
   if (!dataBindGroup) return;
 
   const encoder = device.createCommandEncoder({ label: "Command Encoder" });

@@ -2,13 +2,13 @@
 // a budget, and what happens when requests fail.
 import { expect, test } from 'bun:test';
 import { mat4 } from 'wgpu-matrix';
+import { Editor, sphere } from './edit.ts';
 import { hasWebGPU, readBackU32, requestDevice } from './gpu/device.ts';
-import { FORMATS, joinFiles, joinLevels, mulberry32, storedAs, traceRays, uploadFile, type Hit, type Ray } from './gpu/test_util.ts';
-import { Space, sphere, type Solid } from './model.ts';
-import { LOWER_U32, NONE, VALUES_START, decodePicoVDB, encodePicoVDB, memoryRange, urlRange, type PicoVDBFile } from './picovdb.ts';
+import { FORMATS, joinFiles, makeFile, mulberry32, srgb, storedAs, traceRays, uploadFile, wasm, type Hit, type Ray } from './gpu/test_util.ts';
+import { LOWER_U32, NONE, VALUES_START, decodePicoVDB, encodePicoVDB, memoryRange, urlRange } from './picovdb.ts';
 import { PicoVDBStream, Pool, frustumPlanes, type StreamOptions, type View } from './stream.ts';
 
-const gpu = await hasWebGPU();
+const gpu = wasm && (await hasWebGPU());
 
 type P = [number, number, number];
 const C: P = [40, -70, 200];
@@ -16,14 +16,10 @@ const R = 300;
 
 /** A ball with three levels, painted by where it is: 8 regions wide at the full resolution. */
 async function ballFile(): Promise<Uint8Array<ArrayBuffer>> {
-  const paints = `fn place(p: vec3f, n: vec3f) -> vec4f { return vec4f(0.5 + 0.5 * n, 1.0); }`;
-  const space = new Space(await requestDevice(), { paints });
-  const levels: PicoVDBFile[] = [];
-  for (const scale of [1, 2, 4]) {
-    using ball = await space.solid(sphere(C.map((v) => v / scale) as P, R / scale)).paint({ fn: 'place' });
-    levels.push(await decodePicoVDB(await ball.toPvdb('ball')));
-  }
-  return encodePicoVDB(joinLevels(levels));
+  const editor = await Editor.load();
+  using ball = editor.create({ format: 'f32' }).union(sphere(C, R));
+  ball.paint((_, [x, y, z]) => [srgb(0.5 + 0.5 * x), srgb(0.5 + 0.5 * y), srgb(0.5 + 0.5 * z), 1]);
+  return editor.save({ ball }, { maxLevels: 2 });
 }
 const bytes = gpu ? await ballFile() : new Uint8Array(0);
 
@@ -283,11 +279,8 @@ test.skipIf(!gpu)('a file comes in ranges, or whole from a server without them',
 });
 
 test.skipIf(!gpu)('each grid of a file has views of its own', async () => {
-  const space = new Space(await requestDevice());
-  using ball = await space.solid(sphere([0, 0, 0], 60));
-  using half = await space.solid(sphere([0, 0, 0], 30));
-  const read = async (solid: Solid) => decodePicoVDB(await solid.toPvdb('grid'));
-  const [fine, coarse] = [await read(ball), await read(half)];
+  const device = await requestDevice();
+  const [fine, coarse] = [await makeFile((model) => model.union(sphere([0, 0, 0], 60))), await makeFile((model) => model.union(sphere([0, 0, 0], 30)))];
   const none = new Uint32Array(0);
   for (const format of FORMATS) {
     // Two grids with two levels each, and one without voxels.
@@ -299,17 +292,17 @@ test.skipIf(!gpu)('each grid of a file has views of its own', async () => {
     file.grids[0].coarser = 3;
     file.grids[1].coarser = 4;
     const bytes = await encodePicoVDB(file);
-    const stream = await PicoVDBStream.open(space.device, memoryRange(bytes));
+    const stream = await PicoVDBStream.open(device, memoryRange(bytes));
     const rays = [0, 1, 2].map((grid): Ray => ({ grid, origin: [100, 1, 2], dir: [-1, 0, 0], tmin: 0, tmax: 1000 }));
-    const levels = async () => (await traceRays(space.device, arrays(stream), rays)).map((h) => (h.distance < 0 ? null : h.grid));
+    const levels = async () => (await traceRays(device, arrays(stream), rays)).map((h) => (h.distance < 0 ? null : h.grid));
     expect(await levels()).toEqual([3, 4, null]);
     stream.update([{ grid: 1, eye: [100, 0, 0], spread: 0.001 }]);
     await stream.settled();
     expect(await levels()).toEqual([3, 1, null]);
     stream.update([{ grid: 0, eye: [100, 0, 0], spread: 0.001 }, { grid: 2, eye: [0, 0, 0], spread: 0.001 }]);
     await stream.settled();
-    const whole = await traceRays(space.device, uploadFile(space.device, await decodePicoVDB(bytes)), rays);
-    expect(await traceRays(space.device, arrays(stream), rays)).toEqual(whole);
+    const whole = await traceRays(device, uploadFile(device, await decodePicoVDB(bytes)), rays);
+    expect(await traceRays(device, arrays(stream), rays)).toEqual(whole);
     stream.destroy();
   }
 });

@@ -1,15 +1,87 @@
-// Shared helpers for the GPU tests.
+// Shared helpers for the tests.
 
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { Editor, type Model, type Vec3 } from '../edit.ts';
 import * as gpu from '../gen/gpu.ts';
-import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, gridBytes, gridLeaves, gridType, type Format, type PicoVDBFile } from '../picovdb.ts';
+import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, gridBytes, decodePicoVDB, gridLeaves, gridType, rootOrigin, type Format, type PicoVDBFile } from '../picovdb.ts';
 import { readTree } from '../model.ts';
 import { picovdbWgsl } from '../shaders.ts';
 import { createU32Buffer, readBackU32 } from './device.ts';
 import type { EmitResult } from './emit.ts';
 import { Kernels, submitPass } from './kernels.ts';
-import { leafCoords } from './load.ts';
 import { emptyOpGrid, type OpGrid } from './opgrid.ts';
+
+/** The sRGB value of an amount of light, as paint has it. */
+export const srgb = (v: number): number => (v <= 0.0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - 0.055);
+
+/** Whether `zig build wasm` has run. Tests make their models with the library. */
+export const wasm = existsSync(new URL('../../zig-out/wasm/picovdb.wasm', import.meta.url));
+
+/** A file with the full resolution of one grid of f32 values, which edits of an empty model make. */
+export async function makeFile(edit: (model: Model) => unknown, name = ''): Promise<PicoVDBFile> {
+  const editor = await Editor.load();
+  using model = editor.create({ format: 'f32' });
+  edit(model);
+  return decodePicoVDB(editor.save({ [name]: model }, { maxLevels: 0 }));
+}
+
+/** The distance of a point from a surface. */
+export type Field = (p: Vec3) => number;
+
+export const ballField = (c: Vec3, r: number): Field => (p) => Math.hypot(p[0] - c[0], p[1] - c[1], p[2] - c[2]) - r;
+
+export const boxField = (c: Vec3, half: Vec3, r = 0): Field => (p) => {
+  const q = p.map((v, a) => Math.abs(v - c[a]) - half[a]);
+  return Math.hypot(...q.map((v) => Math.max(v, 0))) + Math.min(Math.max(...q), 0) - r;
+};
+
+/** How far a point is along the way between two others and from the line through them, and the length of the way. */
+function alongLine(p: Vec3, from: Vec3, to: Vec3): [number, number, number] {
+  const way = to.map((v, a) => v - from[a]);
+  const length = Math.hypot(...way);
+  const along = way.reduce((sum, v, a) => sum + v * (p[a] - from[a]), 0) / length;
+  return [along, Math.hypot(...p.map((v, a) => v - from[a] - (way[a] * along) / length)), length];
+}
+
+export const capsuleField = (from: Vec3, to: Vec3, r: number): Field => (p) => {
+  const [along, away, length] = alongLine(p, from, to);
+  return Math.hypot(Math.max(-along, along - length, 0), away) - r;
+};
+
+export const cylinderField = (from: Vec3, to: Vec3, r: number): Field => (p) => {
+  const [along, away, length] = alongLine(p, from, to);
+  const q = [Math.max(-along, along - length), away - r];
+  return Math.hypot(...q.map((v) => Math.max(v, 0))) + Math.min(Math.max(...q), 0);
+};
+
+export type Box = { min: Vec3; max: Vec3 };
+export const around = (c: Vec3, r: number): Box => ({ min: c.map((v) => Math.floor(v - r)) as Vec3, max: c.map((v) => Math.ceil(v + r)) as Vec3 });
+
+/** The voxels of the full resolution of a model. */
+export const readModel = async (editor: Editor, model: Model): Promise<Map<string, Voxel>> => voxelsOf(await decodePicoVDB(editor.save({ '': model }, { maxLevels: 0 })));
+
+/** Checks every voxel of some boxes against a field, and that a model with half width 3 has none elsewhere. */
+export async function checkField(editor: Editor, model: Model, field: Field, boxes: Box[], tolerance = 3e-4): Promise<Map<string, Voxel>> {
+  const voxels = await readModel(editor, model);
+  let found = 0;
+  for (const { min, max } of boxes) {
+    for (let x = min[0]; x <= max[0]; x++) {
+      for (let y = min[1]; y <= max[1]; y++) {
+        for (let z = min[2]; z <= max[2]; z++) {
+          const voxel = voxels.get(`${x},${y},${z}`);
+          const distance = field([x, y, z]);
+          if (voxel) found++;
+          const value = voxel ? voxel.value : Math.sign(distance) * 3;
+          const off = Math.abs(value - Math.min(Math.max(distance, -3), 3));
+          if (off > tolerance) throw new Error(`${value} instead of ${distance} at ${x}, ${y}, ${z}`);
+        }
+      }
+    }
+  }
+  assert.equal(found, voxels.size, 'voxels elsewhere');
+  return voxels;
+}
 
 /** Fast equality for large typed arrays. assert.deepEqual takes minutes at this size. */
 export function assertU32ArrayEqual(got: Uint32Array, expected: Uint32Array, label: string): void {
@@ -64,6 +136,22 @@ export async function compareTreeToCpu(device: GPUDevice, tree: EmitResult, cpu:
 }
 
 export type Voxel = { value: number; surface: boolean; color: number };
+
+/** The place of each of count leaves from first, in leaves. */
+export function leafCoords({ roots, lowers, leaves }: PicoVDBFile, first: number, count: number): Int32Array {
+  const coords = new Int32Array(count * 3);
+  for (let i = 0; i < count; i++) {
+    const [, parent, , slot] = leaves.subarray((first + i) * LEAF_U32);
+    const [, upper, , lowerSlot] = lowers.subarray(parent * LOWER_U32);
+    const origin = rootOrigin(roots[upper * 2], roots[upper * 2 + 1]);
+    for (let a = 0; a < 3; a++) {
+      const inUpper = (lowerSlot >> (10 - 5 * a)) & 31;
+      const inLower = (slot >> (8 - 4 * a)) & 15;
+      coords[i * 3 + a] = (origin[a] >> 3) + inUpper * 16 + inLower;
+    }
+  }
+  return coords;
+}
 
 /** The voxels of a file with one grid that have a value, by place. */
 export function voxelsOf(file: PicoVDBFile): Map<string, Voxel> {
