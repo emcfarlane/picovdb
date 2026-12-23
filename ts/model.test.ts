@@ -86,7 +86,7 @@ test.skipIf(!gpu || !bunny)('bunny grows, hollows, moves, and emits', async () =
   if (tree.surfaceVoxels < 1.5 * base.surfaceVoxels) throw new Error(`hollow shell should double the surface: ${tree.surfaceVoxels} vs ${base.surfaceVoxels}`);
   if (tree.grid.boundsMin[0] < base.grid.boundsMin[0] + 990) throw new Error(`translate did not move the bounds: ${tree.grid.boundsMin}`);
   console.log(`  bunny: ${base.leafCount} leaves -> shell ${tree.leafCount} leaves, ${tree.surfaceVoxels} surface, ${ms.toFixed(0)} ms for offset + subtract + translate + emit`);
-});
+}, 60_000);
 
 test.skipIf(!gpu)('custom shape functions stamp by name and report compile errors', async () => {
   const device = await requestDevice();

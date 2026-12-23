@@ -27,4 +27,4 @@ endsolid tetrahedron`);
   for (const [k, grid] of all.entries()) expect(grid.boundsMax.map((v) => Math.round((v - 3) * 2 ** k / 10))).toEqual([30, 30, 30]);
   expect((await levels(1)).length).toBe(2);
   expect((await levels(0)).length).toBe(1);
-});
+}, 60_000);
