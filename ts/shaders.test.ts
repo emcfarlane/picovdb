@@ -2,9 +2,9 @@
 // files, as a renderer binds them.
 import { expect, test } from 'bun:test';
 import { hasWebGPU, requestDevice } from './gpu/device.ts';
-import { Space, color, sphere, type Solid } from './model.ts';
+import { Space, box, color, sphere, type Solid } from './model.ts';
 import { FORMATS, intersectCells, joinFiles, joinLevels, mulberry32, storedAs, traceRays, uploadFile, type Ray } from './gpu/test_util.ts';
-import { decodePicoVDB, encodePicoVDB, type PicoVDBFile } from './picovdb.ts';
+import { LOWER_U32, NONE, decodePicoVDB, encodePicoVDB, type PicoVDBFile } from './picovdb.ts';
 
 const gpu = await hasWebGPU();
 
@@ -60,6 +60,96 @@ test.skipIf(!gpu)('rays hit curved cells whose cubic term is only rounding', asy
   expect(expected.filter((t, i) => t < 0 !== found[i] < 0)).toEqual([]);
   // A few steps of Newton leave this much where a ray is nearly along the surface.
   expect(Math.max(...expected.map((t, i) => Math.abs(t - found[i])))).toBeLessThan(0.05);
+});
+
+test.skipIf(!gpu)('normals are smooth where a voxel is wider than a few pixels', async () => {
+  const space = new Space(await requestDevice());
+  const c: Ray['origin'] = [100, 100, 100];
+  using ball = await space.solid(sphere(c, 8));
+  const file = await fileOf(ball);
+  // Next to each other over several voxels, from outside to near the middle of the ball.
+  const rays = Array.from({ length: 1000 }, (_, i): Ray => ({ origin: [50, 100.3 + i * 0.006, 98.7 + i * 0.002], dir: X, tmin: 0, tmax: 100 }));
+  const degrees = (a: number[], b: number[]) => (Math.acos(Math.min(1, a.reduce((n, v, axis) => n + v * b[axis], 0))) * 180) / Math.PI;
+  /** The largest error of the normals, and the largest turn from one ray to the next. */
+  const measure = async (width: number, key: 'normal' | 'smooth') => {
+    const hits = await trace(space.device, file, rays.map((ray) => ({ ...ray, width })));
+    const normals = hits.map((hit) => hit[key]);
+    const errors = hits.map((hit, i) => {
+      const out = rays[i].origin.map((v, axis) => v + rays[i].dir[axis] * hit.distance - c[axis]);
+      return degrees(normals[i], out.map((v) => v / Math.hypot(...out)));
+    });
+    return { error: Math.max(...errors), turn: Math.max(...normals.slice(1).map((n, i) => degrees(n, normals[i]))) };
+  };
+  const single = await measure(0, 'normal');
+  expect(single.error).toBeGreaterThan(3);
+  expect(single.turn).toBeGreaterThan(3);
+  for (const width of [0, 0.25]) {
+    const smooth = await measure(width, 'smooth');
+    expect(smooth.error).toBeLessThan(0.2);
+    expect(smooth.turn).toBeLessThan(0.2);
+  }
+  // It fades to the normal of one voxel.
+  const [half, wide] = [await measure(0.375, 'smooth'), await measure(0.5, 'smooth')];
+  expect(Math.abs(half.error - single.error / 2)).toBeLessThan(0.3);
+  expect(Math.abs(wide.error - single.error)).toBeLessThan(0.1);
+});
+
+/** A file without the regions of these lower nodes, as if they were not loaded. */
+function unload(file: PicoVDBFile, nodes: number[]): PicoVDBFile {
+  const lowers = new Uint32Array(file.lowers);
+  for (const node of nodes) {
+    lowers[node * LOWER_U32] = NONE;
+    for (let word = 4; word < LOWER_U32; word += 3) lowers.set([0, 0xffffffff], node * LOWER_U32 + word);
+  }
+  return { ...file, lowers };
+}
+
+test.skipIf(!gpu)('normals fade with the distance, in voxels of the level that was hit', async () => {
+  const space = new Space(await requestDevice());
+  using full = await space.solid(sphere([60, 60, 60], 16));
+  using half = await space.solid(sphere([30, 30, 30], 8));
+  const file = joinLevels([await fileOf(full), await fileOf(half)]);
+  expect(file.lowers.length).toBe(2 * LOWER_U32);
+  const close = (a: number[], b: number[], within: number) => a.forEach((v, i) => expect(Math.abs(v - b[i])).toBeLessThan(within));
+  const ray: Ray = { origin: [10, 65.3, 57.1], dir: X, tmin: 0, tmax: 100 };
+  // Without the full resolution the coarser level is hit, whose voxels are twice as wide.
+  for (const [levels, scale] of [[file, 1], [unload(file, [0]), 2]] as const) {
+    const widths = [0, 0.2, 0.375, 0.5].map((pixel) => pixel * scale);
+    const byWidth = await trace(space.device, levels, widths.map((width) => ({ ...ray, width })));
+    const byDistance = await trace(space.device, levels, widths.map((width, i) => ({ ...ray, spread: width / byWidth[i].distance })));
+    const [{ smooth, normal, grid }] = byWidth;
+    expect(grid).toBe(scale - 1);
+    expect(Math.hypot(...smooth.map((v, axis) => v - normal[axis]))).toBeGreaterThan(0.01);
+    for (const [i, share] of [0, 0, 0.5, 1].entries()) {
+      close(byWidth[i].smooth, smooth.map((v, axis) => v * (1 - share) + normal[axis] * share), 2e-3);
+      if (share < 1) close(byDistance[i].smooth, byWidth[i].smooth, 1e-3);
+    }
+  }
+});
+
+test.skipIf(!gpu)('the normals of a plate thinner than a voxel face the ray', async () => {
+  const space = new Space(await requestDevice());
+  for (let k = 0; k < 10; k++) {
+    using plate = await space.solid(box([100, 100 + k / 10, 100], [16, 0.35, 16]));
+    const rays = Array.from({ length: 100 }, (_, i): Ray => ({ origin: [95 + (i % 10) * 0.97, 120, 95 + Math.floor(i / 10) * 0.97], dir: [0, -1, 0], tmin: 0, tmax: 100 }));
+    for (const hit of await trace(space.device, await fileOf(plate), rays)) if (hit.distance > 0) expect(hit.smooth[1]).toBeGreaterThan(0.99);
+  }
+});
+
+test.skipIf(!gpu)('normals are right at the side of a region that is not loaded', async () => {
+  const space = new Space(await requestDevice());
+  // The top is at x = 128, where a region starts. The one before it goes.
+  const c: Ray['origin'] = [128, 100, 100];
+  using ball = await space.solid(sphere(c, 20));
+  const file = await fileOf(ball);
+  expect(file.lowers.length).toBe(2 * LOWER_U32);
+  // They leave the region about where they hit.
+  const dir: Ray['dir'] = [-0.6, -0.8, 0];
+  const rays = Array.from({ length: 2000 }, (_, i): Ray => ({ origin: [143 + (i - 1000) * 1e-5, 120 + Math.sqrt(400 - 0.16), 100.4], dir, tmin: 0, tmax: 100 }));
+  const hits = (await trace(space.device, unload(file, [0]), rays)).map((hit, i) => ({ ...hit, at: rays[i].origin.map((v, a) => v + dir[a] * hit.distance - c[a]) })).filter((hit) => hit.distance >= 0);
+  expect(hits.length).toBeGreaterThan(100);
+  expect(Math.min(...hits.map((hit) => hit.at[0]))).toBeLessThan(1e-4);
+  for (const { at, smooth } of hits) expect(smooth.reduce((n, v, a) => n + (v * at[a]) / Math.hypot(...at), 0)).toBeGreaterThan(0.999);
 });
 
 test.skipIf(!gpu)('unused roots are not tiles', async () => {

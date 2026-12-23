@@ -360,7 +360,7 @@ export async function checkAnalytic(
 
 type P = [number, number, number];
 export type Ray = { origin: P; dir: P; tmin: number; tmax: number; grid?: number; width?: number; spread?: number };
-export type Hit = { value: number; distance: number; grid: number; steps: number; paint: number[]; normal: number[] };
+export type Hit = { value: number; distance: number; grid: number; steps: number; paint: number[]; normal: number[]; smooth: number[] };
 
 const raysWgsl = /* wgsl */ `
 @group(0) @binding(0) var<storage> picovdb_grids: array<PicoVDBGrid>;
@@ -382,6 +382,7 @@ struct Result {
     steps: u32,
     paint: vec4f,
     normal: vec3f,
+    smooth_normal: vec3f,
 }
 
 @compute @workgroup_size(1)
@@ -392,7 +393,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     picovdbReadAccessorInit(&acc, grid);
     let value = picovdbGetValue(grid, picovdbReadAccessorGetLevelIndex(&acc, vec3i(floor(ray.origin))).index);
     let hit = picovdbTrace(grid, ray);
-    results[id.x] = Result(value, select(-1.0, hit.distance, hit.hit), hit.level.grid, hit.steps, picovdbHitColor(ray, hit), normalize(hit.normal));
+    results[id.x] = Result(value, select(-1.0, hit.distance, hit.hit), hit.level.grid, hit.steps, picovdbHitColor(ray, hit), normalize(hit.normal), normalize(picovdbHitNormal(ray, hit)));
 }
 `;
 
@@ -435,11 +436,11 @@ export function uploadFile(device: GPUDevice, file: PicoVDBFile): GPUBuffer[] {
 
 /** Traces rays through the grids of a file, and looks up the value at each origin. */
 export async function traceRays(device: GPUDevice, arrays: GPUBuffer[], rays: Ray[]): Promise<Hit[]> {
-  const words = await runRays(device, arrays, rays, traceWgsl, tracers, 12);
+  const words = await runRays(device, arrays, rays, traceWgsl, tracers, 16);
   const out = new Float32Array(words.buffer);
   return rays.map((_, i) => {
-    const at = i * 12;
-    return { value: out[at], distance: out[at + 1], grid: words[at + 2], steps: words[at + 3], paint: [...out.subarray(at + 4, at + 8)], normal: [...out.subarray(at + 8, at + 11)] };
+    const at = i * 16;
+    return { value: out[at], distance: out[at + 1], grid: words[at + 2], steps: words[at + 3], paint: [...out.subarray(at + 4, at + 8)], normal: [...out.subarray(at + 8, at + 11)], smooth: [...out.subarray(at + 12, at + 15)] };
   });
 }
 

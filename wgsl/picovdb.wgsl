@@ -475,9 +475,10 @@ struct PicoVDBRay {
 struct PicoVDBHit {
     hit: bool,
     distance: f32, // along the ray
-    normal: vec3f, // not normalized
+    normal: vec3f, // not normalized, see picovdbHitNormal
     level: PicoVDBLevel, // the level that was hit
     steps: u32, // of the walk, to show its cost
+    voxel: vec3i, // of that level, whose cell the surface is in
 }
 
 // How far along a ray to read a level that suits its pixel at t: up to where the
@@ -497,6 +498,7 @@ struct PicoVDBWalk {
     tmin: f32, // of the hit, or where the gap starts
     tmax: f32,
     normal: vec3f,
+    voxel: vec3i,
 }
 
 // Walks a ray through one grid, up to a surface or a gap. The ray is in voxels
@@ -508,7 +510,7 @@ fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> Pico
     let direction_inv = 1 / direction;
     var tmin = ray.tmin;
     var tmax = ray.tmax;
-    var walk = PicoVDBWalk(PICOVDB_WALK_MISS, 0u, tmin, tmax, vec3f(0.0));
+    var walk = PicoVDBWalk(PICOVDB_WALK_MISS, 0u, tmin, tmax, vec3f(0.0), vec3i(0));
     if (!picovdbHDDARayClip(vec3f((*grid).boundsMin), vec3f((*grid).boundsMax + vec3i(1)), origin, &tmin, direction_inv, &tmax)) {
         return walk;
     }
@@ -520,6 +522,7 @@ fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> Pico
 
     for (var i = 0; i < 512; i++) { // Fixed loop limit for GPU safety
         walk.steps += 1u;
+        walk.voxel = hdda.voxel; // here, as setting it at each hit is slower on an Apple GPU
         let result = picovdbReadAccessorGetLevelIndex(acc, hdda.voxel);
         let target_dim = picovdbDimForLevel[result.level];
 
@@ -574,7 +577,7 @@ fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> Pico
 // Two levels don't meet exactly, but no ray slips through between them: one
 // that enters a cell behind its surface hits it there.
 fn picovdbTrace(grid: u32, ray: PicoVDBRay) -> PicoVDBHit {
-    var hit = PicoVDBHit(false, ray.tmax, vec3f(0.0), PicoVDBLevel(grid, 1.0), 0u);
+    var hit = PicoVDBHit(false, ray.tmax, vec3f(0.0), PicoVDBLevel(grid, 1.0), 0u, vec3i(0));
     var t = ray.tmin;
     var tmax = ray.tmax;
     let bounds_min = vec3f(picovdb_grids[grid].boundsMin);
@@ -598,6 +601,7 @@ fn picovdbTrace(grid: u32, ray: PicoVDBRay) -> PicoVDBHit {
             hit.hit = true;
             hit.distance = walk.tmin * level.scale;
             hit.normal = walk.normal;
+            hit.voxel = walk.voxel;
             hit.level = level;
             break;
         }
@@ -622,6 +626,60 @@ fn picovdbHitColor(ray: PicoVDBRay, hit: PicoVDBHit) -> vec4f {
     var acc: PicoVDBReadAccessor;
     picovdbReadAccessorInit(&acc, hit.level.grid);
     return picovdbSampleColor(&acc, (ray.origin + (ray.direction * hit.distance)) / hit.level.scale);
+}
+
+// The normal to shade a hit with, not normalized. hit.normal is that of the
+// surface in one voxel, and jumps at its sides, so voxels look like facets up
+// close. This one is smooth from voxel to voxel: along each axis, the
+// difference between the values half a voxel to both sides.
+//
+// It fades in as a voxel gets from 2 to 4 pixels wide. Further away it is that
+// of one voxel, and costs no more than hit.normal. A shader that needs both
+// pays for both.
+//
+// That is as smooth as the blend of 8 voxels in section 3.2 of the paper below,
+// and reads less: the corners of the cell, and 4 values past its nearer side on
+// each axis. One lookup in one loop, as in picovdbSampleStencil. A second loop
+// for the 12, or a branch on the value, doubles what this costs.
+fn picovdbHitNormal(ray: PicoVDBRay, hit: PicoVDBHit) -> vec3f {
+    if (!hit.hit) { return vec3f(0.0); }
+    let pixel = (ray.width + (hit.distance * ray.spread)) / hit.level.scale;
+    let pos = (ray.origin + (ray.direction * hit.distance)) / hit.level.scale;
+    var acc: PicoVDBReadAccessor;
+    picovdbReadAccessorInit(&acc, hit.level.grid);
+    let f = clamp(pos - vec3f(hit.voxel), vec3f(0.0), vec3f(1.0));
+    // How much the values along an axis count in its difference: those at the
+    // far corners, past the side, and at the near corners. They add up to 0.
+    let far = min(f + 0.5, 2.0 - (2.0 * f));
+    let past = f - 0.5;
+    let near = -far - past;
+    var blended = vec3f(0.0);
+    var single = vec3f(0.0); // of the one voxel
+    var is_known = true;
+    let count = select(8u, 20u, pixel < 0.5);
+    for (var i = 0u; i < count; i++) {
+        var corner = vec3i(vec3u(i >> 2u, i >> 1u, i) & vec3u(1u));
+        var counts = select(near, far, corner == vec3i(1));
+        var sides = vec3f(corner * 2 - 1);
+        if (i >= 8u) {
+            // Past the side of this axis, and at the corners of the other two.
+            let axis = (i >> 2u) - 2u;
+            let is_axis = vec3u(0u, 1u, 2u) == vec3u(axis);
+            corner = select(select(corner.zyz, corner.yyz, axis == 1u), select(vec3i(-1), vec3i(2), f >= vec3f(0.5)), is_axis);
+            counts = select(vec3f(0.0), past, is_axis);
+            sides = vec3f(0.0);
+        }
+        let value = picovdbGetValue(acc.grid, picovdbReadAccessorGetLevelIndex(&acc, hit.voxel + corner).index);
+        is_known = is_known && value != PICOVDB_UNKNOWN;
+        let w = select(1.0 - f, f, corner == vec3i(1));
+        let across = value * vec3f(w.y * w.z, w.x * w.z, w.x * w.y);
+        blended += across * counts;
+        single += across * sides;
+    }
+    // There is no blend next to a region that is not loaded, and in something
+    // thinner than a voxel it can be that of the other side.
+    if (count == 8u || !is_known || dot(blended, ray.direction) >= 0.0) { return single; }
+    return mix(blended, single, smoothstep(0.25, 0.5, pixel));
 }
 
 // A march through the fog of a density grid, one stretch of the ray at a time.

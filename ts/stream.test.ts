@@ -62,6 +62,8 @@ function checkHits(rays: Ray[], hits: Hit[]): void {
     if (Math.abs(out - R) > 0.03 + 0.05 * (scale - 1)) fail(`off the surface by ${out - R}`);
     // The paint is a code of the normal, so it shows that the colors are those of this place.
     if (at.some((v, a) => Math.abs(hit.paint[a] - (0.5 + (0.5 * v) / out)) > 0.02 * scale)) fail('the paint of another place');
+    // Also next to regions that are not loaded.
+    if (at.reduce((n, v, a) => n + (v / out) * hit.smooth[a], 0) < Math.cos(Math.PI / 180)) fail('a normal that is off by over 1 degree');
     if (hit.steps >= 400) fail('took too many steps');
   });
 }

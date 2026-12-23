@@ -74,13 +74,14 @@ fn intersect_picovdb(ray: Ray, grid_index: u32, hit_paint: ptr<function, vec4f>)
         picovdbReadAccessorInit(&accessor, grid_index);
         let res = picovdbReadAccessorGetLevelIndex(&accessor, vec3i(floor(ray.origin)));
         if (picovdbGetValue(grid_index, res.index) < 0.0) {
-            return PicoVDBHit(true, 0.0, -ray.direction, PicoVDBLevel(grid_index, 1.0), 0u);
+            return PicoVDBHit(true, 0.0, -ray.direction, PicoVDBLevel(grid_index, 1.0), 0u, vec3i(floor(ray.origin)));
         }
     }
 
     let index_ray = PicoVDBRay(ray.origin, 0.0, ray.direction, MAX_DIST, 0.0, input.pixel_radius);
-    let hit = picovdbTrace(grid_index, index_ray);
+    var hit = picovdbTrace(grid_index, index_ray);
     if (hit.hit) {
+        hit.normal = picovdbHitNormal(index_ray, hit);
         *hit_paint = picovdbHitColor(index_ray, hit);
     }
     return hit;

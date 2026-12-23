@@ -85,10 +85,16 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
     let hit = picovdbTrace(0u, ray); // grid index
     if (hit.hit) {
         let position = ray_origin + ray_direction * hit.distance;
-        let normal = normalize(hit.normal);
+        let normal = normalize(picovdbHitNormal(ray, hit));
     }
 }
 ```
+
+`picovdbHitNormal` gives a normal that is smooth from voxel to voxel, which
+shows once a voxel is wider than a few pixels. It fades in with the width of the
+pixel, so what is further away costs nothing extra. `hit.normal` is that of the
+surface in a single voxel. Read only one of them: a shader that uses both pays
+for both.
 
 A grid can have coarser levels, each at half the resolution of the one
 before. The trace reads the coarsest level whose voxels still fit in the
