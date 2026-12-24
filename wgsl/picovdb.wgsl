@@ -123,13 +123,12 @@ fn picovdbLeafWordValueIndex(word: PicoVDBMaskWord, valueBase: u32, bit_index: u
     );
 }
 
-// The index of the child at a bit of a mask word, which has one: the first of the
-// node, and those before it.
+// The index of the child at a bit of a mask word. The slot must have a child.
 fn picovdbWordChildIndex(word: PicoVDBMaskWord, base: u32, bit_index: u32) -> u32 {
     return base + (word.counts >> 16u) + countOneBits(word.value & word.state & ((1u << bit_index) - 1u));
 }
 
-// The same for the value of a constant slot.
+// The value index of a constant slot at a bit of a mask word.
 fn picovdbWordTileIndex(word: PicoVDBMaskWord, base: u32, bit_index: u32) -> u32 {
     return base + (word.counts & 0xFFFFu) + countOneBits(word.value & ~word.state & ((1u << bit_index) - 1u));
 }
@@ -169,8 +168,8 @@ fn picovdbReadAccessorLowerGetLevelIndexAndCache(
         return PicoVDBLevelIndex(1u, u32(is_state), false);
     }
     if (!is_state) {
-        // Stored value: value & ~state. In a region that is not loaded every slot is
-        // one, so that the test for it is not on the way to a leaf.
+        // Stored value: value & ~state. Every slot of a region that is not loaded
+        // is one, so only this path has to test for it.
         if ((*lower).leafBase == PICOVDB_INVALID_INDEX) {
             return PicoVDBLevelIndex(2u, PICOVDB_INVALID_INDEX, true);
         }
@@ -235,12 +234,10 @@ fn picovdbReadAccessorGetLevelIndex(
     }
 }
 
-// The value index of a voxel near the last one that was read, as
-// picovdbReadAccessorGetLevelIndex. The accessor stays where it is, so a walk
-// that looks around itself doesn't have to find its way back.
+// Like picovdbReadAccessorGetLevelIndex, but returns only the value index and
+// doesn't move the accessor. Use it to read the voxels around the last one.
 //
-// One way out, as an early return for each case takes a tenth longer on an Apple
-// GPU.
+// Keep the single return. Early returns are 10% slower on an Apple GPU.
 fn picovdbReadAccessorPeek(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) -> u32 {
     let dirty = picovdbReadAccessorComputeDirty(acc, ijk);
     var leaf = (*acc).leaf;
@@ -250,7 +247,7 @@ fn picovdbReadAccessorPeek(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) 
         var far = *acc;
         index = picovdbReadAccessorGetLevelIndex(&far, ijk).index;
     } else if ((dirty & ~0x7i) != 0) {
-        // Another leaf of the same region, which is loaded as it has a leaf.
+        // Another slot of the same region. The region has a leaf, so it is loaded.
         let n = picovdbLowerCoordToOffset(ijk);
         let lower = &picovdb_lowers[(*acc).lower];
         let word = (*lower).words[n >> 5u];
@@ -271,16 +268,17 @@ fn picovdbReadAccessorPeek(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) 
     return index;
 }
 
-// A cube around a voxel without surface voxels, for a ray to cross in one step.
+// A cube around a voxel that a ray can cross in one step.
 struct PicoVDBCube {
-    size: i32, // a power of 2, which its corner is a multiple of
-    isSurface: bool, // the voxel is one itself, and the cube has a size of 1
-    isLoaded: bool, // if not, the cube is its region
+    size: i32, // a power of 2, and the cube is aligned to it
+    isSurface: bool, // the cube is a single surface voxel
+    isLoaded: bool, // if false, the cube is a region that is not loaded
 }
 
-// The largest of a few cubes around a voxel that the masks show to be empty: 2
-// voxels wide in a leaf, and 1 or 2 slots outside of them. A mask has two words
-// for a cube of 2^3, next to each other along x.
+// Finds the largest empty cube around a voxel that two mask words can show: 1 or
+// 2 voxels wide in a leaf, and 1 or 2 slots wide in a lower node. The two words
+// hold the neighbors along x. Where there is no lower node, the cube is the whole
+// slot of the upper node, or of the root.
 fn picovdbReadAccessorGetCube(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) -> PicoVDBCube {
     let dirty = picovdbReadAccessorComputeDirty(acc, ijk);
     (*acc).key = ijk;
@@ -435,8 +433,8 @@ fn picovdbHDDARayClip(
 // Level 3 (Root) -> 4096 (2^12)
 const picovdbDimForLevel = array(1, 8, 128, 4096);
 
-// A stored value: an integer as it is, or a float. Without a branch, as a switch
-// on the format takes a tenth of the time of a ray.
+// The stored value at an index, before valueMin and valueScale. It has no branch,
+// because a switch on the format takes 10% of a ray's time.
 fn picovdbGetStored(format: u32, index: u32) -> f32 {
     let shift = (0x0112u >> (format * 4u)) & 3u; // 4, 2, 2 or 1 values in a word
     let bits = 32u >> shift;
@@ -572,10 +570,9 @@ fn picovdbGetLevelEnd(level: PicoVDBLevel, ray: PicoVDBRay, t: f32) -> f32 {
     return min(ray.tmax, max(t, ((level.scale * 2.0) - ray.width) / ray.spread));
 }
 
-// Every step crosses a side of a voxel, so a walk ends without this. It is for a GPU
-// where rounding keeps one from it, and far more than a ray takes along a surface
-// through a whole grid. One from the size of the grid makes rays a tenth slower on
-// an Apple GPU.
+// A safety limit, in case rounding stops a ray from moving on. No ray needs this
+// many steps. Keep it constant. A limit computed from the size of the grid makes
+// rays up to 10% slower on an Apple GPU.
 const PICOVDB_WALK_STEPS = 1 << 20;
 
 const PICOVDB_WALK_MISS = 0u;
@@ -594,13 +591,13 @@ struct PicoVDBWalk {
 // Walks a ray through one grid, up to a surface or a gap. The ray is in voxels
 // of this grid.
 //
-// One loop, which tests a surface voxel as soon as it is there. A loop inside
-// that first looks for one is faster for camera rays, but rays that leave a
-// surface wait for each other in it and take up to twice as long.
+// Keep the single loop. An inner loop that skips to the next surface voxel is
+// faster for camera rays, but makes rays that start on a surface up to twice as
+// slow.
 fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> PicoVDBWalk {
     let grid = &picovdb_grids[(*acc).grid];
     let origin = ray.origin;
-    // An axis that the ray doesn't move along gets its sides far away.
+    // Avoids a division by 0. The sides along such an axis are far away.
     let direction = select(ray.direction, vec3f(1e-20), ray.direction == vec3f(0.0));
     let direction_inv = 1.0 / direction;
     let is_forward = direction > vec3f(0.0);
@@ -613,12 +610,12 @@ fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> Pico
     var voxel = clamp(vec3i(floor(origin + (direction * t))), (*grid).boundsMin, (*grid).boundsMax);
     for (var i = 0; i < PICOVDB_WALK_STEPS; i++) {
         walk.steps += 1u;
-        walk.voxel = voxel; // here, as setting it at each hit is slower on an Apple GPU
+        walk.voxel = voxel; // setting it only at a hit is slower on an Apple GPU
         let cube = picovdbReadAccessorGetCube(acc, voxel);
         let low = voxel & vec3i(-cube.size);
         let sides = (vec3f(select(low, low + cube.size, is_forward)) - origin) * direction_inv;
         let exit = min(sides.x, min(sides.y, sides.z));
-        // Rounding can put a side that the ray is nearly parallel to behind it.
+        // Rounding can put a side behind the ray if the two are nearly parallel.
         let end = max(t, min(exit, tmax));
 
         if (cube.isSurface || !cube.isLoaded) {
@@ -630,8 +627,8 @@ fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> Pico
                 is_gap = any((voxel & vec3i(127)) == vec3i(127)) && picovdbStencilIsUnknown(stencil);
             }
             if (is_gap) {
-                // One without a length is where the last gap ended, with a side that the ray
-                // is nearly parallel to. The ray goes on, or it would come back here.
+                // Skip a gap without a length, or picovdbTrace finds it again and again.
+                // Rounding makes one when the ray is nearly parallel to a side.
                 if (end > t) {
                     walk.result = PICOVDB_WALK_GAP;
                     walk.tmin = t;
@@ -656,11 +653,12 @@ fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> Pico
                 }
             }
         }
-        // Written so that a ray which isn't a number ends too.
+        // Not exit >= tmax, so that NaN also ends the walk.
         if (!(exit < tmax)) { break; }
 
-        // Across the nearest side. Along it, rounding can't take the ray out of the cube.
-        t = max(t, exit); // not end, which is slower on an Apple GPU
+        // Cross the nearest side. The clamp keeps rounding from moving the ray out of
+        // the cube along the other two axes.
+        t = max(t, exit); // end has the same value, but is slower on an Apple GPU
         let along = clamp(vec3i(floor(origin + (direction * t))), low, low + cube.size - 1);
         let is_x = sides.x == exit;
         let is_y = !is_x && sides.y == exit;
@@ -937,9 +935,10 @@ fn picovdbStencilIsUnknown(s: PicoVDBStencil) -> bool {
 
 // The values at the corners of a voxel's cell: its own and those after it.
 //
-// Read the voxel with the accessor first, which stays there, or each corner is
-// looked up from the root. One lookup in a loop, since code for each corner runs at
-// half the speed on an Apple GPU.
+// Read the voxel with the accessor before the call. Otherwise each corner is
+// looked up from the root.
+//
+// Keep the loop. Separate code for each corner is half as fast on an Apple GPU.
 fn picovdbSampleStencil(
     acc: ptr<function, PicoVDBReadAccessor>,
     ijk: vec3i,
@@ -1000,7 +999,7 @@ fn picovdbSampleTrilinear(
 ) -> f32 {
     let ijk = vec3i(floor(pos));
     let uvw = fract(pos);
-    _ = picovdbReadAccessorGetLevelIndex(acc, ijk); // for the corners to be found from its leaf
+    _ = picovdbReadAccessorGetLevelIndex(acc, ijk); // moves the accessor to the voxel for picovdbSampleStencil
     let s = picovdbSampleStencil(acc, ijk);
     return picovdbTrilinearInterpolation(uvw, s);
 }

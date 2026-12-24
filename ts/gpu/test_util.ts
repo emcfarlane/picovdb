@@ -307,7 +307,7 @@ export async function marchRays(device: GPUDevice, arrays: GPUBuffer[], rays: (R
 const lookupWgsl = /* wgsl */ `
 @group(0) @binding(7) var<storage, read_write> results: array<vec4u>;
 
-// The first grid at a voxel, from the root.
+// Looks up a voxel of the first grid from the root.
 fn look(voxel: vec3i) -> PicoVDBLevelIndex {
     var acc: PicoVDBReadAccessor;
     picovdbReadAccessorInit(&acc, 0u);
@@ -327,7 +327,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let peeked = picovdbReadAccessorPeek(&acc, third);
     let cube = picovdbReadAccessorGetCube(&acc, third);
     let voxel = look(third);
-    // Voxels of the cube at even distances, or all of a small one.
+    // Check up to 8 evenly spaced voxels of the cube along each axis.
     let low = third & vec3i(-cube.size);
     let most = u32(min(cube.size, 8));
     var is_right = cube.isLoaded == (voxel.index != PICOVDB_INVALID_INDEX) && cube.isSurface == (cube.isLoaded && voxel.isSurface);
@@ -340,11 +340,12 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 `;
 
 /**
- * Looks up a voxel of the first grid after two others, with one accessor. Gives its index from
- * picovdbReadAccessorPeek and from the root, the size of the cube around it, and whether that is right.
+ * Reads two voxels of the first grid with an accessor, then looks up a third one with it. Returns the
+ * index from picovdbReadAccessorPeek, the index from the root, the size of the cube around the voxel,
+ * and whether the cube is right.
  */
 export async function lookUp(device: GPUDevice, arrays: GPUBuffer[], voxels: [Vec3, Vec3, Vec3][]): Promise<{ peeked: number; index: number; size: number; isRight: boolean }[]> {
-  // As rays, which have room for three points.
+  // Pass the three voxels in the fields of a ray.
   const words = await runRays(device, arrays, voxels.map(([origin, dir, [grid, width, spread]]) => ({ origin, dir, grid, width, spread, tmin: 0, tmax: 0 })), lookupWgsl, lookers, 4);
   return voxels.map((_, i) => ({ peeked: words[i * 4], index: words[i * 4 + 1], size: words[i * 4 + 2], isRight: words[i * 4 + 3] === 1 }));
 }

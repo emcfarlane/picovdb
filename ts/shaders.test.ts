@@ -33,11 +33,11 @@ test.skipIf(!gpu)('rays hit a sphere at its surface, within their range', async 
 });
 
 test.skipIf(!gpu)('a ray close along a flat surface gets to its end', async () => {
-  // A floor up to y = 104.4 with a wall at x = 1000, 0.3 voxels above the floor all the way.
+  // The top of the floor is at y = 104.4, 0.3 voxels below the ray. A wall starts at x = 1000.
   const file = await makeFile((model) => model.union(box([600, 100, 100], [500, 4.4, 8])).union(box([1010, 110, 100], [10, 10, 8])));
   const [hit] = await trace(await requestDevice(), file, [{ origin: [90, 104.7, 100.3], dir: X, tmin: 0, tmax: 1e4 }]);
-  expect(hit.steps).toBeGreaterThan(800); // it is in a voxel of the floor's surface each time
-  expect(Math.abs(hit.distance - 910)).toBeLessThan(0.5); // voxels round the edge between the two
+  expect(hit.steps).toBeGreaterThan(800); // one for each surface voxel of the floor
+  expect(Math.abs(hit.distance - 910)).toBeLessThan(0.5); // the voxels round off the corner between the floor and the wall
 });
 
 test.skipIf(!gpu)('rays hit curved cells whose cubic term is only rounding', async () => {
@@ -100,7 +100,7 @@ test.skipIf(!gpu)('normals are smooth where a voxel is wider than a few pixels',
   expect(Math.abs(wide.error - single.error)).toBeLessThan(0.1);
 });
 
-/** A file without one of its regions, as if it was not loaded. */
+/** A file with one region that is not loaded. */
 function unload(file: PicoVDBFile, node = 0): PicoVDBFile {
   const lowers = new Uint32Array(file.lowers);
   const at = node * LOWER_U32;
@@ -154,19 +154,19 @@ test.skipIf(!gpu)('normals are right at the side of a region that is not loaded'
 });
 
 test.skipIf(!gpu)('rays nearly along the side of a region that is not loaded get past it', async () => {
-  // The tops are at y = 100, on both sides of x = 128. The region after it goes.
+  // The top of the box is at y = 100, on both sides of x = 128. The region from x = 128 is not loaded.
   const file = joinLevels([await makeFile((model) => model.union(box([128, 60, 60], [50, 40, 40]))), await makeFile((model) => model.union(box([64, 30, 30], [25, 20, 20])))]);
   expect(file.lowers.length).toBe(3 * LOWER_U32);
   const random = mulberry32(3);
   const rays = Array.from({ length: 4000 }, (): Ray => ({ origin: [128 + random() * 2e-4, 600, 30 + random() * 60], dir: [-(10 ** (-8 + random() * 2)), -1, 0], tmin: 0, tmax: 1e5 }));
   const hits = await trace(await requestDevice(), unload(file, 1), rays);
-  // Voxels on both sides have corners in it, so all rays hit the coarser level.
+  // The voxels at x = 127 also read corners in that region, so all rays hit the coarser level.
   expect(new Set(hits.map((hit) => hit.grid))).toEqual(new Set([1]));
   expect(Math.max(...hits.map((hit) => Math.abs(hit.distance - 500)))).toBeLessThan(0.05);
 });
 
 test.skipIf(!gpu)('lookups are right wherever the accessor was before', async () => {
-  // A region of a ball that isn't loaded, and inside slots of others with values of their own.
+  // One region of the ball is not loaded. In the others, the inside slots get values of their own.
   const file = unload(await ballFile([4096, 128, 128], 60), 2);
   let tiles = 0;
   for (let lower = 0; lower < file.lowers.length / LOWER_U32; lower++) {
@@ -183,7 +183,7 @@ test.skipIf(!gpu)('lookups are right wherever the accessor was before', async ()
   }
   expect(tiles).toBeGreaterThan(100);
   const random = mulberry32(8);
-  // Near the surface, in the box around the ball, or anywhere, in both upper nodes and around them.
+  // Near the surface, in the box around the ball, or up to 6000 voxels away along each axis.
   const place = (): Ray['origin'] => {
     const way = [random() - 0.5, random() - 0.5, random() - 0.5];
     const far = [(58 + random() * 4) / Math.hypot(...way), 140, 12000][Math.floor(random() * 3)];
@@ -191,7 +191,7 @@ test.skipIf(!gpu)('lookups are right wherever the accessor was before', async ()
   };
   const voxels = Array.from({ length: 30_000 }, (): [Ray['origin'], Ray['origin'], Ray['origin']] => {
     const [first, second, other] = [place(), place(), place()];
-    // The last is next to one of those before, or anywhere.
+    // The third voxel is within 2 voxels of the first or the second, or anywhere.
     const near = [first, second][Math.floor(random() * 3)];
     return [first, second, near ? (near.map((v) => v + Math.floor(random() * 5) - 2) as Ray['origin']) : other];
   });
@@ -200,7 +200,7 @@ test.skipIf(!gpu)('lookups are right wherever the accessor was before', async ()
   expect(found.filter(({ peeked, index }) => peeked !== index)).toEqual([]);
   expect(found.filter(({ isRight }) => !isRight)).toEqual([]);
   expect(found.some(({ index }) => index >= 1000 && index < 10_000)).toBe(true);
-  // Rays cross empty space in steps of all these.
+  // The lookups found cubes of every size.
   expect(new Set(found.map(({ size }) => size))).toEqual(new Set([1, 2, 8, 16, 128, 4096]));
 });
 

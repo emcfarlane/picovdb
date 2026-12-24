@@ -43,9 +43,9 @@ struct Material { // 32
 
 // --- Bind group 2: pass ---
 @group(2) @binding(0) var output_texture: texture_storage_2d<rgba8unorm, write>;
-// What the camera sees, from cameraMain to shadeMain: a packed Intersection. A
-// texture, as the other bind groups have all 8 storage buffers that a device
-// has to allow.
+// The packed Intersection of each pixel. cameraMain writes it and shadeMain reads
+// it. It is a texture because the other bind groups use all 8 storage buffers of
+// the default limit.
 @group(2) @binding(1) var surface_output: texture_storage_2d<rgba32uint, write>;
 @group(2) @binding(2) var surface_texture: texture_2d<u32>;
 
@@ -65,11 +65,11 @@ fn no_intersection() -> Intersection {
 }
 
 fn pack_intersection(hit: Intersection) -> vec4u {
-    // The normal on an octahedron, whose lower half is folded over the upper one.
+    // Octahedral encoding: the lower half is folded over the upper half.
     let n = hit.normal / dot(abs(hit.normal), vec3f(1.0));
     let sides = select(vec2f(-1.0), vec2f(1.0), n.xy >= vec2f(0.0));
     let normal = pack2x16snorm(select(n.xy, (1.0 - abs(n.yx)) * sides, n.z < 0.0));
-    // The root keeps dark paint exact enough in 8 bits.
+    // The square root keeps more precision for dark paint in 8 bits.
     let paint = pack4x8unorm(vec4f(sqrt(hit.paint.rgb), hit.paint.a));
     let object = u32(hit.object_index + 1) | (min(hit.iterations, 0xFFFFu) << 16u);
     return vec4u(bitcast<u32>(hit.distance), normal, paint, object);
@@ -368,8 +368,8 @@ fn toneMapping(color: vec3f) -> vec3f {
     return (exposed * (a * exposed + b)) / (exposed * (c * exposed + d) + e);
 }
 
-// The camera and the sun have a pass each. In one shader, the walk to a surface
-// and the one from there to the sun slow each other down.
+// Camera rays and shadow rays have separate passes. In one shader they slow each
+// other down.
 @compute @workgroup_size(8, 8)
 fn cameraMain(@builtin(global_invocation_id) global_id: vec3u) {
     let dims = textureDimensions(surface_output);
