@@ -3846,7 +3846,8 @@ test "room that is made in time is enough for the next stroke" {
     while (true) : (failures += 1) {
         const before: Slow = try .read(&model, Slow.UPPERS);
         defer before.deinit();
-        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = failures });
+        // Linux grows large blocks in place, which would leave fewer allocations to fail.
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = failures, .resize_fail_index = 0 });
         model.gpa = failing.allocator();
         const result = model.makeRoom();
         model.gpa = gpa;
