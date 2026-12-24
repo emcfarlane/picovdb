@@ -95,8 +95,10 @@ void picovdb_free(void *ptr, size_t len);
 
 int32_t picovdb_stl_info(const uint8_t *stl, size_t len, picovdb_mesh_info *out);
 
-/* Turns a closed triangle mesh into an encoded .pvdb narrow-band SDF grid.
+/* Turns a triangle mesh into an encoded .pvdb narrow-band SDF grid.
  * points are xyz triples (world units), triangles are vertex index triples.
+ * All triangles have to face the same way, out or in. Parts can overlap, and
+ * small holes do no harm.
  * Distances of up to a voxel are exact. Some further out are off a little. */
 int32_t picovdb_mesh_to_grid(const float *points, uint32_t point_count,
                              const uint32_t *triangles, uint32_t triangle_count,

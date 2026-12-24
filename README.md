@@ -129,7 +129,8 @@ TypeScript, and WGSL from them.
 ## Convert a model
 
 Open an STL mesh in the [live demo](https://emcfarlane.github.io/picovdb/viewer/) to convert it in
-the browser. The mesh has to be closed. It stays on your device.
+the browser. It stays on your device. The triangles of a mesh all have to face the same way. Small
+holes do no harm.
 
 For NanoVDB files, build the converter with Zig 0.17.1. It reads uncompressed files with `float`
 values, and STL meshes too:
