@@ -28,7 +28,7 @@ const HINT = `Ready. Drag to turn, ${matchMedia('(pointer: coarse)').matches ? '
 const MOST_PIXELS = 1 << 22;
 /** The depth of fog with density 1 along the longest side of the model. */
 const FOG_DEPTH = 150;
-/** The same for the thickest smoke of a sequence. */
+/** The same for the thickest smoke of a fire. */
 const SMOKE_DEPTH = 25;
 /** How high the key light is, in radians. */
 const LIGHT_HEIGHT = 0.73;
@@ -70,10 +70,10 @@ interface Scene {
   /** The arrays of the grids, and their textures. */
   buffers: GPUBuffer[];
   textures: PicoVDBTextures;
-  /** A file is loaded by a stream or played as a fire. A model is edited in the console. */
+  /** A file is loaded by a stream, or played if it is a sequence. A model is edited in the console. */
   file?: { source: Source; mesh?: Mesh };
   stream?: PicoVDBStream;
-  fire?: { sequence: PicoVDBSequence; drawing: Drawing; player: Player };
+  playing?: { sequence: PicoVDBSequence; player: Player; fire?: Drawing };
   model?: Model;
 }
 /** The name of a file next to the examples, or a file of the device. */
@@ -149,13 +149,13 @@ camera.listen(canvas, () => {
   redraw();
 });
 $('play').onclick = () => {
-  const { player } = scene!.fire!;
+  const { player } = scene!.playing!;
   if (player.isPlaying) player.pause();
   else player.play();
   showPlayer();
 };
 $('frame').oninput = () => {
-  scene!.fire!.player.seek($<HTMLInputElement>('frame').valueAsNumber);
+  scene!.playing!.player.seek($<HTMLInputElement>('frame').valueAsNumber);
   showPlayer();
 };
 $('full').hidden = !document.fullscreenEnabled;
@@ -199,7 +199,7 @@ async function start() {
   });
   void device.lost.then(() => {
     loop.stop();
-    scene?.fire?.player.pause();
+    scene?.playing?.player.pause();
     $('player').hidden = true;
     say('The GPU stopped. Reload the page to go on.', true);
     isLost = true;
@@ -207,9 +207,9 @@ async function start() {
   return (gpu = { device, renderer, loop });
 }
 
-/** The first grid that is drawn, and the one after the last. */
-const range = (): [number, number] => (grid.value === '' ? [0, scene!.grids.length] : [Number(grid.value), Number(grid.value) + 1]);
-const has = (kind: 'distance' | 'density') => scene!.grids.slice(...range()).some((grid) => Kind.cases[grid.kind] === kind);
+/** The first grid that is drawn, and the one after the last. Shaders see only one frame of a sequence. */
+const range = (): [number, number] => (grid.value === '' ? [0, (scene!.playing?.sequence.names ?? scene!.grids).length] : [Number(grid.value), Number(grid.value) + 1]);
+const has = (kind: 'distance' | 'density') => (grid.value === '' ? scene!.grids : [scene!.grids[Number(grid.value)]]).some((grid) => Kind.cases[grid.kind] === kind);
 
 function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
   /** Sets up a picture with some pixels for each pixel of the page. */
@@ -219,8 +219,8 @@ function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
     const sharpest = Math.min(has('density') ? 1 : devicePixelRatio, Math.sqrt(MOST_PIXELS / (clientWidth * clientHeight)));
     const [width, height] = [clientWidth, clientHeight].map((v) => Math.max(1, Math.floor(v * Math.min(ratio, sharpest))));
     const { min, max } = boxOf(scene!.grids);
-    const { fire, stream } = scene!;
-    const depth = fire ? SMOKE_DEPTH / fire.sequence.largest[0] : FOG_DEPTH;
+    const { playing, stream } = scene!;
+    const depth = playing?.fire ? SMOKE_DEPTH / playing.sequence.largest[0] : FOG_DEPTH;
     const extinction = (depth * 2 ** density.valueAsNumber) / Math.max(...max.map((v, a) => v - min[a]));
     const turn = (light.valueAsNumber * Math.PI) / 180;
     const toKey = [Math.cos(LIGHT_HEIGHT) * Math.sin(turn), Math.sin(LIGHT_HEIGHT), Math.cos(LIGHT_HEIGHT) * Math.cos(turn)];
@@ -320,12 +320,12 @@ async function open(name: string, source: Source, mesh?: Mesh): Promise<void> {
   try {
     const range = typeof source === 'string' ? urlRange(addressOf(source)) : async (offset: number, size: number) => new Uint8Array(await source.slice(offset, offset + size).arrayBuffer());
     const { grids } = await readHead(range);
-    const isSequence = framesOf(grids.map(({ name }) => name)).length > 1 && grids.every(({ channels }) => channels[0]?.name === 'density');
+    const isSequence = framesOf(grids.map(({ name }) => name)).length > 1;
     opened = await (isSequence ? openSequence : openStream)(range, {
       onload: () => {
         if (!scene) return; // a sequence loads its next frames before the first one is drawn
         showFacts();
-        if (scene.fire) scene.fire.player.loaded();
+        if (scene.playing) scene.playing.player.loaded();
         else redraw(true);
         if ($('note').textContent === trouble) say(''); // if one still fails, the next try says so
       },
@@ -367,7 +367,8 @@ async function openSequence(range: ReadRange, events: Events): Promise<Opened> {
     redraw();
   });
   try {
-    return { grids: sequence.grids, buffers: Object.values(sequence.buffers), textures: sequence.textures, fire: { sequence, drawing: await drawFire(gpu!.renderer, sequence), player } };
+    const fire = String(sequence.names) === 'density,flame' ? await drawFire(gpu!.renderer, sequence) : undefined;
+    return { grids: sequence.grids, buffers: Object.values(sequence.buffers), textures: sequence.textures, playing: { sequence, player, fire } };
   } catch (error) {
     sequence.destroy();
     throw error;
@@ -375,12 +376,12 @@ async function openSequence(range: ReadRange, events: Events): Promise<Opened> {
 }
 
 /** Frees what a scene has. */
-function destroy({ stream, fire, buffers, textures }: Opened): void {
-  fire?.player.pause();
-  fire?.drawing.destroy?.();
+function destroy({ stream, playing, buffers, textures }: Opened): void {
+  playing?.player.pause();
+  playing?.fire?.destroy?.();
   // These free their buffers and textures too, but a second time does nothing.
   stream?.destroy();
-  fire?.sequence.destroy();
+  playing?.sequence.destroy();
   buffers.forEach((buffer) => buffer.destroy());
   textures.destroy();
 }
@@ -415,8 +416,8 @@ function modelFile(model: Model): Uint8Array<ArrayBuffer> {
 function setScene(next: Scene, place: 'new' | 'same' | 'scaled'): void {
   if (scene) destroy(scene);
   scene = next;
-  const { fire } = next;
-  if (fire) gpu!.renderer.setDrawing(fire.drawing);
+  const { playing } = next;
+  if (playing?.fire) gpu!.renderer.setDrawing(playing.fire);
   else gpu!.renderer.setGrids(next.buffers, next.textures);
   const { min, max } = boxOf(next.grids);
   if (place === 'new') {
@@ -430,7 +431,7 @@ function setScene(next: Scene, place: 'new' | 'same' | 'scaled'): void {
   grid.replaceChildren(new Option('All', ''), ...names.map((name, i) => new Option(name || `Grid ${i + 1}`, String(i))));
   $('grids').hidden = names.length < 2;
   showFacts();
-  if (fire && !matchMedia('(prefers-reduced-motion: reduce)').matches) fire.player.play();
+  if (playing && !matchMedia('(prefers-reduced-motion: reduce)').matches) playing.player.play();
   showPlayer();
   if (place !== 'same') say(HINT);
   pickGrids();
@@ -459,26 +460,26 @@ function boxOf(grids: Grid[]): { min: number[]; max: number[] } {
 
 /** The controls of a sequence. */
 function showPlayer(): void {
-  const fire = scene!.fire;
-  $('player').hidden = !fire;
-  // The fire has no picture of its levels.
+  const { playing } = scene!;
+  $('player').hidden = !playing;
+  // A fire has no picture of its levels.
   const levels = document.querySelector<HTMLButtonElement>('#shows [data-show=levels]')!;
-  levels.disabled = !!fire;
-  if (!fire) return;
-  if (levels.ariaPressed === 'true') document.querySelector<HTMLButtonElement>('#shows [data-show=light]')!.click();
-  $('play').textContent = fire.player.isPlaying ? 'Pause' : 'Play';
+  levels.disabled = !!playing?.fire;
+  if (levels.disabled && levels.ariaPressed === 'true') document.querySelector<HTMLButtonElement>('#shows [data-show=light]')!.click();
+  if (!playing) return;
+  $('play').textContent = playing.player.isPlaying ? 'Pause' : 'Play';
   const frame = $<HTMLInputElement>('frame');
-  frame.max = String(fire.sequence.count - 1);
-  frame.value = String(fire.player.frame);
+  frame.max = String(playing.sequence.count - 1);
+  frame.value = String(playing.player.frame);
 }
 
 function showFacts(): void {
-  const { name, grids, file, stream, fire, buffers, textures } = scene!;
+  const { name, grids, file, stream, playing, buffers, textures } = scene!;
   const min = [0, 1, 2].map((a) => Math.min(...grids.map(({ boundsMin }) => boundsMin[a])));
   const size = [0, 1, 2].map((a) => Math.max(...grids.map(({ boundsMax }) => boundsMax[a])) - min[a] + 1);
   const megabytes = (bytes: number) => (bytes / 1e6).toFixed(1);
   $('name').textContent = name;
-  $('size').textContent = `${size.join(' × ')} voxels${file?.mesh ? `, each ${Number(file.mesh.voxel.toPrecision(3))} units wide` : ''}${fire ? `, ${fire.sequence.count} frames` : ''}`;
+  $('size').textContent = `${size.join(' × ')} voxels${file?.mesh ? `, each ${Number(file.mesh.voxel.toPrecision(3))} units wide` : ''}${playing ? `, ${playing.sequence.count} frames` : ''}`;
   $('memory').textContent = stream
     ? `${megabytes(stream.status.loadedBytes)} of ${megabytes(stream.status.totalBytes)} MB loaded`
     : `${megabytes(buffers.reduce((sum, { size }) => sum + size, textures.size))} MB of GPU memory`;

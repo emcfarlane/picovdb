@@ -6,7 +6,7 @@ struct Look {
     origin: vec3f, // the corner of the box around all frames, which is half a voxel before the first one
     glow: f32, // of the hottest flame, per voxel
     size: vec3f, // of the box
-    flame: f32, // what makes the largest value of a flame 1, or 0 if there are none
+    flame: f32, // what makes the largest value of a flame 1
 }
 
 // A part of the fire as one light.
@@ -65,11 +65,8 @@ const NEVER = 1e30;
 fn fire_start(ray: PicoVDBRay) -> Fire {
     var fire: Fire;
     fire.smoke = picovdbFogStart(0u, ray);
-    fire.ends = vec2f(fire.smoke.end, NEVER); // of the way to the bounds of each
-    if (look.flame > 0.0) {
-        fire.flame = picovdbFogStart(1u, ray);
-        fire.ends.y = fire.flame.end;
-    }
+    fire.flame = picovdbFogStart(1u, ray);
+    fire.ends = vec2f(fire.smoke.end, fire.flame.end); // of the way to the bounds of each
     fire.end = min(fire.ends.x, fire.ends.y);
     return fire;
 }

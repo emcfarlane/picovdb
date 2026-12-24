@@ -1,4 +1,4 @@
-// Draws a sequence with fire.wgsl: the first grid of a frame is smoke, and the second is flames.
+// Draws a sequence of fire with fire.wgsl: the first grid of a frame is smoke, and the second is flames.
 
 import type { PicoVDBSequence } from '../ts/sequence.ts';
 import { picovdbWgsl } from '../ts/shaders.ts';
@@ -30,7 +30,7 @@ export async function drawFire({ device, pictureLayout }: Renderer, { buffers, t
     throw new Error('the GPU has no memory for the light');
   }
   const look = device.createBuffer({ label: 'look', size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  device.queue.writeBuffer(look, 0, new Float32Array([...min.map((v) => v - 0.5), FLAME_LIGHT / Math.max(...size), ...size, largest.length > 1 ? 1 / largest[1] : 0]));
+  device.queue.writeBuffer(look, 0, new Float32Array([...min.map((v) => v - 0.5), FLAME_LIGHT / Math.max(...size), ...size, 1 / largest[1]]));
   const lights = device.createBuffer({ label: 'lights', size: LIGHTS * LIGHT_BYTES, usage: GPUBufferUsage.STORAGE });
 
   // By number, as in the shader. Each entry point has some of them.
