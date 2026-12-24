@@ -8,14 +8,14 @@ import { PicoVDBSequence, framesOf } from './sequence.ts';
 const gpu = wasm && (await hasWebGPU());
 
 /** Fog in a ball that is over the corner of 8 regions, or no fog at all. */
-type Ball = { r: number; x?: number; most?: number };
-const ball = async (name: string, { r, x = 0, most }: Ball, scale = 1) => asFog(await makeFile((model) => r > 0 && model.union(sphere([x / scale, 1 / scale, 2 / scale], r / scale)), 'u16', name), most);
+type Ball = { r: number; x?: number; maxDensity?: number };
+const ball = async (name: string, { r, x = 0, maxDensity }: Ball, scale = 1) => asFog(await makeFile((model) => r > 0 && model.union(sphere([x / scale, 1 / scale, 2 / scale], r / scale)), 'u16', name), maxDensity);
 
 /** The fog on a ray that passes the middle of a ball at a distance. In a coarser level, the edge is as many of its voxels wide. */
-function depthOf({ r, most = 1 }: Ball, away: number, scale: number): number {
+function depthOf({ r, maxDensity = 1 }: Ball, away: number, scale: number): number {
   let sum = 0;
   for (let t = -60; t < 60 && r > 0; t += 0.01) sum += Math.min(Math.max(0.5 - (Math.hypot(t, away) - r) / scale / 6, 0), 1) * 0.01;
-  return sum * most;
+  return sum * maxDensity;
 }
 
 /** Checks each grid of the frame that shows against a ball. Pixels are as wide as the voxels of the level that they should read. */
@@ -66,15 +66,15 @@ test.skipIf(!wasm)('some grids of a file are read as if they were alone', async 
 test.skipIf(!gpu)('shaders find each frame and its coarser levels in the same buffers and textures', async () => {
   const device = await requestDevice();
   // The second one has no fog, and the third no flame. The last is larger than all before.
-  const frames: Ball[][] = [[{ r: 10 }, { r: 12, x: 20, most: 0.5 }], [{ r: 0 }, { r: 0, most: 0.5 }], [{ r: 12, x: -3 }], [{ r: 22, x: 5 }, { r: 11, most: 0.25 }]];
+  const frames: Ball[][] = [[{ r: 10 }, { r: 12, x: 20, maxDensity: 0.5 }], [{ r: 0 }, { r: 0, maxDensity: 0.5 }], [{ r: 12, x: -3 }], [{ r: 22, x: 5 }, { r: 11, maxDensity: 0.25 }]];
   const files = await Promise.all([1, 2].flatMap((scale) => frames.flatMap((balls) => balls.map((part, i) => ball(['density', 'flame'][i], part, scale)))));
   const file = files.reduce(joinFiles);
   file.names.length /= 2; // the rest are the coarser levels
   file.names.forEach((_, i) => (file.grids[i].coarser = file.names.length + i));
   const sequence = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB(file)));
-  expect(sequence.count).toBe(4);
+  expect(sequence.frameCount).toBe(4);
   expect(sequence.names).toEqual(['density', 'flame']);
-  sequence.largest.forEach((v, i) => expect(v).toBeCloseTo([1, 0.5][i], 5));
+  sequence.largestValues.forEach((v, i) => expect(v).toBeCloseTo([1, 0.5][i], 5));
   for (const frame of [0, 3, 1, 2, 0]) {
     while (!sequence.show(frame)) await Bun.sleep(1);
     for (const scale of [1, 2]) await expectFrame(sequence, [frames[frame][0], frames[frame][1] ?? { r: 0 }], scale);
@@ -114,7 +114,7 @@ test.skipIf(!gpu)('frames are loaded ahead, and again after an error', async () 
   const balls = [3, 4, 5, 6, 7, 8].map((r) => ({ r }));
   const bytes = await encodePicoVDB((await Promise.all(balls.map((part) => ball('density', part)))).reduce(joinFiles));
   const reader = await PicoVDBReader.open(memoryRange(bytes));
-  /** The frames that were asked for since the last look. */
+  /** The frames that were asked for since the last takeAsked. */
   const asked = new Set<number>();
   let isBroken = false;
   const read: ReadRange = async (offset, size) => {
@@ -124,7 +124,7 @@ test.skipIf(!gpu)('frames are loaded ahead, and again after an error', async () 
     if (isBroken) throw new Error('no network');
     return bytes.subarray(offset, offset + size);
   };
-  const look = () => {
+  const takeAsked = () => {
     const frames = [...asked].sort();
     asked.clear();
     return frames;
@@ -135,18 +135,18 @@ test.skipIf(!gpu)('frames are loaded ahead, and again after an error', async () 
   let loads = 0;
   const errors: unknown[] = [];
   const sequence = await PicoVDBSequence.open(device, (offset, size) => (offset === 0 ? Promise.resolve(bytes.subarray(0, reader.regions[0].offset)) : read(offset, size)), {
-    ahead: 2,
+    framesAhead: 2,
     onload: () => loads++,
     onerror: (error) => errors.push(error),
   });
-  expect(look()).toEqual([0, 1, 2]);
+  expect(takeAsked()).toEqual([0, 1, 2]);
   await until(() => loads === 2);
   expect(sequence.show(1)).toBe(true);
-  expect(look()).toEqual([3]);
+  expect(takeAsked()).toEqual([3]);
   expect(sequence.show(5)).toBe(false); // it was not among the next ones
-  expect(look()).toEqual([5]);
+  expect(takeAsked()).toEqual([5]);
   await until(() => sequence.show(5));
-  expect(look()).toEqual([]); // the next ones are 0 and 1, which stay in memory
+  expect(takeAsked()).toEqual([]); // the next ones are 0 and 1, which stay in memory
   await expectFrame(sequence, [balls[5]]);
 
   isBroken = true;
@@ -154,7 +154,7 @@ test.skipIf(!gpu)('frames are loaded ahead, and again after an error', async () 
   await until(() => errors.length > 0);
   expect(errors).toHaveLength(1);
   expect(sequence.show(4)).toBe(false);
-  expect(look()).toEqual([4]); // once, not at every call
+  expect(takeAsked()).toEqual([4]); // once, not at every call
   await expectFrame(sequence, [balls[5]]);
   isBroken = false;
   const before = loads;
@@ -162,12 +162,12 @@ test.skipIf(!gpu)('frames are loaded ahead, and again after an error', async () 
   expect(sequence.show(4)).toBe(true);
 
   // It reads no frame twice, and what it keeps is right.
-  look();
+  takeAsked();
   for (let i = 0; i < 12; i++) {
     await until(() => sequence.show(i % 6));
     await expectFrame(sequence, [balls[i % 6]]);
   }
-  expect(look()).toEqual([]);
+  expect(takeAsked()).toEqual([]);
   expect(sequence.show(3)).toBe(false); // it is no longer next, so it left the memory
   sequence.destroy();
 });

@@ -42,7 +42,7 @@ const BRICK_ROW_BYTES = BYTES_PER_ROW * 81;
 const MAX_BRICK_ROWS = 64;
 
 /** How many bricks fog can have. A texel of the leaps has 22 bits for its index. */
-const MOST_FOG_BRICKS = 1 << 22;
+const MAX_FOG_BRICKS = 1 << 22;
 
 /** Bytes of a page of leaps. */
 export const PAGE_BYTES = 16 ** 3 * 4;
@@ -70,7 +70,7 @@ export interface TextureRegion {
 }
 
 /** A bit of `sides`: the leaf has a surface or fog. The lower bits are 4, 2 and 1 for the last leaves along x, y and z. */
-const FULL = 8;
+const NEEDS_BRICK = 8;
 
 /** The textures that picovdbTrace and picovdbFogNext need, next to the buffers of the arrays. */
 export class PicoVDBTextures {
@@ -146,7 +146,7 @@ export class PicoVDBTextures {
    * @internal
    */
   update(changed: TextureRegion[]): void {
-    if (changed.some(({ isFog, leafStart, leafCount }) => isFog && leafStart + leafCount > MOST_FOG_BRICKS)) throw new Error('the fog has too many nodes for the picovdb leaps');
+    if (changed.some(({ isFog, leafStart, leafCount }) => isFog && leafStart + leafCount > MAX_FOG_BRICKS)) throw new Error('the fog has too many nodes for the picovdb leaps');
     for (const region of changed) this.regions.set(regionKey(region.grid, region.origin), region);
     this.makeLeaps(changed);
     for (const isFog of [false, true]) this.makeBricks(changed.filter((region) => region.isFog === isFog), isFog);
@@ -214,7 +214,7 @@ export class PicoVDBTextures {
       for (let n = 0; n < 8; n++) {
         const key = regionKey(grid, [origin[0] - (n >> 2) * 128, origin[1] - ((n >> 1) & 1) * 128, origin[2] - (n & 1) * 128]);
         const region = this.regions.get(key);
-        if (region && region.page !== null) regions.set(region, [...(regions.get(region) ?? []), FULL | n]);
+        if (region && region.page !== null) regions.set(region, [...(regions.get(region) ?? []), NEEDS_BRICK | n]);
       }
     }
     // A copy is a run of bricks in one row of the texture. A job makes the samples of 4 leaves,
@@ -236,7 +236,7 @@ export class PicoVDBTextures {
       rows = 0;
     };
     for (const [{ grid, page, leafStart, leafCount, sides }, needs] of regions) {
-      const isNeeded = Array.from({ length: FULL * 2 }, (_, side) => needs.some((bits) => (side & bits) === bits));
+      const isNeeded = Array.from({ length: NEEDS_BRICK * 2 }, (_, side) => needs.some((bits) => (side & bits) === bits));
       let textureRow = -1;
       for (let group = leafStart - (leafStart % 4); group < leafStart + leafCount; group += 4) {
         const first = Math.max(group, leafStart);
@@ -296,7 +296,7 @@ export function sidesOf(leaves: Uint32Array, { leafStart, leafCount, isFog }: { 
     for (let word = at + 4; word < at + LEAF_U32; word += 3) {
       if (!isFog && (leaves[word] & leaves[word + 1]) === 0) continue;
       const slot = leaves[at + 3];
-      sides[i] = FULL | (slot >> 8 === 15 ? 4 : 0) | (((slot >> 4) & 15) === 15 ? 2 : 0) | ((slot & 15) === 15 ? 1 : 0);
+      sides[i] = NEEDS_BRICK | (slot >> 8 === 15 ? 4 : 0) | (((slot >> 4) & 15) === 15 ? 2 : 0) | ((slot & 15) === 15 ? 1 : 0);
       break;
     }
   }

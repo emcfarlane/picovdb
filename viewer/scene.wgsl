@@ -176,17 +176,17 @@ fn fog_before(ray: PicoVDBRay, distance: f32) -> Fog {
         var fog = picovdbFogStart(grid, part);
         var through = 1.0;
         while (through > least && picovdbFogNext(&fog)) {
-            for (var i = 0u; i < fog.count; i++) {
-                let start = fog.start + f32(i) * fog.step;
-                let density = picovdbFogDensity(&fog, start + 0.5 * fog.step) * view.extinction;
-                let after = through * exp(-density * fog.step);
+            for (var i = 0u; i < fog.sample_count; i++) {
+                let start = fog.start + f32(i) * fog.step_size;
+                let density = picovdbFogDensity(&fog, start + 0.5 * fog.step_size) * view.extinction;
+                let after = through * exp(-density * fog.step_size);
                 if (turns && after <= least) {
                     found = Fog(start + log(through / least) / density, 0.0, fog.level.scale);
                     through = 0.0;
                     break;
                 }
                 if (IS_MOVING && after < through) { found.scale = fog.level.scale; }
-                mean += found.through * (through - after) * (start + 0.5 * fog.step);
+                mean += found.through * (through - after) * (start + 0.5 * fog.step_size);
                 through = after;
             }
         }

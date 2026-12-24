@@ -212,7 +212,7 @@ test.skipIf(!gpu)('a small budget holds what is most visible', async () => {
   await expect(open({ budget: 1 << 16 })).rejects.toThrow('over the budget');
 });
 
-test.skipIf(!gpu)('coarse regions with few leaves leave none of a small budget empty', async () => {
+test.skipIf(!gpu)('coarse regions with few leaves do not waste a small budget', async () => {
   // A small ball over the corner of 8 regions, in 5 levels. So the coarse ones have a page for hardly any leaves.
   const levels = await Promise.all([1, 2, 4, 8, 16].map((scale) => makeFile((model) => model.union(sphere([0, 0, 0], 120 / scale)).union(sphere([1000 / scale, 0, 0], 120 / scale)))));
   const stream = await PicoVDBStream.open(await requestDevice(), memoryRange(await encodePicoVDB(joinLevels(levels))), { budget: 3 << 20 });

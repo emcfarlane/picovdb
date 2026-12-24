@@ -333,7 +333,7 @@ export class PicoVDBReader {
   }
 
   /** The bytes of each array that readGrids makes of these grids, in the order of their bindings. */
-  sizesOf(indices: number[]): number[] {
+  arraySizes(indices: number[]): number[] {
     const { grids, uppers, lowers, leaves, values } = this.place(indices);
     return [grids.length * gpu.Grid.size, uppers.length * gpu.Root.size, uppers.length * gpu.Upper.size, lowers.length * gpu.Lower.size, leaves * gpu.Leaf.size, values];
   }

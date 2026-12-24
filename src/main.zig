@@ -344,7 +344,7 @@ fn listGrids(allocator: std.mem.Allocator, buffer: []const u8) ![]NanoGrid {
     var offset: usize = 0;
     // A raw file is only grids.
     if (try readStruct(u64, buffer, 0) == c.PNANOVDB_MAGIC_GRID) {
-        while (offset < buffer.len) offset += try listGrid(allocator, buffer, offset, null, &grids);
+        while (offset < buffer.len) offset += try appendGrid(allocator, buffer, offset, null, &grids);
     }
     // Any other file is a series of segments: a header, the metadata and name
     // of each grid, then the grids.
@@ -363,15 +363,15 @@ fn listGrids(allocator: std.mem.Allocator, buffer: []const u8) ![]NanoGrid {
             const metadata = try readStruct(NanoVDBFileMetaData, buffer, entry);
             const name = buffer[entry + @sizeOf(NanoVDBFileMetaData) ..][0..metadata.name_size];
             entry += @sizeOf(NanoVDBFileMetaData) + name.len;
-            offset += try listGrid(allocator, buffer, offset, std.mem.sliceTo(name, 0), &grids);
+            offset += try appendGrid(allocator, buffer, offset, std.mem.sliceTo(name, 0), &grids);
         }
     }
     if (grids.items.len == 0) return error.NoGrids;
     return grids.toOwnedSlice(allocator);
 }
 
-/// Lists the grid at an offset, and returns its size in the file.
-fn listGrid(allocator: std.mem.Allocator, buffer: []const u8, offset: usize, name: ?[]const u8, grids: *std.ArrayList(NanoGrid)) !usize {
+/// Appends the grid at an offset, and returns its size in the file.
+fn appendGrid(allocator: std.mem.Allocator, buffer: []const u8, offset: usize, name: ?[]const u8, grids: *std.ArrayList(NanoGrid)) !usize {
     const header = try readStruct(c.pnanovdb_grid_t, buffer, offset);
     if (header.magic != c.PNANOVDB_MAGIC_GRID) return error.InvalidGridMagic;
     const size = std.math.cast(usize, header.grid_size) orelse return error.FileTooSmall;

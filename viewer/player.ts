@@ -8,7 +8,7 @@ const PERIOD = 1000 / 30;
 export class Player {
   /** The frame that shows, or will once it is loaded. */
   frame = 0;
-  private readonly sequence: Pick<PicoVDBSequence, 'count' | 'show'>;
+  private readonly sequence: Pick<PicoVDBSequence, 'frameCount' | 'show'>;
   /** Called when another frame shows. */
   private readonly onframe: () => void;
   private isWaiting = false;
@@ -16,7 +16,7 @@ export class Player {
   private due = 0;
   private wanted = 0;
 
-  constructor(sequence: Pick<PicoVDBSequence, 'count' | 'show'>, onframe: () => void) {
+  constructor(sequence: Pick<PicoVDBSequence, 'frameCount' | 'show'>, onframe: () => void) {
     this.sequence = sequence;
     this.onframe = onframe;
   }
@@ -60,7 +60,7 @@ export class Player {
     this.wanted = requestAnimationFrame((now) => this.tick(now));
     if (now < this.due - 5) return; // a screen isn't always on time
     // It leaves out no frame. If one isn't loaded in time, all that follow come later too.
-    const next = this.isWaiting ? this.frame : (this.frame + 1) % this.sequence.count;
+    const next = this.isWaiting ? this.frame : (this.frame + 1) % this.sequence.frameCount;
     if (!this.sequence.show(next)) return;
     this.frame = next;
     this.isWaiting = false;

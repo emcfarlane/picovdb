@@ -96,11 +96,11 @@ test.skipIf(!gpu)('fog adds up to the integral of its density, in every format',
   expect(expected.filter((v) => v > 10).length).toBeGreaterThan(200);
   expect(expected.filter((v) => v === 0).length).toBeGreaterThan(0);
   // Fog can be in any unit, so its densities may be tiny or huge. A sample has 0.8 times a power of 2 exactly, as 204 / 255.
-  for (const [format, most] of [['u8', 1], ['u16', 0.8 * 2 ** -80], ['f16', 0.8 * 2 ** 66], ['f32', 1]] as const) {
-    const file = await decodePicoVDB(await encodePicoVDB(asFog(await makeBall(1, format), most)));
+  for (const [format, maxDensity] of [['u8', 1], ['u16', 0.8 * 2 ** -80], ['f16', 0.8 * 2 ** 66], ['f32', 1]] as const) {
+    const file = await decodePicoVDB(await encodePicoVDB(asFog(await makeBall(1, format), maxDensity)));
     const marches = await marchRays(device, ...upload(device, file), rays);
     marches.forEach(({ depth, isInOrder }, i) => {
-      if (!(Math.abs(depth / most - expected[i]) < TOLERANCE)) throw new Error(`${format}, ray ${i}: ${depth} is not ${expected[i]}`);
+      if (!(Math.abs(depth / maxDensity - expected[i]) < TOLERANCE)) throw new Error(`${format}, ray ${i}: ${depth} is not ${expected[i]}`);
       if (!isInOrder) throw new Error(`${format}, ray ${i}: the parts are not in order`);
     });
   }

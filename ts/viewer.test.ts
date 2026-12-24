@@ -2,7 +2,7 @@
 
 import { afterEach, expect, jest, test } from 'bun:test';
 import { Camera } from '../viewer/camera.ts';
-import { drawFire } from '../viewer/fire.ts';
+import { createFire } from '../viewer/fire.ts';
 import { Loop, type Picture } from '../viewer/loop.ts';
 import { Player } from '../viewer/player.ts';
 import { Renderer, type View } from '../viewer/renderer.ts';
@@ -169,7 +169,7 @@ function fakePlayer() {
   globalThis.cancelAnimationFrame = clearTimeout;
   const missing = new Set<number>();
   const seen: number[] = [];
-  const player = new Player({ count: 10, show: (frame) => !missing.has(frame) }, () => seen.push(player.frame));
+  const player = new Player({ frameCount: 10, show: (frame) => !missing.has(frame) }, () => seen.push(player.frame));
   return { player, missing, seen };
 }
 
@@ -316,7 +316,7 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a fire lights the smoke and the floo
   const flame = { ...asFog(await makeFile((model) => model.union(sphere([0, 6, 0], 6)), 'u8')), names: ['flame'] };
   const sequence = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB([smoke, flame, smoke].reduce(joinFiles))));
   const renderer = await Renderer.create(device, 'rgba8unorm');
-  const drawing = await drawFire(renderer, sequence);
+  const drawing = await createFire(renderer, sequence);
   renderer.setGrids(Object.values(sequence.buffers), sequence.textures, drawing);
   const camera = new Camera();
   camera.fit([-18, 0, -18], [18, 46, 18], 1);
@@ -355,7 +355,7 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a fire with a box that is too large 
   const device = await requestDevice();
   const frames = await Promise.all([20, 9020].map((x) => makeFile((model) => model.union(sphere([x, 0, 0], 8)), 'u8', 'density')));
   const sequence = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB(asFog(frames.reduce(joinFiles)))));
-  await expect(drawFire(await Renderer.create(device, 'rgba8unorm'), sequence)).rejects.toThrow('too large');
+  await expect(createFire(await Renderer.create(device, 'rgba8unorm'), sequence)).rejects.toThrow('too large');
   sequence.destroy();
 });
 

@@ -36,8 +36,8 @@ canvas:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px }
 #note { position: absolute; left: 12px; bottom: 12px; max-width: calc(100% - 24px); padding: 9px 13px; border-radius: 6px; background: var(--page); font-size: 14px; pointer-events: none }
 #note.error { box-shadow: inset 0 0 0 1px var(--error) }
 /* At the top, as a fire is brightest at the bottom. The model can be turned between the two. */
-#over { position: absolute; inset: 12px 12px auto; display: flex; gap: 12px; pointer-events: none }
-#over > * { pointer-events: auto }
+#overlay { position: absolute; inset: 12px 12px auto; display: flex; gap: 12px; pointer-events: none }
+#overlay > * { pointer-events: auto }
 #full { flex: none; margin-left: auto }
 #player { flex: 0 1 300px; display: flex; gap: 12px; align-items: center; padding-right: 14px; border-radius: 6px; background: var(--page) }
 #player[hidden] { display: none }
@@ -86,7 +86,7 @@ select { display: block; width: 100%; min-height: 44px; margin-top: 6px; padding
   <div class="left">
     <div id="stage">
       <canvas id="canvas" tabindex="0" role="application" aria-label="The model. Drag to turn it, scroll or pinch to zoom, and drag with Shift to move it. The arrow keys, plus, minus, and Home do the same."></canvas>
-      <div id="over">
+      <div id="overlay">
         <div id="player" hidden>
           <button id="play">Play</button>
           <input id="frame" type="range" min="0" value="0" aria-label="Frame" autocomplete="off">

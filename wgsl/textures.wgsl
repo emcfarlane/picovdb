@@ -182,12 +182,12 @@ fn makeFogBricks(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_
     workgroupBarrier();
     var words: array<u32, 9>;
     for (var i = 0u; i < 4u; i++) {
-        // The bits that picovdbBrickDensity reads, rounded up so that no sample is over 1.
+        // The bits that picovdbBrickMaxDensity reads, rounded up so that no sample is over 1.
         let bits = (atomicLoad(&tops[i]) + 0x3FFFFFu) & 0x7FC00000u;
-        let most = picovdbBrickDensity(bits);
+        let max_density = picovdbBrickMaxDensity(bits);
         for (var x = 0u; x < 9u; x++) {
             let byte = (i * 9u) + x;
-            if (most > 0.0) { words[byte >> 2u] |= u32(round(min(densities[byte] / most, 1.0) * 255.0)) << ((byte & 3u) * 8u); }
+            if (max_density > 0.0) { words[byte >> 2u] |= u32(round(min(densities[byte] / max_density, 1.0) * 255.0)) << ((byte & 3u) * 8u); }
         }
         if (local != 0u || (region.x & (1u << i)) == 0u) { continue; }
         let leaf = job.x + i;

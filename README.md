@@ -241,9 +241,9 @@ fn fog_over(color: vec3f, ray: PicoVDBRay) -> vec3f {
 	var passed = 1.0; // how much of the color gets through
 	while (passed > 0.01 && picovdbFogNext(&fog)) {
 		// No samples in empty space, and only one in a node with the same density all over.
-		for (var i = 0u; i < fog.count; i++) {
-			let density = picovdbFogDensity(&fog, fog.start + (f32(i) + 0.5) * fog.step);
-			let through = exp(-density * fog.step * EXTINCTION);
+		for (var i = 0u; i < fog.sample_count; i++) {
+			let density = picovdbFogDensity(&fog, fog.start + (f32(i) + 0.5) * fog.step_size);
+			let through = exp(-density * fog.step_size * EXTINCTION);
 			light += passed * (1.0 - through) * FOG_COLOR;
 			passed *= through;
 		}
@@ -307,7 +307,7 @@ let due = 0;
 function frame(seconds: number) {
 	// Play 30 frames per second. If the next one isn't loaded yet, the current one stays.
 	if (seconds >= due && sequence.show(next)) {
-		next = (next + 1) % sequence.count;
+		next = (next + 1) % sequence.frameCount;
 		due = Math.max(due + 1 / 30, seconds);
 	}
 	// Trace solids and draw fog as above.

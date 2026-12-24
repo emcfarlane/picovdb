@@ -48,7 +48,7 @@ export interface Drawing {
 }
 
 /** How something is bound, but for its number and where. */
-export type Layout = Omit<GPUBindGroupLayoutEntry, 'binding' | 'visibility'>;
+export type LayoutEntry = Omit<GPUBindGroupLayoutEntry, 'binding' | 'visibility'>;
 
 /** Pixels in a workgroup, along each side. */
 const GROUP = 8;
@@ -74,7 +74,7 @@ export class Renderer {
     const module = device.createShaderModule({ label: 'scene', code: picovdbWgsl + sceneWgsl });
     const { COMPUTE, FRAGMENT } = GPUShaderStage;
     const read = { buffer: { type: 'read-only-storage' } } as const;
-    const layoutOf = (visibility: number, entries: Layout[]) =>
+    const layoutOf = (visibility: number, entries: LayoutEntry[]) =>
       device.createBindGroupLayout({ entries: entries.map((entry, binding) => ({ ...entry, binding, visibility })) });
     const picture = layoutOf(COMPUTE | FRAGMENT, [{ buffer: {} }, { buffer: { type: 'storage' } }]);
     const layouts = [picture, layoutOf(COMPUTE, [read, read, read, read, read, read, { texture: { sampleType: 'uint', viewDimension: '3d' } }, { texture: { viewDimension: '3d' } }, { sampler: {} }])];
