@@ -51,10 +51,10 @@ var copies: [Int: [UInt8]] = [:]
 }
 follow()
 expect(copies.count == pigment + 1, "all arrays are new at first")
-_ = body.takeChangedRegions()
+expect(Set(body.takeChangedRegions().flatMap(body.surfaceLeaves).map(\.index)).count > 1, "an opened model lists its leaves")
 try body.stroke(.init(.add), [.init(from: [20, 20, 0], to: [40, 20, 0], radius: 12)])
 follow()
-expect(!body.takeChangedRegions().isEmpty, "regions changed")
+expect(body.takeChangedRegions().flatMap(body.surfaceLeaves).map(\.min.2).min()! < -11, "the ball is in a box")
 expect(try body.trace(origin: [20, 20, -50], direction: [0, 0, 1])!.distance < 39, "the ball is in the way")
 expect(abs(try body.trace(origin: [20, 20, -50], direction: [0, 0, 1], beforeStroke: true)!.distance - 50) < 0.1, "it wasn't before the stroke")
 body.endStroke()

@@ -23,7 +23,7 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 /// For savers and imports. They take and give back many large blocks. The malloc
 /// of macOS keeps those, so a program would grow by 50 MB with each save of a
@@ -684,6 +684,10 @@ export fn picovdb_take_changed_regions(model: *picovdb.Model, out: [*][3]i32, ca
     return @intCast(model.takeChangedRegions(out[0..capacity]));
 }
 
+export fn picovdb_surface_leaves(model: *const picovdb.Model, region: *const [3]i32, out: *[4096]picovdb.model.SurfaceLeaf) u32 {
+    return @intCast(model.surfaceLeaves(region.*, out));
+}
+
 // A minimal one-triangle binary STL: 80-byte header, u32 count, one 50-byte
 // triangle record (normal + 3 vertices + attribute).
 fn writeTestStl(buf: *[134]u8) void {
@@ -861,6 +865,9 @@ test "models are edited and saved through C" {
     try std.testing.expect(picovdb_take_changes(arms.?, &ranges, ranges.len) >= 7);
     var regions: [8][3]i32 = undefined;
     try std.testing.expect(picovdb_take_changed_regions(arms.?, &regions, regions.len) > 0);
+    var leaves: [4096]picovdb.model.SurfaceLeaf = undefined;
+    try std.testing.expect(picovdb_surface_leaves(arms.?, &regions[0], &leaves) > 0);
+    try std.testing.expectEqual(0, picovdb_surface_leaves(arms.?, &@splat(1 << 20), &leaves));
 
     var bytes: ?[*]u8 = null;
     try std.testing.expectEqual(0, picovdb_save(&.{ arms.?, body.? }, &.{ "arms", "body" }, 2, 0, &bytes, &len));

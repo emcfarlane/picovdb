@@ -486,7 +486,7 @@ export class Model {
     });
   }
 
-  /** The 128³ regions whose shape changed since the last call, by their first voxels. */
+  /** The 128³ regions whose shape changed since the last call, by their first voxels. At first that is all of them. */
   takeChangedRegions(): Vec3[] {
     return this.take(3, (out, capacity) => this.ex.picovdb_take_changed_regions(this.ptr, out, capacity)).map((v) => v.map((n) => n | 0) as Vec3);
   }
