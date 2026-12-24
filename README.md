@@ -6,7 +6,7 @@
 
 **A compact format for sparse volumes, optimized for real-time rendering on the web with WebGPU.**
 
-[Live demo](https://emcfarlane.github.io/picovdb/demo/) · [Get started](#convert-a-model) · [Modelling](#modelling) · [How it works](#how-it-works)
+[Live demo](https://emcfarlane.github.io/picovdb/demo/) · [How it works](#how-it-works) · [Get started](#convert-a-model) · [Modelling](#modelling)
 
 </div>
 
@@ -37,6 +37,57 @@ memory.
 This repository has a [converter](#convert-a-model) for NanoVDB files and STL meshes, the
 [shader library and a TypeScript loader](#draw-it), and the [editor](#modelling).
 
+## How it works
+
+A volume, or grid, is a tree of values. Only active voxels have one. The bunny is in a box of
+191 million voxels, and 5.5 million of them are active.
+
+```
+root    a list of upper nodes
+upper   32³ slots, each 128³ voxels
+lower   16³ slots, each 8³ voxels      also called a region, which is loaded as one
+leaf    8³ voxels
+```
+
+Only parts with active voxels go down to leaves. All other voxels are outside or inside, and
+a grid has one value for each of the two. What the values mean depends on the kind of grid:
+
+| Kind | Value | Active voxels | Outside | Inside |
+|---|---|---|---|---|
+| `distance` | voxels to the surface, negative inside | near the surface | 3 in the bunny | -3 in the bunny |
+| `density` | how dense the fog is | in the fog | 0 | not used |
+
+Two bits for each slot and voxel say what is there:
+
+| `state` | `value` | In a node | In a leaf |
+|:-:|:-:|---|---|
+| 0 | 0 | outside | outside |
+| 1 | 0 | inside | inside |
+| 0 | 1 | active, with one value for all its voxels | active |
+| 1 | 1 | a child node | active, and the surface passes between it and the next voxels |
+
+A grid also has coarser levels, each a tree with half the resolution of the one before. The
+bunny is 628 voxels across, and its coarser levels are 317, 161, and 84. A ray reads the
+coarsest level whose voxels fit in a pixel. A level leaves out what is thinner than its
+voxels.
+
+The same tree has two layouts:
+
+- **On the GPU**, the nodes are arrays of structs, and the values are packed into words. Next
+  to each word of bits is a count of the values before it, so a shader finds a value with one
+  bit count.
+- **In a file**, each region is compressed on its own. It holds the bits and one or more
+  channels. The first channel is the distances or densities. Others, such as colors, have
+  values for the same voxels or only for those on the surface. A reader works out the counts
+  and most indices when it loads them.
+
+[`laze/file.json`](laze/file.json) and [`laze/gpu.json`](laze/gpu.json) declare the two
+layouts in [laze](https://github.com/lazebuild/laze), which generates the structs for Zig,
+TypeScript, and WGSL.
+
+Distances are in voxels. A file has no voxel size or place in the world, as those belong to
+the scene that shows it.
+
 ## Convert a model
 
 ```bash
@@ -50,9 +101,8 @@ zig build # with Zig 0.17.1
 ./zig-out/bin/picovdb mesh --voxel 0.05 --rotate-x -90 skeleton.stl skeleton.pvdb
 ```
 
-The files also have coarser levels of the model, which rays read where a voxel would be
-smaller than a pixel. Each has half the resolution of the one before, and the last is at
-most 128 voxels across. A level leaves out what is thinner than its voxels.
+Both commands add coarser levels, until one is at most 128 voxels across. You can also leave
+them out, and add them later:
 
 ```bash
 # Only the full resolution, which makes the bunny 4.0 MB.
@@ -377,52 +427,6 @@ DispatchQueue.global(qos: .utility).async {
 threads of its own. Lend it those of your app with `picovdb_set_jobs` for a model and
 `picovdb_saver_set_jobs` for a saver. To run large edits on the GPU, get the work from
 `picovdb_fill_next` and translate the kernels [`wgsl/fill*.wgsl`](wgsl/) with `naga`.
-
-## How it works
-
-A volume is a tree of values, and only active voxels have one. The bunny is in a box of 191
-million voxels, and 5.5 million of them are active.
-
-```
-root    a list of upper nodes
-upper   32³ slots, each 128³ voxels
-lower   16³ slots, each 8³ voxels      also called a region, which a stream loads as one
-leaf    8³ voxels
-```
-
-Only parts with active voxels go down to leaves. All other voxels are outside or inside, and
-a grid has one value for each of the two. What the values mean depends on the kind of grid:
-
-| Kind | Value | Active voxels | Outside | Inside |
-|---|---|---|---|---|
-| `distance` | voxels to the surface, negative inside | near the surface | 3 in the bunny | -3 in the bunny |
-| `density` | how dense the fog is | in the fog | 0 | not used |
-
-Two bits for each slot and voxel say what is there:
-
-| `state` | `value` | In a node | In a leaf |
-|:-:|:-:|---|---|
-| 0 | 0 | outside | outside |
-| 1 | 0 | inside | inside |
-| 0 | 1 | active, with one value for all its voxels | active |
-| 1 | 1 | a child node | active, and the surface passes through the voxel's cell |
-
-The same tree has two layouts:
-
-- **On the GPU**, the nodes are arrays of structs, and the values are packed into words. Next
-  to each word of bits is a count of the values before it, so a shader finds a value with one
-  bit count.
-- **In a file**, each region is compressed on its own. It holds the bits and one or more
-  channels. The first channel is the distances or densities. Others, such as colors, have
-  values for the same voxels or only for those on the surface. A reader works out the counts
-  and most indices when it loads them.
-
-Distances are in voxels. A file has no voxel size or place in the world, as those belong to
-the scene that shows it.
-
-[`laze/file.json`](laze/file.json) and [`laze/gpu.json`](laze/gpu.json) declare the two
-layouts in [laze](https://github.com/lazebuild/laze), which generates the structs for Zig,
-TypeScript, and WGSL.
 
 ## Development
 
