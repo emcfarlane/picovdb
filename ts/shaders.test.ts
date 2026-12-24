@@ -40,6 +40,15 @@ test.skipIf(!gpu)('a ray close along a flat surface gets to its end', async () =
   expect(Math.abs(hit.distance - 910)).toBeLessThan(0.5); // the voxels round off the corner between the floor and the wall
 });
 
+test.skipIf(!gpu)('rays in a flat face miss it on both sides', async () => {
+  const file = await makeFile((model) => model.union(box([128, 128, 128], [16, 16, 16])));
+  const rays = [112, 144].flatMap((side): Ray[] => [
+    { origin: [side, 130.5, 130.5], dir: [0, 1, 0], tmin: 0, tmax: 1000 },
+    { origin: [90, side, 130.5], dir: X, tmin: 0, tmax: 1000 },
+  ]);
+  expect((await trace(await requestDevice(), file, rays)).map((hit) => hit.distance)).toEqual([-1, -1, -1, -1]);
+});
+
 test.skipIf(!gpu)('rays hit curved cells whose cubic term is only rounding', async () => {
   const random = mulberry32(5);
   const some = () => random() * 2 - 1;

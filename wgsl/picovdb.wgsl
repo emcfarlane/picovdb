@@ -636,7 +636,8 @@ fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> Pico
                     return walk;
                 }
             } else {
-                let local = clamp(origin + (direction * t) - vec3f(voxel), vec3f(0.0), vec3f(1.0));
+                // The ray's own direction, or one along a flat face ends up inside of it.
+                let local = clamp(origin + (ray.direction * t) - vec3f(voxel), vec3f(0.0), vec3f(1.0));
                 if (t * ray.spread >= 0.5) {
                     // The voxel is not wider than a pixel, so where it starts is close enough.
                     walk.result = PICOVDB_WALK_HIT;
