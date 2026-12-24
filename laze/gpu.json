@@ -1,0 +1,93 @@
+{
+  "$schema": "laze:schema",
+  "$package": "picovdb:gpu",
+
+  "format": {
+    "$type": "enum",
+    "cases": ["u8", "u16", "f16", "f32"],
+    "$doc": "How a value is stored."
+  },
+  "kind": {
+    "$type": "enum",
+    "cases": ["distance", "density"],
+    "$doc": "What a grid's values mean. Distances are in voxels, negative inside."
+  },
+
+  "grid": {
+    "$type": "record",
+    "$doc": "One level of a grid.",
+    "upperStart": {
+      "$type": "u32",
+      "$doc": "The first root key, and the first upper node."
+    },
+    "upperCount": "u32",
+    "coarser": {
+      "$type": "u32",
+      "$doc": "The grid with the next level, at half this resolution, or 0xffffffff."
+    },
+    "format": { "$type": "u32", "$doc": "How its values are stored." },
+    "boundsMin": "vec3i",
+    "valueMin": { "$type": "f32", "$doc": "What a stored 0 stands for." },
+    "boundsMax": { "$type": "vec3i", "$doc": "Inclusive." },
+    "valueScale": { "$type": "f32", "$doc": "What a stored 1 adds to it." },
+    "outside": { "$type": "f32", "$doc": "The value at index 0." },
+    "inside": { "$type": "f32", "$doc": "The value at index 1." },
+    "kind": { "$type": "u32", "$doc": "What its values mean." },
+    "colors": {
+      "$type": "u32",
+      "$doc": "The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each."
+    }
+  },
+  "vec3i": { "$type": "list", "of": "s32", "len": 3 },
+
+  "root": {
+    "$type": "record",
+    "$doc": "The place of the upper node at the same index.",
+    "key": { "$type": "list", "of": "u32", "len": 2 }
+  },
+
+  "maskWord": {
+    "$type": "record",
+    "$doc": "32 slots of a node. State and value bits: 00 outside, 10 inside, 01 a stored value, 11 a child node. In a leaf, 11 is a stored value on the surface.",
+    "state": "u32",
+    "value": "u32",
+    "counts": {
+      "$type": "u32",
+      "$doc": "In the node before this word: children or surface voxels in the high half, stored values in the low half."
+    }
+  },
+
+  "upper": {
+    "$type": "record",
+    "$doc": "4096^3 voxels in 32^3 slots.",
+    "lowerBase": { "$type": "u32", "$doc": "Its first lower node." },
+    "pad1": "u32",
+    "tileBase": { "$type": "u32", "$doc": "Its first stored value." },
+    "pad2": "u32",
+    "words": { "$type": "list", "of": "maskWord", "len": 1024 }
+  },
+  "lower": {
+    "$type": "record",
+    "$doc": "128^3 voxels in 16^3 slots.",
+    "leafBase": {
+      "$type": "u32",
+      "$doc": "Its first leaf, or 0xffffffff when its region is not loaded. Then every slot is a stored value, and there are no values."
+    },
+    "upper": { "$type": "u32", "$doc": "The upper node that holds it." },
+    "tileBase": { "$type": "u32", "$doc": "Its first stored value." },
+    "slot": { "$type": "u32", "$doc": "Its slot in the upper node." },
+    "words": { "$type": "list", "of": "maskWord", "len": 128 }
+  },
+  "leaf": {
+    "$type": "record",
+    "$doc": "8^3 voxels.",
+    "surfaceBase": {
+      "$type": "u32",
+      "$doc": "The surface voxels of the grid before this leaf."
+    },
+    "lower": { "$type": "u32", "$doc": "The lower node that holds it." },
+    "valueBase": { "$type": "u32", "$doc": "Its first stored value." },
+    "slot": { "$type": "u32", "$doc": "Its slot in the lower node." },
+    "words": { "$type": "list", "of": "maskWord", "len": 16 }
+  }
+}

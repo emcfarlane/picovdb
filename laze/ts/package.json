@@ -1,0 +1,8 @@
+{
+  "$schema": "laze:schema",
+  "$package": "picovdb:ts",
+  "$use": { "gen": "laze:generator" },
+  "params": { "$type": "interface",
+    "runtime": { "$type": "string", "$doc": "The module that generated code reads and writes values with." } },
+  "ts": { "$type": "world", "imports": ["gen.input", "params"], "exports": ["gen.generator"] }
+}

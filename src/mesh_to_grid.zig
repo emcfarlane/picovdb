@@ -1,44 +1,48 @@
-//! Mesh to Grid conversion.
+//! Makes grids of distances from triangle meshes. Everything is in voxels.
 //!
-//! Pipeline (all in index space, distances in voxel units):
-//!   1. Rasterize each triangle's half-width-dilated bounding box, keeping the
-//!      minimum unsigned distance per voxel in a sparse map of 8^3 leaf blocks.
-//!   2. Record ray crossings along +Z for every voxel column the mesh projects
-//!      onto (with a consistent tie-break rule so shared edges/vertices count
-//!      exactly once), giving inside/outside by parity. Assumes a watertight
-//!      mesh; a flood-fill based sign pass is a possible future alternative for
-//!      open meshes.
-//!   3. Sign the narrow band, classify empty regions, and emit the picovdb
-//!      tree (roots/uppers/lowers/leaves + value buffer).
+//!   1. Find the leaves that get values, and the triangles that are within a
+//!      voxel of each.
+//!   2. Measure how far the voxels are from those triangles. This gives all
+//!      distances up to a voxel.
+//!   3. Pass the nearest triangles on to the voxels further out, one voxel at a
+//!      time, until no voxel finds a nearer one. Now and then the nearest one
+//!      doesn't get to a voxel, which then has the distance of another. That
+//!      was off by less than 0.3 in all that was compared.
+//!   4. Count how often the line down from each voxel crosses the mesh. It is
+//!      inside if that is odd, so the mesh has to be closed.
+//!
+//! Most of the work is done leaf by leaf, side by side. What a leaf gets is the
+//! same with any number of threads, as a pass reads nothing that it changes.
 
 const std = @import("std");
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
 const picovdb = @import("picovdb.zig");
+const regions = @import("regions.zig");
+const Jobs = @import("jobs.zig").Jobs;
+const Area = @import("area.zig").Area;
+const Block = @import("area.zig").Block;
+const Eight = @import("area.zig").Eight;
+const Codec = @import("codec.zig").Codec;
+const Planes = @import("codec.zig").Planes;
+const nearest = @import("nearest.zig");
+const Marks = nearest.Marks;
+const NONE = nearest.NONE;
+const Points = nearest.Points;
+const lesser = picovdb.lesser;
+const greater = picovdb.greater;
 
-pub const ValueType = enum {
-    f32,
-    u8,
-
-    pub fn elemSize(self: ValueType) usize {
-        return switch (self) {
-            .f32 => 4,
-            .u8 => 1,
-        };
-    }
-
-    pub fn gridType(self: ValueType) u32 {
-        return switch (self) {
-            .f32 => picovdb.GRID_TYPE_SDF_FLOAT,
-            .u8 => picovdb.GRID_TYPE_SDF_UINT8,
-        };
-    }
-};
+/// Widest supported narrow band, in voxels.
+pub const MAX_HALF_WIDTH: f32 = 1024;
 
 pub const Options = struct {
     /// World units per voxel.
     voxel_size: f32,
     /// Narrow band half-width in voxels.
     half_width: f32 = picovdb.LEVEL_SET_HALF_WIDTH,
-    value_type: ValueType = .f32,
+    format: picovdb.Format = .f32,
+    /// The name of the grid in its file.
+    name: []const u8 = "",
 };
 
 pub const Stats = struct {
@@ -52,698 +56,714 @@ pub const Stats = struct {
 };
 
 pub const Error = error{
-    EmptyMesh,
     NoActiveVoxels,
     NonFiniteVertex,
-} || std.mem.Allocator.Error;
+    /// A vertex lies more than MAX_INDEX_COORD voxels from the origin.
+    VertexOutOfRange,
+    /// A triangle references a vertex that does not exist.
+    TriangleIndexOutOfRange,
+} || picovdb.Builder.Error;
 
-const V3 = @Vector(3, f32);
+/// Largest vertex coordinate in voxels: well inside i32 once dilated by the
+/// band, and still sub-voxel precise in f32.
+const MAX_INDEX_COORD: f32 = 1 << 22;
 
-inline fn dot(a: V3, b: V3) f32 {
-    return @reduce(.Add, a * b);
+/// Up to here all distances are measured, in voxels.
+const NEAR: f32 = 1;
+
+/// Adds a mesh to a file as a grid. Vertices are xyz triples in world units,
+/// triangles are vertex index triples. Jobs that run side by side allocate too,
+/// so `gpa` has to allow that. After an error the file is as it was.
+pub fn meshToGrid(gpa: Allocator, jobs: Jobs, file: *picovdb.File, vertices: []const f32, triangles: []const u32, opts: Options) Error!Stats {
+    var import: Import = undefined;
+    try import.init(gpa, jobs, vertices, triangles, opts);
+    defer import.deinit();
+    try import.measure();
+    return import.finish(file);
 }
 
-inline fn dot2(a: V3) f32 {
+/// The way from a mesh to a grid. `measure` can be left to a kernel: fill.zig hands
+/// out what it needs, and puts the squares of the distances in the area.
+pub const Import = struct {
+    gpa: Allocator,
+    jobs: Jobs,
+    opts: Options,
+    mesh: Mesh,
+    /// All leaves that get values.
+    area: Area = .{},
+    close: Close,
+    columns: Columns,
+
+    pub fn init(self: *Import, gpa: Allocator, jobs: Jobs, vertices: []const f32, triangles: []const u32, opts: Options) Error!void {
+        std.debug.assert(opts.voxel_size > 0 and std.math.isFinite(opts.voxel_size));
+        std.debug.assert(opts.half_width > 0 and opts.half_width <= MAX_HALF_WIDTH);
+        self.* = .{ .gpa = gpa, .jobs = jobs, .opts = opts, .mesh = try .init(vertices, triangles, opts.voxel_size), .close = undefined, .columns = undefined };
+        errdefer self.area.deinit(gpa);
+        self.close = try .init(gpa, jobs, &self.area, &self.mesh, opts.half_width);
+        errdefer self.close.deinit(gpa);
+        self.columns = try .init(gpa, jobs, &self.mesh);
+        errdefer self.columns.deinit(gpa);
+        try self.reserve(&self.area.values);
+    }
+
+    pub fn deinit(self: *Import) void {
+        self.area.deinit(self.gpa);
+        self.close.deinit(self.gpa);
+        self.columns.deinit(self.gpa);
+    }
+
+    fn reserve(self: *Import, blocks: *std.ArrayList(Block)) Allocator.Error!void {
+        try blocks.ensureTotalCapacityPrecise(self.gpa, self.area.leaves.items.len);
+        blocks.items.len = self.area.leaves.items.len;
+    }
+
+    /// Up to here all distances are measured.
+    pub fn near(self: *const Import) f32 {
+        return @min(NEAR, self.opts.half_width);
+    }
+
+    /// Takes the squares of the distances of a leaf.
+    pub fn take(self: *Import, leaf: [3]i32, squares: *const Block) void {
+        const block = self.area.blockAt(leaf);
+        self.area.findAround(&self.area.leaves.items[block], &self.columns);
+        self.area.values.items[block] = squares.*;
+    }
+
+    pub fn measure(self: *Import) Error!void {
+        try self.reserve(&self.area.next);
+        const marks = try self.gpa.alloc(Marks, self.area.leaves.items.len);
+        defer self.gpa.free(marks);
+        self.jobs.each(marks.len, Area.PART, Measure{ .mesh = &self.mesh, .area = &self.area, .marks = marks, .close = &self.close, .columns = &self.columns, .near = self.near() });
+        try nearest.passOn(self.gpa, self.jobs, &self.area, marks, @splat(0), Nearby{ .mesh = &self.mesh, .furthest = self.opts.half_width * self.opts.half_width });
+    }
+
+    /// Adds the grid to a file.
+    pub fn finish(self: *Import, file: *picovdb.File) Error!Stats {
+        const gpa = self.gpa;
+        const jobs = self.jobs;
+        const area = &self.area;
+        const before = file.*; // for the sizes of its arrays
+        errdefer file.takeBack(gpa, &before);
+        try self.reserve(&area.next); // for what is stored
+        const parts = try regions.partsOf(gpa, area.regions.keys());
+        defer regions.free(gpa, parts);
+        const planes = try gpa.alloc(Planes, area.leaves.items.len);
+        defer gpa.free(planes);
+        var builder: picovdb.Builder = try .init(gpa, file, .distance(self.opts.format, self.opts.half_width), undefined, undefined);
+        switch (self.opts.format) {
+            _ => unreachable,
+            inline else => |f| {
+                jobs.each(planes.len, Area.PART, Pack(f){ .codec = .init(&builder.grid), .area = area, .columns = &self.columns, .planes = planes });
+                jobs.each(parts.len, 1, Fill(f){ .gpa = gpa, .area = area, .columns = &self.columns, .planes = planes, .parts = parts });
+            },
+        }
+        const box = try regions.boxOf(parts);
+        if (box.min[0] > box.max[0]) return error.NoActiveVoxels;
+        builder.grid.bounds_min = box.min;
+        builder.grid.bounds_max = box.max;
+        area.clearAndFree(gpa); // the parts have copies
+        try regions.join(&builder, parts, &self.columns);
+        try builder.finish(self.opts.name);
+
+        var active: u64 = 0;
+        for (parts) |*part| active += part.active;
+        return .{
+            .active_voxels = active,
+            .surface_voxels = builder.surface,
+            .leaf_count = @intCast(file.leaves.items.len - before.leaves.items.len),
+            .lower_count = @intCast(file.lowers.items.len - before.lowers.items.len),
+            .upper_count = builder.grid.upper_count,
+            .index_bounds_min = box.min,
+            .index_bounds_max = box.max,
+        };
+    }
+};
+
+/// The corners of a triangle in voxels.
+const Triangle = [3][3]f32;
+
+const Mesh = struct {
+    vertices: []const f32,
+    triangles: []const u32,
+    /// Voxels per world unit.
+    scale: f32,
+
+    fn init(vertices: []const f32, triangles: []const u32, voxel_size: f32) Error!Mesh {
+        // WGSL rounds products as this does, but not quotients.
+        const scale = 1.0 / voxel_size;
+        for (vertices) |v| {
+            if (!std.math.isFinite(v)) return error.NonFiniteVertex;
+            if (@abs(v * scale) > MAX_INDEX_COORD) return error.VertexOutOfRange;
+        }
+        for (triangles) |vertex| if (vertex >= vertices.len / 3) return error.TriangleIndexOutOfRange;
+        if (triangles.len / 3 > std.math.maxInt(u32)) return error.GridTooLarge;
+        return .{ .vertices = vertices, .triangles = triangles, .scale = scale };
+    }
+
+    fn count(self: *const Mesh) usize {
+        return self.triangles.len / 3;
+    }
+
+    fn get(self: *const Mesh, index: usize) Triangle {
+        var triangle: Triangle = undefined;
+        for (&triangle, self.triangles[index * 3 ..][0..3]) |*corner, vertex| {
+            for (corner, self.vertices[@as(usize, vertex) * 3 ..][0..3]) |*to, v| to.* = v * self.scale;
+        }
+        return triangle;
+    }
+};
+
+/// The smallest and the largest coordinates of a triangle.
+fn boundsOf(triangle: *const Triangle) [2][3]f32 {
+    var bounds: [2][3]f32 = undefined;
+    for (&bounds[0], &bounds[1], triangle[0], triangle[1], triangle[2]) |*low, *high, a, b, c| {
+        low.* = @min(a, @min(b, c));
+        high.* = @max(a, @max(b, c));
+    }
+    return bounds;
+}
+
+/// The voxels that are at most `away` from the bounds of a triangle on each axis.
+fn voxelsNear(bounds: *const [2][3]f32, away: f32) [2][3]i32 {
+    var box: [2][3]i32 = undefined;
+    for (&box[0], &box[1], bounds[0], bounds[1]) |*first, *last, low, high| {
+        first.* = @intFromFloat(@ceil(low - away));
+        last.* = @intFromFloat(@floor(high + away));
+    }
+    return box;
+}
+
+fn splat(point: [3]f32) Points {
+    return .{ @splat(point[0]), @splat(point[1]), @splat(point[2]) };
+}
+
+fn minus(a: Points, b: Points) Points {
+    return .{ a[0] - b[0], a[1] - b[1], a[2] - b[2] };
+}
+
+fn dot(a: Points, b: Points) Eight {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+fn lengthSq(a: Points) Eight {
     return dot(a, a);
 }
 
-/// Squared distance from point p to segment ab.
-fn distSqPointSegment(p: V3, a: V3, b: V3) f32 {
-    const ab = b - a;
-    const denom = dot2(ab);
-    if (denom <= 0) return dot2(p - a);
-    const t = std.math.clamp(dot(p - a, ab) / denom, 0.0, 1.0);
-    return dot2(p - (a + ab * @as(V3, @splat(t))));
+fn cross(a: Points, b: Points) Points {
+    return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
 }
 
-/// Squared distance from point p to triangle abc (Ericson, "Real-Time
-/// Collision Detection" closest-point-on-triangle).
-fn distSqPointTriangle(p: V3, a: V3, b: V3, c: V3) f32 {
-    const ab = b - a;
-    const ac = c - a;
-    const ap = p - a;
-    const d1 = dot(ab, ap);
-    const d2 = dot(ac, ap);
-    if (d1 <= 0 and d2 <= 0) return dot2(ap); // vertex a
+/// Eight triangles.
+const Triangles = struct {
+    corners: [3]Points,
+    /// From each corner to the next one.
+    edges: [3]Points,
+    /// Along the triangle, away from each edge to the other corner.
+    inward: [3]Points,
+    normal: Points,
+    /// What makes the squares of the edges and of the normal 1.
+    per_edge: [3]Eight,
+    per_normal: Eight,
+    /// If it isn't so narrow that its normal is only what was rounded off. All of
+    /// one that is lies at its edges.
+    is_wide: @Vector(8, bool),
 
-    const bp = p - b;
-    const d3 = dot(ab, bp);
-    const d4 = dot(ac, bp);
-    if (d3 >= 0 and d4 <= d3) return dot2(bp); // vertex b
-
-    const vc = d1 * d4 - d3 * d2;
-    if (vc <= 0 and d1 >= 0 and d3 <= 0) {
-        const denom = d1 - d3;
-        if (denom > 0) {
-            const v = d1 / denom;
-            return dot2(ap - ab * @as(V3, @splat(v))); // edge ab
+    fn init(a: Points, b: Points, c: Points) Triangles {
+        var self: Triangles = undefined;
+        self.corners = .{ a, b, c };
+        self.edges = .{ minus(b, a), minus(c, b), minus(a, c) };
+        self.normal = cross(self.edges[0], self.edges[1]);
+        var longest: Eight = @splat(0);
+        for (&self.inward, &self.per_edge, self.edges) |*inward, *per, edge| {
+            inward.* = cross(self.normal, edge);
+            const square = lengthSq(edge);
+            per.* = perOf(square);
+            longest = greater(8, longest, square);
         }
+        const square = lengthSq(self.normal);
+        self.per_normal = perOf(square);
+        self.is_wide = square > longest * longest * @as(Eight, @splat(1e-7));
+        return self;
     }
 
-    const cp = p - c;
-    const d5 = dot(ab, cp);
-    const d6 = dot(ac, cp);
-    if (d6 >= 0 and d5 <= d6) return dot2(cp); // vertex c
+    fn perOf(square: Eight) Eight {
+        const zero: Eight = @splat(0);
+        return @select(f32, square > zero, @as(Eight, @splat(1)) / square, zero);
+    }
 
-    const vb = d5 * d2 - d1 * d6;
-    if (vb <= 0 and d2 >= 0 and d6 <= 0) {
-        const denom = d2 - d6;
-        if (denom > 0) {
-            const w = d2 / denom;
-            return dot2(ap - ac * @as(V3, @splat(w))); // edge ac
+    /// The same one eight times.
+    fn all(triangle: *const Triangle) Triangles {
+        return .init(splat(triangle[0]), splat(triangle[1]), splat(triangle[2]));
+    }
+
+    /// The square of how far each point is from its triangle: from its plane if it
+    /// is above or below the triangle, or else from the nearest edge. Formulas that
+    /// look for the nearest corner or edge first take differences of products, which
+    /// are only what was rounded off if the triangle is narrow.
+    fn distancesSq(self: *const Triangles, p: Points) Eight {
+        const zero: Eight = @splat(0);
+        const one: Eight = @splat(1);
+        var from: [3]Points = undefined;
+        var is_over = self.is_wide;
+        for (&from, self.corners, self.inward) |*to, corner, inward| {
+            to.* = minus(p, corner);
+            is_over = is_over & (dot(to.*, inward) >= zero);
         }
-    }
-
-    const va = d3 * d6 - d5 * d4;
-    if (va <= 0 and (d4 - d3) >= 0 and (d5 - d6) >= 0) {
-        const denom = (d4 - d3) + (d5 - d6);
-        if (denom > 0) {
-            const w = (d4 - d3) / denom;
-            return dot2(bp - (c - b) * @as(V3, @splat(w))); // edge bc
+        const height = dot(from[0], self.normal);
+        const to_plane = height * height * self.per_normal;
+        if (@reduce(.And, is_over)) return to_plane;
+        var to_edge: Eight = @splat(std.math.inf(f32));
+        for (from, self.edges, self.per_edge) |way, edge, per| {
+            const along = lesser(8, greater(8, dot(way, edge) * per, zero), one);
+            to_edge = lesser(8, to_edge, lengthSq(.{ way[0] - edge[0] * along, way[1] - edge[1] * along, way[2] - edge[2] * along }));
         }
-    }
-
-    const denom = va + vb + vc;
-    if (denom <= 0) {
-        // Degenerate (collinear) triangle: fall back to edge distances.
-        const e0 = distSqPointSegment(p, a, b);
-        const e1 = distSqPointSegment(p, a, c);
-        const e2 = distSqPointSegment(p, b, c);
-        return @min(e0, @min(e1, e2));
-    }
-    const inv = 1.0 / denom;
-    const v = vb * inv;
-    const w = vc * inv;
-    return dot2(ap - (ab * @as(V3, @splat(v)) + ac * @as(V3, @splat(w)))); // face
-}
-
-// Sparse narrow-band scratch storage: one block per 8^3 leaf.
-const Leaf = struct {
-    // Squared unsigned distance during rasterization; signed distance (voxel
-    // units) for every voxel after the sign pass (non-band voxels hold +-hw).
-    values: [512]f32,
-    // Bit n set if voxel n is within the narrow band (active). Filled by the
-    // sign pass.
-    band: [16]u32,
-    band_count: u32,
-
-    fn create(allocator: std.mem.Allocator) !*Leaf {
-        const leaf = try allocator.create(Leaf);
-        @memset(&leaf.values, std.math.inf(f32));
-        @memset(&leaf.band, 0);
-        leaf.band_count = 0;
-        return leaf;
+        return @select(f32, is_over, to_plane, to_edge);
     }
 };
 
-const LeafMap = std.AutoHashMapUnmanaged([3]i32, *Leaf);
-const OriginSet = std.AutoHashMapUnmanaged([3]i32, void);
+/// Triangles that a job goes through at a time. Each run of them finds things on
+/// its own, which are then put together in the order of the mesh.
+const RUN = 16384;
 
-inline fn leafOrigin(ijk: [3]i32) [3]i32 {
-    return .{ ijk[0] & ~@as(i32, 7), ijk[1] & ~@as(i32, 7), ijk[2] & ~@as(i32, 7) };
-}
+/// Lets a finder of its own go through each run of triangles.
+fn findIn(comptime Finder: type, gpa: Allocator, jobs: Jobs, mesh: *const Mesh, first: Finder) Error![]Finder {
+    const finders = try gpa.alloc(Finder, std.math.divCeil(usize, mesh.count(), RUN) catch unreachable);
+    @memset(finders, first);
+    errdefer freeAll(gpa, finders);
+    jobs.each(finders.len, 1, struct {
+        finders: []Finder,
+        mesh: *const Mesh,
 
-/// Rasterize one triangle: for every voxel center within `hw` of the triangle,
-/// min-update the squared distance in the leaf map.
-fn rasterizeTriangle(arena: std.mem.Allocator, map: *LeafMap, a: V3, b: V3, c: V3, hw: f32) !void {
-    const hw2 = hw * hw;
-    const lo_f: [3]f32 = @min(a, @min(b, c)) - @as(V3, @splat(hw));
-    const hi_f: [3]f32 = @max(a, @max(b, c)) + @as(V3, @splat(hw));
-    var lo: [3]i32 = undefined;
-    var hi: [3]i32 = undefined;
-    for (0..3) |axis| {
-        lo[axis] = @intFromFloat(@ceil(lo_f[axis]));
-        hi[axis] = @intFromFloat(@floor(hi_f[axis]));
-    }
-
-    // Iterate leaf-aligned blocks so the hash lookup happens once per leaf,
-    // not once per voxel.
-    var lx = lo[0] & ~@as(i32, 7);
-    while (lx <= hi[0]) : (lx += 8) {
-        var ly = lo[1] & ~@as(i32, 7);
-        while (ly <= hi[1]) : (ly += 8) {
-            var lz = lo[2] & ~@as(i32, 7);
-            while (lz <= hi[2]) : (lz += 8) {
-                const gop = try map.getOrPut(arena, .{ lx, ly, lz });
-                if (!gop.found_existing) {
-                    gop.value_ptr.* = try Leaf.create(arena);
-                }
-                const leaf = gop.value_ptr.*;
-
-                var x = @max(lo[0], lx);
-                const x_end = @min(hi[0], lx + 7);
-                while (x <= x_end) : (x += 1) {
-                    var y = @max(lo[1], ly);
-                    const y_end = @min(hi[1], ly + 7);
-                    while (y <= y_end) : (y += 1) {
-                        var z = @max(lo[2], lz);
-                        const z_end = @min(hi[2], lz + 7);
-                        while (z <= z_end) : (z += 1) {
-                            const p = V3{
-                                @floatFromInt(x),
-                                @floatFromInt(y),
-                                @floatFromInt(z),
-                            };
-                            const d2 = distSqPointTriangle(p, a, b, c);
-                            if (d2 <= hw2) {
-                                const n = picovdb.leafCoordToOffset(.{ x, y, z });
-                                if (d2 < leaf.values[n]) leaf.values[n] = d2;
-                            }
-                        }
-                    }
+        pub fn run(self: @This(), _: usize, start: usize, end: usize) void {
+            for (self.finders[start..end], start..) |*finder, i| {
+                const from = i * RUN;
+                for (from..@min(from + RUN, self.mesh.count())) |index| {
+                    finder.find(@intCast(index), &self.mesh.get(index)) catch |err| {
+                        finder.failed = err;
+                        break;
+                    };
                 }
             }
         }
+    }{ .finders = finders, .mesh = mesh });
+    for (finders) |*finder| if (finder.failed) |err| return err;
+    return finders;
+}
+
+fn freeAll(gpa: Allocator, finders: anytype) void {
+    for (finders) |*finder| finder.deinit();
+    gpa.free(finders);
+}
+
+/// Turns counts into where each run starts, and the end.
+fn startsOf(counts: []u32) Error!void {
+    var end: u32 = 0;
+    for (counts) |*count| {
+        const start = end;
+        end = std.math.add(u32, end, count.*) catch return error.GridTooLarge;
+        count.* = start;
     }
 }
 
-/// Per-column +Z ray crossings for parity-based inside/outside signing.
-const ColumnGrid = struct {
-    min_x: i32,
-    min_y: i32,
-    nx: usize,
-    ny: usize,
-    lists: []std.ArrayList(f64),
+/// The triangles that are close to each leaf.
+const Close = struct {
+    /// Where those of each leaf start, and the end.
+    starts: []u32,
+    triangles: []u32,
 
-    fn init(arena: std.mem.Allocator, min_x: i32, min_y: i32, max_x: i32, max_y: i32) !ColumnGrid {
-        const nx: usize = @intCast(max_x - min_x + 1);
-        const ny: usize = @intCast(max_y - min_y + 1);
-        const lists = try arena.alloc(std.ArrayList(f64), nx * ny);
-        @memset(lists, .empty);
-        return .{ .min_x = min_x, .min_y = min_y, .nx = nx, .ny = ny, .lists = lists };
+    /// Adds all leaves to the area that may have voxels in the band.
+    fn init(gpa: Allocator, jobs: Jobs, area: *Area, mesh: *const Mesh, half_width: f32) Error!Close {
+        const finders = try findIn(LeafFinder, gpa, jobs, mesh, .{ .gpa = gpa, .half_width = half_width });
+        defer freeAll(gpa, finders);
+        var counts: std.ArrayList(u32) = .empty;
+        defer counts.deinit(gpa);
+        for (finders) |*finder| {
+            const blocks = try gpa.alloc(u32, finder.leaves.count());
+            defer gpa.free(blocks);
+            for (blocks, finder.leaves.keys()) |*block, leaf| {
+                block.* = area.blockAt(leaf);
+                if (block.* != Area.NOTHING) continue;
+                block.* = @intCast(area.leaves.items.len);
+                try area.add(gpa, leaf, true);
+                try counts.append(gpa, 0);
+            }
+            for (finder.found.items) |*own| {
+                own.leaf = blocks[own.leaf];
+                counts.items[own.leaf] += 1;
+            }
+        }
+        try counts.append(gpa, 0);
+        try startsOf(counts.items);
+        const starts = try gpa.dupe(u32, counts.items);
+        errdefer gpa.free(starts);
+        const triangles = try gpa.alloc(u32, starts[starts.len - 1]);
+        const next = counts.items;
+        for (finders) |*finder| for (finder.found.items) |own| {
+            triangles[next[own.leaf]] = own.triangle;
+            next[own.leaf] += 1;
+        };
+        return .{ .starts = starts, .triangles = triangles };
     }
 
-    fn columnIndex(self: *const ColumnGrid, x: i32, y: i32) ?usize {
-        if (x < self.min_x or y < self.min_y) return null;
-        const ix: usize = @intCast(x - self.min_x);
-        const iy: usize = @intCast(y - self.min_y);
-        if (ix >= self.nx or iy >= self.ny) return null;
-        return ix * self.ny + iy;
+    fn deinit(self: *const Close, gpa: Allocator) void {
+        gpa.free(self.starts);
+        gpa.free(self.triangles);
     }
 
-    /// Record the Z crossings of one triangle for every lattice column its XY
-    /// projection covers. Boundary hits use a consistent tie-break rule
-    /// (equivalent to shifting the sample point by an infinitesimal (+dx,+dx^2))
-    /// so an edge shared by two triangles is counted exactly once and XY-
-    /// degenerate (vertical) triangles contribute nothing.
-    fn binTriangle(self: *ColumnGrid, arena: std.mem.Allocator, a: V3, b: V3, c: V3) !void {
-        const ax: f64 = a[0];
-        const ay: f64 = a[1];
-        const bx: f64 = b[0];
-        const by: f64 = b[1];
-        const cx: f64 = c[0];
-        const cy: f64 = c[1];
+    pub fn of(self: *const Close, block: usize) []const u32 {
+        return self.triangles[self.starts[block]..self.starts[block + 1]];
+    }
+};
 
-        // Twice the signed XY area; constant over sample points.
-        const signed_area = edgeFn(ax, ay, bx, by, cx, cy);
-        if (signed_area == 0) return; // XY-degenerate (vertical) triangle
-        const flip: f64 = if (signed_area < 0) -1 else 1;
-        const area = flip * signed_area;
+const LeafFinder = struct {
+    gpa: Allocator,
+    half_width: f32,
+    failed: ?Error = null,
+    /// The leaves near these triangles.
+    leaves: std.AutoArrayHashMapUnmanaged([3]i32, void) = .empty,
+    /// The leaf is the index of one of these, until all are known.
+    found: std.ArrayList(struct { leaf: u32, triangle: u32 }) = .empty,
+    /// The last eight leaves. The next triangle is often close to the same ones.
+    corner: [3]i32 = undefined,
+    last: [8]?u32 = @splat(null),
 
-        const x0: i32 = @intFromFloat(@ceil(@min(ax, @min(bx, cx))));
-        const x1: i32 = @intFromFloat(@floor(@max(ax, @max(bx, cx))));
-        const y0: i32 = @intFromFloat(@ceil(@min(ay, @min(by, cy))));
-        const y1: i32 = @intFromFloat(@floor(@max(ay, @max(by, cy))));
+    fn deinit(self: *LeafFinder) void {
+        self.leaves.deinit(self.gpa);
+        self.found.deinit(self.gpa);
+    }
 
-        var x = x0;
-        while (x <= x1) : (x += 1) {
-            var y = y0;
-            while (y <= y1) : (y += 1) {
+    fn find(self: *LeafFinder, index: u32, triangle: *const Triangle) Allocator.Error!void {
+        const bounds = boundsOf(triangle);
+        const first, const last = voxelsNear(&bounds, self.half_width);
+        // Nodes that are so large that eight of them hold all of it.
+        var bits: u5 = 3;
+        for (first, last) |low, high| {
+            if (low > high) return; // between two voxels
+            while ((high >> bits) - (low >> bits) > 1) bits += 1;
+        }
+        const mask = ~((@as(i32, 1) << bits) - 1);
+        try self.look(index, &.all(triangle), &bounds, .{ first[0] & mask, first[1] & mask, first[2] & mask }, bits);
+    }
+
+    /// Goes down to the leaves close to a triangle from eight nodes of 2^bits
+    /// voxels per axis. A large triangle is far from most leaves in its bounds.
+    fn look(self: *LeafFinder, index: u32, triangles: *const Triangles, bounds: *const [2][3]f32, corner: [3]i32, bits: u5) Allocator.Error!void {
+        const size: f32 = @floatFromInt(@as(i32, 1) << bits);
+        const first: Points = .{
+            @as(Eight, @splat(@floatFromInt(corner[0]))) + @as(Eight, @splat(size)) * Eight{ 0, 0, 0, 0, 1, 1, 1, 1 },
+            @as(Eight, @splat(@floatFromInt(corner[1]))) + @as(Eight, @splat(size)) * Eight{ 0, 0, 1, 1, 0, 0, 1, 1 },
+            @as(Eight, @splat(@floatFromInt(corner[2]))) + @as(Eight, @splat(size)) * Eight{ 0, 1, 0, 1, 0, 1, 0, 1 },
+        };
+        const middle = minus(first, splat(@splat((1 - size) / 2)));
+        const distances = triangles.distancesSq(middle);
+        var left = isNear(distances, first, size, bounds, self.half_width);
+        if (bits > 3) {
+            while (left != 0) : (left &= left - 1) {
+                const n: u3 = @intCast(@ctz(left));
+                try self.look(index, triangles, bounds, nodeOf(corner, n, bits), bits - 1);
+            }
+            return;
+        }
+        const close = isNear(distances, first, size, bounds, @min(NEAR, self.half_width));
+        if (!std.mem.eql(i32, &corner, &self.corner)) self.last = @splat(null);
+        self.corner = corner;
+        while (left != 0) : (left &= left - 1) {
+            const n: u3 = @intCast(@ctz(left));
+            if (self.last[n] == null) self.last[n] = @intCast((try self.leaves.getOrPut(self.gpa, nodeOf(corner, n, bits))).index);
+            if (close >> n & 1 != 0) try self.found.append(self.gpa, .{ .leaf = self.last[n].?, .triangle = index });
+        }
+    }
+
+    fn nodeOf(corner: [3]i32, n: u3, bits: u5) [3]i32 {
+        return .{ corner[0] + (@as(i32, n >> 2) << bits), corner[1] + (@as(i32, n >> 1 & 1) << bits), corner[2] + (@as(i32, n & 1) << bits) };
+    }
+
+    /// The nodes that may have a voxel within a distance of a triangle, from how
+    /// far their middles are.
+    fn isNear(distances: Eight, first: Points, size: f32, bounds: *const [2][3]f32, away: f32) u8 {
+        // The furthest voxel is a little closer to the middle, which leaves room
+        // for rounding.
+        const reach = away + size * (@sqrt(3.0) / 2.0);
+        var is_near = distances <= @as(Eight, @splat(reach * reach));
+        inline for (first, 0..) |low, axis| {
+            is_near = is_near & (low <= @as(Eight, @splat(bounds[1][axis] + away)));
+            is_near = is_near & (low + @as(Eight, @splat(size - 1)) >= @as(Eight, @splat(bounds[0][axis] - away)));
+        }
+        return @bitCast(is_near);
+    }
+};
+
+/// Where the lines along z through the voxels cross the mesh.
+const Columns = struct {
+    /// Squares of 128 by 128 columns, as wide as a region.
+    squares: std.AutoArrayHashMapUnmanaged([2]i32, void) = .empty,
+    /// Where the crossings of each column start, and the end.
+    starts: []u32 = &.{},
+    /// Of each column from the lowest to the highest.
+    crossings: []f64 = &.{},
+
+    const PER_SQUARE = 128 * 128;
+
+    fn init(gpa: Allocator, jobs: Jobs, mesh: *const Mesh) Error!Columns {
+        var self: Columns = .{};
+        errdefer self.deinit(gpa);
+        const finders = try findIn(CrossingFinder, gpa, jobs, mesh, .{ .gpa = gpa });
+        defer freeAll(gpa, finders);
+        for (finders) |*finder| for (finder.squares.keys()) |at| try self.squares.put(gpa, at, {});
+        if (self.squares.count() > std.math.maxInt(u32) / PER_SQUARE) return error.GridTooLarge;
+
+        self.starts = try gpa.alloc(u32, self.squares.count() * PER_SQUARE + 1);
+        @memset(self.starts, 0);
+        for (finders) |*finder| {
+            const squares = finder.squares.keys();
+            for (finder.found.items) |*own| {
+                own.column += @intCast(self.squares.getIndex(squares[own.square]).? * PER_SQUARE);
+                self.starts[own.column] += 1;
+            }
+        }
+        try startsOf(self.starts);
+        self.crossings = try gpa.alloc(f64, self.starts[self.starts.len - 1]);
+        const next = try gpa.dupe(u32, self.starts);
+        defer gpa.free(next);
+        for (finders) |*finder| for (finder.found.items) |own| {
+            self.crossings[next[own.column]] = own.z;
+            next[own.column] += 1;
+        };
+        for (self.starts[0 .. self.starts.len - 1], self.starts[1..]) |start, end| {
+            if (end - start > 1) std.mem.sort(f64, self.crossings[start..end], {}, std.sort.asc(f64));
+        }
+        return self;
+    }
+
+    fn deinit(self: *Columns, gpa: Allocator) void {
+        self.squares.deinit(gpa);
+        gpa.free(self.starts);
+        gpa.free(self.crossings);
+    }
+
+    fn columnOf(x: i32, y: i32) u32 {
+        return @intCast((x & 127) << 7 | (y & 127));
+    }
+
+    /// If the line down from a voxel crosses the mesh an odd number of times.
+    pub fn isInside(self: *const Columns, ijk: [3]i32) bool {
+        const square = self.squares.getIndex(.{ ijk[0] >> 7, ijk[1] >> 7 }) orelse return false;
+        const column = square * PER_SQUARE + columnOf(ijk[0], ijk[1]);
+        const z: f64 = @floatFromInt(ijk[2]);
+        var is_inside = false;
+        for (self.crossings[self.starts[column]..self.starts[column + 1]]) |crossing| {
+            if (crossing >= z) break;
+            is_inside = !is_inside;
+        }
+        return is_inside;
+    }
+
+    /// The voxels of a leaf that are inside: one word per x, with 8 bits per y.
+    fn insideOf(self: *const Columns, leaf: [3]i32) [8]u64 {
+        var inside: [8]u64 = @splat(0);
+        const square = self.squares.getIndex(.{ leaf[0] >> 7, leaf[1] >> 7 }) orelse return inside;
+        for (0..64) |n| {
+            const column = square * PER_SQUARE + columnOf(leaf[0], leaf[1]) + n / 8 * 128 + n % 8;
+            for (self.crossings[self.starts[column]..self.starts[column + 1]]) |crossing| {
+                const above = @floor(crossing) + 1 - @as(f64, @floatFromInt(leaf[2]));
+                if (above > 7) break;
+                // All voxels above it change sides.
+                const row = @as(u8, 0xff) << @intFromFloat(@max(above, 0));
+                inside[n / 8] ^= @as(u64, row) << @intCast(n % 8 * 8);
+            }
+        }
+        return inside;
+    }
+};
+
+const CrossingFinder = struct {
+    gpa: Allocator,
+    failed: ?Error = null,
+    /// The squares of these crossings.
+    squares: std.AutoArrayHashMapUnmanaged([2]i32, void) = .empty,
+    /// The column is the one in the square, until all squares are known.
+    found: std.ArrayList(struct { square: u32, column: u32, z: f64 }) = .empty,
+
+    fn deinit(self: *CrossingFinder) void {
+        self.squares.deinit(self.gpa);
+        self.found.deinit(self.gpa);
+    }
+
+    /// Lists where a triangle is crossed. A line through an edge or a corner
+    /// counts as if it was a tiny bit further along x, and even less along y. So
+    /// it crosses only one of the triangles that meet there, and never one that
+    /// is upright.
+    fn find(self: *CrossingFinder, _: u32, triangle: *const Triangle) Allocator.Error!void {
+        const a: [3]f64 = .{ triangle[0][0], triangle[0][1], triangle[0][2] };
+        const b: [3]f64 = .{ triangle[1][0], triangle[1][1], triangle[1][2] };
+        const c: [3]f64 = .{ triangle[2][0], triangle[2][1], triangle[2][2] };
+        // Twice its area from above, which is negative if it faces down.
+        const turned = sideOf(a, b, c[0], c[1]);
+        if (turned == 0) return;
+        const flip: f64 = if (turned < 0) -1 else 1;
+        const first, const last = voxelsNear(&boundsOf(triangle), 0);
+        var square_at: [2]i32 = undefined;
+        var square: ?u32 = null;
+        var x = first[0];
+        while (x <= last[0]) : (x += 1) {
+            var y = first[1];
+            while (y <= last[1]) : (y += 1) {
                 const px: f64 = @floatFromInt(x);
                 const py: f64 = @floatFromInt(y);
-
-                const w0 = flip * edgeFn(bx, by, cx, cy, px, py);
-                const w1 = flip * edgeFn(cx, cy, ax, ay, px, py);
-                const w2 = flip * edgeFn(ax, ay, bx, by, px, py);
-
-                // Edge vectors (in normalized orientation) for the tie-break.
-                const inside =
-                    accept(w0, flip * (cx - bx), flip * (cy - by)) and
-                    accept(w1, flip * (ax - cx), flip * (ay - cy)) and
-                    accept(w2, flip * (bx - ax), flip * (by - ay));
-                if (inside) {
-                    const z = (w0 * @as(f64, a[2]) + w1 * @as(f64, b[2]) + w2 * @as(f64, c[2])) / area;
-                    const index = self.columnIndex(x, y) orelse continue;
-                    try self.lists[index].append(arena, z);
+                const of_a = flip * sideOf(b, c, px, py);
+                const of_b = flip * sideOf(c, a, px, py);
+                const of_c = flip * sideOf(a, b, px, py);
+                if (!isWithin(of_a, flip, b, c) or !isWithin(of_b, flip, c, a) or !isWithin(of_c, flip, a, b)) continue;
+                const at: [2]i32 = .{ x >> 7, y >> 7 };
+                if (square == null or !std.mem.eql(i32, &square_at, &at)) {
+                    square = @intCast((try self.squares.getOrPut(self.gpa, at)).index);
+                    square_at = at;
                 }
+                const z = (of_a * a[2] + of_b * b[2] + of_c * c[2]) / (flip * turned);
+                try self.found.append(self.gpa, .{ .square = square.?, .column = Columns.columnOf(x, y), .z = z });
             }
         }
     }
 
-    inline fn edgeFn(px: f64, py: f64, qx: f64, qy: f64, sx: f64, sy: f64) f64 {
-        return (qx - px) * (sy - py) - (qy - py) * (sx - px);
+    /// Above 0 if a point is to the left of the line from p to q, seen from above.
+    fn sideOf(p: [3]f64, q: [3]f64, x: f64, y: f64) f64 {
+        return (q[0] - p[0]) * (y - p[1]) - (q[1] - p[1]) * (x - p[0]);
     }
 
-    inline fn accept(w: f64, ex: f64, ey: f64) bool {
-        if (w > 0) return true;
-        if (w < 0) return false;
-        return ey < 0 or (ey == 0 and ex > 0);
-    }
-
-    fn sortAll(self: *ColumnGrid) void {
-        for (self.lists) |*list| {
-            std.mem.sort(f64, list.items, {}, std.sort.asc(f64));
-        }
-    }
-
-    /// Parity test: odd number of surface crossings below the voxel center.
-    fn isInside(self: *const ColumnGrid, ijk: [3]i32) bool {
-        const index = self.columnIndex(ijk[0], ijk[1]) orelse return false;
-        const z: f64 = @floatFromInt(ijk[2]);
-        var count: usize = 0;
-        for (self.lists[index].items) |crossing| {
-            if (crossing < z) count += 1 else break;
-        }
-        return count % 2 == 1;
+    /// If a point is on the inner side of an edge from p to q.
+    fn isWithin(side: f64, flip: f64, p: [3]f64, q: [3]f64) bool {
+        if (side != 0) return side > 0;
+        const y = flip * (q[1] - p[1]);
+        return y < 0 or (y == 0 and flip * (q[0] - p[0]) > 0);
     }
 };
 
-// Emits the picovdb tree for one grid from the signed leaf map, mirroring the
-// encoding produced by the NanoVDB converter in main.zig.
-const Builder = struct {
-    allocator: std.mem.Allocator,
-    out: *picovdb.PicoVDBFileMutable,
-    grid: *picovdb.PicoVDBGrid,
-    map: *const LeafMap,
-    columns: *const ColumnGrid,
-    lower_set: *const OriginSet,
-    hw: f32,
-    value_type: ValueType,
-    surface_count: u64 = 0,
+/// Measures how far the voxels of leaves are from the triangles close to them.
+const Measure = struct {
+    mesh: *const Mesh,
+    area: *Area,
+    marks: []Marks,
+    close: *const Close,
+    columns: *const Columns,
+    near: f32,
 
-    fn dataElems(self: *const Builder) u32 {
-        const grid_bytes = self.out.data_buffer.items.len - @as(usize, self.grid.data_start) * 16;
-        return @intCast(grid_bytes / self.value_type.elemSize());
+    pub fn run(self: Measure, _: usize, first: usize, end: usize) void {
+        for (first..end) |block| self.leaf(block);
     }
 
-    fn appendValue(self: *Builder, value: f32) !void {
-        switch (self.value_type) {
-            .f32 => try self.out.data_buffer.appendSlice(self.allocator, std.mem.asBytes(&value)),
-            .u8 => {
-                const quantized: u8 = @intFromFloat(std.math.clamp(@round((value / picovdb.LEVEL_SET_HALF_WIDTH + 1.0) * 127.5), 0.0, 255.0));
-                try self.out.data_buffer.append(self.allocator, quantized);
-            },
-        }
-    }
-
-    /// Signed value at any coordinate: stored narrow-band/leaf value, or the
-    /// implicit +-hw classified by column parity.
-    fn valueAt(self: *const Builder, ijk: [3]i32) f32 {
-        if (self.map.get(leafOrigin(ijk))) |leaf| {
-            return leaf.values[picovdb.leafCoordToOffset(ijk)];
-        }
-        return if (self.columns.isInside(ijk)) -self.hw else self.hw;
-    }
-
-    fn emitUpper(self: *Builder, origin: [3]i32) !void {
-        var elements: [1024]picovdb.PicoVDBNodeElement = undefined;
-        const base_lower: u32 = @intCast(self.out.lowers.items.len - self.grid.lower_start);
-        const base_value: u32 = self.dataElems();
-
-        var local_state_count: u32 = 0;
-        var local_value_count: u32 = 0;
-        for (0..1024) |word| {
-            var state_word: u32 = 0;
-            var value_word: u32 = 0;
-            for (0..32) |bit_index| {
-                const bit: u5 = @intCast(bit_index);
-                const n: u32 = @intCast(word * 32 + bit_index);
-                const child_origin = [3]i32{
-                    origin[0] + @as(i32, @intCast((n >> 10) & 31)) * 128,
-                    origin[1] + @as(i32, @intCast((n >> 5) & 31)) * 128,
-                    origin[2] + @as(i32, @intCast(n & 31)) * 128,
-                };
-                if (self.lower_set.contains(child_origin)) {
-                    state_word |= @as(u32, 1) << bit;
-                    value_word |= @as(u32, 1) << bit;
-                } else {
-                    // Empty 128^3 region: inside-implicit if its center is
-                    // inside the mesh (uniform sign for watertight meshes).
-                    const center = [3]i32{ child_origin[0] + 64, child_origin[1] + 64, child_origin[2] + 64 };
-                    if (self.columns.isInside(center)) {
-                        state_word |= @as(u32, 1) << bit;
-                    }
-                }
-            }
-            elements[word] = .{
-                .state_mask = state_word,
-                .value_mask = value_word,
-                .packed_local_index = (local_state_count << 16) | local_value_count,
-            };
-            local_state_count += @popCount(value_word & state_word);
-            local_value_count += @popCount(value_word & ~state_word);
-        }
-
-        // Children in slot order so child index = base + preceding count.
-        for (0..32768) |n| {
-            const child_origin = [3]i32{
-                origin[0] + @as(i32, @intCast((n >> 10) & 31)) * 128,
-                origin[1] + @as(i32, @intCast((n >> 5) & 31)) * 128,
-                origin[2] + @as(i32, @intCast(n & 31)) * 128,
-            };
-            if (self.lower_set.contains(child_origin)) {
-                try self.emitLower(child_origin);
-            }
-        }
-
-        try self.out.uppers.append(self.allocator, .{
-            .base_inside_index = base_lower,
-            .base_active_index = base_value,
-            .elements = elements,
-        });
-    }
-
-    fn emitLower(self: *Builder, origin: [3]i32) !void {
-        var elements: [128]picovdb.PicoVDBNodeElement = undefined;
-        const base_leaf: u32 = @intCast(self.out.leaves.items.len - self.grid.leaf_start);
-        const base_value: u32 = self.dataElems();
-
-        var local_state_count: u32 = 0;
-        var local_value_count: u32 = 0;
-        for (0..128) |word| {
-            var state_word: u32 = 0;
-            var value_word: u32 = 0;
-            for (0..32) |bit_index| {
-                const bit: u5 = @intCast(bit_index);
-                const n: u32 = @intCast(word * 32 + bit_index);
-                const child_origin = [3]i32{
-                    origin[0] + @as(i32, @intCast((n >> 8) & 15)) * 8,
-                    origin[1] + @as(i32, @intCast((n >> 4) & 15)) * 8,
-                    origin[2] + @as(i32, @intCast(n & 15)) * 8,
-                };
-                if (self.isBandLeaf(child_origin)) {
-                    state_word |= @as(u32, 1) << bit;
-                    value_word |= @as(u32, 1) << bit;
-                } else {
-                    const center = [3]i32{ child_origin[0] + 4, child_origin[1] + 4, child_origin[2] + 4 };
-                    if (self.columns.isInside(center)) {
-                        state_word |= @as(u32, 1) << bit;
-                    }
-                }
-            }
-            elements[word] = .{
-                .state_mask = state_word,
-                .value_mask = value_word,
-                .packed_local_index = (local_state_count << 16) | local_value_count,
-            };
-            local_state_count += @popCount(value_word & state_word);
-            local_value_count += @popCount(value_word & ~state_word);
-        }
-
-        for (0..4096) |n| {
-            const child_origin = [3]i32{
-                origin[0] + @as(i32, @intCast((n >> 8) & 15)) * 8,
-                origin[1] + @as(i32, @intCast((n >> 4) & 15)) * 8,
-                origin[2] + @as(i32, @intCast(n & 15)) * 8,
-            };
-            if (self.map.get(child_origin)) |leaf| {
-                if (leaf.band_count > 0) {
-                    try self.emitLeaf(child_origin, leaf);
+    fn leaf(self: *const Measure, block: usize) void {
+        const place = &self.area.leaves.items[block];
+        self.area.findAround(place, self.columns);
+        const distances = &self.area.values.items[block];
+        const which = nearest.thingsIn(self.area, block);
+        distances.* = @splat(std.math.inf(f32));
+        which.* = @splat(NONE);
+        var p: Points = undefined;
+        p[2] = @as(Eight, @splat(@floatFromInt(place.leaf[2]))) + Area.ROW;
+        for (self.close.of(block)) |index| {
+            const triangle = self.mesh.get(index);
+            const triangles: Triangles = .all(&triangle);
+            const first, const last = voxelsNear(&boundsOf(&triangle), self.near);
+            const x_end: usize = @intCast(@min(last[0] - place.leaf[0], 7) + 1);
+            const y_end: usize = @intCast(@min(last[1] - place.leaf[1], 7) + 1);
+            for (@intCast(@max(first[0] - place.leaf[0], 0))..x_end) |x| {
+                p[0] = @splat(@floatFromInt(place.leaf[0] + @as(i32, @intCast(x))));
+                for (@intCast(@max(first[1] - place.leaf[1], 0))..y_end) |y| {
+                    p[1] = @splat(@floatFromInt(place.leaf[1] + @as(i32, @intCast(y))));
+                    const row = (x * 8 + y) * 8;
+                    const was: Eight = distances[row..][0..8].*;
+                    const is = triangles.distancesSq(p);
+                    const is_nearer = is < was;
+                    distances[row..][0..8].* = @select(f32, is_nearer, is, was);
+                    which[row..][0..8].* = @select(u32, is_nearer, @as(@Vector(8, u32), @splat(index)), @as(@Vector(8, u32), which[row..][0..8].*));
                 }
             }
         }
-
-        try self.out.lowers.append(self.allocator, .{
-            .base_inside_index = base_leaf,
-            .base_active_index = base_value,
-            .elements = elements,
-        });
+        const marks = &self.marks[block];
+        for (&marks.exact, 0..) |*exact, x| {
+            exact.* = 0;
+            var has: u64 = 0;
+            for (0..8) |y| {
+                const row: Eight = distances[(x * 8 + y) * 8 ..][0..8].*;
+                exact.* |= @as(u64, @as(u8, @bitCast(row <= @as(Eight, @splat(self.near * self.near))))) << @intCast(y * 8);
+                has |= @as(u64, @as(u8, @bitCast(row < @as(Eight, @splat(std.math.inf(f32)))))) << @intCast(y * 8);
+            }
+            for (&marks.fresh, 0..) |*fresh, parity| fresh[x] = has & nearest.ofParity(@intCast(parity), x);
+        }
     }
+};
 
-    fn isBandLeaf(self: *const Builder, origin: [3]i32) bool {
-        const leaf = self.map.get(origin) orelse return false;
-        return leaf.band_count > 0;
-    }
+/// The triangles, for voxels further out that try those of the voxels next to them.
+const Nearby = struct {
+    mesh: *const Mesh,
+    /// The square of the largest distance.
+    furthest: f32,
 
-    fn emitLeaf(self: *Builder, origin: [3]i32, leaf: *const Leaf) !void {
-        var elements: [16]picovdb.PicoVDBNodeElement = undefined;
-        const base_value: u32 = self.dataElems();
-
-        const neighbor_offsets = [7][3]i32{
-            .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 },
-            .{ 1, 1, 0 }, .{ 1, 0, 1 }, .{ 0, 1, 1 },
-            .{ 1, 1, 1 },
+    pub fn distancesSq(self: Nearby, which: *const [8]u32, at: Points) Eight {
+        var corners: [3][3][8]f32 = undefined;
+        for (which, 0..) |triangle, i| for (&corners, self.mesh.get(triangle)) |*corner, own| {
+            for (corner, own) |*to, v| to[i] = v;
         };
+        const a, const b, const c = corners;
+        const triangles: Triangles = .init(.{ a[0], a[1], a[2] }, .{ b[0], b[1], b[2] }, .{ c[0], c[1], c[2] });
+        return triangles.distancesSq(at);
+    }
 
-        var local_state_count: u32 = 0;
-        var local_value_count: u32 = 0;
-        var leaf_surface_count: u64 = 0;
-        for (0..16) |word| {
-            const value_word = leaf.band[word];
-            var state_word: u32 = 0;
-            for (0..32) |bit_index| {
-                const bit: u5 = @intCast(bit_index);
-                const n: u32 = @intCast(word * 32 + bit_index);
-                const value = leaf.values[n];
-
-                if ((value_word >> bit) & 1 == 0) {
-                    // Inactive voxel: inside-implicit if negative.
-                    if (value < 0) state_word |= @as(u32, 1) << bit;
-                    continue;
-                }
-
-                // Active voxel: mark as surface if the SDF sign changes toward
-                // any +1 neighbor (same rule as the NanoVDB converter).
-                const lx: i32 = @intCast(n >> 6);
-                const ly: i32 = @intCast((n >> 3) & 7);
-                const lz: i32 = @intCast(n & 7);
-                for (neighbor_offsets) |off| {
-                    const nx = lx + off[0];
-                    const ny = ly + off[1];
-                    const nz = lz + off[2];
-                    var neighbor: f32 = undefined;
-                    if (nx < 8 and ny < 8 and nz < 8) {
-                        neighbor = leaf.values[@intCast(nx * 64 + ny * 8 + nz)];
-                    } else {
-                        neighbor = self.valueAt(.{ origin[0] + nx, origin[1] + ny, origin[2] + nz });
-                    }
-                    const sign_strict = (value < 0) != (neighbor < 0);
-                    const sign_nonstrict = (value <= 0) != (neighbor <= 0);
-                    if (sign_strict or sign_nonstrict) {
-                        state_word |= @as(u32, 1) << bit;
-                        break;
-                    }
-                }
-            }
-
-            elements[word] = .{
-                .state_mask = state_word,
-                .value_mask = value_word,
-                .packed_local_index = (local_state_count << 16) | local_value_count,
-            };
-            local_value_count += @popCount(value_word);
-            local_state_count += @popCount(value_word & state_word);
-            leaf_surface_count += @popCount(value_word & state_word);
-
-            // Append SDF values for all active voxels in bit order.
-            for (0..32) |append_bit| {
-                const abit: u5 = @intCast(append_bit);
-                if ((value_word >> abit) & 1 != 0) {
-                    try self.appendValue(leaf.values[word * 32 + append_bit]);
-                }
-            }
-        }
-
-        try self.out.leaves.append(self.allocator, .{
-            .base_inside_index = self.surface_count,
-            .base_active_index = base_value,
-            .elements = elements,
-        });
-        self.surface_count += leaf_surface_count;
+    pub fn furthestSq(self: Nearby, _: usize, _: usize) f32 {
+        return self.furthest;
     }
 };
 
-fn lessThanOrigin(_: void, a: [3]i32, b: [3]i32) bool {
-    if (a[0] != b[0]) return a[0] < b[0];
-    if (a[1] != b[1]) return a[1] < b[1];
-    return a[2] < b[2];
+/// Turns the squares into distances, below zero inside, and stores them.
+fn Pack(comptime f: picovdb.Format) type {
+    return struct {
+        codec: Codec(f),
+        area: *Area,
+        columns: *const Columns,
+        planes: []Planes,
+
+        pub fn run(self: @This(), _: usize, first: usize, end: usize) void {
+            for (self.planes[first..end], first..) |*planes, block| {
+                const values = &self.area.values.items[block];
+                const inside = self.columns.insideOf(self.area.leaves.items[block].leaf);
+                for (0..64) |row| {
+                    const is_inside: @Vector(8, bool) = @bitCast(@as(u8, @truncate(inside[row / 8] >> @intCast(row % 8 * 8))));
+                    const distance = @sqrt(@as(Eight, values[row * 8 ..][0..8].*));
+                    values[row * 8 ..][0..8].* = @select(f32, is_inside, -distance, distance);
+                }
+                planes.* = self.codec.pack(values, values, regions.storedIn(f, self.area, block)).planes;
+            }
+        }
+    };
 }
 
-/// Convert a triangle mesh (world units) into a narrow-band signed distance
-/// grid appended to `out`. Vertices are xyz triples, triangles are vertex
-/// index triples.
-pub fn meshToGrid(
-    allocator: std.mem.Allocator,
-    out: *picovdb.PicoVDBFileMutable,
-    vertices: []const f32,
-    triangles: []const u32,
-    opts: Options,
-) Error!Stats {
-    if (triangles.len < 3 or vertices.len < 9) return error.EmptyMesh;
-    std.debug.assert(opts.voxel_size > 0);
-    std.debug.assert(opts.half_width > 0);
-    const hw = opts.half_width;
+fn Fill(comptime f: picovdb.Format) type {
+    return struct {
+        gpa: Allocator,
+        area: *Area,
+        columns: *const Columns,
+        planes: []const Planes,
+        parts: []regions.Part,
 
-    // All intermediate storage lives in the arena; only `out` uses `allocator`.
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    // Transforms vertices to index space in voxel units. Multiplies by the
-    // reciprocal because WGSL guarantees correctly rounded multiplication
-    // but not division, so the GPU pipeline reproduces this transform
-    // exactly.
-    const inv_voxel_size = 1.0 / opts.voxel_size;
-    const pts = try arena.alloc(f32, vertices.len);
-    for (vertices, 0..) |v, i| {
-        if (!std.math.isFinite(v)) return error.NonFiniteVertex;
-        pts[i] = v * inv_voxel_size;
-    }
-
-    var mesh_min = V3{ pts[0], pts[1], pts[2] };
-    var mesh_max = mesh_min;
-    var vi: usize = 3;
-    while (vi < pts.len) : (vi += 3) {
-        const p = V3{ pts[vi], pts[vi + 1], pts[vi + 2] };
-        mesh_min = @min(mesh_min, p);
-        mesh_max = @max(mesh_max, p);
-    }
-
-    var columns = try ColumnGrid.init(
-        arena,
-        @as(i32, @intFromFloat(@floor(mesh_min[0]))) - 1,
-        @as(i32, @intFromFloat(@floor(mesh_min[1]))) - 1,
-        @as(i32, @intFromFloat(@ceil(mesh_max[0]))) + 1,
-        @as(i32, @intFromFloat(@ceil(mesh_max[1]))) + 1,
-    );
-
-    // Pass 1: unsigned squared distances into the sparse leaf map + column
-    // crossings for parity signing.
-    var map: LeafMap = .empty;
-    var ti: usize = 0;
-    while (ti < triangles.len) : (ti += 3) {
-        const a = V3{ pts[triangles[ti] * 3], pts[triangles[ti] * 3 + 1], pts[triangles[ti] * 3 + 2] };
-        const b = V3{ pts[triangles[ti + 1] * 3], pts[triangles[ti + 1] * 3 + 1], pts[triangles[ti + 1] * 3 + 2] };
-        const c = V3{ pts[triangles[ti + 2] * 3], pts[triangles[ti + 2] * 3 + 1], pts[triangles[ti + 2] * 3 + 2] };
-        try rasterizeTriangle(arena, &map, a, b, c, hw);
-        try columns.binTriangle(arena, a, b, c);
-    }
-    columns.sortAll();
-
-    // Pass 2: sign the band (parity), fill non-band voxels with +-hw, and
-    // collect the active bounds and node origin sets.
-    const hw2 = hw * hw;
-    var active_min = [3]i32{ std.math.maxInt(i32), std.math.maxInt(i32), std.math.maxInt(i32) };
-    var active_max = [3]i32{ std.math.minInt(i32), std.math.minInt(i32), std.math.minInt(i32) };
-    var active_voxels: u64 = 0;
-    var lower_set: OriginSet = .empty;
-    var upper_set: OriginSet = .empty;
-
-    var it = map.iterator();
-    while (it.next()) |entry| {
-        const origin = entry.key_ptr.*;
-        const leaf = entry.value_ptr.*;
-        for (0..512) |n| {
-            const ijk = [3]i32{
-                origin[0] + @as(i32, @intCast(n >> 6)),
-                origin[1] + @as(i32, @intCast((n >> 3) & 7)),
-                origin[2] + @as(i32, @intCast(n & 7)),
+        pub fn run(self: @This(), _: usize, first: usize, end: usize) void {
+            for (self.parts[first..end]) |*part| part.fill(f, self.gpa, self.area, self.planes, true, self.columns) catch {
+                part.failed = true;
             };
-            const inside = columns.isInside(ijk);
-            const d2 = leaf.values[n];
-            if (d2 <= hw2) {
-                const d = @sqrt(d2);
-                leaf.values[n] = if (inside) -d else d;
-                leaf.band[n / 32] |= @as(u32, 1) << @intCast(n % 32);
-                leaf.band_count += 1;
-                for (0..3) |axis| {
-                    active_min[axis] = @min(active_min[axis], ijk[axis]);
-                    active_max[axis] = @max(active_max[axis], ijk[axis]);
-                }
-            } else {
-                leaf.values[n] = if (inside) -hw else hw;
-            }
         }
-        if (leaf.band_count > 0) {
-            active_voxels += leaf.band_count;
-            try lower_set.put(arena, .{
-                origin[0] & ~@as(i32, 127),
-                origin[1] & ~@as(i32, 127),
-                origin[2] & ~@as(i32, 127),
-            }, {});
-            try upper_set.put(arena, .{
-                origin[0] & ~@as(i32, 4095),
-                origin[1] & ~@as(i32, 4095),
-                origin[2] & ~@as(i32, 4095),
-            }, {});
-        }
-    }
-    if (active_voxels == 0) return error.NoActiveVoxels;
-
-    const upper_origins = try arena.alloc([3]i32, upper_set.count());
-    {
-        var i: usize = 0;
-        var uit = upper_set.keyIterator();
-        while (uit.next()) |key| : (i += 1) upper_origins[i] = key.*;
-        std.mem.sort([3]i32, upper_origins, {}, lessThanOrigin);
-    }
-
-    // Pass 3: emit the grid.
-    const data_start_bytes = out.data_buffer.items.len;
-    std.debug.assert(data_start_bytes % 16 == 0);
-
-    var grid = picovdb.PicoVDBGrid{
-        .grid_index = @intCast(out.grids.items.len),
-        .upper_start = @intCast(out.uppers.items.len),
-        .lower_start = @intCast(out.lowers.items.len),
-        .leaf_start = @intCast(out.leaves.items.len),
-        .data_start = @intCast(data_start_bytes / 16),
-        .data_elem_count = 0,
-        .grid_type = opts.value_type.gridType(),
-        ._pad1 = 0,
-        .index_bounds_min = active_min,
-        ._pad2 = 0,
-        .index_bounds_max = active_max,
-        ._pad3 = 0,
     };
-
-    var builder = Builder{
-        .allocator = allocator,
-        .out = out,
-        .grid = &grid,
-        .map = &map,
-        .columns = &columns,
-        .lower_set = &lower_set,
-        .hw = hw,
-        .value_type = opts.value_type,
-    };
-
-    // Data indices 0 and 1 hold the implicit background/inside values.
-    try builder.appendValue(hw);
-    try builder.appendValue(-hw);
-
-    for (upper_origins) |origin| {
-        try out.roots.append(allocator, .{ .key = picovdb.coordToKey(origin) });
-        try builder.emitUpper(origin);
-    }
-
-    grid.data_elem_count = builder.dataElems();
-
-    // Pad the data buffer to 16-byte alignment for any following grid.
-    const data_end_bytes = out.data_buffer.items.len;
-    const data_padding = std.mem.alignForward(usize, data_end_bytes, 16) - data_end_bytes;
-    if (data_padding > 0) {
-        const padding = [_]u8{0} ** 16;
-        try out.data_buffer.appendSlice(allocator, padding[0..data_padding]);
-    }
-
-    const stats = Stats{
-        .active_voxels = active_voxels,
-        .surface_voxels = builder.surface_count,
-        .leaf_count = @intCast(out.leaves.items.len - grid.leaf_start),
-        .lower_count = @intCast(out.lowers.items.len - grid.lower_start),
-        .upper_count = @intCast(out.uppers.items.len - grid.upper_start),
-        .index_bounds_min = active_min,
-        .index_bounds_max = active_max,
-    };
-
-    try out.grids.append(allocator, grid);
-    return stats;
 }
 
 const TestMesh = struct {
-    vertices: []f32,
-    triangles: []u32,
+    vertices: []const f32,
+    triangles: []const u32,
+
+    /// Three sides are as long as each other, along the axes.
+    const corner: TestMesh = .{ .vertices = &.{ 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 }, .triangles = &.{ 0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3 } };
+
+    fn deinit(self: *const TestMesh) void {
+        testing.allocator.free(self.vertices);
+        testing.allocator.free(self.triangles);
+    }
 };
 
 /// UV sphere triangle mesh (world units), consistent outward winding.
@@ -799,95 +819,217 @@ fn makeUvSphere(allocator: std.mem.Allocator, center: [3]f32, radius: f32, stack
     };
 }
 
-test "sphere mesh to picovdb matches analytic SDF" {
-    const allocator = std.testing.allocator;
-
-    // World-space sphere; at voxel_size 0.05 the index-space radius is 20.3
-    // voxels. Center is off-lattice to avoid degenerate alignments.
-    const voxel_size: f32 = 0.05;
-    const center = [3]f32{ 0.015, -0.02, 0.01 };
-    const radius: f32 = 1.015;
-    const mesh = try makeUvSphere(allocator, center, radius, 64, 128);
-    defer allocator.free(mesh.vertices);
-    defer allocator.free(mesh.triangles);
-
-    var file_mutable = picovdb.PicoVDBFileMutable.init();
-    defer file_mutable.deinit(allocator);
-
-    const stats = try meshToGrid(allocator, &file_mutable, mesh.vertices, mesh.triangles, .{
-        .voxel_size = voxel_size,
-    });
-
-    // Surface area heuristic: ~4*pi*r^2 voxels per band layer, 2*hw+1 layers.
-    const index_radius = radius / voxel_size;
-    const shell: f64 = 4.0 * std.math.pi * @as(f64, index_radius) * @as(f64, index_radius);
-    try std.testing.expect(@as(f64, @floatFromInt(stats.active_voxels)) > shell * 5);
-    try std.testing.expect(@as(f64, @floatFromInt(stats.active_voxels)) < shell * 9);
-    try std.testing.expect(stats.surface_voxels > 0);
-    try std.testing.expect(stats.upper_count >= 1);
-
-    const buffer = try file_mutable.encode(allocator);
-    defer allocator.free(buffer);
-    const file = try picovdb.PicoVDBFile.fromBytes(buffer);
-    try std.testing.expectEqual(@as(u32, 1), file.header.grid_count);
-    const grid = &file.grids[0];
-
-    // Compare against the analytic sphere SDF over a 3D sample lattice.
-    const hw = picovdb.LEVEL_SET_HALF_WIDTH;
-    const index_center = V3{
-        center[0] / voxel_size,
-        center[1] / voxel_size,
-        center[2] / voxel_size,
-    };
-    var accessor = picovdb.PicoVDBReadAccessor.init(0);
-    var tested: u32 = 0;
-    var x: i32 = -32;
-    while (x <= 32) : (x += 1) {
-        var y: i32 = -32;
-        while (y <= 32) : (y += 1) {
-            var z: i32 = -32;
-            while (z <= 32) : (z += 1) {
-                const p = V3{ @floatFromInt(x), @floatFromInt(y), @floatFromInt(z) };
-                const analytic = @sqrt(dot2(p - index_center)) - index_radius;
-                const result = accessor.getLevelIndex(.{ x, y, z }, grid, &file);
-                const value = file.getGridFloat(grid, result.index);
-
-                // Margins skip voxels near the band boundary, where activation
-                // differs by rasterization epsilon, and near the surface facets.
-                if (analytic > hw + 0.6) {
-                    try std.testing.expectEqual(@as(u32, 0), result.index); // background
-                } else if (analytic < -hw - 0.6) {
-                    try std.testing.expectEqual(@as(u32, 1), result.index); // inside implicit
-                } else if (@abs(analytic) < hw - 0.6) {
-                    // Active band voxel: value tracks the analytic distance
-                    // (tolerance covers facet chord error + f32 rounding).
-                    try std.testing.expect(result.index >= 2);
-                    try std.testing.expectApproxEqAbs(analytic, value, 0.15);
-                }
-                tested += 1;
-            }
-        }
-    }
-    try std.testing.expect(tested > 0);
-
-    // Far away from the mesh there is no root tile: background.
-    var far_accessor = picovdb.PicoVDBReadAccessor.init(0);
-    const far = far_accessor.getLevelIndex(.{ 5000, 5000, 5000 }, grid, &file);
-    try std.testing.expectEqual(@as(u32, 0), far.index);
-    try std.testing.expectEqual(@as(u32, 4), far.level);
+test "a triangle that is a line or a point has a distance too" {
+    const p = splat(.{ 0, 1, 0 });
+    try testing.expectApproxEqAbs(1, Triangles.all(&.{ .{ -1, 0, 0 }, .{ 1, 0, 0 }, .{ 3, 0, 0 } }).distancesSq(p)[0], 1e-6);
+    try testing.expectApproxEqAbs(4, Triangles.all(&.{ .{ 0, 3, 0 }, .{ 0, 3, 0 }, .{ 0, 3, 0 } }).distancesSq(p)[0], 1e-6);
 }
 
-test "degenerate triangle distance falls back to edges" {
-    const p = V3{ 0, 1, 0 };
-    const a = V3{ -1, 0, 0 };
-    const b = V3{ 1, 0, 0 };
-    const c = V3{ 3, 0, 0 }; // collinear with a-b
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), distSqPointTriangle(p, a, b, c), 1e-6);
+test "distances to narrow triangles are exact" {
+    const Exact = @Vector(3, f64);
+    const exact = struct {
+        fn dotOf(a: Exact, b: Exact) f64 {
+            return @reduce(.Add, a * b);
+        }
+
+        fn crossOf(a: Exact, b: Exact) Exact {
+            return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
+        }
+
+        fn distance(corners: [3]Exact, p: Exact) f64 {
+            const normal = crossOf(corners[1] - corners[0], corners[2] - corners[0]);
+            var is_over = true;
+            var least = std.math.inf(f64);
+            for (corners, [3]Exact{ corners[1], corners[2], corners[0] }) |a, b| {
+                const edge = b - a;
+                is_over = is_over and dotOf(crossOf(normal, edge), p - a) >= 0;
+                const along: Exact = @splat(std.math.clamp(dotOf(p - a, edge) / dotOf(edge, edge), 0, 1));
+                const off = p - a - edge * along;
+                least = @min(least, @sqrt(dotOf(off, off)));
+            }
+            return if (is_over) @abs(dotOf(p - corners[0], normal)) / @sqrt(dotOf(normal, normal)) else least;
+        }
+
+        fn expectClose(triangle: Triangle, p: [3]f32) !void {
+            var corners: [3]Exact = undefined;
+            for (&corners, triangle) |*to, corner| to.* = .{ corner[0], corner[1], corner[2] };
+            const actual = @sqrt(Triangles.all(&triangle).distancesSq(splat(p))[0]);
+            try testing.expectApproxEqAbs(distance(corners, .{ p[0], p[1], p[2] }), actual, 2e-3);
+        }
+    };
+    var random: std.Random.DefaultPrng = .init(5);
+    const r = random.random();
+    for (0..4000) |round| {
+        // Up to 70 voxels long, and at last all on one line.
+        const width: f32 = ([_]f32{ 1, 1e-1, 1e-2, 1e-3, 1e-4, 0 })[round % 6];
+        const at = r.float(f32);
+        const on = r.float(f32);
+        var triangle: Triangle = undefined;
+        var p: [3]f32 = undefined;
+        for (&triangle[0], &triangle[1], &triangle[2], &p) |*a, *b, *c, *to| {
+            a.* = 80 + 40 * r.float(f32);
+            b.* = 80 + 40 * r.float(f32);
+            c.* = a.* + at * (b.* - a.*) + width * (r.float(f32) - 0.5);
+            to.* = a.* + on * (b.* - a.*) + 2 * r.float(f32) - 1;
+        }
+        try exact.expectClose(triangle, p);
+    }
+    // The normals of these are so far off that the height above them is wrong.
+    try exact.expectClose(.{ .{ 101.49016, 110.414635, 110.42018 }, .{ 84.356575, 84.86372, 83.39926 }, .{ 97.9002, 105.06184, 104.75939 } }, .{ 90.786606, 93.888176, 94.19876 });
+    try exact.expectClose(.{ .{ 95.998116, 101.407326, 104.13658 }, .{ 119.58998, 115.46803, 82.65953 }, .{ 97.42062, 102.2548, 102.84143 } }, .{ 111.02133, 110.57792, 90.07595 });
+}
+
+/// Compares a grid with the distances to all triangles of a mesh in voxels,
+/// which has to be convex. Returns the mean difference.
+fn expectDistances(mesh: *const Mesh, file: *const picovdb.File, half_width: f32) !f64 {
+    var accessor: picovdb.Accessor = .init(file, &file.grids.items[0]);
+    var box: picovdb.Box = .empty;
+    for (0..mesh.count()) |i| {
+        const first, const last = voxelsNear(&boundsOf(&mesh.get(i)), half_width + 2);
+        box.add(first, last);
+    }
+    var sum: f64 = 0;
+    var count: f64 = 0;
+    var leaves = picovdb.nodesOf(box.min, box.max, 3);
+    while (leaves.next()) |leaf| for (0..64) |row| {
+        const ijk = picovdb.slotOrigin(leaf, @intCast(row * 8), 0, 3);
+        var p = splat(.{ @floatFromInt(ijk[0]), @floatFromInt(ijk[1]), @floatFromInt(ijk[2]) });
+        p[2] += .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+        var least: Eight = @splat(std.math.inf(f32));
+        var is_inside: @Vector(8, bool) = @splat(true);
+        for (0..mesh.count()) |i| {
+            const triangles: Triangles = .all(&mesh.get(i));
+            least = @min(least, triangles.distancesSq(p));
+            is_inside = is_inside & (dot(triangles.normal, minus(p, triangles.corners[0])) < @as(Eight, @splat(0)));
+        }
+        const distances: [8]f32 = @as(Eight, @sqrt(least));
+        const sides: [8]bool = is_inside;
+        for (distances, sides, 0..) |distance, side, z| {
+            const value = accessor.getValue(.{ ijk[0], ijk[1], ijk[2] + @as(i32, @intCast(z)) });
+            if (distance > 1e-4) try testing.expectEqual(side, value < 0);
+            const expected = @min(distance, half_width);
+            // Never nearer than it is, and right up to a voxel.
+            try testing.expect(@abs(value) > expected - 1e-4);
+            try testing.expect(@abs(value) < expected + if (distance <= 1) @as(f32, 1e-4) else 0.3);
+            if (distance >= half_width) continue;
+            sum += @abs(value) - expected;
+            count += 1;
+        }
+    };
+    return sum / count;
+}
+
+test "distances are those to the nearest triangle" {
+    const gpa = testing.allocator;
+    const sphere = try makeUvSphere(gpa, .{ 0.3, -1.2, 126.1 }, 9.4, 10, 16);
+    defer sphere.deinit();
+    for ([_]TestMesh{ sphere, .corner }, [_]f32{ 1, 1.0 / 24.0 }) |mesh, voxel_size| for ([_]f32{ 0.7, 3, 7 }) |half_width| {
+        var file: picovdb.File = .{};
+        defer file.deinit(gpa);
+        const stats = try meshToGrid(gpa, .{}, &file, mesh.vertices, mesh.triangles, .{ .voxel_size = voxel_size, .half_width = half_width });
+        try testing.expect(stats.active_voxels > 500);
+        try testing.expect(try expectDistances(&try .init(mesh.vertices, mesh.triangles, voxel_size), &file, half_width) < 1e-3);
+    };
+}
+
+test "a grid is the same with any number of threads" {
+    const gpa = testing.allocator;
+    const mesh = try makeUvSphere(gpa, .{ 3.3, 4.1, -2.7 }, 21, 120, 90);
+    defer mesh.deinit();
+    try testing.expect(mesh.triangles.len / 3 > RUN);
+    for ([_]picovdb.Format{ .f32, .u8 }) |format| {
+        var one: picovdb.File = .{};
+        defer one.deinit(gpa);
+        _ = try meshToGrid(gpa, .{}, &one, mesh.vertices, mesh.triangles, .{ .voxel_size = 0.7, .format = format });
+        var several: picovdb.File = .{};
+        defer several.deinit(gpa);
+        _ = try meshToGrid(gpa, @import("jobs.zig").threads(4), &several, mesh.vertices, mesh.triangles, .{ .voxel_size = 0.7, .format = format });
+        try @import("file.zig").expectSameFile(&one, &several);
+        var accessor: picovdb.Accessor = .init(&one, &one.grids.items[0]);
+        var voxels = picovdb.nodesOf(@splat(-40), @splat(40), 0);
+        while (voxels.next()) |ijk| {
+            var square: f32 = 0;
+            for (ijk, [3]f32{ 3.3, 4.1, -2.7 }) |v, middle| square += (@as(f32, @floatFromInt(v)) - middle / 0.7) * (@as(f32, @floatFromInt(v)) - middle / 0.7);
+            try testing.expectApproxEqAbs(std.math.clamp(@sqrt(square) - 30, -3, 3), accessor.getValue(ijk), 0.3);
+        }
+    }
+}
+
+test "a large triangle takes only the leaves that are close to it" {
+    const gpa = testing.allocator;
+    const mesh: Mesh = try .init(TestMesh.corner.vertices, TestMesh.corner.triangles, 1.0 / 400.0);
+    var area: Area = .{};
+    defer area.deinit(gpa);
+    const close: Close = try .init(gpa, .{}, &area, &mesh, 3);
+    defer close.deinit(gpa);
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    const stats = try meshToGrid(gpa, .{}, &file, TestMesh.corner.vertices, TestMesh.corner.triangles, .{ .voxel_size = 1.0 / 400.0 });
+    try testing.expect(stats.leaf_count > 7_000);
+    try testing.expect(area.leaves.items.len < stats.leaf_count + stats.leaf_count / 3); // of 125,000 in its box
+}
+
+test "the room between two meshes costs nothing" {
+    const gpa = testing.allocator;
+    var vertices: [2 * 12]f32 = undefined;
+    var triangles: [2 * 12]u32 = undefined;
+    for (0..2) |i| {
+        const away: f32 = if (i == 0) -(1 << 21) else 1 << 21;
+        for (vertices[i * 12 ..][0..12], TestMesh.corner.vertices) |*to, v| to.* = v * 20 + away;
+        for (triangles[i * 12 ..][0..12], TestMesh.corner.triangles) |*to, v| to.* = v + @as(u32, @intCast(i * 4));
+    }
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    const stats = try meshToGrid(gpa, .{}, &file, &vertices, &triangles, .{ .voxel_size = 1 });
+    try testing.expectEqual([3]i32{ -(1 << 21) - 2, -(1 << 21) - 2, -(1 << 21) - 2 }, stats.index_bounds_min);
+    var accessor: picovdb.Accessor = .init(&file, &file.grids.items[0]);
+    for ([_]i32{ -(1 << 21), 1 << 21 }) |away| {
+        try testing.expectEqual(-2, accessor.getValue(.{ away + 2, away + 4, away + 4 }));
+        try testing.expectEqual(2, accessor.getValue(.{ away - 2, away + 4, away + 4 }));
+    }
+    try testing.expectEqual(3, accessor.getValue(.{ 0, 0, 0 }));
+}
+
+test "after an error the file is as it was" {
+    const gpa = testing.allocator;
+    const options: Options = .{ .voxel_size = 1.0 / 10.0 };
+    const mesh: TestMesh = .corner;
+    var before: picovdb.File = .{};
+    defer before.deinit(gpa);
+    _ = try meshToGrid(gpa, .{}, &before, mesh.vertices, mesh.triangles, options);
+    var failures: usize = 0;
+    var fail_at: usize = 0;
+    while (true) : (fail_at += 1) {
+        var file: picovdb.File = .{};
+        defer file.deinit(gpa);
+        _ = try meshToGrid(gpa, .{}, &file, mesh.vertices, mesh.triangles, options);
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_at });
+        if (meshToGrid(failing.allocator(), .{}, &file, mesh.vertices, mesh.triangles, options)) |_| break else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try @import("file.zig").expectSameFile(&before, &file);
+            failures += 1;
+        }
+    }
+    try testing.expect(failures > 20);
 }
 
 test "empty mesh is rejected" {
-    const allocator = std.testing.allocator;
-    var file_mutable = picovdb.PicoVDBFileMutable.init();
-    defer file_mutable.deinit(allocator);
-    try std.testing.expectError(error.EmptyMesh, meshToGrid(allocator, &file_mutable, &.{}, &.{}, .{ .voxel_size = 1 }));
+    const allocator = testing.allocator;
+    var file: picovdb.File = .{};
+    defer file.deinit(allocator);
+    try testing.expectError(error.NoActiveVoxels, meshToGrid(allocator, .{}, &file, &.{}, &.{}, .{ .voxel_size = 1 }));
+}
+
+test "invalid geometry is rejected" {
+    const allocator = testing.allocator;
+    var file: picovdb.File = .{};
+    defer file.deinit(allocator);
+    const triangle = [9]f32{ 0, 0, 0, 1, 0, 0, 0, 1, 0 };
+
+    try testing.expectError(error.TriangleIndexOutOfRange, meshToGrid(allocator, .{}, &file, &triangle, &.{ 0, 1, 3 }, .{ .voxel_size = 1 }));
+
+    // Finite in world units, but past the i32 voxel range once scaled.
+    var far = triangle;
+    far[0] = 1e9;
+    try testing.expectError(error.VertexOutOfRange, meshToGrid(allocator, .{}, &file, &far, &.{ 0, 1, 2 }, .{ .voxel_size = 0.01 }));
 }

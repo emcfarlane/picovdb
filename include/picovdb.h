@@ -1,5 +1,5 @@
 /* C ABI for the PicoVDB library (src/c_api.zig).
- * Struct layouts must stay in sync with src/c_api.zig and stl.ts. */
+ * Struct layouts must stay in sync with src/c_api.zig, stl.ts and edit.ts. */
 #ifndef PICOVDB_H
 #define PICOVDB_H
 
@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 1
+#define PICOVDB_ABI_VERSION 2
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -19,8 +19,23 @@ extern "C" {
 #define PICOVDB_ERROR_NON_FINITE (-4)
 #define PICOVDB_ERROR_BAD_OPTIONS (-5)
 #define PICOVDB_ERROR_TOO_MANY_VOXELS (-6)
+#define PICOVDB_ERROR_BAD_GEOMETRY (-7)
+#define PICOVDB_ERROR_BAD_FILE (-8)
+#define PICOVDB_ERROR_NO_GRID (-9)
+#define PICOVDB_ERROR_UNSUPPORTED (-10)
+#define PICOVDB_ERROR_STOPPED (-11)
+#define PICOVDB_ERROR_IN_USE (-12)
 
-typedef enum { PICOVDB_VALUE_F32 = 0, PICOVDB_VALUE_U8 = 1 } picovdb_value_type;
+/* How distances are stored. */
+typedef enum {
+    PICOVDB_VALUE_F32 = 0,
+    PICOVDB_VALUE_U8 = 1,
+    PICOVDB_VALUE_U16 = 2,
+    PICOVDB_VALUE_F16 = 3
+} picovdb_value_type;
+
+/* The value_type for picovdb_model_open that keeps the one of the file. */
+#define PICOVDB_VALUE_KEEP 0xffffffffu
 
 /* Cheap pre-voxelization pass: triangle count + world bounds. */
 typedef struct {
@@ -29,17 +44,30 @@ typedef struct {
     float bbox_max[3];
 } picovdb_mesh_info;
 
+/* Calls job(work, i) for each i below count, side by side if it can, and returns
+ * once all calls have. dispatch_apply does that. */
+typedef void (*picovdb_run)(void *context, void (*job)(void *work, uint32_t i), void *work, uint32_t count);
+
 typedef struct {
     /* Fail with PICOVDB_ERROR_TOO_MANY_VOXELS if the voxel estimate (mesh bbox
-     * dilated by the narrow band) exceeds this; 0 = unlimited. Peak memory is
-     * roughly 8 bytes per estimated voxel. */
+     * dilated by the narrow band) exceeds this; 0 = unlimited. Peak memory is at
+     * most about 16 bytes per estimated voxel, next to that of the mesh. */
     uint64_t max_voxels;
     float voxels_per_unit; /* grid resolution, voxels per world unit; > 0 */
     float half_width;      /* narrow band half-width in voxels; 0 => 3.0 */
     uint32_t value_type;   /* picovdb_value_type */
     float rotate_deg[3];   /* applied about x, then y, then z; zeros = none */
+    /* How many coarser levels to add at most, each at half the resolution of
+     * the one before. They stop when one is at most 128 voxels across. */
+    uint32_t max_levels;
+    /* Shares the work between threads, as picovdb_set_jobs does. NULL => all of it
+     * is done in the calling thread. The file is the same to the byte. */
+    uint32_t job_count;
+    picovdb_run run;
+    void *context;
 } picovdb_mesh_to_grid_options;
 
+/* Counts of the full resolution. */
 typedef struct {
     uint64_t active_voxels;
     uint64_t surface_voxels;
@@ -67,8 +95,9 @@ void picovdb_free(void *ptr, size_t len);
 
 int32_t picovdb_stl_info(const uint8_t *stl, size_t len, picovdb_mesh_info *out);
 
-/* Rasterize a triangle mesh into an encoded .pvdb narrow-band SDF grid.
- * points are xyz triples (world units), triangles are vertex index triples. */
+/* Turns a closed triangle mesh into an encoded .pvdb narrow-band SDF grid.
+ * points are xyz triples (world units), triangles are vertex index triples.
+ * Distances of up to a voxel are exact. Some further out are off a little. */
 int32_t picovdb_mesh_to_grid(const float *points, uint32_t point_count,
                              const uint32_t *triangles, uint32_t triangle_count,
                              const picovdb_mesh_to_grid_options *opts,
@@ -80,6 +109,355 @@ int32_t picovdb_stl_to_grid(const uint8_t *stl, size_t len,
                             picovdb_buffer *out);
 
 void picovdb_buffer_free(picovdb_buffer *buf);
+
+/* A model is one grid of distances that can be edited. Use it from one thread
+ * at a time. Positions and sizes are in voxels. A call that fails leaves the
+ * model as it was. */
+typedef struct picovdb_model picovdb_model;
+
+/* Opens a grid of a file by its name, or the first one for NULL. Coarser levels
+ * are left out, and all channels are kept. value_type is how the model stores
+ * its distances from then on, also when it is saved: PICOVDB_VALUE_KEEP, or
+ * another one. Open PICOVDB_VALUE_U8 as PICOVDB_VALUE_U16 to sculpt, as a gentle
+ * smooth brush does less than a step of 8 bits. The file's bytes can go once
+ * this returns. */
+int32_t picovdb_model_open(const uint8_t *file, size_t len, const char *name,
+                           uint32_t value_type, picovdb_model **out);
+
+/* A model with nothing in it. half_width is that of the narrow band in voxels;
+ * 0 => 3.0. PICOVDB_VALUE_U16 is the best value_type for most models. */
+int32_t picovdb_model_create(float half_width, uint32_t value_type,
+                             picovdb_model **out);
+
+/* Another model like this one, with nothing to undo. */
+int32_t picovdb_model_copy(const picovdb_model *model, picovdb_model **out);
+
+void picovdb_model_free(picovdb_model *model);
+
+/* Writes models as the grids of one file, in this order, and makes at most
+ * max_levels coarser levels of each. Release *out with picovdb_free. */
+int32_t picovdb_save(const picovdb_model *const *models,
+                     const char *const *names, uint32_t count,
+                     uint32_t max_levels, uint8_t **out, size_t *out_len);
+
+/* Saves models again and again, while they are edited: picovdb_saver_copy takes
+ * a copy, which takes about 10 ms, and picovdb_saver_write makes the file from
+ * it, on any thread. A saver keeps its last file and takes the parts that are
+ * the same from there, so a save after a small edit is quick. It does one call
+ * at a time. */
+typedef struct picovdb_saver picovdb_saver;
+
+int32_t picovdb_saver_create(picovdb_saver **out);
+void picovdb_saver_free(picovdb_saver *saver);
+
+/* Lets picovdb_saver_write share its work, as picovdb_set_jobs does for brushes. */
+void picovdb_saver_set_jobs(picovdb_saver *saver, picovdb_run run, void *context, uint32_t count);
+
+/* Copies models for the next file, with the options of picovdb_save. Call it where
+ * they are edited. They can change or go once this returns. */
+int32_t picovdb_saver_copy(picovdb_saver *saver, const picovdb_model *const *models,
+                           const char *const *names, uint32_t count, uint32_t max_levels);
+
+/* Writes the file of the last copy. *out stays with the saver, until it writes the
+ * next one or is freed. After an error the call can be tried again. Run it and its
+ * jobs at a lower priority than the brushes, or strokes stall while it runs. */
+int32_t picovdb_saver_write(picovdb_saver *saver, const uint8_t **out, size_t *out_len);
+
+typedef enum {
+    PICOVDB_ADD = 0,
+    PICOVDB_CARVE = 1,
+    PICOVDB_PAINT = 2,
+    PICOVDB_SMOOTH = 3,
+    /* Takes the surface along from one end of a dab to the other. */
+    PICOVDB_MOVE = 4
+} picovdb_brush_kind;
+
+typedef struct {
+    uint32_t kind; /* picovdb_brush_kind */
+    /* sRGB, and how much the paint covers: what a paint brush paints, and the
+     * paint of new surface that add and carve make. The others keep the paint
+     * that is there, and a move brush takes it along. */
+    uint8_t color[4];
+    /* How much a smooth brush does in one call, or how much of the way the
+     * surface goes with a move brush, from 0 to 1. The others don't read it. */
+    float strength;
+} picovdb_brush;
+
+/* A ball moved from one point to another, which can be the same. */
+typedef struct {
+    float from[3];
+    float to[3];
+    float radius;
+} picovdb_dab;
+
+/* Applies a brush along some dabs, which act as one shape together. A move brush
+ * takes them one after the other: give it the way since the last call, which can
+ * be at most 256 times the radius. All calls until picovdb_stroke_end are one
+ * step to undo. End a stroke when the hand lifts, as a move brush remembers its
+ * way until then. */
+int32_t picovdb_stroke(picovdb_model *model, const picovdb_brush *brush,
+                       const picovdb_dab *dabs, uint32_t count);
+void picovdb_stroke_end(picovdb_model *model);
+
+/* Edits of a whole model. Each call ends the stroke, and is one step to undo if it
+ * changes anything. */
+
+typedef enum {
+    PICOVDB_UNION = 0,     /* what is in either of them */
+    PICOVDB_SUBTRACT = 1,  /* what is in the model and not in the other one */
+    PICOVDB_INTERSECT = 2  /* what is in both */
+} picovdb_combine_op;
+
+/* Where the other model goes: it is scaled, then turned, then moved. Its values
+ * stay as they are if it is only moved by whole voxels and turned by quarters.
+ * Otherwise they are taken from between its voxels. */
+typedef struct {
+    float scale;       /* the same along all axes; > 0 */
+    float rotation[4]; /* a quaternion with a length of 1: x, y, z, w */
+    float move[3];     /* voxels */
+} picovdb_placement;
+
+/* Joins a model with another one, which can be the same. NULL leaves the other
+ * one where it is. To turn a model, join it to one with nothing in it. A voxel
+ * has the paint and the channels of the model that gave it its surface, so a cut
+ * shows the paint of the one that cuts. A channel that only the other model has is
+ * left out: add it with picovdb_channel first. */
+int32_t picovdb_combine(picovdb_model *model, const picovdb_model *other,
+                        const picovdb_placement *placement, uint32_t op);
+
+typedef struct picovdb_shape picovdb_shape;
+
+/* Fills the distances from the surface in voxels, negative inside, at
+ * origin + step * (x, y, z) for x, y and z from 0 to 7. z counts fastest. They can
+ * be too near to zero but not too far from it, as the library leaves out what is
+ * far from the surface. The jobs of picovdb_set_jobs call this side by side. It
+ * must not use the model. Return 0, or something else to stop: the edit then does
+ * nothing, and returns PICOVDB_ERROR_STOPPED. */
+typedef int32_t (*picovdb_distances)(const picovdb_shape *shape, const float origin[3],
+                                     float step, float out[512]);
+
+struct picovdb_shape {
+    picovdb_distances distances;
+    void *context; /* for your function, as are the args */
+    float args[8];
+    /* A box that the surface is in. Further out the function isn't asked. It can be
+     * infinite, but not for PICOVDB_UNION. */
+    float min[3];
+    float max[3];
+};
+
+picovdb_shape picovdb_sphere(const float center[3], float radius);
+/* half is half the size along each axis. The radius makes the edges round, and
+ * adds to that. */
+picovdb_shape picovdb_box(const float center[3], const float half[3], float radius);
+/* A ball moved from one point to another. */
+picovdb_shape picovdb_capsule(const float from[3], const float to[3], float radius);
+/* Its ends are flat. */
+picovdb_shape picovdb_cylinder(const float from[3], const float to[3], float radius);
+
+/* Joins a model with a shape. The surface that it makes gets this color, with how
+ * much the paint covers at the end. */
+int32_t picovdb_combine_shape(picovdb_model *model, const picovdb_shape *shape,
+                              const uint8_t color[4], uint32_t op);
+
+/* Moves all of the surface out by so many voxels, or in if it is below zero. Edges
+ * get round where they move away from. Each part of the surface takes the paint and
+ * the channels that are nearest to where it came from. To hollow a model, take a
+ * smaller copy off it. More than 8 voxels take several rounds. */
+int32_t picovdb_offset(picovdb_model *model, float amount);
+
+/* The same edits, and the import of a mesh, with distances that a kernel works out
+ * on a GPU: those in wgsl/fill_*.wgsl, or their translation. The library finds the
+ * leaves that need some and hands them out in batches, some regions at a time. It
+ * takes the distances back, and does all the rest.
+ *
+ *     picovdb_fill *fill;
+ *     picovdb_fill_batch batch;
+ *     picovdb_fill_offset(model, 2, &fill);
+ *     while (picovdb_fill_next(fill, 4096, &batch) == 1) {
+ *         // run the kernel
+ *         picovdb_fill_put(fill, distances);
+ *     }
+ *     picovdb_fill_finish(fill);
+ *     picovdb_fill_free(fill);
+ *
+ * Two batches can be out at once, so that the GPU works on one while the library
+ * takes the distances of the other. ts/gpu/fill.ts does that.
+ *
+ * Calls that change one of the models fail with PICOVDB_ERROR_IN_USE until the fill
+ * is freed, and neither can be freed before it. */
+typedef struct picovdb_fill picovdb_fill;
+
+typedef enum {
+    PICOVDB_FILL_OFFSET = 0, /* wgsl/fill_offset.wgsl */
+    PICOVDB_FILL_PLACE = 1,  /* wgsl/fill_place.wgsl */
+    PICOVDB_FILL_MESH = 2,   /* wgsl/fill_mesh.wgsl */
+} picovdb_fill_kernel;
+
+typedef struct {
+    const void *data;
+    size_t len;
+} picovdb_bytes;
+
+/* The bytes are good until the next call for the fill. */
+typedef struct {
+    uint32_t kernel; /* picovdb_fill_kernel */
+    uint32_t leaf_count;
+    uint32_t result_count; /* of these leaves, which come first, it wants distances */
+    uint32_t pass_count;   /* how often to run the passes of the kernel */
+    /* Another number than that of the batch before if the arrays changed. */
+    uint32_t source;
+    picovdb_bytes params; /* PicoVDBFillBatch in wgsl/gen/fill.wgsl */
+    picovdb_bytes leaves; /* PicoVDBFillLeaf for each leaf */
+    /* What the kernel reads: the arrays of a grid as in picovdb_array, or the
+     * points, the triangles and the close triangles of a mesh. */
+    picovdb_bytes arrays[6];
+} picovdb_fill_batch;
+
+int32_t picovdb_fill_offset(picovdb_model *model, float amount, picovdb_fill **out);
+int32_t picovdb_fill_combine(picovdb_model *model, picovdb_model *other,
+                             const picovdb_placement *placement, uint32_t op,
+                             picovdb_fill **out);
+
+/* The half_width can be up to 16 here. The bytes can go once these return. */
+int32_t picovdb_fill_mesh(const float *points, uint32_t point_count,
+                          const uint32_t *triangles, uint32_t triangle_count,
+                          const picovdb_mesh_to_grid_options *opts, picovdb_fill **out);
+int32_t picovdb_fill_stl(const uint8_t *stl, size_t len,
+                         const picovdb_mesh_to_grid_options *opts, picovdb_fill **out);
+
+/* Returns 1 for a batch, 0 if there are no more, or an error. It has at most so
+ * many leaves, unless a single region has more. It also returns 0 if there may be
+ * more once the batches that are out have their distances: then put them, and call
+ * it again. */
+int32_t picovdb_fill_next(picovdb_fill *fill, uint32_t most_leaves, picovdb_fill_batch *out);
+
+/* Takes the distances of the first batch that is out: 512 for each leaf, z counts
+ * fastest. PICOVDB_FILL_MESH gives the squares of them, and the library finds the
+ * sides. */
+int32_t picovdb_fill_put(picovdb_fill *fill, const float *distances);
+
+/* Changes the model, which is one step to undo. Without it nothing changes. */
+int32_t picovdb_fill_finish(picovdb_fill *fill);
+
+/* Takes its place for a mesh: gives the file, as picovdb_mesh_to_grid does. */
+int32_t picovdb_fill_encode(picovdb_fill *fill, uint32_t max_levels, picovdb_buffer *out);
+
+void picovdb_fill_free(picovdb_fill *fill);
+
+/* Gives points of the surface a color, from where they are in voxels and which way
+ * the surface faces there. A color is sRGB, and how much of what is below it
+ * covers. Jobs call this side by side. Return 0, or something else to stop. */
+typedef int32_t (*picovdb_colors)(void *context, uint32_t count, const float (*points)[3],
+                                  const float (*normals)[3], uint8_t (*out)[4]);
+
+typedef struct {
+    picovdb_colors colors;
+    void *context; /* for your function */
+} picovdb_paint_source;
+
+/* Paint all of the surface: as a function says, with one color, or with an image.
+ * That is sRGB with alpha, row by row from the top. It is projected along each
+ * axis, and repeats every `size` voxels from left to right. Its top is up (+y) on
+ * the sides, and to the back (-z) on faces up and down. */
+int32_t picovdb_paint(picovdb_model *model, const picovdb_paint_source *paint);
+int32_t picovdb_paint_color(picovdb_model *model, const uint8_t color[4]);
+int32_t picovdb_paint_image(picovdb_model *model, const uint8_t (*pixels)[4],
+                            uint32_t width, uint32_t height, float size);
+
+typedef enum {
+    PICOVDB_NOW = 0,
+    PICOVDB_BEFORE_STROKE = 1 /* the same as now if no stroke is open */
+} picovdb_when;
+
+typedef struct {
+    float distance;    /* along the ray, in voxels */
+    int32_t voxel[3];  /* whose cell the surface passes through there */
+    uint32_t surface;  /* its index, for the colors and the channels */
+    float normal[3];   /* out of the surface, with a length of 1 */
+} picovdb_hit;
+
+/* Finds the first surface along a ray, no further than so many voxels, such as
+ * what is under the pointer. The direction can have any length but 0. A brush
+ * that adds should follow the surface from before its stroke (picovdb_when), or
+ * it climbs up what it adds. A ray that starts behind the surface hits where it
+ * comes to it. Returns 1, or 0 if there is nothing, or an error. */
+int32_t picovdb_trace(const picovdb_model *model, const float origin[3],
+                      const float direction[3], float max_distance,
+                      uint32_t when, picovdb_hit *out);
+
+/* Return 1, or 0 if there is nothing to undo or redo, or an error. Both end the
+ * stroke. */
+int32_t picovdb_undo(picovdb_model *model);
+int32_t picovdb_redo(picovdb_model *model);
+
+/* Numbers of strokes, 1 for the first one that changes the model. So
+ * current - oldest can be undone, and newest - current redone. For an app that
+ * keeps its own list of what to undo: a stroke that changes nothing leaves
+ * current as it was, and one that goes over the undo limit raises oldest. */
+typedef struct {
+    uint32_t oldest;  /* the last one that can't be undone any more, or 0 */
+    uint32_t current; /* the last one that is done */
+    uint32_t newest;  /* the last one that can be redone */
+} picovdb_history;
+
+void picovdb_get_history(const picovdb_model *model, picovdb_history *out);
+
+/* The most bytes that steps to undo may take. The oldest go first, once a stroke
+ * ends. It is 64 MiB to begin with. */
+void picovdb_set_undo_limit(picovdb_model *model, size_t bytes);
+
+/* Lets arrays that are nearly full grow. Returns 1 if one did, and 0 if all have
+ * enough room. An array that is full grows in the middle of a stroke,
+ * which moves all of it and may take 30 ms. Call this between strokes, when there
+ * is time, and that hardly ever happens. The changes have the whole array then. */
+int32_t picovdb_make_room(picovdb_model *model);
+
+/* Lets smooth, move and the edits of whole models share their work between threads
+ * of the program: at most count jobs at a time, such as one for each core. The
+ * library starts no threads of its own. A NULL run, as at first, does all work in
+ * the calling thread. The results are the same to the byte. */
+void picovdb_set_jobs(picovdb_model *model, picovdb_run run, void *context, uint32_t count);
+
+/* The arrays of a model, which shaders read. Those of further channels follow. */
+typedef enum {
+    PICOVDB_GRIDS = 0,
+    PICOVDB_ROOTS = 1,
+    PICOVDB_UPPERS = 2,
+    PICOVDB_LOWERS = 3,
+    PICOVDB_LEAVES = 4,
+    PICOVDB_VALUES = 5 /* and then the colors */
+} picovdb_array;
+
+/* Finds the channel of surface voxels with a name, or adds it. New surface gets
+ * the bytes in fill: `components` numbers of the value_type. The data is in the
+ * order of the surface indices. You can write to it, but such a write isn't part
+ * of a step to undo, nor of the changes below. */
+int32_t picovdb_channel(picovdb_model *model, const char *name,
+                        uint32_t value_type, uint32_t components,
+                        const void *fill, uint32_t *out_array);
+
+/* Returns NULL if there is no such array. An array moves when it grows, so ask
+ * again after each call that changes the model. */
+void *picovdb_get_array(picovdb_model *model, uint32_t array, size_t *out_len);
+
+/* Bytes of an array. */
+typedef struct {
+    uint32_t array;
+    size_t offset;
+    size_t len;
+} picovdb_range;
+
+/* What changed in the arrays since the last call, to copy to the GPU. At first,
+ * and after an array grew, that is all of it. Returns how many ranges there are.
+ * If that is `capacity`, there may be more: call again. */
+uint32_t picovdb_take_changes(picovdb_model *model, picovdb_range *out,
+                              uint32_t capacity);
+
+/* The 128^3 regions whose shape changed since the last call, by their first
+ * voxels. Returns how many, as above. */
+uint32_t picovdb_take_changed_regions(picovdb_model *model, int32_t (*out)[3],
+                                      uint32_t capacity);
 
 /* Static string, never freed. */
 const char *picovdb_error_string(int32_t code);

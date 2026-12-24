@@ -10,7 +10,17 @@ pub fn build(b: *std.Build) void {
     const mod = b.addModule("picovdb", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        .optimize = optimize,
     });
+
+    // NanoVDB's C accessors, for reading .nvdb files.
+    const pnanovdb = b.addTranslateC(.{
+        .root_source_file = openvdb.path("nanovdb/nanovdb/PNanoVDB.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    pnanovdb.defineCMacro("PNANOVDB_C", "1");
+    pnanovdb.defineCMacro("PNANOVDB_BUF_BOUNDS_CHECK", "1");
 
     const exe = b.addExecutable(.{
         .name = "picovdb",
@@ -20,13 +30,10 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "picovdb", .module = mod },
+                .{ .name = "pnanovdb", .module = pnanovdb.createModule() },
             },
         }),
     });
-
-    // Configure NanoVDB headers
-    exe.root_module.addIncludePath(openvdb.path("nanovdb/nanovdb"));
-    exe.root_module.link_libc = true;
 
     b.installArtifact(exe);
 
@@ -37,65 +44,22 @@ pub fn build(b: *std.Build) void {
 
     run_cmd.step.dependOn(b.getInstallStep());
 
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
-
-    const mod_tests = b.addTest(.{
-        .root_module = mod,
-    });
-
-    const run_mod_tests = b.addRunArtifact(mod_tests);
-
-    const exe_tests = b.addTest(.{
-        .root_module = exe.root_module,
-    });
-
-    // Add NanoVDB headers and C library for tests
-    exe_tests.root_module.addIncludePath(openvdb.path("nanovdb/nanovdb"));
-    exe_tests.root_module.link_libc = true;
-
-    // A run step that will run the second test executable.
-    const run_exe_tests = b.addRunArtifact(exe_tests);
-
-    const c_api_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/c_api.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true, // c_api uses std.heap.c_allocator on native
-            .imports = &.{
-                .{ .name = "picovdb", .module = mod },
-            },
-        }),
-    });
-    const run_c_api_tests = b.addRunArtifact(c_api_tests);
+    run_cmd.addPassthruArgs();
 
     const test_step = b.step("test", "Run tests");
-    test_step.dependOn(&run_mod_tests.step);
-    test_step.dependOn(&run_exe_tests.step);
-    test_step.dependOn(&run_c_api_tests.step);
+    for ([_]*std.Build.Module{ mod, exe.root_module, cApi(b, target, optimize) }) |module| {
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
+    }
 
-    // WASM build of the C API (consumed by stl.ts).
+    // WASM build of the C API (consumed by stl.ts and edit.ts).
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,
+        .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
     });
     const wasm = b.addExecutable(.{
         .name = "picovdb",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/c_api.zig"),
-            .target = wasm_target,
-            .optimize = .ReleaseSmall,
-            .single_threaded = true, // std.heap.wasm_allocator requires it
-            .imports = &.{
-                .{ .name = "picovdb", .module = b.createModule(.{
-                    .root_source_file = b.path("src/root.zig"),
-                    .target = wasm_target,
-                    .optimize = .ReleaseSmall,
-                }) },
-            },
-        }),
+        .root_module = cApi(b, wasm_target, .ReleaseSmall),
     });
     wasm.entry = .disabled; // library, no _start
     wasm.rdynamic = true; // keep `export fn` symbols
@@ -105,10 +69,7 @@ pub fn build(b: *std.Build) void {
     }).step);
 
     // Apple static libs -> PicoVDB.xcframework (macOS host only).
-    const xc_out = b.getInstallPath(.prefix, "PicoVDB.xcframework");
-    const xc_rm = b.addSystemCommand(&.{ "rm", "-rf", xc_out });
     const xcodebuild = b.addSystemCommand(&.{ "xcodebuild", "-create-xcframework" });
-    xcodebuild.step.dependOn(&xc_rm.step);
     const apple_slices = [_]std.Target.Query{
         // The `zig build-lib -target aarch64-ios` CLI mis-tags Mach-O as macOS;
         // an explicit os_version_min here makes LC_BUILD_VERSION correct.
@@ -124,19 +85,7 @@ pub fn build(b: *std.Build) void {
         // symbol-table size and member-name length.
         const obj = b.addObject(.{
             .name = "picovdb",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/c_api.zig"),
-                .target = slice_target,
-                .optimize = .ReleaseFast,
-                .link_libc = true,
-                .imports = &.{
-                    .{ .name = "picovdb", .module = b.createModule(.{
-                        .root_source_file = b.path("src/root.zig"),
-                        .target = slice_target,
-                        .optimize = .ReleaseFast,
-                    }) },
-                },
-            }),
+            .root_module = cApi(b, slice_target, .ReleaseFast),
         });
         const libtool = b.addSystemCommand(&.{ "libtool", "-static", "-o" });
         const lib = libtool.addOutputFileArg("libpicovdb.a");
@@ -146,7 +95,29 @@ pub fn build(b: *std.Build) void {
         xcodebuild.addArg("-headers");
         xcodebuild.addDirectoryArg(b.path("include"));
     }
-    xcodebuild.addArgs(&.{ "-output", xc_out });
+    xcodebuild.addArg("-output");
+    const xcframework = xcodebuild.addOutputDirectoryArg("PicoVDB.xcframework");
     const xc_step = b.step("xcframework", "Build PicoVDB.xcframework (macOS host only)");
-    xc_step.dependOn(&xcodebuild.step);
+    xc_step.dependOn(&b.addInstallDirectory(.{
+        .source_dir = xcframework,
+        .install_dir = .prefix,
+        .install_subdir = "PicoVDB.xcframework",
+    }).step);
+}
+
+/// The C API, with the library under it.
+fn cApi(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    const is_wasm = target.result.cpu.arch.isWasm();
+    return b.createModule(.{
+        .root_source_file = b.path("src/c_api.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = if (is_wasm) null else true, // std.heap.c_allocator requires it
+        .single_threaded = if (is_wasm) true else null, // std.heap.wasm_allocator requires it
+        .imports = &.{.{ .name = "picovdb", .module = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+        }) }},
+    });
 }

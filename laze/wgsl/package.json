@@ -1,0 +1,8 @@
+{
+  "$schema": "laze:schema",
+  "$package": "picovdb:wgsl",
+  "$use": { "gen": "laze:generator" },
+  "params": { "$type": "interface",
+    "prefix": { "$type": "string", "$doc": "What the name of each struct starts with, and in capitals each constant." } },
+  "wgsl": { "$type": "world", "imports": ["gen.input", "params"], "exports": ["gen.generator"] }
+}

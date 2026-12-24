@@ -1,0 +1,959 @@
+//! Coarser levels of a grid, each with half the resolution of the one before.
+//! Sample i of a level lies on sample 2i of the finer one.
+//!
+//! Each region of a level is made from the finer grid alone, so they can be
+//! made side by side. Values that need others around them have a margin of
+//! leaves for that, and come out as if all of the level was there.
+
+const std = @import("std");
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
+const picovdb = @import("picovdb.zig");
+const color = @import("color.zig");
+const codecs = @import("codec.zig");
+const areas = @import("area.zig");
+const bands = @import("band.zig");
+const jobs_file = @import("jobs.zig");
+const regions = @import("regions.zig");
+const Jobs = jobs_file.Jobs;
+const Area = areas.Area;
+const Block = areas.Block;
+const Eight = areas.Eight;
+const Part = regions.Part;
+const Reach = bands.Reach;
+const Planes = codecs.Planes;
+const Codec = codecs.Codec;
+const Error = picovdb.Builder.Error;
+
+/// A grid that is at most this many voxels across gets no coarser level.
+pub const SMALLEST = 128;
+
+/// Adds coarser levels to every grid of a file that has none, until they are
+/// small or there are max_levels of them. Jobs that run side by side allocate
+/// too, so `gpa` has to allow that. After an error the file is as it was.
+pub fn addLevels(gpa: Allocator, jobs: Jobs, file: *picovdb.File, max_levels: u32) Error!void {
+    return addLevelsAbove(gpa, jobs, file, max_levels, SMALLEST);
+}
+
+/// The same for grids that are more than `smallest` voxels across.
+pub fn addLevelsAbove(gpa: Allocator, jobs: Jobs, file: *picovdb.File, max_levels: u32, smallest: i64) Error!void {
+    const before = file.*; // for the sizes of its arrays
+    errdefer file.takeBack(gpa, &before);
+    // The next level of every grid, then the one after that, as in a file
+    // that was read.
+    var first: usize = 0;
+    for (0..max_levels) |_| {
+        const end = file.grids.items.len;
+        if (first == end) break;
+        for (first..end) |i| {
+            const fine = file.grids.items[i]; // a copy, as the array grows
+            if (fine.coarser != picovdb.NONE or across(&fine) <= smallest) continue;
+            const next = std.math.cast(u32, file.grids.items.len) orelse return error.GridTooLarge;
+            try file.grids.ensureUnusedCapacity(gpa, 1);
+            file.grids.appendAssumeCapacity(try coarsen(gpa, jobs, file, &fine, i) orelse continue);
+            file.grids.items[i].coarser = next;
+        }
+        first = end;
+    }
+}
+
+/// The longest side of a grid, in voxels.
+fn across(grid: *const picovdb.Grid) i64 {
+    var longest: i64 = 0;
+    for (grid.bounds_min, grid.bounds_max) |min, max| longest = @max(longest, @as(i64, max) - min + 1);
+    return longest;
+}
+
+/// Adds the nodes and values of a grid at half the resolution. Returns null
+/// if nothing would be left of it, or if the narrow band is too narrow.
+fn coarsen(gpa: Allocator, jobs: Jobs, file: *picovdb.File, fine: *const picovdb.Grid, index: usize) Error!?picovdb.Grid {
+    const values: picovdb.Values = .of(fine);
+    const is_distance = values.kind == .distance;
+    // Two samples with the surface between them must both be in the band.
+    if (is_distance and @min(fine.outside, -fine.inside) <= 2) return null;
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var channels: std.ArrayList(picovdb.Channel) = .empty;
+    for (file.channels.items) |channel| if (channel.grid == index) try channels.append(arena, channel);
+
+    // The samples fill half of the band.
+    const limit = @max(fine.outside, -fine.inside);
+    const reach: Reach = if (is_distance) .of(limit, limit / 2) else .{ .voxels = 1, .passes = 0 };
+    const origins = try regionsOf(arena, file, fine, reach.voxels);
+    const parts = try regions.partsOf(gpa, origins);
+    defer regions.free(gpa, parts);
+    const carried = try arena.alloc(Carried, parts.len);
+    for (carried) |*own| {
+        own.* = .{ .channels = try arena.alloc(std.ArrayList(u8), channels.items.len) };
+        @memset(own.channels, .empty);
+    }
+    defer for (carried) |*own| own.deinit(gpa);
+    const lanes = try arena.alloc(Lane, jobs.count);
+    @memset(lanes, .{ .fine = .init(file, fine) });
+    defer for (lanes) |*lane| lane.area.deinit(gpa);
+    jobs.each(parts.len, 1, Maker{ .gpa = gpa, .file = file, .fine = fine, .channels = channels.items, .reach = reach, .parts = parts, .carried = carried, .lanes = lanes });
+
+    const box = try regions.boxOf(parts);
+    if (box.min[0] > box.max[0]) return null;
+    // Without an inside every part of the surface was thinner than a voxel.
+    if (is_distance) for (parts) |*part| {
+        if (part.any_inside) break;
+    } else return null;
+
+    var builder: picovdb.Builder = try .init(gpa, file, values, box.min, box.max);
+    builder.grid.value_scale = fine.value_scale; // not rounded again
+    const first_value = try builder.nextValue();
+    try regions.join(&builder, parts, Sides{ .fine = &lanes[0].fine });
+    if (fine.colors != picovdb.NONE) {
+        var colors = try builder.paint();
+        for (carried) |*own| {
+            @memcpy(colors[0..own.colors.items.len], own.colors.items);
+            colors = colors[own.colors.items.len..];
+        }
+    }
+    for (channels.items, 0..) |*from, i| {
+        var channel = try from.like(gpa, file.grids.items.len, first_value);
+        errdefer channel.deinit(gpa);
+        for (carried) |*own| try channel.data.appendSlice(gpa, own.channels[i].items);
+        try file.channels.append(gpa, channel);
+    }
+    return builder.grid;
+}
+
+/// The regions of a level that may have values.
+fn regionsOf(arena: Allocator, file: *const picovdb.File, fine: *const picovdb.Grid, reach: i32) Error![]const [3]i32 {
+    var found: std.AutoArrayHashMapUnmanaged([3]i32, void) = .empty;
+    for (file.roots.items[fine.upper_start..][0..fine.upper_count], file.uppers.items[fine.upper_start..][0..fine.upper_count]) |root, *upper| {
+        const origin = picovdb.keyToCoord(root.key);
+        // So that no place of a voxel overflows.
+        for (origin) |v| if (v < -1 << 30 or v >= 1 << 30) return error.GridTooLarge;
+        for (&upper.words, 0..) |word, w| {
+            var bits = word.value; // children and constant values
+            while (bits != 0) : (bits &= bits - 1) {
+                const at = half(picovdb.slotOrigin(origin, @intCast(w * 32 + @ctz(bits)), 7, 5));
+                var near = picovdb.nodesOf(.{ at[0] - reach, at[1] - reach, at[2] - reach }, .{ at[0] + 63 + reach, at[1] + 63 + reach, at[2] + 63 + reach }, 7);
+                while (near.next()) |region| try found.put(arena, region, {});
+            }
+        }
+    }
+    return found.keys();
+}
+
+fn half(ijk: [3]i32) [3]i32 {
+    return .{ ijk[0] >> 1, ijk[1] >> 1, ijk[2] >> 1 };
+}
+
+fn twice(ijk: [3]i32) [3]i32 {
+    return .{ ijk[0] * 2, ijk[1] * 2, ijk[2] * 2 };
+}
+
+/// Which voxels of the level are inside, going by the finer grid.
+const Sides = struct {
+    fine: *picovdb.Accessor,
+
+    pub fn isInside(self: Sides, ijk: [3]i32) bool {
+        return self.fine.getValue(twice(ijk)) < 0;
+    }
+};
+
+/// What the voxels of a region have besides their values.
+const Carried = struct {
+    colors: std.ArrayList(picovdb.Color) = .empty,
+    channels: []std.ArrayList(u8),
+
+    fn deinit(self: *Carried, gpa: Allocator) void {
+        self.colors.deinit(gpa);
+        for (self.channels) |*channel| channel.deinit(gpa);
+    }
+};
+
+/// What a job keeps from region to region.
+const Lane = struct {
+    fine: picovdb.Accessor,
+    /// The leaves of the region, and those around it that its values come from.
+    /// `rest` is 1 for voxels with a value of their own, and else 0.
+    area: Area = .{},
+};
+
+/// Makes regions of a level.
+const Maker = struct {
+    gpa: Allocator,
+    file: *const picovdb.File,
+    fine: *const picovdb.Grid,
+    channels: []const picovdb.Channel,
+    reach: Reach,
+    parts: []Part,
+    carried: []Carried,
+    lanes: []Lane,
+
+    pub fn run(self: Maker, lane: usize, first: usize, end: usize) void {
+        for (self.parts[first..end], self.carried[first..end]) |*part, *carried| self.make(&self.lanes[lane], part, carried) catch {
+            part.failed = true;
+        };
+    }
+
+    fn make(self: *const Maker, lane: *Lane, part: *Part, carried: *Carried) Allocator.Error!void {
+        const format: picovdb.Format = @fromBackingInt(@intCast(self.fine.format));
+        const kind: picovdb.Kind = @fromBackingInt(@intCast(self.fine.kind));
+        lane.area.clearRetainingCapacity();
+        switch (format) {
+            _ => unreachable,
+            inline else => |f| if (kind == .distance) try self.makeDistances(f, lane, part) else try self.makeDensities(f, lane, part),
+        }
+        try self.carry(lane, part, carried);
+    }
+
+    fn makeDistances(self: *const Maker, comptime f: picovdb.Format, lane: *Lane, part: *Part) Allocator.Error!void {
+        const area = &lane.area;
+        const codec: Codec(f) = .init(self.fine);
+        const limit = @max(codec.outside, -codec.inside);
+        try self.findLeaves(lane, part.origin);
+        if (area.leaves.items.len == 0) return;
+        try area.reserve(self.gpa);
+        for (area.leaves.items, area.values.items, area.rest.items) |*place, *values, *is_sample| {
+            takeSamples(f, &codec, &lane.fine, place.leaf, limit, values, is_sample);
+            area.findAround(place, Sides{ .fine = &lane.fine });
+        }
+        try bands.widen(self.gpa, area, limit, self.reach.passes);
+
+        const planes = try self.gpa.alloc(Planes, area.leaves.items.len);
+        defer self.gpa.free(planes);
+        for (planes, area.values.items, 0..) |*to, *values, block| to.* = codec.pack(values, values, regions.storedIn(f, area, block)).planes;
+        try part.fill(f, self.gpa, area, planes, true, Sides{ .fine = &lane.fine });
+    }
+
+    /// Lists the leaves that may have values in the band.
+    fn findLeaves(self: *const Maker, lane: *Lane, origin: [3]i32) Allocator.Error!void {
+        const margin = self.reach.margin();
+        const first: [3]i32 = .{ origin[0] - margin, origin[1] - margin, origin[2] - margin };
+        const last: [3]i32 = .{ origin[0] + 127 + margin, origin[1] + 127 + margin, origin[2] + 127 + margin };
+        const Add = struct {
+            gpa: Allocator,
+            area: *Area,
+            first: [3]i32,
+            last: [3]i32,
+            reach: i32,
+
+            pub fn visit(own: @This(), leaf: FineLeaf) Allocator.Error!void {
+                var samples: [8]u64 = leaf.active;
+                for (&samples, 0..) |*plane, x| plane.* &= if (x & 1 == 0) 0x0055_0055_0055_0055 else 0;
+                var box: picovdb.Box = .empty;
+                box.addVoxels(leaf.origin, &samples);
+                if (box.min[0] > box.max[0]) return;
+                var low = half(box.min);
+                var high = half(box.max);
+                for (&low, &high, own.first, own.last) |*from, *to, min, max| {
+                    from.* = @max(from.* - own.reach, min);
+                    to.* = @min(to.* + own.reach, max);
+                    if (from.* > to.*) return;
+                }
+                var leaves = picovdb.nodesOf(low, high, 3);
+                while (leaves.next()) |at| {
+                    if (own.area.blockAt(at) == Area.NOTHING) try own.area.add(own.gpa, at, true);
+                }
+            }
+        };
+        // Samples from further out have no part in the region.
+        try self.eachFineLeaf(lane, first, last, Add{ .gpa = self.gpa, .area = &lane.area, .first = first, .last = last, .reach = self.reach.voxels });
+    }
+
+    const FineLeaf = struct {
+        origin: [3]i32,
+        /// Null if all of it has the value with this index.
+        leaf: ?*const picovdb.Leaf,
+        value: u32,
+        active: [8]u64,
+    };
+
+    /// Calls `visitor.visit` for each leaf of the finer grid that has values near
+    /// a box of the level. A constant slot with a value counts as leaves.
+    fn eachFineLeaf(self: *const Maker, lane: *Lane, first: [3]i32, last: [3]i32, visitor: anytype) Allocator.Error!void {
+        // A value of a level has some from the voxels around it.
+        const low = [3]i32{ first[0] * 2 - 1, first[1] * 2 - 1, first[2] * 2 - 1 };
+        const high = [3]i32{ last[0] * 2 + 1, last[1] * 2 + 1, last[2] * 2 + 1 };
+        var near = picovdb.nodesOf(low, high, 7);
+        while (near.next()) |region| {
+            const tile = lane.fine.get(region);
+            const lower = if (lane.fine.lower == picovdb.NONE) null else &self.file.lowers.items[lane.fine.lower];
+            if (lower == null and tile < 2) continue;
+            for (0..128) |w| {
+                var bits = if (lower) |node| node.words[w].value else ~@as(u32, 0);
+                while (bits != 0) : (bits &= bits - 1) {
+                    const origin = picovdb.slotOrigin(region, @intCast(w * 32 + @ctz(bits)), 3, 4);
+                    if (!Area.isIn(origin, low, high)) continue;
+                    const value = lane.fine.get(origin);
+                    const leaf = if (lane.fine.leaf == picovdb.NONE) null else &self.file.leaves.items[lane.fine.leaf];
+                    try visitor.visit(.{ .origin = origin, .leaf = leaf, .value = value, .active = if (leaf) |own| codecs.storedOf(own) else @splat(~@as(u64, 0)) });
+                }
+            }
+        }
+    }
+
+    /// Adds what fog there is in the region: the mean of each voxel and its
+    /// neighbors, which count half as much per axis. This keeps the total.
+    fn makeDensities(self: *const Maker, comptime f: picovdb.Format, lane: *Lane, part: *Part) Allocator.Error!void {
+        const area = &lane.area;
+        const codec: Codec(f) = .init(self.fine);
+        const last: [3]i32 = .{ part.origin[0] + 127, part.origin[1] + 127, part.origin[2] + 127 };
+        try self.eachFineLeaf(lane, part.origin, last, Spread(f){ .gpa = self.gpa, .file = self.file, .fine = self.fine, .codec = codec, .area = area, .region = part.origin });
+
+        const planes = try self.gpa.alloc(Planes, area.leaves.items.len);
+        defer self.gpa.free(planes);
+        try area.next.resize(self.gpa, area.leaves.items.len);
+        for (planes, area.values.items, area.rest.items, 0..) |*to, *values, *has_value, block| {
+            const stored = regions.storedIn(f, area, block);
+            var count: usize = 0;
+            to.* = .outside;
+            for (values, has_value, 0..) |value, is_active, n| {
+                if (is_active == 0) continue;
+                to.stored[n >> 6] |= @as(u64, 1) << @intCast(n & 63);
+                stored[count] = codec.values.store(f, 1, .{value})[0];
+                count += 1;
+            }
+        }
+        try part.fill(f, self.gpa, area, planes, false, Sides{ .fine = &lane.fine }); // densities have no surface
+    }
+
+    /// Gives the voxels of the region what the finer grid has for them.
+    fn carry(self: *const Maker, lane: *Lane, part: *const Part, carried: *Carried) Allocator.Error!void {
+        const is_painted = self.fine.colors != picovdb.NONE;
+        if (part.isEmpty() or !is_painted and self.channels.len == 0) return;
+        const value_size = picovdb.formatSize(@fromBackingInt(@intCast(self.fine.format)));
+        if (is_painted) try carried.colors.ensureTotalCapacityPrecise(self.gpa, part.surface);
+        var any_active = false;
+        for (self.channels, carried.channels) |*from, *to| {
+            const voxels = if (from.on == .active) part.values.items.len / value_size else part.surface;
+            try to.ensureTotalCapacityPrecise(self.gpa, voxels * from.size());
+            any_active = any_active or from.on == .active;
+        }
+        // A constant slot has what its first voxel has.
+        if (any_active) for (part.state, part.value, 0..) |state, value, w| {
+            var bits = value & ~state;
+            while (bits != 0) : (bits &= bits - 1) self.carryTo(lane, carried, picovdb.slotOrigin(part.origin, @intCast(w * 32 + @ctz(bits)), 3, 4), .active);
+        };
+        for (part.leaves.items) |*leaf| {
+            const origin = picovdb.slotOrigin(part.origin, leaf.slot, 3, 4);
+            for (leaf.words, 0..) |word, w| {
+                var bits = if (any_active) word.value else word.value & word.state;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const at = picovdb.slotOrigin(origin, @intCast(w * 32 + @ctz(bits)), 0, 3);
+                    if (any_active) self.carryTo(lane, carried, at, .active);
+                    if (word.state & bits & -%bits != 0) self.carryTo(lane, carried, at, .surface);
+                }
+            }
+        }
+    }
+
+    /// Gives a voxel the data of one that it covers, or zeros. Nothing is known
+    /// about the numbers, so they are not averaged. A color is.
+    fn carryTo(self: *const Maker, lane: *Lane, carried: *Carried, ijk: [3]i32, on: picovdb.Voxels) void {
+        var indices: [8]u32 = undefined;
+        var count: usize = 0;
+        if (on == .surface) {
+            // At least one of the eight is on the surface too, as the corners of
+            // the cell are samples of the finer grid.
+            for (0..8) |corner| {
+                _ = lane.fine.get(picovdb.slotOrigin(twice(ijk), @intCast(corner), 0, 1));
+                indices[count] = lane.fine.surfaceIndex() orelse continue;
+                count += 1;
+            }
+            if (self.fine.colors != picovdb.NONE) carried.colors.appendAssumeCapacity(self.meanColor(indices[0..count]));
+        } else {
+            indices[0] = lane.fine.get(twice(ijk));
+            count = @intFromBool(indices[0] >= 2);
+        }
+        for (self.channels, carried.channels) |*from, *to| {
+            if (from.on != on) continue;
+            if (count > 0) to.appendSliceAssumeCapacity(from.run(indices[0], 1)) else to.appendNTimesAssumeCapacity(0, from.size());
+        }
+    }
+
+    fn meanColor(self: *const Maker, surface: []const u32) picovdb.Color {
+        // Light adds up, so the mean is of linear colors. Bare voxels don't
+        // darken it, they make the paint thinner.
+        var light: @Vector(3, f32) = @splat(0);
+        var paint: f32 = 0;
+        for (surface) |index| {
+            const r, const g, const b, const a = self.file.colorsOf(self.fine, index, 1)[0];
+            const alpha = @as(f32, @floatFromInt(a)) / 255;
+            light += @Vector(3, f32){ color.LINEAR[r], color.LINEAR[g], color.LINEAR[b] } * @as(@Vector(3, f32), @splat(alpha));
+            paint += alpha;
+        }
+        if (paint == 0) return @splat(0);
+        light /= @splat(paint);
+        return .{ color.toSrgb(light[0]), color.toSrgb(light[1]), color.toSrgb(light[2]), @intFromFloat(@round(paint / @as(f32, @floatFromInt(surface.len)) * 255)) };
+    }
+};
+
+/// Takes every second value of the finer grid for a leaf, in voxels of the
+/// level. The narrow band that this gives has half the width. The other voxels
+/// are at the limit, on the side that they have there.
+fn takeSamples(comptime f: picovdb.Format, codec: *const Codec(f), fine: *picovdb.Accessor, leaf: [3]i32, limit: f32, values: *Block, is_sample: *Block) void {
+    const Four = @Vector(4, f32);
+    for (0..8) |octant| {
+        const found = fine.get(picovdb.slotOrigin(twice(leaf), @intCast(octant), 3, 1));
+        const start = (octant >> 2) * 256 + (octant >> 1 & 1) * 32 + (octant & 1) * 4;
+        const from = if (fine.leaf == picovdb.NONE) null else &fine.file.leaves.items[fine.leaf];
+        var all: Block = undefined;
+        if (from) |own| codec.unpack(fine.file, own, &all) else all = @splat(fine.file.getValue(fine.grid, found));
+        for (0..4) |x| for (0..4) |y| {
+            const row: Eight = all[(x * 16 + y * 2) * 8 ..][0..8].*;
+            const even: Four = @shuffle(f32, row, undefined, [4]i32{ 0, 2, 4, 6 });
+            const active: u32 = if (from) |own| own.words[x * 4 + y / 2].value >> @intCast(y % 2 * 16) else if (found < 2) 0 else 0xff;
+            const samples = (@as(@Vector(4, u32), @splat(active)) & @Vector(4, u32){ 1, 4, 16, 64 }) != @as(@Vector(4, u32), @splat(0));
+            const end = @select(f32, even < @as(Four, @splat(0)), @as(Four, @splat(-limit)), @as(Four, @splat(limit)));
+            const to = start + x * 64 + y * 8;
+            values[to..][0..4].* = @select(f32, samples, even * @as(Four, @splat(0.5)), end);
+            is_sample[to..][0..4].* = @select(f32, samples, @as(Four, @splat(1)), @as(Four, @splat(0)));
+        };
+    }
+}
+
+/// Adds the densities of leaves of the finer grid to the samples around them.
+fn Spread(comptime f: picovdb.Format) type {
+    return struct {
+        gpa: Allocator,
+        file: *const picovdb.File,
+        fine: *const picovdb.Grid,
+        codec: Codec(f),
+        area: *Area,
+        region: [3]i32,
+
+        pub fn visit(self: @This(), leaf: Maker.FineLeaf) Allocator.Error!void {
+            const background = self.fine.outside;
+            var values: Block = undefined;
+            if (leaf.leaf) |own| self.codec.unpack(self.file, own, &values) else values = @splat(self.file.getValue(self.fine, leaf.value));
+            // An even voxel adds to one sample per axis, an odd one to two. So the
+            // leaf adds to five samples per axis.
+            var sums: [5][5][5]f32 = @splat(@splat(@splat(0)));
+            var reached: [5][5][5]bool = @splat(@splat(@splat(false)));
+            for (leaf.active, 0..) |plane, x| {
+                var bits = plane;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const y: usize = @ctz(bits) / 8;
+                    const z: usize = @ctz(bits) % 8;
+                    const odd = (x & 1) + (y & 1) + (z & 1);
+                    const share = (values[(x * 8 + y) * 8 + z] - background) / @as(f32, @floatFromInt(@as(u32, 8) << @intCast(odd)));
+                    for (x / 2..(x + 1) / 2 + 1) |i| {
+                        for (y / 2..(y + 1) / 2 + 1) |j| {
+                            for (z / 2..(z + 1) / 2 + 1) |k| {
+                                sums[i][j][k] += share;
+                                reached[i][j][k] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            const start = half(leaf.origin);
+            for (sums, reached, 0..) |plane, plane_reached, i| {
+                for (plane, plane_reached, 0..) |row, row_reached, j| {
+                    for (row, row_reached, 0..) |sum, is_reached, k| {
+                        if (!is_reached) continue;
+                        const at: [3]i32 = .{ start[0] + @as(i32, @intCast(i)), start[1] + @as(i32, @intCast(j)), start[2] + @as(i32, @intCast(k)) };
+                        if (((at[0] ^ self.region[0]) | (at[1] ^ self.region[1]) | (at[2] ^ self.region[2])) & ~@as(i32, 127) != 0) continue;
+                        const block = try self.blockOf(at);
+                        const n = picovdb.leafCoordToOffset(at);
+                        self.area.values.items[block][n] += sum;
+                        self.area.rest.items[block][n] = 1;
+                    }
+                }
+            }
+        }
+
+        fn blockOf(self: @This(), ijk: [3]i32) Allocator.Error!u32 {
+            const area = self.area;
+            const leaf = picovdb.leafOrigin(ijk);
+            const known = area.blockAt(leaf);
+            if (known != Area.NOTHING) return known;
+            try area.add(self.gpa, leaf, true);
+            try area.values.append(self.gpa, @splat(self.fine.outside));
+            try area.rest.append(self.gpa, @splat(0));
+            return @intCast(area.values.items.len - 1);
+        }
+    };
+}
+
+const Ball = struct {
+    center: [3]f32,
+    radius: f32,
+
+    fn distance(self: *const Ball, ijk: [3]i32) f32 {
+        var sum: f32 = 0;
+        for (ijk, self.center) |v, c| sum += (@as(f32, @floatFromInt(v)) - c) * (@as(f32, @floatFromInt(v)) - c);
+        return @sqrt(sum) - self.radius;
+    }
+
+    /// Adds the ball to a file as distances, or as a fog of density 1.
+    fn add(self: *const Ball, file: *picovdb.File, values: picovdb.Values) !void {
+        const reach = self.radius + values.outside + 1;
+        var first: [3]i32 = undefined;
+        var last: [3]i32 = undefined;
+        for (&first, &last, self.center) |*low, *high, c| {
+            low.* = @intFromFloat(@floor(c - reach));
+            high.* = @intFromFloat(@ceil(c + reach));
+        }
+        try regions.addField(file, values, first, last, Field{ .ball = self, .values = values });
+    }
+
+    const Field = struct {
+        ball: *const Ball,
+        values: picovdb.Values,
+
+        pub fn valueAt(self: Field, ijk: [3]i32) ?f32 {
+            const d = self.ball.distance(ijk);
+            if (self.values.kind == .density) return if (d < 0) 1 else null;
+            return if (@abs(d) < self.values.outside) d else null;
+        }
+
+        /// Fog is only where it has values.
+        pub fn isInside(self: Field, ijk: [3]i32) bool {
+            return self.values.kind == .distance and self.ball.distance(ijk) < 0;
+        }
+    };
+};
+
+test "levels of a ball have its distances" {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(1);
+    const random = prng.random();
+    for ([_]picovdb.Format{ .f32, .u8 }) |format| {
+        var file: picovdb.File = .{};
+        defer file.deinit(gpa);
+        const ball: Ball = .{ .center = .{ -20.3, 5.1, 11.7 }, .radius = 50 };
+        try ball.add(&file, .distance(format, 3));
+        try addLevelsAbove(gpa, .{}, &file, 10, 32);
+        try testing.expectEqual(3, file.grids.items.len); // 106, 54 and 30 voxels across
+
+        const rounding: f32 = if (format == .u8) 0.024 else 0;
+        for (file.grids.items, 0..) |*grid, k| {
+            const scale: f32 = @floatFromInt(@as(u32, 1) << @intCast(k));
+            const level: Ball = .{ .center = .{ ball.center[0] / scale, ball.center[1] / scale, ball.center[2] / scale }, .radius = ball.radius / scale };
+            var accessor: picovdb.Accessor = .init(&file, grid);
+            for (0..20_000) |_| {
+                // Around the surface, and past both edges of the band.
+                var direction: [3]f32 = undefined;
+                var length: f32 = 0;
+                for (&direction) |*v| {
+                    v.* = random.floatNorm(f32);
+                    length += v.* * v.*;
+                }
+                const at = (level.radius + random.float(f32) * 16 - 8) / @sqrt(length);
+                var ijk: [3]i32 = undefined;
+                for (&ijk, direction, level.center) |*v, d, c| v.* = @intFromFloat(@round(c + d * at));
+                const expected = std.math.clamp(level.distance(ijk), -3, 3);
+                // The first two levels take these from the full resolution.
+                const near = @abs(expected) < 0.7;
+                try testing.expectApproxEqAbs(expected, accessor.getValue(ijk), rounding + @as(f32, if (near) 1e-4 else 0.15));
+            }
+        }
+    }
+}
+
+/// The values of a level in a box of 96^3 voxels, worked out as a whole.
+const Whole = struct {
+    values: []f32,
+    is_sample: []bool,
+
+    const SIDE = 96;
+
+    fn init(fine: *picovdb.Accessor) !Whole {
+        const values = try testing.allocator.alloc(f32, SIDE * SIDE * SIDE);
+        errdefer testing.allocator.free(values);
+        const is_sample = try testing.allocator.alloc(bool, values.len);
+        const limit = fine.grid.outside;
+        for (values, is_sample, 0..) |*value, *own, n| {
+            const at = fine.getValue(twice(place(n)));
+            own.* = fine.get(twice(place(n))) >= 2;
+            value.* = if (own.*) at / 2 else if (at < 0) -limit else limit;
+        }
+        return .{ .values = values, .is_sample = is_sample };
+    }
+
+    fn deinit(self: Whole) void {
+        testing.allocator.free(self.values);
+        testing.allocator.free(self.is_sample);
+    }
+
+    /// The box is around the origin, where eight regions meet.
+    fn place(n: usize) [3]i32 {
+        return .{ @as(i32, @intCast(n / (SIDE * SIDE))) - SIDE / 2, @as(i32, @intCast(n / SIDE % SIDE)) - SIDE / 2, @as(i32, @intCast(n % SIDE)) - SIDE / 2 };
+    }
+
+    fn widen(self: Whole, limit: f32) !void {
+        const before = try testing.allocator.dupe(f32, self.values);
+        defer testing.allocator.free(before);
+        for (self.values, self.is_sample, 0..) |*value, is_sample, n| {
+            const ijk = place(n);
+            if (is_sample or @max(@abs(ijk[0]), @max(@abs(ijk[1]), @abs(ijk[2]))) >= SIDE / 2 - 1) continue;
+            var near: [3]f64 = undefined;
+            for (&near, [3]usize{ SIDE * SIDE, SIDE, 1 }) |*to, away| to.* = @min(@abs(before[n - away]), @abs(before[n + away]));
+            std.mem.sort(f64, &near, {}, std.sort.asc(f64));
+            // The least distance for which the slopes to those that are nearer make 1.
+            var distance = near[0] + 1;
+            if (distance > near[1]) distance = (near[0] + near[1] + @sqrt(2 - (near[1] - near[0]) * (near[1] - near[0]))) / 2;
+            if (distance > near[2]) {
+                const sum = near[0] + near[1] + near[2];
+                distance = (sum + @sqrt(sum * sum - 3 * (near[0] * near[0] + near[1] * near[1] + near[2] * near[2] - 1))) / 3;
+            }
+            value.* = std.math.copysign(@min(@as(f32, @floatCast(distance)), limit), value.*);
+        }
+    }
+};
+
+test "a region of a level has the values of the whole level" {
+    const gpa = testing.allocator;
+    for ([_]f32{ 2.5, 3, 7 }) |half_width| {
+        var file: picovdb.File = .{};
+        defer file.deinit(gpa);
+        // Its surface is close to where regions meet, and the end of the widest
+        // band just gets to the leaves beyond.
+        const ball: Ball = .{ .center = .{ 33.7, 3.2, -1.7 }, .radius = 38.6 };
+        try ball.add(&file, .distance(.f32, half_width));
+        var fine: picovdb.Accessor = .init(&file, &file.grids.items[0]);
+        const whole: Whole = try .init(&fine);
+        defer whole.deinit();
+        for (0..@intCast(Reach.of(half_width, half_width / 2).passes)) |_| try whole.widen(half_width);
+
+        try addLevelsAbove(gpa, .{}, &file, 1, 32);
+        var level: picovdb.Accessor = .init(&file, &file.grids.items[1]);
+        var band: usize = 0;
+        for (whole.values, 0..) |expected, n| {
+            try testing.expectApproxEqAbs(expected, level.getValue(Whole.place(n)), 1e-4); // rounding adds up
+            band += @intFromBool(@abs(expected) < half_width);
+            var below: u32 = 0;
+            for (0..8) |corner| below += @intFromBool(level.getValue(picovdb.slotOrigin(Whole.place(n), @intCast(corner), 0, 1)) < 0);
+            _ = level.get(Whole.place(n));
+            try testing.expectEqual(below > 0 and below < 8, level.surfaceIndex() != null);
+        }
+        try testing.expect(band > 20_000);
+        // More passes would hardly change them.
+        const before = try gpa.dupe(f32, whole.values);
+        defer gpa.free(before);
+        for (0..3) |_| try whole.widen(half_width);
+        for (before, whole.values) |a, b| try testing.expectApproxEqAbs(a, b, 5e-3);
+    }
+}
+
+test "a level has every sample, and what is inside without any" {
+    const gpa = testing.allocator;
+    // Each voxel is alone in its leaf. One that is odd is not in the level.
+    const places = [_][3]i32{ .{ 0, 0, 0 }, .{ 70, 6, 2 }, .{ -34, 12, 60 }, .{ 101, 0, 0 } };
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    const Far = struct {
+        pub fn valueAt(_: @This(), ijk: [3]i32) ?f32 {
+            for (places) |own| if (std.mem.eql(i32, &own, &ijk)) return -0.5;
+            return null;
+        }
+        pub fn isInside(_: @This(), ijk: [3]i32) bool {
+            return ijk[0] >= 512;
+        }
+    };
+    try regions.addField(&file, .distance(.f32, 3), .{ -34, 0, 0 }, .{ 101, 12, 60 }, Far{});
+    try addLevelsAbove(gpa, .{}, &file, 1, 32);
+    var level: picovdb.Accessor = .init(&file, &file.grids.items[1]);
+    for (places[0..3]) |ijk| try testing.expectEqual(-0.25, level.getValue(half(ijk)));
+    try testing.expectEqual(3, level.getValue(half(places[3])));
+    try testing.expectEqual(3, level.getValue(.{ 250, 40, 40 }));
+    try testing.expectEqual(-3, level.getValue(.{ 260, 40, 40 }));
+    try testing.expectEqual(-3, level.getValue(.{ 1700, 2000, 2000 }));
+}
+
+test "fog of a level is the mean of the voxels around each" {
+    const gpa = testing.allocator;
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    const ball: Ball = .{ .center = .{ 2, -1, 3 }, .radius = 30 };
+    try ball.add(&file, .init(.density, .f32, 0, 1, 0, 1));
+    // Differs from voxel to voxel.
+    var fine: picovdb.Accessor = .init(&file, &file.grids.items[0]);
+    for (0..70 * 70 * 70) |n| {
+        const index = fine.get(.{ @as(i32, @intCast(n / 4900)) - 35, @as(i32, @intCast(n / 70 % 70)) - 35, @as(i32, @intCast(n % 70)) - 35 });
+        if (fine.leaf != picovdb.NONE and index >= 2) file.valuesAs(.f32, index, 1)[0] = @as(f32, @floatFromInt(n * 7919 % 100)) / 100;
+    }
+    try addLevelsAbove(gpa, .{}, &file, 1, 32);
+    fine = .init(&file, &file.grids.items[0]);
+    var level: picovdb.Accessor = .init(&file, &file.grids.items[1]);
+    for (0..40 * 40 * 40) |n| {
+        const ijk: [3]i32 = .{ @as(i32, @intCast(n / 1600)) - 20, @as(i32, @intCast(n / 40 % 40)) - 20, @as(i32, @intCast(n % 40)) - 20 };
+        var mean: f32 = 0;
+        for (0..27) |k| {
+            const away: [3]i32 = .{ @as(i32, @intCast(k / 9)) - 1, @as(i32, @intCast(k / 3 % 3)) - 1, @as(i32, @intCast(k % 3)) - 1 };
+            const share: f32 = 1 / @as(f32, @floatFromInt(@as(u32, 8) << @intCast(@abs(away[0]) + @abs(away[1]) + @abs(away[2]))));
+            mean += share * fine.getValue(.{ ijk[0] * 2 + away[0], ijk[1] * 2 + away[1], ijk[2] * 2 + away[2] });
+        }
+        try testing.expectApproxEqAbs(mean, level.getValue(ijk), 1e-5);
+    }
+}
+
+test "levels are the same with any number of threads" {
+    const gpa = testing.allocator;
+    var files: [3]picovdb.File = @splat(.{});
+    defer for (&files) |*file| file.deinit(gpa);
+    for (&files, [_]Jobs{ .{}, jobs_file.threads(1), jobs_file.threads(5) }) |*file, jobs| {
+        try (Ball{ .center = .{ 5, 2, -7 }, .radius = 90 }).add(file, .distance(.u16, 3));
+        try (Ball{ .center = .{ 0, 130, 0 }, .radius = 30 }).add(file, .init(.density, .u8, 0, 1, 0, 1));
+        try addLevelsAbove(gpa, jobs, file, 4, 32);
+        try testing.expect(file.grids.items.len >= 5);
+        try @import("file.zig").expectSameFile(&files[0], file);
+    }
+}
+
+test "a file is as it was after an error" {
+    const gpa = testing.allocator;
+    const Two = struct {
+        fn add(file: *picovdb.File) !void {
+            for ([_]i32{ 5, -200 }, 0..) |x, i| {
+                try (Ball{ .center = .{ @floatFromInt(x), 2, -7 }, .radius = 10 }).add(file, .distance(.u16, 3));
+                var gloss: picovdb.Channel = .{ .grid = @intCast(i), .name = try gpa.dupe(u8, "gloss"), .on = .surface, .format = .u8, .components = 1 };
+                errdefer gloss.deinit(gpa);
+                const last = file.leaves.items[file.leaves.items.len - 1];
+                try gloss.data.appendNTimes(gpa, 9, last.surface_base + picovdb.countWords(&last.words).children);
+                try file.channels.append(gpa, gloss);
+            }
+        }
+    };
+    var before: picovdb.File = .{};
+    defer before.deinit(gpa);
+    try Two.add(&before);
+    var after: picovdb.File = .{};
+    defer after.deinit(gpa);
+    try Two.add(&after);
+    try addLevelsAbove(gpa, .{}, &after, 2, 8);
+    try testing.expectEqual(6, after.grids.items.len);
+    try testing.expectEqual(6, after.channels.items.len);
+    var failures: usize = 0;
+    var fail_at: usize = 0;
+    while (true) : (fail_at += 1 + fail_at / 8) {
+        var file: picovdb.File = .{};
+        defer file.deinit(gpa);
+        try Two.add(&file);
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_at });
+        addLevelsAbove(failing.allocator(), .{}, &file, 2, 8) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try @import("file.zig").expectSameFile(&before, &file);
+            try addLevelsAbove(gpa, .{}, &file, 2, 8);
+            try @import("file.zig").expectSameFile(&after, &file);
+            failures += 1;
+            continue;
+        };
+        try @import("file.zig").expectSameFile(&after, &file);
+        break;
+    }
+    try testing.expect(failures > 20);
+}
+
+test "flat faces between two samples, and next to a leaf that is all inside" {
+    const gpa = testing.allocator;
+    const Slab = struct {
+        low: f32,
+        band: f32 = 3,
+
+        fn distance(self: @This(), x: i32, scale: f32) f32 {
+            const at: f32 = @floatFromInt(x);
+            return @max(self.low / scale - at, at - (self.low + 60) / scale);
+        }
+        pub fn valueAt(self: @This(), ijk: [3]i32) ?f32 {
+            const d = self.distance(ijk[0], 1);
+            return if (@abs(d) < self.band) d else null;
+        }
+        pub fn isInside(self: @This(), ijk: [3]i32) bool {
+            return self.distance(ijk[0], 1) < 0;
+        }
+    };
+    // The band of the last one ends at x = 7 in the level.
+    for ([_]Slab{ .{ .low = 8 }, .{ .low = 8.5 }, .{ .low = 9 }, .{ .low = 9.2, .band = 2.5 } }) |slab| {
+        var file: picovdb.File = .{};
+        defer file.deinit(gpa);
+        try regions.addField(&file, .distance(.f32, slab.band), .{ 0, 0, 0 }, .{ 79, 63, 63 }, slab);
+        try addLevelsAbove(gpa, .{}, &file, 1, 32);
+        var level: picovdb.Accessor = .init(&file, &file.grids.items[1]);
+        for (0..40) |n| {
+            const x: i32 = @intCast(n);
+            const here = slab.distance(x, 2);
+            const next = slab.distance(x + 1, 2);
+            try testing.expectApproxEqAbs(std.math.clamp(here, -slab.band, slab.band), level.getValue(.{ x, 12, 12 }), 1e-4); // away from the sides
+            try testing.expectEqual((here < 0) != (next < 0) or (here <= 0) != (next <= 0), level.surfaceIndex() != null);
+        }
+    }
+}
+
+test "levels of fog keep the total density, and its constant slots" {
+    const gpa = testing.allocator;
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    const ball: Ball = .{ .center = .{ 30, -30, 3 }, .radius = 36 };
+    try ball.add(&file, .init(.density, .f32, 0, 1, 0, 1));
+    try addLevelsAbove(gpa, .{}, &file, 1, 32);
+    try testing.expectEqual(2, file.grids.items.len);
+    var totals: [2]f64 = undefined;
+    for (&totals, file.grids.items) |*total, *grid| {
+        total.* = 0;
+        var constants: u32 = 0;
+        for (file.uppers.items[grid.upper_start..][0..grid.upper_count]) |*upper| {
+            for (file.lowers.items[upper.lower_base..][0..picovdb.countWords(&upper.words).children]) |*lower| {
+                const counts = picovdb.countWords(&lower.words);
+                for (0..counts.values) |i| total.* += 512 * file.getValue(grid, lower.tile_base + @as(u32, @intCast(i)));
+                constants += counts.values;
+                for (file.leaves.items[lower.leaf_base..][0..counts.children]) |*leaf| {
+                    for (0..picovdb.countWords(&leaf.words).values) |i| total.* += file.getValue(grid, leaf.value_base + @as(u32, @intCast(i)));
+                }
+            }
+        }
+        try testing.expect(constants > 10);
+    }
+    try testing.expectApproxEqRel(totals[0], totals[1] * 8, 1e-5);
+}
+
+test "a level has the mean paint of the voxels it covers" {
+    const gpa = testing.allocator;
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    const ball: Ball = .{ .center = .{ 0.3, 0.2, 0.1 }, .radius = 40 };
+    try ball.add(&file, .distance(.f32, 3));
+    // Red where x is negative, checkered black and white elsewhere, and bare
+    // above y = 0. Colors follow the last values of the grid.
+    var fine: picovdb.Accessor = .init(&file, &file.grids.items[0]);
+    var builder: picovdb.Builder = .{ .gpa = gpa, .file = &file, .values = .of(fine.grid), .grid = fine.grid.*, .surface = 0 };
+    const last = file.leaves.lastPtr().?;
+    builder.surface = last.surface_base + picovdb.countWords(&last.words).children;
+    const colors = try builder.paint();
+    file.grids.items[0].colors = builder.grid.colors;
+    var painted: usize = 0;
+    var x = fine.grid.bounds_min[0];
+    while (x <= fine.grid.bounds_max[0]) : (x += 1) {
+        var y = fine.grid.bounds_min[1];
+        while (y <= fine.grid.bounds_max[1]) : (y += 1) {
+            var z = fine.grid.bounds_min[2];
+            while (z <= fine.grid.bounds_max[2]) : (z += 1) {
+                _ = fine.get(.{ x, y, z });
+                const index = fine.surfaceIndex() orelse continue;
+                colors[index] = if (y >= 0) @splat(0) else if (x < 0) .{ 200, 10, 0, 255 } else if ((x ^ y ^ z) & 1 == 0) .{ 0, 0, 0, 255 } else .{ 255, 255, 255, 255 };
+                painted += 1;
+            }
+        }
+    }
+    try testing.expectEqual(colors.len, painted);
+
+    try addLevelsAbove(gpa, .{}, &file, 1, 32);
+    var level: picovdb.Accessor = .init(&file, &file.grids.items[1]);
+    var gray: f64 = 0;
+    var grays: f64 = 0;
+    x = level.grid.bounds_min[0];
+    while (x <= level.grid.bounds_max[0]) : (x += 1) {
+        var y = level.grid.bounds_min[1];
+        while (y <= level.grid.bounds_max[1]) : (y += 1) {
+            var z = level.grid.bounds_min[2];
+            while (z <= level.grid.bounds_max[2]) : (z += 1) {
+                _ = level.get(.{ x, y, z });
+                const mean = file.colorsOf(level.grid, level.surfaceIndex() orelse continue, 1)[0];
+                if (y >= 0) {
+                    try testing.expectEqual(picovdb.Color{ 0, 0, 0, 0 }, mean);
+                } else if (x < 0) {
+                    try testing.expectEqual(picovdb.Color{ 200, 10, 0, 255 }, mean);
+                } else {
+                    try testing.expectEqual(255, mean[3]);
+                    gray += color.LINEAR[mean[0]];
+                    grays += 1;
+                }
+            }
+        }
+    }
+    // Half black and half white is half the light.
+    try testing.expect(grays > 500);
+    try testing.expectApproxEqAbs(0.5, gray / grays, 0.02);
+}
+
+test "a level takes its channels from the voxels it covers" {
+    const gpa = testing.allocator;
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    const ball: Ball = .{ .center = .{ 0.3, 0.2, 0.1 }, .radius = 40 };
+    // Each voxel has its place, those of the second grid 1000 further on.
+    for (0..2) |i| {
+        try ball.add(&file, .distance(.u16, 3));
+        const grid = &file.grids.items[i];
+        const first = file.uppers.items[grid.upper_start].tile_base;
+        const last = file.leaves.lastPtr().?;
+        const counts = picovdb.countWords(&last.words);
+        for ([_]picovdb.Voxels{ .active, .surface }) |on| {
+            const like: picovdb.Channel = .{ .grid = 0, .name = "place", .on = on, .format = .f32, .components = 3 };
+            var own = try like.like(gpa, i, first);
+            errdefer own.deinit(gpa);
+            const voxels = if (on == .active) last.value_base + counts.values - first else last.surface_base + counts.children;
+            try testing.expect(voxels > 10_000);
+            @memset(try own.data.addManyAsSlice(gpa, @as(usize, voxels) * own.size()), 0);
+            var accessor: picovdb.Accessor = .init(&file, grid);
+            for (0..90 * 90 * 90) |n| {
+                const ijk: [3]i32 = .{ @as(i32, @intCast(n / 8100)) - 45, @as(i32, @intCast(n / 90 % 90)) - 45, @as(i32, @intCast(n % 90)) - 45 };
+                const value = accessor.get(ijk);
+                const index = if (on == .surface) accessor.surfaceIndex() orelse continue else if (value >= 2) value else continue;
+                var place: [3]f32 = undefined;
+                for (&place, ijk) |*to, v| to.* = @floatFromInt(v + @as(i32, @intCast(i)) * 1000);
+                @memcpy(own.run(index, 1), std.mem.asBytes(&place));
+            }
+            try file.channels.append(gpa, own);
+        }
+    }
+    try addLevelsAbove(gpa, .{}, &file, 1, 32);
+    try testing.expectEqual(8, file.channels.items.len);
+    for (file.channels.items[4..], 0..) |*channel, i| {
+        try testing.expectEqual(2 + i / 2, channel.grid);
+        const grid = &file.grids.items[channel.grid];
+        const shift: f32 = @floatFromInt(i / 2 * 1000);
+        var fine: picovdb.Accessor = .init(&file, &file.grids.items[i / 2]);
+        var level: picovdb.Accessor = .init(&file, grid);
+        var checked: usize = 0;
+        var x = grid.bounds_min[0];
+        while (x <= grid.bounds_max[0]) : (x += 1) {
+            var y = grid.bounds_min[1];
+            while (y <= grid.bounds_max[1]) : (y += 1) {
+                var z = grid.bounds_min[2];
+                while (z <= grid.bounds_max[2]) : (z += 1) {
+                    const value = level.get(.{ x, y, z });
+                    if (value < 2) continue;
+                    const index = if (channel.on == .active) value else level.surfaceIndex() orelse continue;
+                    const place = std.mem.bytesToValue([3]f32, channel.run(index, 1));
+                    checked += 1;
+                    if (channel.on == .active and fine.get(.{ 2 * x, 2 * y, 2 * z }) < 2) {
+                        try testing.expectEqual([3]f32{ 0, 0, 0 }, place); // new in this level
+                        continue;
+                    }
+                    const furthest: f32 = if (channel.on == .active) 0 else 2;
+                    for (place, [3]i32{ x, y, z }) |at, v| try testing.expect(@abs(at - shift - @as(f32, @floatFromInt(2 * v))) <= furthest);
+                }
+            }
+        }
+        try testing.expect(checked > 3000);
+    }
+}
+
+test "a file with levels reads back, and keeps the levels that it has" {
+    const gpa = testing.allocator;
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    const small: Ball = .{ .center = .{ 0, 0, 0 }, .radius = 10 };
+    const large: Ball = .{ .center = .{ 50, 0, 0 }, .radius = 20 };
+    const larger: Ball = .{ .center = .{ 0, 0, 0 }, .radius = 40 };
+    try larger.add(&file, .distance(.u8, 3));
+    try small.add(&file, .distance(.f32, 3));
+    try large.add(&file, .distance(.u16, 2.5));
+    try large.add(&file, .distance(.f16, 2)); // too narrow
+    try addLevelsAbove(gpa, .{}, &file, 0, 32);
+    try testing.expectEqual(4, file.grids.items.len);
+    try addLevelsAbove(gpa, .{}, &file, 10, 32);
+    const coarser = [_]u32{ 4, picovdb.NONE, 5, picovdb.NONE, 6, picovdb.NONE, picovdb.NONE };
+    try testing.expectEqual(coarser.len, file.grids.items.len);
+    for (coarser, file.grids.items) |expected, grid| try testing.expectEqual(expected, grid.coarser);
+
+    const file_format = @import("file.zig");
+    const bytes = try file_format.encode(gpa, .{}, &file, .gzip);
+    defer gpa.free(bytes);
+    var read = try file_format.decode(gpa, bytes);
+    defer read.deinit(gpa);
+    try file_format.expectSameFile(&file, &read);
+    try addLevelsAbove(gpa, .{}, &read, 10, 32);
+    try file_format.expectSameFile(&file, &read);
+}

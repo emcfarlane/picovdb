@@ -2,9 +2,13 @@ import { vec3, mat4 } from 'wgpu-matrix';
 import DisplayShader from "./blit.wgsl" with { type: "text" };
 import ComputeShader from "./compute.wgsl" with { type: "text" };
 import { picovdbWgsl as PicoVDBShader } from "../ts/shaders.ts";
-import { fetchPicoVDB, type PicoVDBFile, GRID_TYPE_SDF_FLOAT, PICOVDB_GRID_SIZE } from '../ts/picovdb.ts';
-import { gridLimits } from '../ts/gpu/device.ts';
-import { Space, Op, box, capsule, cylinder, sphere, type Solid, type PicoVDBTree } from '../ts/model.ts';
+import { ARRAYS, Editor, box, capsule, color, cylinder, shape, sphere, triplanar, type Model } from '../ts/edit.ts';
+import { Grid } from '../ts/gen/gpu.ts';
+import { FillKernels } from '../ts/gpu/fill.ts';
+import { Reader } from '../ts/laze.ts';
+import { PicoVDBStream, frustumPlanes } from '../ts/stream.ts';
+import { initWasm } from '../ts/wasm.ts';
+import wasmURL from '../zig-out/wasm/picovdb.wasm' with { type: 'file' };
 import { createOrbitCamera } from './lib/camera.ts';
 import { createInputHandler } from "./lib/input.ts";
 import { initGUI } from './lib/gui.ts';
@@ -12,16 +16,19 @@ import type { ModelConfig } from './lib/gui.ts';
 
 const MODEL_BASE = './models/';
 const models: ModelConfig[] = [
-  { name: 'Bunny', url: `${MODEL_BASE}bunny.pvdb.gz`, translation: [-40, 240, 0], scale: 120 },
-  { name: 'Bunny u8', url: `${MODEL_BASE}bunny.u8.pvdb.gz`, translation: [-40, 240, 0], scale: 120 },
-  { name: 'Dragon u8', url: `${MODEL_BASE}dragon.u8.pvdb.gz`, translation: [0, 80, 0], scale: 240 },
-  //{ name: 'Smoke', url: `${MODEL_BASE}smoke.pvdb.gz`, translation: [0, 0, 0], scale: 60 },
-  { name: 'Sphere', url: `${MODEL_BASE}sphere.pvdb.gz`, translation: [0, 0, 0], scale: 30 },
-  //{ name: 'Skeleton', url: `${MODEL_BASE}skeleton.pvdb.gz`, translation: [0, 240, 0], scale: 120 },
+  { name: 'Bunny', url: `${MODEL_BASE}bunny.pvdb`, translation: [-40, 240, 0], scale: 120 },
+  { name: 'Bunny u8', url: `${MODEL_BASE}bunny.u8.pvdb`, translation: [-40, 240, 0], scale: 120 },
+  { name: 'Dragon u8', url: `${MODEL_BASE}dragon.u8.pvdb`, translation: [0, 80, 0], scale: 240 },
+  { name: 'Smoke', url: `${MODEL_BASE}smoke.pvdb`, translation: [56, 120, 56], scale: 60, extinction: 40 },
+  { name: 'Cloud', url: `${MODEL_BASE}bunny_cloud.pvdb`, translation: [-12, 200, 10], scale: 150, extinction: 40 },
+  { name: 'Sphere', url: `${MODEL_BASE}sphere.pvdb`, translation: [0, 0, 0], scale: 30 },
+  //{ name: 'Skeleton', url: `${MODEL_BASE}skeleton.pvdb`, translation: [0, 240, 0], scale: 120 },
 ];
 
-const modelParam = new URLSearchParams(globalThis.location.search).get('model');
-const initialModel = models.find(m => m.url.endsWith('/' + modelParam)) ?? models[0];
+const params = new URLSearchParams(globalThis.location.search);
+const initialModel = models.find(m => m.url.endsWith('/' + params.get('model'))) ?? models[0];
+/** GPU memory for the parts of a model that are in view: ?budget=<MB>. */
+const budget = Number(params.get('budget') ?? 256) * (1 << 20);
 
 const { controls, modelController, pauseController, highDPIController, rotationController } = initGUI(models, initialModel.name);
 import { createSkyState } from "./lib/hw_skymodel.ts";
@@ -57,7 +64,7 @@ let height = canvas.height;
 let raytracedTexture: GPUTexture;
 let displayBindGroup: GPUBindGroup;
 let perFrameBindGroup: GPUBindGroup;
-let dataBindGroup: GPUBindGroup;
+let dataBindGroup: GPUBindGroup | null = null; // null until a model loads
 let passBindGroup: GPUBindGroup;
 
 // Set canvas to fullscreen size and recreate GPU resources
@@ -93,7 +100,13 @@ const supportsTimestampQueries = adapter?.features.has(timestampQueryFeature);
 const requiredFeatures: GPUFeatureName[] = [];
 if (supportsTimestampQueries) { requiredFeatures.push(timestampQueryFeature); }
 
-const device = await adapter.requestDevice({ requiredFeatures: requiredFeatures, requiredLimits: gridLimits(adapter) });
+// Large models need larger buffers than the default, and the kernels larger
+// workgroups than a compatibility adapter has to have.
+const { maxBufferSize, maxStorageBufferBindingSize, maxStorageBuffersPerShaderStage, maxComputeWorkgroupSizeX, maxComputeInvocationsPerWorkgroup } = adapter.limits;
+const device = await adapter.requestDevice({
+  requiredFeatures,
+  requiredLimits: { maxBufferSize, maxStorageBufferBindingSize, maxStorageBuffersPerShaderStage, maxComputeWorkgroupSizeX, maxComputeInvocationsPerWorkgroup },
+});
 device.addEventListener('uncapturederror', event => {
   console.log(event.error);
 });
@@ -148,15 +161,18 @@ const vertexBufferLayout: GPUVertexBufferLayout = {
   }],
 };
 
-// GPU buffers for PicoVDB data (reassigned on model load)
-let gridsBuffer: GPUBuffer;
-let rootsBuffer: GPUBuffer;
-let uppersBuffer: GPUBuffer;
-let lowersBuffer: GPUBuffer;
-let leavesBuffer: GPUBuffer;
-let dataBuffer: GPUBuffer;
 let currentModelConfig: ModelConfig = models[0];
-let currentFile: PicoVDBFile | null = null;
+/** The loaded model, while it is what is rendered. */
+let stream: PicoVDBStream | null = null;
+/** Frees what is rendered. */
+let freeScene = () => {};
+/** The model from the modelling console, while it is what is rendered, and its arrays. */
+let model: Model | null = null;
+let modelBuffers: GPUBuffer[] = [];
+/** Where that is edited. Each loaded model gets another one, so the memory of the last goes. */
+let editor: Editor | null = null;
+/** Counts scene changes, so a slow one that has been superseded is dropped. */
+let sceneVersion = 0;
 
 // Create size-dependent GPU resources
 function createGPUResources() {
@@ -178,33 +194,6 @@ function createGPUResources() {
       { binding: 1, resource: displaySampler },
     ]
   });
-
-  // Bind group 0: per-frame
-  perFrameBindGroup = device.createBindGroup({
-    label: 'Per-frame bind group',
-    layout: perFrameBindGroupLayout,
-    entries: [
-      { binding: 0, resource: { buffer: inputBuffer } },
-      { binding: 1, resource: { buffer: objectsBuffer } },
-      { binding: 2, resource: { buffer: skyStateBuffer } },
-    ]
-  });
-
-  // Bind group 1: data
-  if (gridsBuffer) {
-    dataBindGroup = device.createBindGroup({
-      label: 'Data bind group',
-      layout: dataBindGroupLayout,
-      entries: [
-        { binding: 0, resource: { buffer: gridsBuffer } },
-        { binding: 1, resource: { buffer: rootsBuffer } },
-        { binding: 2, resource: { buffer: uppersBuffer } },
-        { binding: 3, resource: { buffer: lowersBuffer } },
-        { binding: 4, resource: { buffer: leavesBuffer } },
-        { binding: 5, resource: { buffer: dataBuffer } },
-      ]
-    });
-  }
 
   // Bind group 2: pass
   passBindGroup = device.createBindGroup({
@@ -248,111 +237,93 @@ const displayPipeline = device.createRenderPipeline({
 
 const inputHandler = createInputHandler(window, canvas);
 
-function uploadBytes(label: string, bytes: Uint8Array<ArrayBuffer>): GPUBuffer {
+function upload(label: string, bytes: Uint8Array<ArrayBuffer> | Uint32Array<ArrayBuffer>): GPUBuffer {
   const buffer = device.createBuffer({ label, size: bytes.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(buffer, 0, bytes);
   return buffer;
 }
 
-// Swaps in a set of picovdb node buffers and rebuilds the data bind group.
-function setGridBuffers(b: { grids: GPUBuffer; roots: GPUBuffer; uppers: GPUBuffer; lowers: GPUBuffer; leaves: GPUBuffer; data: GPUBuffer }) {
-  if (gridsBuffer) {
-    gridsBuffer.destroy();
-    rootsBuffer.destroy();
-    uppersBuffer.destroy();
-    lowersBuffer.destroy();
-    leavesBuffer.destroy();
-    dataBuffer.destroy();
-  }
-  gridsBuffer = b.grids;
-  rootsBuffer = b.roots;
-  uppersBuffer = b.uppers;
-  lowersBuffer = b.lowers;
-  leavesBuffer = b.leaves;
-  dataBuffer = b.data;
+// Renders the first grids of these arrays from now on, in place of the scene before.
+function setScene(arrays: GPUBuffer[], gridCount: number, free: () => void) {
+  freeScene();
+  freeScene = free;
+  createObjects(gridCount);
   dataBindGroup = device.createBindGroup({
     label: 'Data bind group',
     layout: dataBindGroupLayout,
-    entries: [
-      { binding: 0, resource: { buffer: gridsBuffer } },
-      { binding: 1, resource: { buffer: rootsBuffer } },
-      { binding: 2, resource: { buffer: uppersBuffer } },
-      { binding: 3, resource: { buffer: lowersBuffer } },
-      { binding: 4, resource: { buffer: leavesBuffer } },
-      { binding: 5, resource: { buffer: dataBuffer } },
-    ]
+    entries: arrays.map((buffer, binding) => ({ binding, resource: { buffer } })),
   });
 }
 
-// Renders an emitted tree in place of the loaded model, keeping its transform.
-function showTree(tree: PicoVDBTree, name: string) {
-  const grid = new ArrayBuffer(PICOVDB_GRID_SIZE);
-  new Uint32Array(grid, 0, 8).set([0, 0, 0, 0, 0, tree.dataElemCount, GRID_TYPE_SDF_FLOAT, 0]);
-  new Int32Array(grid, 32, 3).set(tree.indexBoundsMin);
-  new Int32Array(grid, 48, 3).set(tree.indexBoundsMax);
-  setGridBuffers({
-    grids: uploadBytes('PicoVDB Grids', new Uint8Array(grid)),
-    roots: tree.roots,
-    uppers: tree.uppers,
-    lowers: tree.lowers,
-    leaves: tree.leaves,
-    data: tree.data,
-  });
-  updateObjects();
-  const size = tree.indexBoundsMax.map((v, a) => v - tree.indexBoundsMin[a]);
+function showInfo(title: string, grid: Grid, detail: string) {
+  const size = grid.boundsMax.map((v, a) => v - grid.boundsMin[a] + 1);
   infoTextElement.textContent = `PicoVDB
-${name}
-Grid: ${size[0]} × ${size[1]} × ${size[2]} units
-Voxels: ${tree.activeVoxels}`;
+${title}
+Grid: ${size.join(' × ')} voxels
+${detail}`;
 }
 
-// Load a PicoVDB model and create GPU buffers
+const megabytes = (bytes: number) => (bytes / (1 << 20)).toFixed(1);
+
+function showStream(name: string, { grids, status }: PicoVDBStream) {
+  showInfo(name, grids[0], `Loaded: ${megabytes(status.loadedBytes)} of ${megabytes(status.totalBytes)} MB, ${status.loaded} of ${status.total} regions`);
+}
+
+// Renders a model of the console in place of the scene, at the same place.
+function showModel(shown: Model) {
+  shown.takeChanges(); // they are in the arrays
+  const buffers = ARRAYS.map((name, array) => upload(`PicoVDB ${name}`, shown.array(array)));
+  setScene(buffers, 1, () => buffers.forEach((buffer) => buffer.destroy()));
+  stream = null;
+  model = shown;
+  modelBuffers = buffers;
+  showModelInfo(shown);
+}
+
+function showModelInfo(shown: Model) {
+  const bytes = modelBuffers.reduce((sum, { size }) => sum + size, 0);
+  showInfo('Edited', Grid.read(new Reader(shown.array(0)), 0), `Memory: ${megabytes(bytes)} MB`);
+}
+
+// Brings the arrays up to date with the edits since the last frame.
+function updateModel() {
+  if (!model) return;
+  // Those of further channels are of no use to the shader.
+  const changes = model.takeChanges().filter(({ array }) => array < ARRAYS.length);
+  if (changes.length === 0) return;
+  if (changes.some(({ array, size }) => modelBuffers[array]?.size !== size)) return showModel(model); // one grew
+  for (const { array, offset, bytes } of changes) device.queue.writeBuffer(modelBuffers[array], offset, bytes);
+  showModelInfo(model);
+}
+
+// Opens a model. Its coarsest level comes first, and each frame asks for what is in view.
 async function loadModel(config: ModelConfig) {
+  const version = ++sceneVersion;
   infoTextElement.textContent = `Loading ${config.name}...`;
 
-  const picoVDBFile = await fetchPicoVDB(config.url);
-  console.log('PicoVDB File loaded successfully:');
-  console.log('PicoVDB File Header:');
-  console.log(`  Magic: [0x${picoVDBFile.header.magic[0].toString(16)}, 0x${picoVDBFile.header.magic[1].toString(16)}]`);
-  console.log(`  Version: ${picoVDBFile.header.version}`);
-  console.log(`  Grid Count: ${picoVDBFile.header.gridCount}`);
-  console.log(`  Upper Count: ${picoVDBFile.header.upperCount}`);
-  console.log(`  Lower Count: ${picoVDBFile.header.lowerCount}`);
-  console.log(`  Leaf Count: ${picoVDBFile.header.leafCount}`);
-  console.log(`  Data Count: ${picoVDBFile.header.dataCount} bytes`);
-  console.log(`  Voxel Count: ${picoVDBFile.getVoxelCount()}`);
-  if (picoVDBFile.header.gridCount === 0) {
-    throw new Error('PicoVDB file contains no grids');
+  let opened: PicoVDBStream;
+  try {
+    opened = await PicoVDBStream.open(device, config.url, {
+      budget,
+      onload: () => {
+        if (stream === opened) showStream(config.name, opened);
+      },
+    });
+  } catch (error) {
+    console.error(error);
+    if (version === sceneVersion) infoTextElement.textContent = `Could not load ${config.name}\n${(error as Error).message}`;
+    return;
   }
-
-  setGridBuffers({
-    grids: uploadBytes('PicoVDB Grids', picoVDBFile.gridsBuffer),
-    roots: uploadBytes('PicoVDB Roots', picoVDBFile.rootsBuffer),
-    uppers: uploadBytes('PicoVDB Uppers', picoVDBFile.uppersBuffer),
-    lowers: uploadBytes('PicoVDB Lowers', picoVDBFile.lowersBuffer),
-    leaves: uploadBytes('PicoVDB Leaves', picoVDBFile.leavesBuffer),
-    data: uploadBytes('PicoVDB Data', picoVDBFile.dataBuffer),
-  });
+  if (version !== sceneVersion) {
+    opened.destroy();
+    return;
+  }
   currentModelConfig = config;
-  currentFile = picoVDBFile;
-  sceneSolid?.destroy();
-  sceneSolid = null;
-
-  // Update transform for new model
-  updateObjects();
-
-  // Update info display
-  const sizeMB = (picoVDBFile.getSize() / 1024 / 1024).toFixed(1);
-  const grid = picoVDBFile.getGrid(0);
-  const bboxSize = [
-    (grid.indexBoundsMax[0] - grid.indexBoundsMin[0]),
-    (grid.indexBoundsMax[1] - grid.indexBoundsMin[1]),
-    (grid.indexBoundsMax[2] - grid.indexBoundsMin[2])
-  ];
-  infoTextElement.textContent = `PicoVDB
-${config.name} ${sizeMB}MB
-Grid: ${bboxSize[0]} × ${bboxSize[1]} × ${bboxSize[2]} units
-Voxels: ${picoVDBFile.getVoxelCount()}`;
+  setScene(Object.values(opened.buffers), opened.names.length, () => opened.destroy());
+  stream = opened;
+  model = null;
+  editor = null;
+  showStream(config.name, opened);
 }
 
 const fov = (2 * Math.PI) / 5; // 72 degrees
@@ -388,41 +359,63 @@ const inputBuffer = device.createBuffer({
 });
 inputViews.fov_scale[0] = fovScaled;
 
-// --- Object buffer ---
-// Object struct: object_type(4) + type_id(4) + material_id(4) + _pad(4) + transform(64) + transform_inverse(64) = 144 bytes
+// --- Objects ---
+// Object struct: object_type(4) + type_index(4) + material_index(4) + extinction(4) + transform(64) + transform_inverse(64) = 144 bytes
 const OBJECT_STRUCT_SIZE = 144;
-const OBJECT_COUNT = 2;
-const objectsData = new ArrayBuffer(OBJECT_STRUCT_SIZE * OBJECT_COUNT);
-const objectsBuffer = device.createBuffer({
-  label: 'Objects',
-  size: objectsData.byteLength,
-  usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-});
-new Array(27).slice()
-const objectViews = [];
-for (let index = 0; index < OBJECT_COUNT; index++) {
-  const offset = OBJECT_STRUCT_SIZE * index;
-  objectViews.push({
-    object_type: new Uint32Array(objectsData, offset + 0, 1),
-    type_index: new Uint32Array(objectsData, offset + 4, 1),
-    material_index: new Uint32Array(objectsData, offset + 8, 1),
-    _pad: new Uint32Array(objectsData, offset + 12, 1),
-    transform: new Float32Array(objectsData, offset + 16, 16),
-    transform_inverse: new Float32Array(objectsData, offset + 80, 16),
+let objectsData = new ArrayBuffer(0);
+let objectsBuffer: GPUBuffer | null = null;
+/** From the world to the voxels of the model, and back. */
+let modelTransform = mat4.identity();
+let modelTransformInverse = mat4.identity();
+
+// Makes the ground and an object for each grid of the model: a solid, or the fog around it.
+function createObjects(gridCount: number) {
+  objectsData = new ArrayBuffer(OBJECT_STRUCT_SIZE * (1 + gridCount));
+  objectsBuffer?.destroy();
+  objectsBuffer = device.createBuffer({
+    label: 'Objects',
+    size: objectsData.byteLength,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  updateObjects();
+  perFrameBindGroup = device.createBindGroup({
+    label: 'Per-frame bind group',
+    layout: perFrameBindGroupLayout,
+    entries: [
+      { binding: 0, resource: { buffer: inputBuffer } },
+      { binding: 1, resource: { buffer: objectsBuffer } },
+      { binding: 2, resource: { buffer: skyStateBuffer } },
+    ]
   });
 }
-// VDB object
-const vdbObjectView = objectViews[0];
-vdbObjectView.object_type[0] = 1; // VDB
-vdbObjectView.type_index[0] = 0; // first volume
-vdbObjectView.material_index[0] = 0;
-// Ground plane
-const groundObjectView = objectViews[1];
-groundObjectView.object_type[0] = 2; // SDF
-groundObjectView.type_index[0] = 0; // first sdf
-groundObjectView.material_index[0] = 1;
-groundObjectView.transform.set(mat4.translation(vec3.create(0, 2, 0)));
-groundObjectView.transform_inverse.set(mat4.translation(vec3.create(0, -2, 0)));
+
+function writeObject(index: number, [type, typeIndex, material]: [number, number, number], extinction: number, transform: Float32Array, inverse: Float32Array) {
+  const offset = OBJECT_STRUCT_SIZE * index;
+  new Uint32Array(objectsData, offset, 3).set([type, typeIndex, material]);
+  new Float32Array(objectsData, offset + 12, 1)[0] = extinction;
+  new Float32Array(objectsData, offset + 16, 16).set(transform);
+  new Float32Array(objectsData, offset + 80, 16).set(inverse);
+}
+
+// Places the objects, after a change of model or rotation.
+function updateObjects() {
+  if (!objectsBuffer) return;
+  const { translation, scale, extinction = 0 } = currentModelConfig;
+  modelTransform = mat4.translation(vec3.create(...translation));
+  mat4.scale(modelTransform, vec3.create(scale, scale, scale), modelTransform);
+  mat4.rotateY(modelTransform, (controls.rotation * Math.PI) / 180, modelTransform);
+  modelTransformInverse = mat4.inverse(modelTransform);
+
+  const up = vec3.create(0, 2, 0);
+  writeObject(0, [2, 0, 1], 0, mat4.translation(up), mat4.translation(vec3.negate(up)));
+  for (let offset = OBJECT_STRUCT_SIZE, grid = 0; offset < objectsData.byteLength; offset += OBJECT_STRUCT_SIZE, grid++) {
+    writeObject(grid + 1, [1, grid, 0], extinction, modelTransform, modelTransformInverse);
+  }
+  device.queue.writeBuffer(objectsBuffer, 0, objectsData);
+}
+
+// Update objects when rotation changes
+rotationController.onChange(updateObjects);
 
 // --- Sky buffer ---
 const sunZenith = 30.0 * Math.PI / 180;
@@ -474,32 +467,6 @@ function updatePixelRadius() {
 // Initialize cone constants
 updatePixelRadius();
 
-// Update VDB object transform (object 0)
-function updateObjects() {
-  const transformMatrix = mat4.identity();
-  const [tx, ty, tz] = currentModelConfig.translation;
-  const s = currentModelConfig.scale;
-  mat4.translation(vec3.create(tx, ty, tz), transformMatrix);
-  mat4.scale(transformMatrix, vec3.create(s, s, s), transformMatrix);
-
-  const rotationRadians = (controls.rotation * Math.PI) / 180;
-  mat4.rotateY(transformMatrix, rotationRadians, transformMatrix);
-
-  vdbObjectView.transform.set(transformMatrix);
-  vdbObjectView.transform_inverse.set(mat4.inverse(transformMatrix));
-
-  device.queue.writeBuffer(objectsBuffer, 0, objectsData);
-  device.queue.writeBuffer(skyStateBuffer, 0, skyStateData);
-}
-
-// Initial object setup
-updateObjects();
-
-// Update objects when rotation changes
-rotationController.onChange(() => {
-  updateObjects();
-});
-
 function updateInput(deltaTime: number) {
   // Update time delta
   inputViews.time_delta[0] = deltaTime;
@@ -513,6 +480,20 @@ function updateInput(deltaTime: number) {
 
   // Write entire input buffer at once
   device.queue.writeBuffer(inputBuffer, 0, inputValues);
+
+  updateStream();
+}
+
+// Asks for the regions of the model that the camera sees.
+function updateStream() {
+  if (!stream) return;
+  const viewFromVoxel = mat4.multiply(camera.view, modelTransformInverse);
+  const view = {
+    eye: vec3.transformMat4(camera.position, modelTransform),
+    spread: inputViews.pixel_radius[0],
+    planes: frustumPlanes(mat4.multiply(mat4.perspective(fov, width / height, 0.1, 1000), viewFromVoxel)),
+  };
+  stream.update(stream.names.map((_, grid) => ({ ...view, grid })));
 }
 
 // Combine PicoVDB shader library with compute shader
@@ -600,36 +581,47 @@ createGPUResources();
 await loadModel(initialModel);
 
 // Modelling console. Try in devtools:
-//   scene.solid = scene.solid.offset(2).subtract(scene.solid).subtract(box([4000, 0, 0], [4000, 4000, 4000]));
-globalThis.space = new Space(device);
-Object.assign(globalThis, { sphere, box, capsule, cylinder });
-let sceneSolid: Solid | null = null;
+//   const model = await scene.model;
+//   const core = model.copy();
+//   await kernels.offset(model, 2);
+//   model.subtract(core).subtract(box([4000, 0, 0], [4000, 4000, 4000]));
+Object.assign(globalThis, { sphere, box, capsule, cylinder, shape, color, triplanar });
+let consoleKernels: FillKernels | null = null;
+Object.defineProperty(globalThis, 'kernels', { get: () => (consoleKernels ??= new FillKernels(device)) });
+
+async function loadEditor(): Promise<Editor> {
+  await initWasm({ wasmURL });
+  const loaded = await Editor.load();
+  return (editor ??= loaded);
+}
+
 globalThis.scene = {
-  /** The rendered model as a solid, loaded from the current file on first read. */
-  get solid(): Solid {
-    if (!currentFile) throw new Error('no model loaded');
-    return sceneSolid ??= space.fromPvdb(currentFile);
+  /** Makes other models, to join with the rendered one. */
+  get editor(): Promise<Editor> {
+    return loadEditor();
   },
-  /** Renders a solid, or the result of an op, in place of the loaded model. */
-  set solid(value: Solid | Op) {
-    (async () => {
-      const t0 = performance.now();
-      const solid = await value;
-      const tree = await solid.toTree();
-      showTree(tree, value instanceof Op ? 'op' : 'solid');
-      if (sceneSolid && sceneSolid !== solid) sceneSolid.destroy();
-      sceneSolid = solid;
-      console.log(`scene: ${tree.leafCount} leaves, ${tree.activeVoxels} active, ${tree.surfaceVoxels} surface in ${(performance.now() - t0).toFixed(0)} ms`);
-    })().catch(console.error);
+  /** The rendered model. Its edits show with the next frame. They need all of it, so the first read fetches the whole file. */
+  get model(): Promise<Model> {
+    return (async () => {
+      if (model) return model;
+      const version = sceneVersion;
+      const response = await fetch(currentModelConfig.url);
+      if (!response.ok) throw new Error(`${currentModelConfig.url}: ${response.status}`);
+      const [file, own] = [new Uint8Array(await response.arrayBuffer()), await loadEditor()];
+      if (version !== sceneVersion) throw new Error('the model changed while it was loading');
+      if (!model) showModel(own.open(file, { format: 'u16' }));
+      return model!;
+    })();
+  },
+  /** Renders another model in its place. */
+  set model(value: Model) {
+    sceneVersion++;
+    showModel(value);
   },
 };
 declare global {
-  var space: Space;
-  var scene: { solid: Solid | Op };
-  var sphere: typeof import('../ts/model.ts').sphere;
-  var box: typeof import('../ts/model.ts').box;
-  var capsule: typeof import('../ts/model.ts').capsule;
-  var cylinder: typeof import('../ts/model.ts').cylinder;
+  var kernels: FillKernels;
+  var scene: { readonly editor: Promise<Editor>; get model(): Promise<Model>; set model(value: Model) };
 }
 
 // Wire up model switching — update URL and load
@@ -654,14 +646,17 @@ const renderPassDescriptor: GPURenderPassDescriptor = {
   colorAttachments: [colorAttachment],
 }
 
-let lastFrameMS = (performance || Date).now();
+let lastFrameMS = performance.now();
 function requestFrame() {
   if (!context) {
     throw new Error("No context found.");
   }
   const beginTime = stats.begin();
-  const deltaTime = (beginTime - lastFrameMS) / 1000;
+  // A pause or a hidden tab must not turn into one large camera step.
+  const deltaTime = Math.min((beginTime - lastFrameMS) / 1000, 0.1);
   lastFrameMS = beginTime;
+  updateModel();
+  if (!dataBindGroup) return;
 
   const encoder = device.createCommandEncoder({ label: "Command Encoder" });
 

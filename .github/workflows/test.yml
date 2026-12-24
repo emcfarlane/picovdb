@@ -14,8 +14,18 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.16.0
+          version: 0.17.1
+      - run: zig build test
+      - run: zig build wasm
       - run: bun install --frozen-lockfile
       - run: bun run check
       # GPU tests skip when no WebGPU adapter is available.
       - run: bun test
+  swift:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: scripts/test_swift.sh

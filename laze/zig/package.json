@@ -1,0 +1,8 @@
+{
+  "$schema": "laze:schema",
+  "$package": "picovdb:zig",
+  "$use": { "gen": "laze:generator" },
+  "params": { "$type": "interface",
+    "runtime": { "$type": "string", "$doc": "What generated code imports List from." } },
+  "zig": { "$type": "world", "imports": ["gen.input", "params"], "exports": ["gen.generator"] }
+}

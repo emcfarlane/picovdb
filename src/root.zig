@@ -1,39 +1,56 @@
-//! By convention, root.zig is the root source file when making a library.
-const std = @import("std");
-
-// Include tests from picovdb.zig
-test {
-    std.testing.refAllDecls(@import("picovdb.zig"));
-    std.testing.refAllDecls(@import("stl.zig"));
-    std.testing.refAllDecls(@import("mesh_to_grid.zig"));
-}
+//! The picovdb library: grids, .pvdb files, edits, and mesh import.
 
 const picovdb = @import("picovdb.zig");
+const file = @import("file.zig");
 
-// STL mesh parsing
+pub const Format = picovdb.Format;
+pub const Kind = picovdb.Kind;
+pub const Grid = picovdb.Grid;
+pub const Root = picovdb.Root;
+pub const Upper = picovdb.Upper;
+pub const Lower = picovdb.Lower;
+pub const Leaf = picovdb.Leaf;
+pub const MaskWord = picovdb.MaskWord;
+pub const UpperMask = picovdb.UpperMask;
+pub const LowerMask = picovdb.LowerMask;
+pub const LeafMask = picovdb.LeafMask;
+
+pub const File = picovdb.File;
+pub const Values = picovdb.Values;
+pub const Builder = picovdb.Builder;
+pub const Accessor = picovdb.Accessor;
+pub const LEVEL_SET_HALF_WIDTH = picovdb.LEVEL_SET_HALF_WIDTH;
+pub const NONE = picovdb.NONE;
+pub const keyToCoord = picovdb.keyToCoord;
+pub const slotOrigin = picovdb.slotOrigin;
+pub const surfaceVoxels = picovdb.surfaceVoxels;
+
+pub const Channel = picovdb.Channel;
+pub const Voxels = picovdb.Voxels;
+pub const Color = picovdb.Color;
+pub const formatSize = picovdb.formatSize;
+pub const copyGrid = picovdb.copyGrid;
+
+pub const model = @import("model.zig");
+pub const Model = model.Model;
+pub const Shape = model.Shape;
+pub const Placement = model.Placement;
+pub const Paint = model.Paint;
+pub const fill = @import("fill.zig");
+pub const Fill = fill.Fill;
+pub const Saver = @import("saver.zig").Saver;
+pub const ray = @import("ray.zig");
+pub const Jobs = @import("jobs.zig").Jobs;
+
+pub const addLevels = @import("levels.zig").addLevels;
+
+pub const Compression = file.Compression;
+pub const encode = file.encode;
+pub const decode = file.decode;
+
 pub const stl = @import("stl.zig");
-
-// Mesh -> narrow-band SDF -> PicoVDB conversion
 pub const mesh_to_grid = @import("mesh_to_grid.zig");
 
-// Re-export PicoVDB structures from picovdb.zig
-pub const PicoVDBGrid = picovdb.PicoVDBGrid;
-pub const PicoVDBRoot = picovdb.PicoVDBRoot;
-pub const PicoVDBUpper = picovdb.PicoVDBUpper;
-pub const PicoVDBLower = picovdb.PicoVDBLower;
-pub const PicoVDBLeaf = picovdb.PicoVDBLeaf;
-pub const PicoVDBReadAccessor = picovdb.PicoVDBReadAccessor;
-pub const PicoVDBNodeElement = picovdb.PicoVDBNodeElement;
-pub const PicoVDBFile = picovdb.PicoVDBFile;
-pub const PicoVDBFileMutable = picovdb.PicoVDBFileMutable;
-pub const coordToKey = picovdb.coordToKey;
-pub const getGridFloat = picovdb.getGridFloat;
-pub const getGridUint8 = picovdb.getGridUint8;
-pub const getGridValue = picovdb.getGridValue;
-pub const leafCoordToOffset = picovdb.leafCoordToOffset;
-
-// Grid type constants
-pub const GRID_TYPE_SDF_FLOAT = picovdb.GRID_TYPE_SDF_FLOAT;
-pub const GRID_TYPE_SDF_UINT8 = picovdb.GRID_TYPE_SDF_UINT8;
-pub const GRID_TYPE_FOG_FLOAT = picovdb.GRID_TYPE_FOG_FLOAT;
-pub const LEVEL_SET_HALF_WIDTH = picovdb.LEVEL_SET_HALF_WIDTH;
+test {
+    @import("std").testing.refAllDecls(@This());
+}

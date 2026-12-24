@@ -6,83 +6,17 @@
 //@group(0) @binding(4) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
 //@group(0) @binding(5) var<storage> picovdb_buffer: array<u32>;
 
-struct PicoVDBFileHeader {
-  magic: vec2u,    // 'PicoVDB0' little endian (8 bytes)
-  version: u32,    // Format version (4 bytes)
-  gridCount: u32,  // Number of grids (4 bytes)
-  upperCount: u32, // Total upper nodes (4 bytes)
-  lowerCount: u32, // Total lower nodes (4 bytes)
-  leafCount: u32,  // Total leaf nodes (4 bytes)
-  dataCount: u32,  // Total data buffer size in 16-byte units (4 bytes)
-}
-
-struct PicoVDBGrid {
-  gridIndex: u32,     // This grid's index (4 bytes)
-  upperStart: u32,    // Index into uppers array (= root index) (4 bytes)
-  lowerStart: u32,    // Index into lowers array (4 bytes)
-  leafStart: u32,     // Index into leaves array (4 bytes)
-  dataStart: u32,     // 16-byte index into data buffer (4 bytes)
-  dataElemCount: u32, // Number of data elements for this grid (4 bytes)
-  gridType: u32,      // GRID_TYPE_SDF_FLOAT=1, GRID_TYPE_SDF_UINT8=2 (4 bytes)
-  _pad1: u32,
-  indexBoundsMin: vec3i, // Index min (12 bytes)
-  _pad2: u32,
-  indexBoundsMax: vec3i, // Index min (12 bytes)
-  _pad3: u32,
-}
-
-const GRID_TYPE_SDF_FLOAT = 1;
-const GRID_TYPE_SDF_UINT8 = 2;
-const GRID_TYPE_FOG_FLOAT = 3;
-
-// https://webgpufundamentals.org/webgpu/lessons/resources/wgsl-offset-computer.html
-
-// Root key for spatial lookup - maps coordinate to upper node index.
-// Roots are 1:1 with uppers (root[i] -> upper[i]).
-// Count derived from upperCount. Padded to 16-byte alignment.
-struct PicoVDBRoot {
-  key: vec2u,  // 64-bit coordinate key (8 bytes)
-}
-
-// Node element encoding:
-//   state=0,value=0 -> outside implicit    state=0,value=1 -> value explicit
-//   state=1,value=0 -> inside implicit     state=1,value=1 -> child/surface reference
-struct PicoVDBNodeElement {
-  stateMask: u32,
-  valueMask: u32,
-  packedLocalIndicies: u32, // stateOffset: u16 | valueOffset: u16
-}
-
-struct PicoVDBUpper {
-  baseInsideIndex: u32,
-  _pad1: u32,
-  baseActiveIndex: u32,
-  _pad2: u32,
-  elements: array<PicoVDBNodeElement,1024>,
-}
-
-struct PicoVDBLower {
-  baseInsideIndex: u32,
-  _pad1: u32,
-  baseActiveIndex: u32,
-  _pad2: u32,
-  elements: array<PicoVDBNodeElement,128>,
-}
-
-struct PicoVDBLeaf {
-  baseInsideIndex: u32,
-  _pad1: u32,
-  baseActiveIndex: u32,
-  _pad2: u32,
-  elements: array<PicoVDBNodeElement,16>,
-}
+// The structs of the arrays are in gen/gpu.wgsl, which goes before this file.
 
 struct PicoVDBLevelIndex {
   level: u32,  // Level of value found
-  index: u32,  // Index into values (0/1 means no active values/background)
+  index: u32,  // Index of its value. 0 is outside and 1 is inside, which have no stored value.
   isSurface: bool,
 }
+// In a region that is not loaded, the index is PICOVDB_INVALID_INDEX and
+// isSurface is true: a ray has to stop there too.
 
+// The nodes on the path to the last voxel read, as indices of their arrays.
 struct PicoVDBReadAccessor {
   key: vec3i,
   grid: u32,
@@ -157,41 +91,34 @@ fn picovdbLeafCoordToOffset(ijk: vec3i) -> u32 {
 }
 
 
-// Find root/upper index for coordinate within grid bounds.
-// Returns the grid-relative index (roots are 1:1 with uppers, so it works for
-// both), matching the grid-relative indices cached in the accessor.
+// Find the upper node that holds a coordinate, or PICOVDB_INVALID_INDEX.
 fn picovdbReadAccessorFindUpperIndex(
     ijk: vec3i,
     gridIndex: u32,
-) -> i32 {
-    let coordKey = picovdbCoordToKey(ijk);
-    let startIndex = picovdb_grids[gridIndex].upperStart;
-    let endIndex = select(
-      picovdb_grids[gridIndex + 1u].upperStart, // false: use next grid's start
-      arrayLength(&picovdb_roots),              // true: use total roots count
-      arrayLength(&picovdb_grids) - 1u == gridIndex,
-    );
-    for (var i = startIndex; i < endIndex; i++) {
-        let root = picovdb_roots[i];
-        if (coordKey.x == root.key.x && coordKey.y == root.key.y) {
-            return i32(i - startIndex);
+) -> u32 {
+    let key = picovdbCoordToKey(ijk);
+    let start = picovdb_grids[gridIndex].upperStart;
+    let end = start + picovdb_grids[gridIndex].upperCount;
+    for (var i = start; i < end; i++) {
+        if (all(picovdb_roots[i].key == key)) {
+            return i;
         }
     }
-    return -1; // Not found
+    return PICOVDB_INVALID_INDEX;
 }
 
-// Value index for a bit within a leaf element.
+// Value index for a bit within a mask word of a leaf.
 // Branchless: value -> base + local + preceding, else -> 0 or 1 (state)
 // At leaf level, ALL value voxels (both surface and non-surface) store values,
 // so we count all value bits (not value & ~state).
-fn picovdbLeafElementValueIndex(elem: PicoVDBNodeElement, baseActiveIndex: u32, bit_index: u32) -> u32 {
+fn picovdbLeafWordValueIndex(word: PicoVDBMaskWord, valueBase: u32, bit_index: u32) -> u32 {
     let bit = 1u << bit_index;
-    let is_value = (elem.valueMask & bit) != 0u;
-    let is_state = (elem.stateMask & bit) != 0u;
-    let preceding_mask = elem.valueMask & ((1u << bit_index) - 1u);
+    let is_value = (word.value & bit) != 0u;
+    let is_state = (word.state & bit) != 0u;
+    let preceding_mask = word.value & ((1u << bit_index) - 1u);
     return select(
         u32(is_state),
-        baseActiveIndex + (elem.packedLocalIndicies & 0xFFFFu) + countOneBits(preceding_mask),
+        valueBase + (word.counts & 0xFFFFu) + countOneBits(preceding_mask),
         is_value
     );
 }
@@ -203,14 +130,14 @@ fn picovdbReadAccessorLeafGetLevelIndexAndCache(
     let n = picovdbLeafCoordToOffset(ijk);
     let word_index = n >> 5u;
     let bit_index = n & 31u;
-    let leaf = &picovdb_leaves[picovdb_grids[(*acc).grid].leafStart + (*acc).leaf];
-    let elem = (*leaf).elements[word_index];
+    let leaf = &picovdb_leaves[(*acc).leaf];
+    let word = (*leaf).words[word_index];
 
     let bit = 1u << bit_index;
-    let is_value = (elem.valueMask & bit) != 0u;
-    let is_state = (elem.stateMask & bit) != 0u;
+    let is_value = (word.value & bit) != 0u;
+    let is_state = (word.state & bit) != 0u;
 
-    let index = picovdbLeafElementValueIndex(elem, (*leaf).baseActiveIndex, bit_index);
+    let index = picovdbLeafWordValueIndex(word, (*leaf).valueBase, bit_index);
     (*acc).key = select((*acc).key, ijk, is_value);
     return PicoVDBLevelIndex(0u, index, is_value && is_state);
 }
@@ -222,27 +149,31 @@ fn picovdbReadAccessorLowerGetLevelIndexAndCache(
     let n = picovdbLowerCoordToOffset(ijk);
     let word_index = n >> 5u;
     let bit_index = n & 31u;
-    let lower = &picovdb_lowers[picovdb_grids[(*acc).grid].lowerStart + (*acc).lower];
-    let elem = (*lower).elements[word_index];
+    let lower = &picovdb_lowers[(*acc).lower];
+    let word = (*lower).words[word_index];
 
     let bit = 1u << bit_index;
-    let is_value = (elem.valueMask & bit) != 0u;
-    let is_state = (elem.stateMask & bit) != 0u;
+    let is_value = (word.value & bit) != 0u;
+    let is_state = (word.state & bit) != 0u;
     if (!is_value) {
         return PicoVDBLevelIndex(1u, u32(is_state), false);
     }
     let preceding_mask = (1u << bit_index) - 1u;
     if (!is_state) {
-        // Stored value: value & ~state
-        let index = (*lower).baseActiveIndex
-            + (elem.packedLocalIndicies & 0xFFFFu)
-            + countOneBits(elem.valueMask & ~elem.stateMask & preceding_mask);
+        // Stored value: value & ~state. In a region that is not loaded every slot is
+        // one, so that the test for it is not on the way to a leaf.
+        if ((*lower).leafBase == PICOVDB_INVALID_INDEX) {
+            return PicoVDBLevelIndex(2u, PICOVDB_INVALID_INDEX, true);
+        }
+        let index = (*lower).tileBase
+            + (word.counts & 0xFFFFu)
+            + countOneBits(word.value & ~word.state & preceding_mask);
         return PicoVDBLevelIndex(1u, index, false);
     }
     // Child reference: value & state
-    (*acc).leaf = (*lower).baseInsideIndex
-        + (elem.packedLocalIndicies >> 16u)
-        + countOneBits(elem.valueMask & elem.stateMask & preceding_mask);
+    (*acc).leaf = (*lower).leafBase
+        + (word.counts >> 16u)
+        + countOneBits(word.value & word.state & preceding_mask);
     (*acc).key = ijk;
     return picovdbReadAccessorLeafGetLevelIndexAndCache(acc, ijk);
 }
@@ -254,27 +185,27 @@ fn picovdbReadAccessorUpperGetLevelIndexAndCache(
     let n = picovdbUpperCoordToOffset(ijk);
     let word_index = n >> 5u;
     let bit_index = n & 31u;
-    let upper = &picovdb_uppers[picovdb_grids[(*acc).grid].upperStart + (*acc).upper];
-    let elem = (*upper).elements[word_index];
+    let upper = &picovdb_uppers[(*acc).upper];
+    let word = (*upper).words[word_index];
 
     let bit = 1u << bit_index;
-    let is_value = (elem.valueMask & bit) != 0u;
-    let is_state = (elem.stateMask & bit) != 0u;
+    let is_value = (word.value & bit) != 0u;
+    let is_state = (word.state & bit) != 0u;
     if (!is_value) {
         return PicoVDBLevelIndex(2u, u32(is_state), false);
     }
     let preceding_mask = (1u << bit_index) - 1u;
     if (!is_state) {
         // Stored value: value & ~state
-        let index = (*upper).baseActiveIndex
-            + (elem.packedLocalIndicies & 0xFFFFu)
-            + countOneBits(elem.valueMask & ~elem.stateMask & preceding_mask);
+        let index = (*upper).tileBase
+            + (word.counts & 0xFFFFu)
+            + countOneBits(word.value & ~word.state & preceding_mask);
         return PicoVDBLevelIndex(2u, index, false);
     }
     // Child reference: value & state
-    (*acc).lower = (*upper).baseInsideIndex
-        + (elem.packedLocalIndicies >> 16u)
-        + countOneBits(elem.valueMask & elem.stateMask & preceding_mask);
+    (*acc).lower = (*upper).lowerBase
+        + (word.counts >> 16u)
+        + countOneBits(word.value & word.state & preceding_mask);
     (*acc).key = ijk;
     return picovdbReadAccessorLowerGetLevelIndexAndCache(acc, ijk);
 }
@@ -284,12 +215,10 @@ fn picovdbReadAccessorRootGetLevelIndexAndCache(
     acc: ptr<function, PicoVDBReadAccessor>,
     ijk: vec3i,
 ) -> PicoVDBLevelIndex {
-    let rootIndex = picovdbReadAccessorFindUpperIndex(ijk, (*acc).grid);
-    if (rootIndex == -1) {
-        // No matching root tile, return background
+    (*acc).upper = picovdbReadAccessorFindUpperIndex(ijk, (*acc).grid);
+    if ((*acc).upper == PICOVDB_INVALID_INDEX) {
         return PicoVDBLevelIndex(3u, 0u, false);
     }
-    (*acc).upper = u32(rootIndex);
     (*acc).key = ijk;
     return picovdbReadAccessorUpperGetLevelIndexAndCache(acc, ijk);
 }
@@ -393,7 +322,7 @@ fn picovdbHDDAStep(hdda: ptr<function, PicoVDBHDDA>) -> bool {
     return (*hdda).tmin <= (*hdda).tmax;
 }
 
-// Clip ray to bounding box
+// Clips the ray's range to a bounding box. Returns false when nothing is left.
 fn picovdbHDDARayClip(
     bbox_min: vec3f,
     bbox_max: vec3f,
@@ -408,10 +337,9 @@ fn picovdbHDDARayClip(
     let tmax3 = max(t0, t1);
     let tnear = max(tmin3.x, max(tmin3.y, tmin3.z));
     let tfar = min(tmax3.x, min(tmax3.y, tmax3.z));
-    let hit = tnear <= tfar;
     *tmin = max(*tmin, tnear);
     *tmax = min(*tmax, tfar);
-    return hit;
+    return *tmin <= *tmax;
 }
 
 // Dimension based on level (for HDDA stepping)
@@ -421,33 +349,64 @@ fn picovdbHDDARayClip(
 // Level 3 (Root) -> 4096 (2^12)
 const picovdbDimForLevel = array(1, 8, 128, 4096);
 
-// Get value from data buffer using grid offset and value index.
-// Dispatches on gridType for f32 or u8 dequantization.
-fn picovdbGetValue(gridIndex: u32, count: u32) -> f32 {
-    let dataStart = picovdb_grids[gridIndex].dataStart;
-    if (picovdb_grids[gridIndex].gridType == GRID_TYPE_SDF_UINT8) {
-        // The dataStart is in 16-byte units. Multiple by 8 (shift by 4) to get byte offset.
-        let byteOffset = (dataStart << 4u) + count;
-        let u32Index = byteOffset >> 2u;
-        let byteIndex = byteOffset & 3u;
-        let packed = picovdb_buffer[u32Index];
-        let value = unpack4x8unorm(packed)[byteIndex];
-        // Map [0,1] to [-3,3].
-        return fma(value, 6.0, -3.0);
+// A stored value: an integer as it is, or a float.
+fn picovdbGetStored(format: u32, index: u32) -> f32 {
+    switch (format) {
+        case PICOVDB_FORMAT_U8: {
+            return f32((picovdb_buffer[index >> 2u] >> ((index & 3u) * 8u)) & 0xFFu);
+        }
+        case PICOVDB_FORMAT_U16: {
+            return f32((picovdb_buffer[index >> 1u] >> ((index & 1u) * 16u)) & 0xFFFFu);
+        }
+        case PICOVDB_FORMAT_F16: {
+            return unpack2x16float(picovdb_buffer[index >> 1u])[index & 1u];
+        }
+        default: {
+            return bitcast<f32>(picovdb_buffer[index]);
+        }
     }
-    // The dataStart is in 16-byte units. Multiply by 4 (shift by 2) to get u32 index.
-    let u32Index = (dataStart << 2u) + count;
-    return bitcast<f32>(picovdb_buffer[u32Index]);
+}
+
+// What a region that is not loaded reads as. No grid has this value.
+const PICOVDB_UNKNOWN: f32 = 1e30;
+
+// The value at an index from picovdbReadAccessorGetLevelIndex.
+fn picovdbGetValue(gridIndex: u32, index: u32) -> f32 {
+    let grid = &picovdb_grids[gridIndex];
+    if (index < 2u) {
+        return select((*grid).outside, (*grid).inside, index == 1u);
+    }
+    if (index == PICOVDB_INVALID_INDEX) { return PICOVDB_UNKNOWN; }
+    return (*grid).valueMin + picovdbGetStored((*grid).format, index) * (*grid).valueScale;
+}
+
+struct PicoVDBLevel {
+    grid: u32,
+    scale: f32, // How many voxels of the full resolution fit along one of its voxels.
+}
+
+// The level of a grid to read for a pixel that is so many voxels wide: the
+// coarsest whose voxels are not wider than the pixel. A position in the grid is
+// position / scale in the level, and a distance along a ray is
+// distance / scale.
+fn picovdbGetLevel(grid: u32, pixel_width: f32) -> PicoVDBLevel {
+    var level = PicoVDBLevel(grid, 1.0);
+    loop {
+        let coarser = picovdb_grids[level.grid].coarser;
+        if (coarser == PICOVDB_INVALID_INDEX || level.scale * 2.0 > pixel_width) { break; }
+        level = PicoVDBLevel(coarser, level.scale * 2.0);
+    }
+    return level;
 }
 
 // Check if a voxel at the given coordinate is a surface voxel (value=1, state=1 at leaf level).
 // The accessor's leaf cache must already be set (call after getLevelIndex returns level 0).
 fn picovdbIsSurface(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) -> bool {
     let n = picovdbLeafCoordToOffset(ijk);
-    let leaf = &picovdb_leaves[picovdb_grids[(*acc).grid].leafStart + (*acc).leaf];
-    let elem = (*leaf).elements[n >> 5u];
+    let leaf = &picovdb_leaves[(*acc).leaf];
+    let word = (*leaf).words[n >> 5u];
     let bit = 1u << (n & 31u);
-    return (elem.valueMask & elem.stateMask & bit) != 0u;
+    return (word.value & word.state & bit) != 0u;
 }
 
 // Get the surface/texture index for a surface voxel (value=1, state=1 at leaf level).
@@ -456,111 +415,119 @@ fn picovdbGetSurfaceIndex(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) -
     let n = picovdbLeafCoordToOffset(ijk);
     let word_index = n >> 5u;
     let bit_index = n & 31u;
-    let leaf = &picovdb_leaves[picovdb_grids[(*acc).grid].leafStart + (*acc).leaf];
-    let elem = (*leaf).elements[word_index];
-    let preceding = elem.valueMask & elem.stateMask & ((1u << bit_index) - 1u);
-    return (*leaf).baseInsideIndex
-        + (elem.packedLocalIndicies >> 16u)
+    let leaf = &picovdb_leaves[(*acc).leaf];
+    let word = (*leaf).words[word_index];
+    let preceding = word.value & word.state & ((1u << bit_index) - 1u);
+    return (*leaf).surfaceBase
+        + (word.counts >> 16u)
         + countOneBits(preceding);
 }
 
-// Zero-crossing detection for level set raymarching.
-fn picovdbHDDAZeroCrossing(
-    acc: ptr<function, PicoVDBReadAccessor>,
-    origin: vec3f,
-    tmin: f32,
-    direction: vec3f,
-    tmax: f32,
-    pixel_radius: f32,
-    out_distance: ptr<function, f32>,
-    out_normal: ptr<function, vec3f>,
-    out_iterations: ptr<function, u32>,
-) -> bool {
-    let gridIndex = (*acc).grid;
-    let direction_inv = 1 / direction;
-    var tmin_mut = tmin;
-    var tmax_mut = tmax;
-    if (!picovdbHDDARayClip(vec3f(picovdb_grids[gridIndex].indexBoundsMin), vec3f(picovdb_grids[gridIndex].indexBoundsMax + vec3i(1)), origin, &tmin_mut, direction_inv, &tmax_mut)) {
-        *out_iterations = 0u;
-        return false;
-    }
-
-    // Get initial hierarchy level
-    let start_pos = origin + direction * tmin_mut;
-    let res0 = picovdbReadAccessorGetLevelIndex(acc, vec3i(floor(start_pos)));
-
-    var hdda: PicoVDBHDDA;
-    picovdbHDDAInit(&hdda, origin, tmin_mut, direction, tmax_mut, direction_inv, picovdbDimForLevel[res0.level]);
-
-    var step_count = 0u;
-    for (var i = 0; i < 512; i++) { // Fixed loop limit for GPU safety
-        step_count += 1u;
-        let result = picovdbReadAccessorGetLevelIndex(acc, hdda.voxel);
-        let target_dim = picovdbDimForLevel[result.level];
-
-        // If hierarchy changed, update HDDA and re-read
-        if (hdda.dim != target_dim) {
-            picovdbHDDAUpdate(&hdda, origin, target_dim, direction, direction_inv);
-            continue; // Re-evaluate with the new aligned voxel
-        }
-
-        if (hdda.dim == 1 && result.isSurface) {
-            let stencil = picovdbSampleStencil(acc, hdda.voxel);
-            let cone_radius = hdda.tmin * pixel_radius;
-            if (cone_radius < 0.5) {
-                // Voxel projects larger than a pixel — use analytical cubic solver
-                // for smooth, sub-voxel accurate intersection.
-                //let o_local = origin + direction * hdda.tmin - vec3f(hdda.voxel);
-                let o_local = clamp(origin + direction * hdda.tmin - vec3f(hdda.voxel), vec3f(0.0), vec3f(1.0));
-                let t_exit = min(min(hdda.next.x, hdda.next.y), hdda.next.z) - hdda.tmin;
-                let hit = picovdbVoxelIntersect(o_local, direction, t_exit, stencil);
-                if (hit.hit) {
-                    *out_distance = hdda.tmin + hit.t;
-                    *out_normal = hit.normal;
-                    *out_iterations = step_count;
-                    return true;
-                }
-            } else {
-                let p_local = fract(origin + direction * hdda.tmin);
-                *out_distance = hdda.tmin;
-                *out_normal = picovdbTrilinearGradient(p_local, stencil);
-                *out_iterations = step_count;
-                return true;
-            }
-        }
-        // Step to next boundary
-        if (!picovdbHDDAStep(&hdda)) {
-            break;
-        }
-    }
-    *out_iterations = step_count;
-    return false;
+// Paint is stored as sRGB, but light adds up in linear colors. So shaders blend
+// and return those.
+fn picovdbLinearFromSrgb(c: vec3f) -> vec3f {
+    return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
 }
 
-// Occlusion-only variant of picovdbHDDAZeroCrossing.
-fn picovdbHDDAZeroCrossingAnyHit(
-    acc: ptr<function, PicoVDBReadAccessor>,
+// The paint of a surface voxel, by its index from picovdbGetSurfaceIndex: a
+// linear color, and in alpha how much of the voxel it covers. All zeros in a
+// grid without paint.
+fn picovdbGetColor(gridIndex: u32, surfaceIndex: u32) -> vec4f {
+    let first = picovdb_grids[gridIndex].colors;
+    if (first == PICOVDB_INVALID_INDEX) { return vec4f(0.0); }
+    let color = unpack4x8unorm(picovdb_buffer[first + surfaceIndex]);
+    return vec4f(picovdbLinearFromSrgb(color.rgb), color.a);
+}
+
+// The paint at a point on the surface, such as a ray's hit: a blend of the
+// surface voxels around it, by how near their centers are.
+fn picovdbSampleColor(acc: ptr<function, PicoVDBReadAccessor>, pos: vec3f) -> vec4f {
+    if (picovdb_grids[(*acc).grid].colors == PICOVDB_INVALID_INDEX) { return vec4f(0.0); }
+    let corner = floor(pos - 0.5);
+    let f = pos - 0.5 - corner;
+    var light = vec3f(0.0);
+    var paint = 0.0;
+    var total = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        let at = vec3u(i >> 2u, (i >> 1u) & 1u, i & 1u);
+        let ijk = vec3i(corner) + vec3i(at);
+        if (!picovdbReadAccessorGetLevelIndex(acc, ijk).isSurface) { continue; }
+        let along = select(1.0 - f, f, at == vec3u(1u));
+        let weight = along.x * along.y * along.z;
+        let color = picovdbGetColor((*acc).grid, picovdbGetSurfaceIndex(acc, ijk));
+        light += color.rgb * color.a * weight;
+        paint += color.a * weight;
+        total += weight;
+    }
+    if (paint == 0.0) { return vec4f(0.0); }
+    return vec4f(light / paint, paint / total);
+}
+
+// A ray through a grid, in voxels of the full resolution.
+struct PicoVDBRay {
     origin: vec3f,
     tmin: f32,
     direction: vec3f,
     tmax: f32,
-) -> bool {
-    let gridIndex = (*acc).grid;
+    // How wide its pixel is at the origin, and how much wider it gets per unit of
+    // distance. They pick the level. Once the ray has spread to half a voxel, a hit
+    // is only as exact as the voxel. A shadow ray has a width and no spread, so
+    // that it doesn't hit the surface that it leaves.
+    width: f32,
+    spread: f32,
+}
+
+struct PicoVDBHit {
+    hit: bool,
+    distance: f32, // along the ray
+    normal: vec3f, // not normalized, see picovdbHitNormal
+    level: PicoVDBLevel, // the level that was hit
+    steps: u32, // of the walk, to show its cost
+    voxel: vec3i, // of that level, whose cell the surface is in
+}
+
+// How far along a ray to read a level that suits its pixel at t: up to where the
+// pixel has room for the next one.
+fn picovdbGetLevelEnd(level: PicoVDBLevel, ray: PicoVDBRay, t: f32) -> f32 {
+    if (ray.spread <= 0.0 || picovdb_grids[level.grid].coarser == PICOVDB_INVALID_INDEX) { return ray.tmax; }
+    return min(ray.tmax, max(t, ((level.scale * 2.0) - ray.width) / ray.spread));
+}
+
+const PICOVDB_WALK_MISS = 0u;
+const PICOVDB_WALK_HIT = 1u;
+const PICOVDB_WALK_GAP = 2u; // tmin to tmax passes through a region that is not loaded
+
+struct PicoVDBWalk {
+    result: u32,
+    steps: u32,
+    tmin: f32, // of the hit, or where the gap starts
+    tmax: f32,
+    normal: vec3f,
+    voxel: vec3i,
+}
+
+// Walks a ray through one grid, up to a surface or a gap. The ray is in voxels
+// of this grid.
+fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> PicoVDBWalk {
+    let grid = &picovdb_grids[(*acc).grid];
+    let origin = ray.origin;
+    let direction = ray.direction;
     let direction_inv = 1 / direction;
-    var tmin_mut = tmin;
-    var tmax_mut = tmax;
-    if (!picovdbHDDARayClip(vec3f(picovdb_grids[gridIndex].indexBoundsMin), vec3f(picovdb_grids[gridIndex].indexBoundsMax + vec3i(1)), origin, &tmin_mut, direction_inv, &tmax_mut)) {
-        return false;
+    var tmin = ray.tmin;
+    var tmax = ray.tmax;
+    var walk = PicoVDBWalk(PICOVDB_WALK_MISS, 0u, tmin, tmax, vec3f(0.0), vec3i(0));
+    if (!picovdbHDDARayClip(vec3f((*grid).boundsMin), vec3f((*grid).boundsMax + vec3i(1)), origin, &tmin, direction_inv, &tmax)) {
+        return walk;
     }
 
     // Get initial hierarchy level
-    let start_pos = origin + direction * tmin_mut;
-    let res0 = picovdbReadAccessorGetLevelIndex(acc, vec3i(floor(start_pos)));
-
+    let start = picovdbReadAccessorGetLevelIndex(acc, vec3i(floor(origin + direction * tmin)));
     var hdda: PicoVDBHDDA;
-    picovdbHDDAInit(&hdda, origin, tmin_mut, direction, tmax_mut, direction_inv, picovdbDimForLevel[res0.level]);
+    picovdbHDDAInit(&hdda, origin, tmin, direction, tmax, direction_inv, picovdbDimForLevel[start.level]);
 
     for (var i = 0; i < 512; i++) { // Fixed loop limit for GPU safety
+        walk.steps += 1u;
+        walk.voxel = hdda.voxel; // here, as setting it at each hit is slower on an Apple GPU
         let result = picovdbReadAccessorGetLevelIndex(acc, hdda.voxel);
         let target_dim = picovdbDimForLevel[result.level];
 
@@ -570,12 +537,35 @@ fn picovdbHDDAZeroCrossingAnyHit(
             continue; // Re-evaluate with the new aligned voxel
         }
 
-        if (hdda.dim == 1 && result.isSurface) {
-            let stencil = picovdbSampleStencil(acc, hdda.voxel);
-            let o_local = clamp(origin + direction * hdda.tmin - vec3f(hdda.voxel), vec3f(0.0), vec3f(1.0));
-            let t_exit = min(min(hdda.next.x, hdda.next.y), hdda.next.z) - hdda.tmin;
-            if (picovdbVoxelIntersect(o_local, direction, t_exit, stencil).hit) {
-                return true;
+        if (result.isSurface) {
+            let exit = min(min(hdda.next.x, hdda.next.y), min(hdda.next.z, hdda.tmax));
+            var stencil: PicoVDBStencil;
+            var is_gap = result.index == PICOVDB_INVALID_INDEX;
+            if (!is_gap) {
+                stencil = picovdbSampleStencil(acc, hdda.voxel);
+                // The last voxels of a region read their far corners from the next one.
+                is_gap = any((hdda.voxel & vec3i(127)) == vec3i(127)) && picovdbStencilIsUnknown(stencil);
+            }
+            if (is_gap) {
+                walk.result = PICOVDB_WALK_GAP;
+                walk.tmin = hdda.tmin;
+                walk.tmax = exit;
+                return walk;
+            }
+            let local = clamp(origin + direction * hdda.tmin - vec3f(hdda.voxel), vec3f(0.0), vec3f(1.0));
+            if (hdda.tmin * ray.spread >= 0.5) {
+                // The voxel is not wider than a pixel, so where it starts is close enough.
+                walk.result = PICOVDB_WALK_HIT;
+                walk.tmin = hdda.tmin;
+                walk.normal = picovdbTrilinearGradient(local, stencil);
+                return walk;
+            }
+            let hit = picovdbVoxelIntersect(local, direction, exit - hdda.tmin, stencil);
+            if (hit.hit) {
+                walk.result = PICOVDB_WALK_HIT;
+                walk.tmin = hdda.tmin + hit.t;
+                walk.normal = hit.normal;
+                return walk;
             }
         }
         // Step to next boundary
@@ -583,7 +573,261 @@ fn picovdbHDDAZeroCrossingAnyHit(
             break;
         }
     }
-    return false;
+    return walk;
+}
+
+// The first surface along a ray. Each part of the ray reads the level that
+// suits its pixel, and where that is not loaded, the next coarser one that is.
+//
+// Two levels don't meet exactly, but no ray slips through between them: one
+// that enters a cell behind its surface hits it there.
+fn picovdbTrace(grid: u32, ray: PicoVDBRay) -> PicoVDBHit {
+    var hit = PicoVDBHit(false, ray.tmax, vec3f(0.0), PicoVDBLevel(grid, 1.0), 0u, vec3i(0));
+    var t = ray.tmin;
+    var tmax = ray.tmax;
+    let bounds_min = vec3f(picovdb_grids[grid].boundsMin);
+    let bounds_max = vec3f(picovdb_grids[grid].boundsMax + vec3i(1));
+    if (!picovdbHDDARayClip(bounds_min, bounds_max, ray.origin, &t, 1 / ray.direction, &tmax)) {
+        return hit;
+    }
+    var level = hit.level;
+    var end = t;
+    var is_fallback = false;
+    for (var i = 0; i < 256; i++) { // Fixed loop limit for GPU safety
+        if (!is_fallback) {
+            level = picovdbGetLevel(grid, ray.width + (t * ray.spread));
+            end = min(tmax, picovdbGetLevelEnd(level, ray, t));
+        }
+        var acc: PicoVDBReadAccessor;
+        picovdbReadAccessorInit(&acc, level.grid);
+        let walk = picovdbWalk(&acc, PicoVDBRay(ray.origin / level.scale, t / level.scale, ray.direction, end / level.scale, ray.width / level.scale, ray.spread));
+        hit.steps += walk.steps;
+        if (walk.result == PICOVDB_WALK_HIT) {
+            hit.hit = true;
+            hit.distance = walk.tmin * level.scale;
+            hit.normal = walk.normal;
+            hit.voxel = walk.voxel;
+            hit.level = level;
+            break;
+        }
+        let coarser = picovdb_grids[level.grid].coarser;
+        is_fallback = walk.result == PICOVDB_WALK_GAP && coarser != PICOVDB_INVALID_INDEX;
+        if (is_fallback) {
+            // Cross the gap in the coarser level, then come back to this one.
+            t = max(t, walk.tmin * level.scale);
+            end = min(end, walk.tmax * level.scale);
+            level = PicoVDBLevel(coarser, level.scale * 2.0);
+        } else {
+            // A little further, so that rounding doesn't leave it in the same cell.
+            t = end + max(1e-4, end * 1e-6);
+            if (t > tmax) { break; }
+        }
+    }
+    return hit;
+}
+
+// The paint where a ray hit, as picovdbSampleColor.
+fn picovdbHitColor(ray: PicoVDBRay, hit: PicoVDBHit) -> vec4f {
+    var acc: PicoVDBReadAccessor;
+    picovdbReadAccessorInit(&acc, hit.level.grid);
+    return picovdbSampleColor(&acc, (ray.origin + (ray.direction * hit.distance)) / hit.level.scale);
+}
+
+// The normal to shade a hit with, not normalized. hit.normal is that of the
+// surface in one voxel, and jumps at its sides, so voxels look like facets up
+// close. This one is smooth from voxel to voxel: along each axis, the
+// difference between the values half a voxel to both sides.
+//
+// It fades in as a voxel gets from 2 to 4 pixels wide. Further away it is that
+// of one voxel, and costs no more than hit.normal. A shader that needs both
+// pays for both.
+//
+// That is as smooth as the blend of 8 voxels in section 3.2 of the paper below,
+// and reads less: the corners of the cell, and 4 values past its nearer side on
+// each axis. One lookup in one loop, as in picovdbSampleStencil. A second loop
+// for the 12, or a branch on the value, doubles what this costs.
+fn picovdbHitNormal(ray: PicoVDBRay, hit: PicoVDBHit) -> vec3f {
+    if (!hit.hit) { return vec3f(0.0); }
+    let pixel = (ray.width + (hit.distance * ray.spread)) / hit.level.scale;
+    let pos = (ray.origin + (ray.direction * hit.distance)) / hit.level.scale;
+    var acc: PicoVDBReadAccessor;
+    picovdbReadAccessorInit(&acc, hit.level.grid);
+    let f = clamp(pos - vec3f(hit.voxel), vec3f(0.0), vec3f(1.0));
+    // How much the values along an axis count in its difference: those at the
+    // far corners, past the side, and at the near corners. They add up to 0.
+    let far = min(f + 0.5, 2.0 - (2.0 * f));
+    let past = f - 0.5;
+    let near = -far - past;
+    var blended = vec3f(0.0);
+    var single = vec3f(0.0); // of the one voxel
+    var is_known = true;
+    let count = select(8u, 20u, pixel < 0.5);
+    for (var i = 0u; i < count; i++) {
+        var corner = vec3i(vec3u(i >> 2u, i >> 1u, i) & vec3u(1u));
+        var counts = select(near, far, corner == vec3i(1));
+        var sides = vec3f(corner * 2 - 1);
+        if (i >= 8u) {
+            // Past the side of this axis, and at the corners of the other two.
+            let axis = (i >> 2u) - 2u;
+            let is_axis = vec3u(0u, 1u, 2u) == vec3u(axis);
+            corner = select(select(corner.zyz, corner.yyz, axis == 1u), select(vec3i(-1), vec3i(2), f >= vec3f(0.5)), is_axis);
+            counts = select(vec3f(0.0), past, is_axis);
+            sides = vec3f(0.0);
+        }
+        let value = picovdbGetValue(acc.grid, picovdbReadAccessorGetLevelIndex(&acc, hit.voxel + corner).index);
+        is_known = is_known && value != PICOVDB_UNKNOWN;
+        let w = select(1.0 - f, f, corner == vec3i(1));
+        let across = value * vec3f(w.y * w.z, w.x * w.z, w.x * w.y);
+        blended += across * counts;
+        single += across * sides;
+    }
+    // There is no blend next to a region that is not loaded, and in something
+    // thinner than a voxel it can be that of the other side.
+    if (count == 8u || !is_known || dot(blended, ray.direction) >= 0.0) { return single; }
+    return mix(blended, single, smoothstep(0.25, 0.5, pixel));
+}
+
+// A march through the fog of a density grid, one stretch of the ray at a time.
+// What the fog looks like is up to the caller:
+//
+//   var fog = picovdbFogStart(grid, ray);
+//   while (picovdbFogNext(&fog)) {
+//       let passed = exp(-fog.density * fog.length * extinction);
+//       light += transmittance * (1.0 - passed) * color;
+//       transmittance *= passed;
+//   }
+//
+// Density is linear between voxels, and a stretch ends where the ray leaves a
+// voxel's cell. So there is no step size to choose, and density * length is
+// exact.
+struct PicoVDBFog {
+    // The stretch, in voxels of the full resolution.
+    distance: f32, // along the ray, to where it starts
+    length: f32,
+    density: f32, // its mean, 0 where there is no fog
+    steps: u32, // so far, to show the cost
+
+    ray: PicoVDBRay,
+    grid: u32,
+    // The level that is read, and how far along the ray.
+    level: PicoVDBLevel,
+    end: f32,
+    // Of this level, in its voxels.
+    acc: PicoVDBReadAccessor,
+    hdda: PicoVDBHDDA,
+}
+
+fn picovdbFogStart(grid: u32, ray: PicoVDBRay) -> PicoVDBFog {
+    var fog: PicoVDBFog;
+    fog.ray = ray;
+    fog.grid = grid;
+    picovdbFogEnter(&fog, ray.tmin);
+    return fog;
+}
+
+// Goes on at t, in the level that suits the pixel there.
+fn picovdbFogEnter(fog: ptr<function, PicoVDBFog>, t: f32) {
+    let ray = (*fog).ray;
+    let level = picovdbGetLevel((*fog).grid, ray.width + (t * ray.spread));
+    picovdbFogEnterLevel(fog, level, t, picovdbGetLevelEnd(level, ray, t));
+}
+
+fn picovdbFogEnterLevel(fog: ptr<function, PicoVDBFog>, level: PicoVDBLevel, t: f32, end: f32) {
+    let grid = &picovdb_grids[level.grid];
+    let origin = (*fog).ray.origin / level.scale;
+    let direction = (*fog).ray.direction;
+    let direction_inv = 1 / direction;
+    var tmin = t / level.scale;
+    var tmax = end / level.scale;
+    // The cells before the first voxels have fog too.
+    if (!picovdbHDDARayClip(vec3f((*grid).boundsMin - vec3i(1)), vec3f((*grid).boundsMax + vec3i(1)), origin, &tmin, direction_inv, &tmax)) {
+        tmax = tmin;
+    }
+    var acc: PicoVDBReadAccessor;
+    picovdbReadAccessorInit(&acc, level.grid);
+    var hdda: PicoVDBHDDA;
+    picovdbHDDAInit(&hdda, origin, tmin, direction, tmax, direction_inv, 8);
+    (*fog).level = level;
+    (*fog).end = end;
+    (*fog).acc = acc;
+    (*fog).hdda = hdda;
+}
+
+// Moves on to the next stretch. False at the end of the ray.
+//
+// It has no loop on purpose. Rays run side by side, and one that looks for its
+// next fog in here would hold up all the others at every call.
+fn picovdbFogNext(fog: ptr<function, PicoVDBFog>) -> bool {
+    let ray = (*fog).ray;
+    let level = (*fog).level;
+    var hdda = (*fog).hdda;
+    (*fog).length = 0.0;
+    (*fog).density = 0.0;
+    // Written so that a ray which isn't a number ends too.
+    if (!(hdda.tmin < hdda.tmax)) {
+        // A little further, so that rounding doesn't leave it in the same cell.
+        let t = (*fog).end + max(1e-4, (*fog).end * 1e-6);
+        if (t >= ray.tmax) { return false; }
+        picovdbFogEnter(fog, t);
+        return true;
+    }
+    (*fog).steps += 1u;
+    let origin = ray.origin / level.scale;
+    var acc = (*fog).acc;
+    let found = picovdbReadAccessorGetLevelIndex(&acc, hdda.voxel);
+    let dim = picovdbDimForLevel[found.level];
+    if (hdda.dim != dim) {
+        // Look again, at the voxel that the ray is in at this level of the tree.
+        picovdbHDDAUpdate(&hdda, origin, dim, ray.direction, 1 / ray.direction);
+        (*fog).acc = acc;
+        (*fog).hdda = hdda;
+        return true;
+    }
+
+    let voxel = hdda.voxel;
+    let start = hdda.tmin;
+    picovdbHDDAStep(&hdda);
+    let exit = min(hdda.tmin, hdda.tmax);
+    var density = 0.0;
+    var is_gap = found.index == PICOVDB_INVALID_INDEX;
+    if (dim > 1) {
+        // The last cells of a constant slot reach into the next one. The fog there
+        // is left out: in a cloud it is 0.007% of all, and would cost many lookups.
+        density = picovdbGetValue(level.grid, found.index);
+    } else {
+        let stencil = picovdbSampleStencil(&acc, voxel);
+        // The last voxels of a region read their far corners from the next one.
+        is_gap = any((voxel & vec3i(127)) == vec3i(127)) && picovdbStencilIsUnknown(stencil);
+        // Along a line through a cell the density is a cubic, so this is its exact mean.
+        let first = origin + (ray.direction * start) - vec3f(voxel);
+        let last = origin + (ray.direction * exit) - vec3f(voxel);
+        density = (picovdbTrilinearInterpolation(first, stencil)
+            + (4.0 * picovdbTrilinearInterpolation((first + last) * 0.5, stencil))
+            + picovdbTrilinearInterpolation(last, stencil)) / 6.0;
+    }
+    (*fog).acc = acc;
+    (*fog).hdda = hdda;
+    let coarser = picovdb_grids[level.grid].coarser;
+    if (is_gap && coarser != PICOVDB_INVALID_INDEX) {
+        // Cross it in the coarser level, then come back to this one.
+        picovdbFogEnterLevel(fog, PicoVDBLevel(coarser, level.scale * 2.0), start * level.scale, exit * level.scale);
+        return true;
+    }
+    (*fog).distance = start * level.scale;
+    (*fog).length = (exit - start) * level.scale;
+    (*fog).density = select(max(density, 0.0), 0.0, is_gap);
+    return true;
+}
+
+// The density along a ray, added up. exp(-depth * extinction) of the light
+// passes. It doesn't look further once the sum is over the limit.
+fn picovdbFogDepth(grid: u32, ray: PicoVDBRay, limit: f32) -> f32 {
+    var fog = picovdbFogStart(grid, ray);
+    var depth = 0.0;
+    while (depth < limit && picovdbFogNext(&fog)) {
+        depth += fog.density * fog.length;
+    }
+    return depth;
 }
 
 struct PicoVDBStencil {
@@ -591,51 +835,27 @@ struct PicoVDBStencil {
     v100: f32, v101: f32, v110: f32, v111: f32,
 }
 
-// Values for the corner pair (ijk, ijk+z) within one leaf. Requires both
-// corners in the same leaf: then bit_index = (y&3)<<3 | z <= 30, so the two
-// bits always share an element word and one load serves both corners.
-fn picovdbLeafValuePairZ(gridIndex: u32, leafIndex: u32, ijk: vec3i) -> vec2f {
-    let n = picovdbLeafCoordToOffset(ijk);
-    let bit_index = n & 31u;
-    let elem = picovdb_leaves[leafIndex].elements[n >> 5u];
-    let base = picovdb_leaves[leafIndex].baseActiveIndex;
-    return vec2f(
-        picovdbGetValue(gridIndex, picovdbLeafElementValueIndex(elem, base, bit_index)),
-        picovdbGetValue(gridIndex, picovdbLeafElementValueIndex(elem, base, bit_index + 1u)),
-    );
+// Whether a corner is in a region that is not loaded.
+fn picovdbStencilIsUnknown(s: PicoVDBStencil) -> bool {
+    let near = max(max(s.v000, s.v001), max(s.v010, s.v011));
+    let far = max(max(s.v100, s.v101), max(s.v110, s.v111));
+    return max(near, far) == PICOVDB_UNKNOWN;
 }
 
-// Sample 2x2x2 stencil of voxel values around a point
+// The values at the corners of a voxel's cell: its own and those after it.
+//
+// One lookup in a loop, since code for each corner, or for the ones in the same
+// leaf, runs at half the speed on an Apple GPU.
 fn picovdbSampleStencil(
     acc: ptr<function, PicoVDBReadAccessor>,
     ijk: vec3i,
 ) -> PicoVDBStencil {
-    let gridIndex = (*acc).grid;
-    // Fast path: when no corner sits on a leaf max boundary (~67% of voxels),
-    // all 8 corners live in the accessor's cached leaf — read them directly,
-    // skipping the per-corner accessor descent (4 element loads for 8 corners).
-    let dirty = picovdbReadAccessorComputeDirty(acc, ijk);
-    if (all((ijk & vec3i(7)) != vec3i(7))
-        && (*acc).leaf != PICOVDB_INVALID_INDEX
-        && (dirty & ~0x7i) == 0) {
-        let leafIndex = picovdb_grids[gridIndex].leafStart + (*acc).leaf;
-        let v00 = picovdbLeafValuePairZ(gridIndex, leafIndex, ijk);
-        let v01 = picovdbLeafValuePairZ(gridIndex, leafIndex, ijk + vec3i(0, 1, 0));
-        let v10 = picovdbLeafValuePairZ(gridIndex, leafIndex, ijk + vec3i(1, 0, 0));
-        let v11 = picovdbLeafValuePairZ(gridIndex, leafIndex, ijk + vec3i(1, 1, 0));
-        return PicoVDBStencil(v00.x, v00.y, v01.x, v01.y, v10.x, v10.y, v11.x, v11.y);
+    var v: array<f32, 8>;
+    for (var i = 0u; i < 8u; i++) {
+        let corner = ijk + vec3i(vec3u(i >> 2u, (i >> 1u) & 1u, i & 1u));
+        v[i] = picovdbGetValue((*acc).grid, picovdbReadAccessorGetLevelIndex(acc, corner).index);
     }
-
-    var s: PicoVDBStencil;
-    s.v000 = picovdbGetValue(gridIndex, picovdbReadAccessorGetLevelIndex(acc, ijk).index);
-    s.v100 = picovdbGetValue(gridIndex, picovdbReadAccessorGetLevelIndex(acc, ijk + vec3i(1, 0, 0)).index);
-    s.v010 = picovdbGetValue(gridIndex, picovdbReadAccessorGetLevelIndex(acc, ijk + vec3i(0, 1, 0)).index);
-    s.v110 = picovdbGetValue(gridIndex, picovdbReadAccessorGetLevelIndex(acc, ijk + vec3i(1, 1, 0)).index);
-    s.v001 = picovdbGetValue(gridIndex, picovdbReadAccessorGetLevelIndex(acc, ijk + vec3i(0, 0, 1)).index);
-    s.v101 = picovdbGetValue(gridIndex, picovdbReadAccessorGetLevelIndex(acc, ijk + vec3i(1, 0, 1)).index);
-    s.v011 = picovdbGetValue(gridIndex, picovdbReadAccessorGetLevelIndex(acc, ijk + vec3i(0, 1, 1)).index);
-    s.v111 = picovdbGetValue(gridIndex, picovdbReadAccessorGetLevelIndex(acc, ijk + vec3i(1, 1, 1)).index);
-    return s;
+    return PicoVDBStencil(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
 }
 
 // Compute trilinear gradient from 2x2x2 stencil
@@ -806,11 +1026,12 @@ fn picovdbVoxelIntersect(
 
     if (abs(qA) > 1e-8) {
         let disc = qB * qB - 4.0 * qA * qC;
-        if (disc >= 0.0) {
-            let inv2A = 0.5 / qA;
-            let sqrtDisc = sqrt(disc);
-            let ra = (-qB - sqrtDisc) * inv2A;
-            let rb = (-qB + sqrtDisc) * inv2A;
+        if (disc > 0.0) {
+            // qB and the root have the same sign here, so they never cancel. In
+            // a cell where qA is only rounding that would leave a root of noise.
+            let q = -0.5 * (qB + select(-1.0, 1.0, qB >= 0.0) * sqrt(disc));
+            let ra = q / qA;
+            let rb = qC / q;
             r0 = min(ra, rb);
             r1 = max(ra, rb);
         }
