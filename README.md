@@ -474,6 +474,33 @@ For large edits on the GPU, translate the kernels [`wgsl/fill*.wgsl`](wgsl/) to 
 language with [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga). `picovdb_fill_next` returns
 the work for them.
 
+### Trace rays with Metal
+
+`surfaceLeaves` lists the bounding boxes for Metal's ray tracing. There is one around the surface
+in each leaf. Build an acceleration structure for each region. After an edit, build only those of
+the regions that changed:
+
+```swift
+for region in model.takeChangedRegions() { // all regions at first
+	let leaves = model.surfaceLeaves(of: region)
+	if leaves.isEmpty { structures[region] = nil; continue }
+	let boxes = MTLAccelerationStructureBoundingBoxGeometryDescriptor()
+	boxes.boundingBoxBuffer = device.makeBuffer(bytes: leaves, length: leaves.count * 32)
+	boxes.boundingBoxStride = 32
+	boxes.boundingBoxCount = leaves.count
+	boxes.primitiveDataBuffer = boxes.boundingBoxBuffer // gives your intersection function the leaf
+	boxes.primitiveDataStride = 32
+	boxes.primitiveDataElementSize = 32
+	structures[region] = build(boxes)
+}
+```
+
+Your intersection function finds the surface in a box. Voxels at the end of a leaf also need values
+from the leaves next to it.
+
+An edit can move leaves in their array. Show the new structures in the same frame as the changes
+from `takeChanges`.
+
 ## Development
 
 The TypeScript library and the demo use [Bun](https://bun.sh).

@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 2
+#define PICOVDB_ABI_VERSION 3
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -455,9 +455,26 @@ uint32_t picovdb_take_changes(picovdb_model *model, picovdb_range *out,
                               uint32_t capacity);
 
 /* The 128^3 regions whose shape changed since the last call, by their first
- * voxels. Returns how many, as above. */
+ * voxels. At first that is all of them. Returns how many, as above. */
 uint32_t picovdb_take_changed_regions(picovdb_model *model, int32_t (*out)[3],
                                       uint32_t capacity);
+
+/* A leaf that the surface passes through, for ray tracing hardware. An array of
+ * them serves as the bounding boxes of Metal, Vulkan and Direct3D as it is, with
+ * a stride of 32 bytes, and in Metal also as the data of each primitive. */
+typedef struct {
+    float min[3];   /* the box around the surface in the leaf, in voxels */
+    float max[3];
+    uint32_t index; /* of the leaf in its array */
+    uint32_t pad;   /* 0 */
+} picovdb_surface_leaf;
+
+/* Lists the leaves of a region that the surface passes through, and returns how
+ * many there are, 4096 at most. The region is given by its first voxel. The list
+ * is right until the shape of the region changes, which the call above reports. */
+uint32_t picovdb_surface_leaves(const picovdb_model *model,
+                                const int32_t region[3],
+                                picovdb_surface_leaf out[4096]);
 
 /* Static string, never freed. */
 const char *picovdb_error_string(int32_t code);

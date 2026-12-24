@@ -146,6 +146,10 @@ const CHANNELS = std.enums.values(Array).len;
 /// Bytes of an array that changed.
 pub const Range = extern struct { array: u32, offset: usize, len: usize };
 
+/// A leaf with a surface, for ray tracing hardware: the box around the surface
+/// in it, and its index. Vulkan and Direct3D want a multiple of 8 bytes.
+pub const SurfaceLeaf = extern struct { min: [3]f32, max: [3]f32, index: u32, pad: u32 = 0 };
+
 /// How many leaves look for their surface voxels at a time.
 const MOST_LOOKS = 4096;
 
@@ -522,10 +526,31 @@ pub const Model = struct {
     }
 
     /// Reports the regions whose shape changed since the last call, by their
-    /// first voxel. If it fills `out`, there may be more, for another call.
+    /// first voxel. At first that is all of them. If it fills `out`, there may
+    /// be more, for another call.
     pub fn takeChangedRegions(self: *Model, out: [][3]i32) usize {
         for (out, 0..) |*origin, i| origin.* = (self.changed_regions.pop() orelse return i).key;
         return out.len;
+    }
+
+    /// Lists the leaves of a region that have a surface. The region is given by
+    /// its first voxel. The list is right until the shape of the region changes,
+    /// which takeChangedRegions reports.
+    pub fn surfaceLeaves(self: *const Model, region: [3]i32, out: *[4096]SurfaceLeaf) usize {
+        const run = runOf(&self.file.lowers.items[self.regionAt(region).node() orelse return 0]);
+        const Point = @Vector(3, f32);
+        var count: usize = 0;
+        for (self.file.leaves.items[run.start..][0..run.count], run.start..) |*leaf, index| {
+            var box: picovdb.Box = .empty;
+            box.addVoxels(picovdb.slotOrigin(region, leaf.slot, 3, 4), &surfaceOf(leaf));
+            if (box.min[0] > box.max[0]) continue;
+            const first: Point = @floatFromInt(@as(@Vector(3, i32), box.min));
+            const last: Point = @floatFromInt(@as(@Vector(3, i32), box.max));
+            // The cell of a voxel ends at the next one.
+            out[count] = .{ .min = first, .max = last + @as(Point, @splat(1)), .index = @intCast(index) };
+            count += 1;
+        }
+        return count;
     }
 
     /// The surface that a model has now, or had when the stroke that hasn't
@@ -651,6 +676,7 @@ pub const Model = struct {
         try self.changes.items[@backingInt(Array.grids)].reserve(gpa, @sizeOf(picovdb.Grid));
         self.changes.items[@backingInt(Array.grids)].all(@sizeOf(picovdb.Grid));
         self.lower_count = @intCast(file.lowers.items.len);
+        for (file.lowers.items) |*lower| try self.changed_regions.put(gpa, self.originOf(lower), {});
 
         // The runs of a file have no room between them. Here each one starts
         // at a step.
@@ -852,6 +878,11 @@ pub const Model = struct {
     fn regionAt(self: *const Model, origin: [3]i32) Slot {
         const upper = &self.file.uppers.items[self.upperAt(origin) orelse return .outside];
         return slotIn(&upper.words, upper.lower_base, picovdb.upperCoordToOffset(origin));
+    }
+
+    /// The first voxel of a region.
+    fn originOf(self: *const Model, lower: *const Lower) [3]i32 {
+        return picovdb.slotOrigin(picovdb.keyToCoord(self.file.roots.items[lower.upper].key), lower.slot, 7, 5);
     }
 
     /// Adds lower nodes to regions that have none. The regions after a new one
@@ -2145,7 +2176,7 @@ pub const Model = struct {
         var leaves: std.ArrayList(PaintAll.Leaf) = .empty;
         defer leaves.deinit(gpa);
         for (self.file.lowers.items[0..self.lower_count]) |*lower| {
-            const region = picovdb.slotOrigin(picovdb.keyToCoord(self.file.roots.items[lower.upper].key), lower.slot, 7, 5);
+            const region = self.originOf(lower);
             for (lower.leaf_base..lower.leaf_base + childCount(lower)) |index| {
                 if (picovdb.countWords(&self.file.leaves.items[index].words).children > 0) try leaves.append(gpa, .{ .region = region, .index = @intCast(index) });
             }
@@ -3450,6 +3481,33 @@ const Mirror = struct {
     }
 };
 
+/// What surfaceLeaves lists for each region.
+const SurfaceLeaves = std.AutoArrayHashMapUnmanaged([3]i32, struct { count: usize, leaves: [4096]SurfaceLeaf });
+
+/// Lists only the regions again that changed, and checks that all lists are what
+/// the voxels say.
+fn checkSurfaceLeaves(lists: *SurfaceLeaves, model: *const Model, changed: []const [3]i32, voxels: Slow) !void {
+    const gpa = testing.allocator;
+    for (changed) |region| {
+        const list = (try lists.getOrPut(gpa, region)).value_ptr;
+        list.count = model.surfaceLeaves(region, &list.leaves);
+    }
+    // By the index of the leaf.
+    var boxes: std.AutoArrayHashMapUnmanaged(u32, picovdb.Box) = .empty;
+    defer boxes.deinit(gpa);
+    for (voxels.voxels, 0..) |voxel, n| {
+        if (!voxel.surface) continue;
+        const at = voxels.position(n);
+        const box = try boxes.getOrPutValue(gpa, model.leafAt(at).node().?, .empty);
+        box.value_ptr.add(at, .{ at[0] + 1, at[1] + 1, at[2] + 1 });
+    }
+    for (lists.values()) |*list| for (list.leaves[0..list.count]) |leaf| {
+        const box = boxes.fetchSwapRemove(leaf.index).?.value;
+        for (box.min ++ box.max, leaf.min ++ leaf.max) |expected, is| try testing.expectEqual(@as(f32, @floatFromInt(expected)), is);
+    };
+    try testing.expectEqual(0, boxes.count());
+}
+
 fn randomDabs(random: std.Random, around: [3]i32, out: *[3]Dab) []Dab {
     const dabs = out[0..random.intRangeAtMost(usize, 1, 3)];
     for (dabs) |*dab| {
@@ -3491,6 +3549,8 @@ fn testEdits(format: Format, seed: u64) !void {
     defer model.deinit();
     var mirror: Mirror = .{};
     defer mirror.deinit();
+    var lists: SurfaceLeaves = .empty;
+    defer lists.deinit(gpa);
     const has_channel = seed % 3 == 0;
     const middle = if (seed % 4 < 2) Slow.UPPERS else Slow.REGIONS;
     var fill = [2]u8{ 7, 200 };
@@ -3571,8 +3631,8 @@ fn testEdits(format: Format, seed: u64) !void {
         try actual.checkRays(&model, .now, random);
         try states.items[now - @intFromBool(in_stroke)].checkRays(&model, .before_stroke, random);
 
-        // Each region with another shape is reported.
-        var changed: std.AutoHashMapUnmanaged([3]i32, void) = .empty;
+        // Each region with another shape is reported, once.
+        var changed: std.AutoArrayHashMapUnmanaged([3]i32, void) = .empty;
         defer changed.deinit(gpa);
         while (true) {
             const count = model.takeChangedRegions(&regions);
@@ -3584,6 +3644,7 @@ fn testEdits(format: Format, seed: u64) !void {
             const at = before.position(n);
             try testing.expect(changed.contains(regionOf(at)));
         }
+        try checkSurfaceLeaves(&lists, &model, changed.keys(), actual);
     }
 
     try checkUsed(&model);
@@ -3595,6 +3656,9 @@ fn testEdits(format: Format, seed: u64) !void {
     var again: Model = try .open(gpa, &file, 0, null);
     defer again.deinit();
     try states.items[now].expectModel(&again);
+    var all: [8][3]i32 = undefined;
+    lists.clearRetainingCapacity();
+    try checkSurfaceLeaves(&lists, &again, all[0..again.takeChangedRegions(&all)], actual);
 }
 
 test "edits of u8 values match the same edits one voxel at a time" {
