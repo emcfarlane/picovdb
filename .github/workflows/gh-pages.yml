@@ -30,7 +30,7 @@ jobs:
         run: |
           mkdir -p _stage/viewer _stage/demo
           cp README.md bunny.png _stage/
-          cp viewer/index.html viewer/main.js viewer/picovdb.wasm _stage/viewer/
+          cp viewer/index.html viewer/main.js viewer/convert.js viewer/picovdb.wasm _stage/viewer/
           # The viewer was at /demo/ before.
           echo '<!doctype html><title>PicoVDB viewer</title><script>location.replace("../viewer/" + location.search)</script><a href="../viewer/">PicoVDB viewer</a>' > _stage/demo/index.html
       - name: Download models

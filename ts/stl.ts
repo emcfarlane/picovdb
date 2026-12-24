@@ -1,7 +1,7 @@
 // STL -> PicoVDB import, backed by the Zig wasm module (src/c_api.zig).
 //
 //   import { importSTL } from './stl.ts';
-//   const { file, bytes, stats } = await importSTL(stlBytes, {
+//   const { bytes, stats } = await importSTL(stlBytes, {
 //     voxelsPerUnit: 8,
 //     maxVoxels: 100e6, // fail fast instead of ~1 GiB+ peak memory
 //   });
@@ -12,7 +12,7 @@
 // linear memory (which never shrinks) is released afterwards.
 
 import type { FillKernels } from './gpu/fill.ts';
-import { decodePicoVDB, type Format, type PicoVDBFile } from './picovdb.ts';
+import type { Format } from './picovdb.ts';
 import { VALUE_TYPES, check, instantiate, stage } from './wasm.ts';
 
 export const LEVEL_SET_HALF_WIDTH = 3.0;
@@ -65,8 +65,7 @@ export interface STLImportStats {
 }
 
 export interface STLImportResult {
-  file: PicoVDBFile;
-  /** The encoded .pvdb, ready for saving. */
+  /** The .pvdb file. */
   bytes: Uint8Array<ArrayBuffer>;
   stats: STLImportStats;
 }
@@ -134,6 +133,5 @@ export async function importSTL(stl: Uint8Array, options: STLImportOptions): Pro
     worldMax: floats(view, outPtr + 72),
   };
 
-  const bytes = new Uint8Array(ex.memory.buffer, dataPtr, dataLen).slice();
-  return { file: await decodePicoVDB(bytes), bytes, stats };
+  return { bytes: new Uint8Array(ex.memory.buffer, dataPtr, dataLen).slice(), stats };
 }
