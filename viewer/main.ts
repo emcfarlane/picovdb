@@ -67,9 +67,9 @@ interface Scene {
   name: string;
   /** At the full resolution, of all frames. */
   grids: Grid[];
-  /** The arrays of the grids, and their textures. A sequence has its own. */
+  /** The arrays of the grids, and their textures. */
   buffers: GPUBuffer[];
-  textures?: PicoVDBTextures;
+  textures: PicoVDBTextures;
   /** A file is loaded by a stream or played as a fire. A model is edited in the console. */
   file?: { source: Source; mesh?: Mesh };
   stream?: PicoVDBStream;
@@ -366,17 +366,18 @@ async function openSequence(range: ReadRange, events: Events): Promise<Opened> {
     $<HTMLInputElement>('frame').value = String(player.frame);
     redraw();
   });
-  return { grids: sequence.grids, buffers: [], fire: { sequence, drawing: await drawFire(gpu!.renderer, sequence), player } };
+  return { grids: sequence.grids, buffers: Object.values(sequence.buffers), textures: sequence.textures, fire: { sequence, drawing: await drawFire(gpu!.renderer, sequence), player } };
 }
 
 /** Frees what a scene has. */
 function destroy({ stream, fire, buffers, textures }: Opened): void {
-  stream?.destroy(); // with its buffers and textures, but a second time does nothing
-  buffers.forEach((buffer) => buffer.destroy());
-  textures?.destroy();
   fire?.player.pause();
   fire?.drawing.destroy?.();
+  // These free their buffers and textures too, but a second time does nothing.
+  stream?.destroy();
   fire?.sequence.destroy();
+  buffers.forEach((buffer) => buffer.destroy());
+  textures.destroy();
 }
 
 /** Reads all of the file that is drawn. */
@@ -411,7 +412,7 @@ function setScene(next: Scene, place: 'new' | 'same' | 'scaled'): void {
   scene = next;
   const { fire } = next;
   if (fire) gpu!.renderer.setDrawing(fire.drawing);
-  else gpu!.renderer.setGrids(next.buffers, next.textures!);
+  else gpu!.renderer.setGrids(next.buffers, next.textures);
   const { min, max } = boxOf(next.grids);
   if (place === 'new') {
     camera.fit(min, max, canvas.clientWidth / canvas.clientHeight);
@@ -455,7 +456,7 @@ function boxOf(grids: Grid[]): { min: number[]; max: number[] } {
 function showPlayer(): void {
   const fire = scene!.fire;
   $('player').hidden = !fire;
-  // Its texture has only one level.
+  // The fire has no picture of its levels.
   const levels = document.querySelector<HTMLButtonElement>('#shows [data-show=levels]')!;
   levels.disabled = !!fire;
   if (!fire) return;
@@ -475,7 +476,7 @@ function showFacts(): void {
   $('size').textContent = `${size.join(' × ')} voxels${file?.mesh ? `, each ${Number(file.mesh.voxel.toPrecision(3))} units wide` : ''}${fire ? `, ${fire.sequence.count} frames` : ''}`;
   $('memory').textContent = stream
     ? `${megabytes(stream.status.loadedBytes)} of ${megabytes(stream.status.totalBytes)} MB loaded`
-    : `${megabytes(buffers.reduce((sum, { size }) => sum + size, textures?.size ?? fire!.sequence.bytes))} MB of GPU memory`;
+    : `${megabytes(buffers.reduce((sum, { size }) => sum + size, textures.size))} MB of GPU memory`;
 }
 
 // --- A model of the console ---
@@ -499,7 +500,7 @@ function updateModel(): void {
   if (changes.length === 0) return;
   if (changes.some(({ array, size }) => buffers[array].size !== size)) return showModel(model, true); // one grew
   for (const { array, offset, bytes } of changes) gpu!.device.queue.writeBuffer(buffers[array], offset, bytes);
-  textures!.updateModel(model, model.takeChangedRegions());
+  textures.updateModel(model, model.takeChangedRegions());
   scene.grids = [Grid.read(new Reader(model.array(0)), 0)];
   showFacts();
   redraw(true);

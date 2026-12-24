@@ -1,30 +1,29 @@
 // Draws a frame of a sequence as fire and smoke at night. It goes after scene.wgsl, whose view,
-// random numbers and tones it shares. First three kernels work out the light in the smoke. The
-// rays of the camera then only look it up.
+// grids, random numbers and tones it shares. First three kernels work out the light in the smoke.
+// The rays of the camera then only look it up.
 
 struct Look {
-    origin: vec3f, // the voxel of the first texel
+    origin: vec3f, // the corner of the box around all frames, which is half a voxel before the first one
     glow: f32, // of the hottest flame, per voxel
-    flame: f32, // what makes the largest value of a flame 1
+    size: vec3f, // of the box
+    flame: f32, // what makes the largest value of a flame 1, or 0 if there are none
 }
 
 // A part of the fire as one light.
 struct Light {
     color: vec3f, // all light that it gives off
     size: f32, // the square of how far its flames are from the middle
-    position: vec3f,
+    position: vec3f, // from the corner of the box
 }
 
-@group(1) @binding(0) var<uniform> look: Look;
-@group(1) @binding(1) var frame: texture_3d<f32>; // density is red, and flame is green
-@group(1) @binding(2) var frame_sampler: sampler;
+@group(1) @binding(9) var<uniform> look: Look;
 // A texel for each 4³ voxels: the light that they give off, and how much of what passes gets lost.
-@group(1) @binding(3) var cells: texture_3d<f32>;
-@group(1) @binding(4) var<storage> lights: array<Light, LIGHTS + FEW_LIGHTS>;
-@group(1) @binding(5) var lit: texture_3d<f32>; // the light that comes to the same voxels
-@group(1) @binding(6) var new_cells: texture_storage_3d<rgba16float, write>;
-@group(1) @binding(7) var<storage, read_write> new_lights: array<Light, LIGHTS + FEW_LIGHTS>;
-@group(1) @binding(8) var new_lit: texture_storage_3d<rgba16float, write>;
+@group(1) @binding(10) var cells: texture_3d<f32>;
+@group(1) @binding(11) var<storage> lights: array<Light, LIGHTS + FEW_LIGHTS>;
+@group(1) @binding(12) var lit: texture_3d<f32>; // the light that comes to the same voxels
+@group(1) @binding(13) var new_cells: texture_storage_3d<rgba16float, write>;
+@group(1) @binding(14) var<storage, read_write> new_lights: array<Light, LIGHTS + FEW_LIGHTS>;
+@group(1) @binding(15) var new_lit: texture_storage_3d<rgba16float, write>;
 
 const CELL = 4.0;
 // How many lights there are along each side of the box. After them come the same with half as many
@@ -43,22 +42,90 @@ fn black_body(kelvin: f32) -> vec3f {
 }
 
 // The light that a voxel gives off, and in alpha how much it takes from what passes.
-fn burning(value: vec2f) -> vec4f {
-    let heat = saturate((value.g * look.flame - 0.03) / 0.97);
-    return vec4f(look.glow * pow(heat, 1.5) * black_body(mix(1300.0, 2100.0, heat)), value.r * view.extinction);
+fn burning(smoke: f32, flame: f32) -> vec4f {
+    let heat = saturate((flame * look.flame - 0.03) / 0.97);
+    return vec4f(look.glow * pow(heat, 1.5) * black_body(mix(1300.0, 2100.0, heat)), smoke * view.extinction);
+}
+
+// A march through the smoke and the flames at once, like that of the library through one grid. The
+// first grid of a frame is smoke, and the second is flames. A part here is what one of each share.
+struct Fire {
+    start: f32,
+    end: f32,
+    count: u32, // the samples to take
+    step: f32,
+    ends: vec2f, // of the parts of the two
+    smoke: PicoVDBFog,
+    flame: PicoVDBFog,
+}
+
+// Where the next part ends after the last one.
+const NEVER = 1e30;
+
+fn fire_start(ray: PicoVDBRay) -> Fire {
+    var fire: Fire;
+    fire.smoke = picovdbFogStart(0u, ray);
+    fire.ends = vec2f(fire.smoke.end, NEVER); // of the way to the bounds of each
+    if (look.flame > 0.0) {
+        fire.flame = picovdbFogStart(1u, ray);
+        fire.ends.y = fire.flame.end;
+    }
+    fire.end = min(fire.ends.x, fire.ends.y);
+    return fire;
+}
+
+// Goes on to the next part of the ray. False at its end.
+fn fire_next(fire: ptr<function, Fire>) -> bool {
+    let start = (*fire).end;
+    var ends = (*fire).ends;
+    if (ends.x <= start) {
+        var fog = (*fire).smoke;
+        let is_more = picovdbFogNext(&fog);
+        ends.x = select(NEVER, fog.end, is_more);
+        (*fire).smoke = fog;
+    }
+    if (ends.y <= start) {
+        var fog = (*fire).flame;
+        let is_more = picovdbFogNext(&fog);
+        ends.y = select(NEVER, fog.end, is_more);
+        (*fire).flame = fog;
+    }
+    let end = min(ends.x, ends.y);
+    (*fire).ends = ends;
+    (*fire).start = start;
+    (*fire).end = end;
+    (*fire).count = 0u;
+    // As many samples as the one that needs more.
+    let has_fog = vec2<bool>((*fire).smoke.count > 0u, (*fire).flame.count > 0u);
+    if (any(has_fog)) {
+        let steps = select(vec2f(NEVER), vec2f((*fire).smoke.step, (*fire).flame.step), has_fog);
+        let count = max(1.0, ceil((end - start) / min(steps.x, steps.y) - 0.01));
+        (*fire).count = u32(count);
+        (*fire).step = (end - start) / count;
+    }
+    return end < NEVER;
+}
+
+// What burns in the middle of a sample.
+fn fire_at(fire: ptr<function, Fire>, t: f32) -> vec4f {
+    var smoke = (*fire).smoke;
+    var flame = (*fire).flame;
+    return burning(picovdbFogDensity(&smoke, t), picovdbFogDensity(&flame, t));
 }
 
 @compute @workgroup_size(4, 4, 4)
 fn make_cells(@builtin(global_invocation_id) id: vec3u) {
     if (any(id >= textureDimensions(new_cells))) { return; }
-    let size = vec3f(textureDimensions(frame));
     var sum = vec4f(0.0);
-    // Each sample is the mean of 8 voxels.
-    for (var i = 0u; i < 8u; i++) {
-        let corner = vec3f(vec3u(i & 1u, (i >> 1u) & 1u, i >> 2u));
-        sum += burning(textureSampleLevel(frame, frame_sampler, (vec3f(id) * CELL + 1.0 + 2.0 * corner) / size, 0.0).rg);
+    // Each ray is between 4 rows of voxels, so the 4 of them take the mean of all 64.
+    for (var i = 0u; i < 4u; i++) {
+        let place = vec3f(id) * CELL + vec3f(0.0, 1.0, 1.0) + 2.0 * vec3f(0.0, f32(i & 1u), f32(i >> 1u));
+        var fire = fire_start(PicoVDBRay(look.origin + place, 0.0, vec3f(1.0, 0.0, 0.0), CELL, 0.0, 0.0));
+        while (fire_next(&fire)) {
+            for (var i = 0u; i < fire.count; i++) { sum += fire_at(&fire, fire.start + (f32(i) + 0.5) * fire.step) * fire.step; }
+        }
     }
-    textureStore(new_cells, id, sum / 8.0);
+    textureStore(new_cells, id, sum / (4.0 * CELL));
 }
 
 @compute @workgroup_size(1)
@@ -90,7 +157,7 @@ fn make_lights(@builtin(workgroup_id) group: vec3u) {
 fn smoke_between(start: vec3f, end: vec3f, count: i32) -> f32 {
     var sum = 0.0;
     for (var i = 0; i < count; i++) {
-        sum += textureSampleLevel(cells, frame_sampler, mix(start, end, (f32(i) + 0.5) / f32(count)) / (vec3f(textureDimensions(cells)) * CELL), 0.0).a;
+        sum += textureSampleLevel(cells, picovdb_sampler, mix(start, end, (f32(i) + 0.5) / f32(count)) / look.size, 0.0).a;
     }
     return sum * distance(start, end) / f32(count);
 }
@@ -99,7 +166,9 @@ fn smoke_between(start: vec3f, end: vec3f, count: i32) -> f32 {
 fn make_lit(@builtin(global_invocation_id) id: vec3u) {
     if (any(id >= textureDimensions(new_lit))) { return; }
     let position = (vec3f(id) + 0.5) * CELL;
-    let to_end = box_of(position, view.to_key).y;
+    // Where the way to the moon leaves the box.
+    let sides = max(-position / view.to_key, (look.size - position) / view.to_key);
+    let to_end = min(sides.x, min(sides.y, sides.z));
     var light = MOON * (0.25 + exp(-smoke_between(position, position + view.to_key * to_end, i32(ceil(to_end / CELL)))));
     for (var i = 0u; i < LIGHTS; i++) {
         let other = lights[i];
@@ -110,41 +179,29 @@ fn make_lit(@builtin(global_invocation_id) id: vec3u) {
     textureStore(new_lit, id, vec4f(light, 1.0));
 }
 
-// Where a ray enters and leaves the box. The origin is in voxels from the corner of the box.
-fn box_of(origin: vec3f, direction: vec3f) -> vec2f {
-    let a = -origin / direction;
-    let b = (vec3f(textureDimensions(frame)) - origin) / direction;
-    let near = min(a, b);
-    let far = max(a, b);
-    return vec2f(max(max(near.x, near.y), max(near.z, 0.0)), min(far.x, min(far.y, far.z)));
-}
-
 // The light on the way up to a distance, and in alpha how much of what is behind it gets through.
 fn fire_before(ray: PicoVDBRay, distance: f32) -> vec4f {
-    let origin = ray.origin - look.origin + 0.5;
-    let size = vec3f(textureDimensions(frame));
-    let range = box_of(origin, ray.direction);
-    let end = min(range.y, distance);
-    // From far away a pixel is wider than a voxel.
-    let step = max(1.0, range.x * ray.spread);
+    var fire = fire_start(PicoVDBRay(ray.origin, ray.tmin, ray.direction, distance, ray.width, ray.spread));
     var light = vec3f(0.0);
     var through = 1.0;
-    // A still picture starts each ray at another place, so its steps don't show.
-    for (var t = range.x + step * select(random(4u).x, 0.5, IS_MOVING); t < end && through > 0.01; t += step) {
-        steps++;
-        let place = (origin + ray.direction * t) / size;
-        let voxel = burning(textureSampleLevel(frame, frame_sampler, place, 0.0).rg);
-        if (voxel.a == 0.0 && voxel.r == 0.0) { continue; }
-        let added = voxel.rgb + voxel.a * SMOKE * textureSampleLevel(lit, frame_sampler, place, 0.0).rgb;
-        let after = exp(-voxel.a * step);
-        // The exact light of a step that is the same all along.
-        light += through * added * select((1.0 - after) / voxel.a, step, voxel.a * step < 1e-3);
-        through *= after;
+    while (through > 0.01 && fire_next(&fire)) {
+        for (var i = 0u; i < fire.count; i++) {
+            let t = fire.start + (f32(i) + 0.5) * fire.step;
+            let voxel = fire_at(&fire, t);
+            if (voxel.a == 0.0 && voxel.r == 0.0) { continue; }
+            let place = ray.origin + ray.direction * t - look.origin;
+            let added = voxel.rgb + voxel.a * SMOKE * textureSampleLevel(lit, picovdb_sampler, place / look.size, 0.0).rgb;
+            let after = exp(-voxel.a * fire.step);
+            // The exact light of a step that is the same all along.
+            light += through * added * select((1.0 - after) / voxel.a, fire.step, voxel.a * fire.step < 1e-3);
+            through *= after;
+        }
     }
+    steps += fire.smoke.steps + fire.flame.steps;
     return vec4f(light, through);
 }
 
-// The floor in the light of the fire.
+// The floor in the light of the fire. The position is from the corner of the box.
 fn floor_light(position: vec3f) -> vec3f {
     var light = vec3f(0.0);
     for (var i = LIGHTS; i < LIGHTS + FEW_LIGHTS; i++) {
@@ -168,7 +225,7 @@ fn burn(@builtin(global_invocation_id) id: vec3u) {
     } else if (view.show == SHOW_STEPS) {
         light = color_of_steps();
     } else {
-        light += fire.a * select(NIGHT, floor_light(ray.origin + ray.direction * to_floor - look.origin + 0.5), to_floor < FAR);
+        light += fire.a * select(NIGHT, floor_light(ray.origin + ray.direction * to_floor - look.origin), to_floor < FAR);
         // As on film, what is bright turns yellow and then white.
         light = 1.0 - exp(-light);
     }

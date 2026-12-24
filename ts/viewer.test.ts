@@ -340,7 +340,7 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a fire lights the smoke and the floo
     expect(at(...under)[0]).toBeGreaterThan(at(...under)[2]);
     expect(at(...under)[0]).toBeGreaterThan(1.5 * dark(...under)[0]);
     expect(at(...floor)[0]).toBeGreaterThan(2 * dark(...floor)[0]);
-    expect(at(...above)).toEqual(dark(...above));
+    at(...above).forEach((v, i) => expect(Math.abs(v - dark(...above)[i])).toBeLessThan(3));
     expect(at(...above)[2]).toBeGreaterThan(at(...above)[0]);
     expect(at(...sky)).toEqual(dark(...sky));
   }

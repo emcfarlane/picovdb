@@ -49,6 +49,9 @@ export interface PicoVDBFile {
   values: Uint8Array<ArrayBuffer>;
 }
 
+/** What makes a grid one without any voxels. */
+const EMPTY = { upperStart: 0, upperCount: 0, coarser: NONE, colors: NONE, boundsMin: [0, 0, 0], boundsMax: [-1, -1, -1] } satisfies Partial<PicoVDBGrid>;
+
 /** The format and kind of a grid's values, by name. */
 export function gridType(grid: PicoVDBGrid): { format: gpu.Format; kind: gpu.Kind } {
   return { format: gpu.Format.cases[grid.format], kind: gpu.Kind.cases[grid.kind] };
@@ -334,17 +337,25 @@ export class PicoVDBReader {
     return this.readGrids([...this.grids.keys()]);
   }
 
-  /** Reads some of the grids, by their index in grids. Those at full resolution come first. */
-  async readGrids(indices: number[]): Promise<PicoVDBFile> {
+  /** The bytes of each array that readGrids makes of these grids, in the order of their bindings. */
+  sizesOf(indices: number[]): number[] {
+    const { grids, uppers, lowers, leaves, values } = this.place(indices);
+    return [grids.length * gpu.Grid.size, uppers.length * gpu.Root.size, uppers.length * gpu.Upper.size, lowers.length * gpu.Lower.size, leaves * gpu.Leaf.size, values];
+  }
+
+  /**
+   * Gives everything in some grids its place in the arrays, in depth first order: the constants of
+   * a node, then its children. Also says how many leaves there are, and bytes of values.
+   */
+  private place(indices: number[]) {
     // A level that isn't read ends the chain: -1 is NONE.
-    const grids = indices.map((index) => ({ ...this.grids[index], coarser: indices.indexOf(this.grids[index].coarser) >>> 0 }));
-    // Everything gets its place first, in depth first order: the constants of
-    // a node, then its children.
+    const grids = indices.map((index) => (index < 0 ? { ...this.grids[0], ...EMPTY } : { ...this.grids[index], coarser: indices.indexOf(this.grids[index].coarser) >>> 0 }));
     const uppers: { index: number; lower: number; value: number }[] = [];
     const lowers: (Place & { index: number })[] = [];
     let end = VALUES_START;
     let leaf = 0;
     grids.forEach((grid, g) => {
+      if (indices[g] < 0) return;
       const size = this.valueSize(indices[g]);
       let value = alignTo(end, 4) / size;
       let surface = 0;
@@ -369,14 +380,23 @@ export class PicoVDBReader {
         end = (grid.colors + surface) * 4;
       }
     });
+    return { grids, uppers, lowers, leaves: leaf, values: alignTo(end, 16) };
+  }
+
+  /**
+   * Reads some of the grids, by their index in grids. Those at full resolution come first. An index
+   * of -1 stands for a grid with nothing in it.
+   */
+  async readGrids(indices: number[]): Promise<PicoVDBFile> {
+    const { grids, uppers, lowers, leaves, values } = this.place(indices);
     const file: PicoVDBFile = {
-      names: indices.filter((index) => index < this.names.length).map((index) => this.names[index]),
+      names: indices.filter((index) => index < this.names.length).map((index) => this.names[index] ?? ''),
       grids,
       roots: new Uint32Array(uppers.flatMap(({ index }) => rootKey(this.uppers[index].origin))),
       uppers: new Uint32Array(uppers.length * UPPER_U32),
       lowers: new Uint32Array(lowers.length * LOWER_U32),
-      leaves: new Uint32Array(leaf * LEAF_U32),
-      values: new Uint8Array(alignTo(end, 16)),
+      leaves: new Uint32Array(leaves * LEAF_U32),
+      values: new Uint8Array(values),
     };
 
     const part = <T extends Uint8Array | Uint32Array>(array: T, first: number, count: number, size: number) => array.subarray(first * size, (first + count) * size) as T;

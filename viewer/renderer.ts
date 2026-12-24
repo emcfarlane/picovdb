@@ -47,6 +47,14 @@ export interface Drawing {
   destroy?(): void;
 }
 
+/** How something is bound, but for its number and where. */
+export type Layout = Omit<GPUBindGroupLayoutEntry, 'binding' | 'visibility'>;
+const array = { buffer: { type: 'read-only-storage' } } as const;
+/** How shaders bind grids, in the order of their numbers: the arrays, the leaps, the bricks, and the sampler. */
+export const GRID_LAYOUT: Layout[] = [array, array, array, array, array, array, { texture: { sampleType: 'uint', viewDimension: '3d' } }, { texture: { viewDimension: '3d' } }, { sampler: {} }];
+/** What they bind there. */
+export const resourcesOf = (buffers: GPUBuffer[], { leaps, bricks, sampler }: PicoVDBTextures): GPUBindingResource[] => [...buffers.map((buffer) => ({ buffer })), leaps.createView(), bricks.createView(), sampler];
+
 /** Pixels in a workgroup, along each side. */
 const GROUP = 8;
 
@@ -70,11 +78,10 @@ export class Renderer {
   static async create(device: GPUDevice, format: GPUTextureFormat): Promise<Renderer> {
     const module = device.createShaderModule({ label: 'scene', code: picovdbWgsl + sceneWgsl });
     const { COMPUTE, FRAGMENT } = GPUShaderStage;
-    const read = { buffer: { type: 'read-only-storage' } } as const;
-    const layoutOf = (visibility: number, entries: Omit<GPUBindGroupLayoutEntry, 'binding' | 'visibility'>[]) =>
+    const layoutOf = (visibility: number, entries: Layout[]) =>
       device.createBindGroupLayout({ entries: entries.map((entry, binding) => ({ ...entry, binding, visibility })) });
     const picture = layoutOf(COMPUTE | FRAGMENT, [{ buffer: {} }, { buffer: { type: 'storage' } }]);
-    const grids = layoutOf(COMPUTE, [read, read, read, read, read, read, { texture: { sampleType: 'uint', viewDimension: '3d' } }, { texture: { viewDimension: '3d' } }, { sampler: {} }]);
+    const grids = layoutOf(COMPUTE, GRID_LAYOUT);
     const draw = (constants?: Record<string, number>) =>
       device.createComputePipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: [picture, grids] }), compute: { module, entryPoint: 'draw', constants } });
     return new Renderer(device, picture, ...(await Promise.all([
@@ -94,9 +101,8 @@ export class Renderer {
   }
 
   /** Draws the grids of these arrays from now on. */
-  setGrids(buffers: GPUBuffer[], { leaps, bricks, sampler }: PicoVDBTextures): void {
-    const resources = [...buffers.map((buffer) => ({ buffer })), leaps.createView(), bricks.createView(), sampler];
-    const group = this.device.createBindGroup({ layout: this.still.getBindGroupLayout(1), entries: resources.map((resource, binding) => ({ binding, resource })) });
+  setGrids(buffers: GPUBuffer[], textures: PicoVDBTextures): void {
+    const group = this.device.createBindGroup({ layout: this.still.getBindGroupLayout(1), entries: resourcesOf(buffers, textures).map((resource, binding) => ({ binding, resource })) });
     this.setDrawing({ moving: this.moving, still: this.still, group });
   }
 
