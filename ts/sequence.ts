@@ -1,10 +1,10 @@
-// Plays volumes that change, such as fire and smoke: many frames in one file. Each frame goes to
+// Plays a sequence: a file with many frames, which can hold any solids and fog. Each frame goes to
 // the same GPU buffers and textures, which have room for the largest one.
 //
-//   const fire = await PicoVDBSequence.open(device, 'fire.pvdb');
-//   // Bind fire.buffers and fire.textures once. They stay the same.
+//   const sequence = await PicoVDBSequence.open(device, 'sequence.pvdb');
+//   // Bind sequence.buffers and sequence.textures once. They stay the same.
 //   // When the next frame is due:
-//   if (fire.show(next)) next = (next + 1) % fire.count;
+//   if (sequence.show(next)) next = (next + 1) % sequence.count;
 //
 // A frame starts at each grid that has the name of the first grid. So a file with the grids
 // density, flame, density, flame has two frames. For shaders, density is grid 0 and flame is

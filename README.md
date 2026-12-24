@@ -289,32 +289,40 @@ answers range requests. From any other server, the stream downloads the whole fi
 Add `?budget=16` to the address of the [live demo](https://emcfarlane.github.io/picovdb/viewer/) to
 stream its models into 16 MB.
 
-### Play fire and smoke
+### Play a sequence
 
-`PicoVDBSequence` plays a file with many frames. A frame starts at each grid that has the name of the
-first grid. All frames go to the same buffers and textures, which have room for the largest one.
+A sequence is a `.pvdb` file with many frames. Each frame can hold any volumes: solids, with or
+without paint, and fog. `PicoVDBSequence` loads the frames ahead of time and shows one at a time:
 
 ```ts
 import { PicoVDBSequence } from '@emcfarlane/picovdb/sequence';
 
-const fire = await PicoVDBSequence.open(device, 'fire.pvdb');
-const { grids, roots, uppers, lowers, leaves, values } = fire.buffers; // bind them once
-const { leaps, bricks, sampler } = fire.textures; // these too
+const sequence = await PicoVDBSequence.open(device, 'sequence.pvdb');
+const { grids, roots, uppers, lowers, leaves, values } = sequence.buffers; // bind them once
+const { leaps, bricks, sampler } = sequence.textures; // these too
 
 let next = 0;
 let due = 0;
 
 function frame(seconds: number) {
-	// 30 frames a second. If one isn't loaded yet, the last one stays.
-	if (seconds >= due && fire.show(next)) {
-		next = (next + 1) % fire.count;
+	// Play 30 frames per second. If the next one isn't loaded yet, the current one stays.
+	if (seconds >= due && sequence.show(next)) {
+		next = (next + 1) % sequence.count;
 		due = Math.max(due + 1 / 30, seconds);
 	}
-	// Draw fog as above. The first grid of a frame is grid 0, and the second is grid 1.
+	// Trace solids and draw fog as above.
 }
 ```
 
-[`viewer/fire.wgsl`](viewer/fire.wgsl) draws smoke and flames that light it.
+All frames use the same buffers and textures, which have room for the largest frame. Shaders see only
+the frame that shows. Its grids have the indices 0, 1, and so on, in the order of `sequence.names`.
+
+A new frame starts at each grid that has the name of the first grid. For example, a file with the
+grids `density`, `flame`, `density`, and `flame` has two frames. To make a sequence, give
+[`picovdb convert`](#convert-a-model) one NanoVDB file for each frame.
+
+The viewer has an example of fire. [`viewer/fire.wgsl`](viewer/fire.wgsl) draws its smoke, and flames
+that light it.
 
 ## Modelling
 
