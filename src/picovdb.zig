@@ -181,7 +181,7 @@ pub const File = struct {
 
     /// The colors of a run of surface voxels of a painted grid, by index of
     /// Accessor.surfaceIndex.
-    pub fn colorsOf(self: *const File, grid: *const Grid, start: u32, count: u32) []const Color {
+    pub fn colorsOf(self: *const File, grid: *const Grid, start: u32, count: u32) []Color {
         std.debug.assert(grid.colors != NONE);
         return std.mem.bytesAsSlice(Color, self.values.items[(@as(usize, grid.colors) + start) * 4 ..][0 .. @as(usize, count) * 4]);
     }
@@ -442,11 +442,8 @@ const Copy = struct {
         const upper = &from.uppers.items[index];
         const lowers = from.lowers.items[upper.lower_base..][0..countWords(&upper.words).children];
         var state, var value = splitWords(1024, &upper.words);
-        // Which slot each lower node has.
-        const slots = try self.arena.alloc(u32, lowers.len);
         var any = false;
-        for (slots, lowers) |*slot, *lower| {
-            slot.* = lower.slot;
+        for (lowers) |*lower| {
             const is_inside = isUniform(lower) orelse continue;
             const bit = @as(u32, 1) << @intCast(lower.slot & 31);
             value[lower.slot >> 5] &= ~bit;
@@ -643,22 +640,16 @@ pub const Accessor = struct {
     lower: u32 = NONE,
     leaf: u32 = NONE,
 
-    pub const Result = struct {
-        /// Where the value is: 0 leaf, 1 lower node, 2 upper node, 3 no node.
-        level: u32,
-        /// For File.getValue. 0 is outside, 1 is inside.
-        index: u32,
-    };
-
     pub fn init(file: *const File, grid: *const Grid) Accessor {
         return .{ .file = file, .grid = grid };
     }
 
     pub fn getValue(self: *Accessor, ijk: [3]i32) f32 {
-        return self.file.getValue(self.grid, self.get(ijk).index);
+        return self.file.getValue(self.grid, self.get(ijk));
     }
 
-    pub fn get(self: *Accessor, ijk: [3]i32) Result {
+    /// The index of a voxel for File.getValue. 0 is outside, 1 is inside.
+    pub fn get(self: *Accessor, ijk: [3]i32) u32 {
         const moved = (ijk[0] ^ self.key[0]) | (ijk[1] ^ self.key[1]) | (ijk[2] ^ self.key[2]);
         if (moved & ~@as(i32, 7) != 0) self.leaf = NONE;
         if (moved & ~@as(i32, 127) != 0) self.lower = NONE;
@@ -667,25 +658,25 @@ pub const Accessor = struct {
 
         if (self.leaf == NONE) {
             if (self.lower == NONE) {
-                if (self.upper == NONE) self.upper = self.findUpper(ijk) orelse return .{ .level = 3, .index = 0 };
+                if (self.upper == NONE) self.upper = self.findUpper(ijk) orelse return 0;
                 const upper = &self.file.uppers.items[self.upper];
                 self.lower = switch (find(&upper.words, upperCoordToOffset(ijk), upper.lower_base, upper.tile_base)) {
                     .child => |child| child,
-                    .index => |index| return .{ .level = 2, .index = index },
+                    .index => |index| return index,
                 };
             }
             const lower = &self.file.lowers.items[self.lower];
             self.leaf = switch (find(&lower.words, lowerCoordToOffset(ijk), lower.leaf_base, lower.tile_base)) {
                 .child => |child| child,
-                .index => |index| return .{ .level = 1, .index = index },
+                .index => |index| return index,
             };
         }
         const leaf = &self.file.leaves.items[self.leaf];
         const n = leafCoordToOffset(ijk);
         const word = leaf.words[n >> 5];
         const bit = @as(u32, 1) << @intCast(n & 31);
-        if (word.value & bit == 0) return .{ .level = 0, .index = @intFromBool(word.state & bit != 0) };
-        return .{ .level = 0, .index = leaf.value_base + (word.counts & 0xffff) + @popCount(word.value & (bit - 1)) };
+        if (word.value & bit == 0) return @intFromBool(word.state & bit != 0);
+        return leaf.value_base + (word.counts & 0xffff) + @popCount(word.value & (bit - 1));
     }
 
     /// The index of the last voxel among the surface voxels of its grid, or
@@ -839,23 +830,22 @@ test "constant slots, leaves, and implicit voxels each read their own value" {
     for (file.grids.items, 0..) |*grid, i| {
         var accessor: Accessor = .init(&file, grid);
         const tolerance: f32 = if (i == 0) 3.01 / 255.0 else 1e-4; // half a u8 step
-        for ([_]struct { [3]i32, u32, f32 }{
-            .{ origin, 2, 0.25 },
-            .{ slotOrigin(origin, 2, 7, 5), 2, 0.5 },
-            .{ slotOrigin(origin, 3, 7, 5), 2, -3 },
-            .{ slotOrigin(origin, 4, 7, 5), 2, 3 },
-            .{ slotOrigin(lower, 5, 3, 4), 1, 1 },
-            .{ slotOrigin(lower, 200, 3, 4), 1, 1.25 },
-            .{ slotOrigin(lower, 7, 3, 4), 1, -3 },
-            .{ slotOrigin(slotOrigin(lower, 4, 3, 4), 33, 0, 3), 0, -1.75 },
-            .{ slotOrigin(leaf, 0, 0, 3), 0, -1.5 },
-            .{ slotOrigin(leaf, 33, 0, 3), 0, -2 },
-            .{ slotOrigin(leaf, 1, 0, 3), 0, -3 },
-            .{ slotOrigin(leaf, 2, 0, 3), 0, 3 },
-            .{ .{ 5000, 5000, 5000 }, 3, 3 },
+        for ([_]struct { [3]i32, f32 }{
+            .{ origin, 0.25 },
+            .{ slotOrigin(origin, 2, 7, 5), 0.5 },
+            .{ slotOrigin(origin, 3, 7, 5), -3 },
+            .{ slotOrigin(origin, 4, 7, 5), 3 },
+            .{ slotOrigin(lower, 5, 3, 4), 1 },
+            .{ slotOrigin(lower, 200, 3, 4), 1.25 },
+            .{ slotOrigin(lower, 7, 3, 4), -3 },
+            .{ slotOrigin(slotOrigin(lower, 4, 3, 4), 33, 0, 3), -1.75 },
+            .{ slotOrigin(leaf, 0, 0, 3), -1.5 },
+            .{ slotOrigin(leaf, 33, 0, 3), -2 },
+            .{ slotOrigin(leaf, 1, 0, 3), -3 },
+            .{ slotOrigin(leaf, 2, 0, 3), 3 },
+            .{ .{ 5000, 5000, 5000 }, 3 },
         }) |case| {
-            const ijk, const level, const value = case;
-            try testing.expectEqual(level, accessor.get(ijk).level);
+            const ijk, const value = case;
             try testing.expectApproxEqAbs(value, accessor.getValue(ijk), tolerance);
         }
         // Surface voxels count per grid.

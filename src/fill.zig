@@ -104,7 +104,7 @@ pub const Fill = struct {
         self.* = .{ .gpa = gpa, .models = .{ model, other }, .what = .{ .place = undefined } };
         {
             errdefer gpa.destroy(self);
-            try self.what.place.init(model.gpa, model.jobs, &other.file, 0, placement);
+            try self.what.place.init(model.gpa, model.jobs, &other.file, placement);
         }
         self.hold(1);
         errdefer self.deinit();
@@ -403,7 +403,10 @@ pub const Fill = struct {
             import.jobs.each(results.len, Area.PART, Take{ .import = import, .leaves = out.area.leaves.items, .values = results });
         } else {
             const join = &self.join.?;
-            try join.reshape(&join.solid.with(.{ .area = &out.area, .values = results }), join.regions.keys()[out.first..out.end]);
+            var solid = join.solid;
+            solid.ready = .{ .area = &out.area, .values = results };
+            solid.margin = 0;
+            try join.reshape(&solid, join.regions.keys()[out.first..out.end]);
         }
         self.put_count += 1;
     }
@@ -473,15 +476,10 @@ fn fillAll(fill: *Fill, most: usize) !u32 {
 }
 
 fn expectSame(expected: *Model, actual: *Model) !void {
-    var bytes: [2][]u8 = undefined;
-    for (&bytes, [_]*Model{ expected, actual }) |*to, model| {
-        var file: picovdb.File = .{};
-        defer file.deinit(testing.allocator);
-        try model.save(testing.allocator, &file, "");
-        to.* = try @import("file.zig").encode(testing.allocator, .{}, &file, .none);
-    }
-    defer for (bytes) |own| testing.allocator.free(own);
-    try testing.expectEqualSlices(u8, bytes[0], bytes[1]);
+    var files: [2]picovdb.File = @splat(.{});
+    defer for (&files) |*file| file.deinit(testing.allocator);
+    for (&files, [_]*Model{ expected, actual }) |*file, model| try model.save(testing.allocator, file, "");
+    try @import("file.zig").expectSameFile(&files[0], &files[1]);
 }
 
 test "distances from elsewhere make the same edit" {

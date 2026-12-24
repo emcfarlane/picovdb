@@ -2,8 +2,8 @@
 // against the integral of a ball of fog.
 import { expect, test } from 'bun:test';
 import { sphere } from './edit.ts';
-import { FORMATS, asFog, hasWebGPU, joinLevels, makeFile, marchRays, mulberry32, requestDevice, storedAs, uploadFile, wasm, type Ray } from './gpu/test_util.ts';
-import { NONE, decodePicoVDB, encodePicoVDB, memoryRange, type PicoVDBFile } from './picovdb.ts';
+import { FORMATS, asFog, hasWebGPU, joinLevels, makeFile, marchRays, mulberry32, requestDevice, uploadFile, wasm, type Ray } from './gpu/test_util.ts';
+import { NONE, decodePicoVDB, encodePicoVDB, memoryRange, type Format, type PicoVDBFile } from './picovdb.ts';
 import { PicoVDBStream } from './stream.ts';
 
 const gpu = wasm && (await hasWebGPU());
@@ -15,7 +15,8 @@ const SCALES = [1, 2, 4];
 
 /** The levels of a ball as distances. The full resolution is in 8 regions. */
 const balls: PicoVDBFile[] = [];
-if (gpu) for (const scale of SCALES) balls.push(await makeFile((model) => model.union(sphere(C.map((v) => v / scale) as P, R / scale)), 'ball'));
+const makeBall = (scale: number, format?: Format) => makeFile((model) => model.union(sphere(C.map((v) => v / scale) as P, R / scale)), format, 'ball');
+if (gpu) for (const scale of SCALES) balls.push(await makeBall(scale));
 const fogFile = () => asFog(joinLevels(balls));
 
 /** The density of a voxel of a level. */
@@ -86,7 +87,7 @@ test.skipIf(!gpu)('fog adds up to the integral of its density, in every format',
   expect(expected.filter((v) => v > 10).length).toBeGreaterThan(200);
   expect(expected.filter((v) => v === 0).length).toBeGreaterThan(0);
   for (const format of FORMATS) {
-    const file = await decodePicoVDB(await encodePicoVDB(asFog(storedAs(balls[0], format))));
+    const file = await decodePicoVDB(await encodePicoVDB(asFog(await makeBall(1, format))));
     const marches = await marchRays(device, uploadFile(device, file), rays);
     // A u8 is off by up to 0.002, all along a ray in the soft edge of the ball.
     const tolerance = { u8: 0.15, u16: 0.02, f16: 0.02, f32: 0.02 }[format];

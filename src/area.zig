@@ -114,7 +114,25 @@ pub const Area = struct {
         return .{ leaf[0] + (@as(i32, @intCast(n / 9)) - 1) * 8, leaf[1] + (@as(i32, @intCast(n / 3 % 3)) - 1) * 8, leaf[2] + (@as(i32, @intCast(n % 3)) - 1) * 8 };
     }
 
-    fn regionAt(leaf: [3]i32) [3]i32 {
+    /// A row of voxels.
+    pub const ROW: @Vector(8, f32) = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+
+    /// Where the voxels of a row of a leaf are, from an origin.
+    pub fn placesOf(leaf: [3]i32, origin: [3]i32, row: usize) [3]@Vector(8, f32) {
+        var at: [3]@Vector(8, f32) = undefined;
+        for (&at, picovdb.slotOrigin(leaf, @intCast(row * 8), 0, 3), origin) |*to, v, first| to.* = @splat(@floatFromInt(v - first));
+        at[2] += ROW;
+        return at;
+    }
+
+    /// If a leaf has voxels in a box.
+    pub fn isIn(leaf: [3]i32, first: [3]i32, last: [3]i32) bool {
+        for (leaf, first, last) |v, a, b| if (v + 7 < a or v > b) return false;
+        return true;
+    }
+
+    /// The first voxel of the region that holds a voxel.
+    pub fn regionAt(leaf: [3]i32) [3]i32 {
         return .{ leaf[0] & ~@as(i32, 127), leaf[1] & ~@as(i32, 127), leaf[2] & ~@as(i32, 127) };
     }
 

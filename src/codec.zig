@@ -32,6 +32,13 @@ pub const Planes = struct {
         return planes;
     }
 
+    /// How many voxels are stored.
+    pub fn count(self: *const Planes) u32 {
+        var sum: u32 = 0;
+        for (self.stored) |plane| sum += @popCount(plane);
+        return sum;
+    }
+
     /// The voxels that are stored and have the surface in their cell, from the
     /// planes of the leaf and its neighbors one up: z counts fastest, then y,
     /// then x.

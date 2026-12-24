@@ -71,54 +71,37 @@ export interface STLImportResult {
   stats: STLImportStats;
 }
 
-function readInfo(view: DataView, ptr: number): STLInfo {
-  const f3 = (o: number): [number, number, number] => [
-    view.getFloat32(o, true),
-    view.getFloat32(o + 4, true),
-    view.getFloat32(o + 8, true),
-  ];
-  return {
-    triangleCount: view.getUint32(ptr, true),
-    bboxMin: f3(ptr + 4),
-    bboxMax: f3(ptr + 16),
-  };
-}
+const floats = (view: DataView, at: number): [number, number, number] => [view.getFloat32(at, true), view.getFloat32(at + 4, true), view.getFloat32(at + 8, true)];
 
 /** Triangle count and world bounds, without voxelizing. */
 export async function stlInfo(stl: Uint8Array): Promise<STLInfo> {
   const ex = await instantiate();
   const infoPtr = ex.picovdb_alloc(28);
   check(ex, 'STL import', ex.picovdb_stl_info(stage(ex, stl), stl.length, infoPtr));
-  return readInfo(new DataView(ex.memory.buffer), infoPtr);
+  const view = new DataView(ex.memory.buffer);
+  return { triangleCount: view.getUint32(infoPtr, true), bboxMin: floats(view, infoPtr + 4), bboxMax: floats(view, infoPtr + 16) };
 }
 
 /** Convert an STL (binary or ASCII) to a PicoVDB narrow-band SDF grid. */
 export async function importSTL(stl: Uint8Array, options: STLImportOptions): Promise<STLImportResult> {
-  const { voxelsPerUnit } = options;
-  if (!(voxelsPerUnit > 0)) throw new Error(`voxelsPerUnit must be > 0, got ${voxelsPerUnit}`);
-  const halfWidth = options.halfWidth ?? LEVEL_SET_HALF_WIDTH;
-  const rotateDeg = options.rotateDeg ?? [0, 0, 0];
-
   const ex = await instantiate();
   const stlPtr = stage(ex, stl);
 
   // picovdb_mesh_to_grid_options { max_voxels u64, voxels_per_unit, half_width, value_type, rotate_deg[3], max_levels, job_count, run, context }
-  const optsPtr = ex.picovdb_alloc(48);
-  {
-    const view = new DataView(ex.memory.buffer);
-    const maxVoxels = options.maxVoxels ?? 0;
-    view.setBigUint64(optsPtr + 0, BigInt(Number.isFinite(maxVoxels) ? Math.floor(maxVoxels) : 0), true);
-    view.setFloat32(optsPtr + 8, voxelsPerUnit, true);
-    view.setFloat32(optsPtr + 12, halfWidth, true);
-    view.setUint32(optsPtr + 16, VALUE_TYPES.indexOf(options.valueType ?? 'f32'), true);
-    for (let axis = 0; axis < 3; axis++) view.setFloat32(optsPtr + 20 + axis * 4, rotateDeg[axis], true);
-    view.setUint32(optsPtr + 32, Math.min(options.maxLevels ?? Infinity, 0xffffffff), true);
-    for (let offset = 36; offset < 48; offset += 4) view.setUint32(optsPtr + offset, 0, true); // the module has one thread
-  }
+  // The last three stay 0, as the module has one thread.
+  const opts = new DataView(new ArrayBuffer(48));
+  const { maxVoxels = 0, rotateDeg = [0, 0, 0] } = options;
+  const maxLevels = Math.min(options.maxLevels ?? Infinity, 0xffffffff);
+  opts.setBigUint64(0, BigInt(Number.isFinite(maxVoxels) ? Math.floor(maxVoxels) : 0), true);
+  opts.setFloat32(8, options.voxelsPerUnit, true);
+  opts.setFloat32(12, options.halfWidth ?? LEVEL_SET_HALF_WIDTH, true);
+  opts.setUint32(16, VALUE_TYPES.indexOf(options.valueType ?? 'f32'), true);
+  rotateDeg.forEach((angle, axis) => opts.setFloat32(20 + axis * 4, angle, true));
+  opts.setUint32(32, maxLevels, true);
+  const optsPtr = stage(ex, new Uint8Array(opts.buffer));
 
   const outPtr = ex.picovdb_alloc(88); // picovdb_buffer, wasm32 layout
   if (options.kernels) {
-    const maxLevels = new Uint32Array(ex.memory.buffer, optsPtr + 32, 1)[0];
     await options.kernels.run(
       ex,
       'STL import',
@@ -139,11 +122,6 @@ export async function importSTL(stl: Uint8Array, options: STLImportOptions): Pro
     view.getInt32(o + 4, true),
     view.getInt32(o + 8, true),
   ];
-  const f3 = (o: number): [number, number, number] => [
-    view.getFloat32(o, true),
-    view.getFloat32(o + 4, true),
-    view.getFloat32(o + 8, true),
-  ];
   const stats: STLImportStats = {
     activeVoxels: Number(view.getBigUint64(outPtr + 8, true)),
     surfaceVoxels: Number(view.getBigUint64(outPtr + 16, true)),
@@ -152,8 +130,8 @@ export async function importSTL(stl: Uint8Array, options: STLImportOptions): Pro
     upperCount: view.getUint32(outPtr + 32, true),
     bboxMin: i3(outPtr + 36),
     bboxMax: i3(outPtr + 48),
-    worldMin: f3(outPtr + 60),
-    worldMax: f3(outPtr + 72),
+    worldMin: floats(view, outPtr + 60),
+    worldMax: floats(view, outPtr + 72),
   };
 
   const bytes = new Uint8Array(ex.memory.buffer, dataPtr, dataLen).slice();

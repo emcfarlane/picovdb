@@ -3,8 +3,8 @@
 import { expect, test } from 'bun:test';
 import { mat4 } from 'wgpu-matrix';
 import { Editor, sphere } from './edit.ts';
-import { FORMATS, hasWebGPU, joinFiles, makeFile, mulberry32, readBackU32, requestDevice, srgb, storedAs, traceRays, uploadFile, wasm, type Hit, type Ray } from './gpu/test_util.ts';
-import { LOWER_U32, NONE, VALUES_START, decodePicoVDB, encodePicoVDB, memoryRange, urlRange } from './picovdb.ts';
+import { FORMATS, hasWebGPU, joinFiles, makeFile, mulberry32, readBackU32, requestDevice, srgb, traceRays, uploadFile, wasm, type Hit, type Ray } from './gpu/test_util.ts';
+import { LOWER_U32, NONE, VALUES_START, decodePicoVDB, encodePicoVDB, memoryRange, urlRange, type Format } from './picovdb.ts';
 import { PicoVDBStream, Pool, frustumPlanes, type StreamOptions, type View } from './stream.ts';
 
 const gpu = wasm && (await hasWebGPU());
@@ -279,14 +279,15 @@ test.skipIf(!gpu)('a file comes in ranges, or whole from a server without them',
 
 test.skipIf(!gpu)('each grid of a file has views of its own', async () => {
   const device = await requestDevice();
-  const [fine, coarse] = [await makeFile((model) => model.union(sphere([0, 0, 0], 60))), await makeFile((model) => model.union(sphere([0, 0, 0], 30)))];
+  const ballFile = (radius: number, format?: Format) => makeFile((model) => model.union(sphere([0, 0, 0], radius)), format);
+  const [fine, coarse] = [await ballFile(60), await ballFile(30)];
   const none = new Uint32Array(0);
   for (const format of FORMATS) {
     // Two grids with two levels each, and one without voxels.
-    let file = joinFiles(storedAs(fine, format), fine);
+    let file = joinFiles(await ballFile(60, format), fine);
     const empty = { ...file.grids[1], upperStart: 0, upperCount: 0 };
     file = joinFiles(file, { names: ['c'], grids: [empty], roots: none, uppers: none, lowers: none, leaves: none, values: new Uint8Array(VALUES_START) });
-    file = joinFiles(joinFiles(file, storedAs(coarse, format)), coarse);
+    file = joinFiles(joinFiles(file, await ballFile(30, format)), coarse);
     file.names.splice(0, 5, 'a', 'b', 'c');
     file.grids[0].coarser = 3;
     file.grids[1].coarser = 4;

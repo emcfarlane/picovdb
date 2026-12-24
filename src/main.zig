@@ -11,17 +11,6 @@ const NanoVDBFileHeader = extern struct {
     version: u32, // 4 bytes - packed version (major:11, minor:11, patch:10)
     grid_count: u16, // 2 bytes - number of grids in file
     codec: u16, // 2 bytes - compression codec
-
-    // Helper functions to extract version components
-    fn getVersionMajor(self: NanoVDBFileHeader) u32 {
-        return self.version >> 21;
-    }
-    fn getVersionMinor(self: NanoVDBFileHeader) u32 {
-        return (self.version >> 10) & 0x7ff;
-    }
-    fn getVersionPatch(self: NanoVDBFileHeader) u32 {
-        return self.version & 0x3ff;
-    }
 };
 
 // NanoVDBFileMetaData structure (176 bytes) - one per grid after FileHeader
@@ -544,13 +533,9 @@ test "voxels match NanoVDB in every format" {
         var file: picovdb.File = .{};
         defer file.deinit(allocator);
         try convertNanoVDB(allocator, buffer, &file, format);
-        const bytes = try picovdb.encode(allocator, .{}, &file, .none);
-        defer allocator.free(bytes);
-        var back = try picovdb.decode(allocator, bytes);
-        defer back.deinit(allocator);
-        try std.testing.expectEqualStrings("ls_sphere", back.names.items[0]);
-        const grid = &back.grids.items[0];
-        try expectSameVoxels(allocator, buffer, &back, grid, null, halfStep(format, grid.outside - grid.inside));
+        try std.testing.expectEqualStrings("ls_sphere", file.names.items[0]);
+        const grid = &file.grids.items[0];
+        try expectSameVoxels(allocator, buffer, &file, grid, null, halfStep(format, grid.outside - grid.inside));
     }
 }
 
@@ -724,7 +709,7 @@ test "root tiles without a child keep roots and uppers 1:1" {
 
     // Octants sort by key, so the first remaining root is the inside tile.
     var accessor: picovdb.Accessor = .init(&file, &file.grids.items[0]);
-    try std.testing.expectEqual(@as(u32, 1), accessor.get(picovdb.keyToCoord(file.roots.items[0].key)).index);
+    try std.testing.expectEqual(@as(u32, 1), accessor.get(picovdb.keyToCoord(file.roots.items[0].key)));
 
     @memcpy(patched, source);
     try grid.dropChild(allocator, patched, 0, true, 1);

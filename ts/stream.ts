@@ -11,7 +11,7 @@
 // something to draw at any time. picovdbTrace of the shader library does that,
 // and it picks a level by the same rule as this file.
 
-import { createStorage, createU32Buffer } from './gpu/device.ts';
+import { createStorage, uploadBuffer } from './gpu/device.ts';
 import { LEAF_U32, LOWER_U32, NONE, PicoVDBReader, UPPER_U32, VALUES_START, gridBytes, unloadedLower, urlRange, type PicoVDBGrid, type ReadRange } from './picovdb.ts';
 
 /** What a camera needs of a grid. Positions are in voxels of its full resolution. */
@@ -236,12 +236,11 @@ export class PicoVDBStream {
     this.leafPool = new Pool(0, leaves);
     this.wordPool = new Pool(words, poolWords);
 
-    const words32 = (bytes: Uint8Array<ArrayBuffer>) => new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
     this.buffers = {
-      grids: createU32Buffer(device, words32(gridBytes(this.grids)), 'picovdb grids'),
-      roots: createU32Buffer(device, reader.roots(), 'picovdb roots'),
-      uppers: createU32Buffer(device, uppers, 'picovdb uppers'),
-      lowers: createU32Buffer(device, lowers, 'picovdb lowers'),
+      grids: uploadBuffer(device, gridBytes(this.grids), 'picovdb grids'),
+      roots: uploadBuffer(device, reader.roots(), 'picovdb roots'),
+      uppers: uploadBuffer(device, uppers, 'picovdb uppers'),
+      lowers: uploadBuffer(device, lowers, 'picovdb lowers'),
       leaves: createStorage(device, leaves * LEAF_U32 * 4, 'picovdb leaves'),
       values: createStorage(device, (words + poolWords) * 4, 'picovdb values'),
     };

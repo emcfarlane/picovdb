@@ -2,8 +2,8 @@
 // files, as a renderer binds them.
 import { expect, test } from 'bun:test';
 import { box, color, sphere } from './edit.ts';
-import { FORMATS, hasWebGPU, intersectCells, joinFiles, joinLevels, makeFile, mulberry32, requestDevice, srgb, storedAs, traceRays, uploadFile, wasm, type Ray } from './gpu/test_util.ts';
-import { LOWER_U32, NONE, decodePicoVDB, encodePicoVDB, type PicoVDBFile } from './picovdb.ts';
+import { FORMATS, hasWebGPU, intersectCells, joinFiles, joinLevels, makeFile, mulberry32, requestDevice, srgb, traceRays, uploadFile, wasm, type Ray } from './gpu/test_util.ts';
+import { LOWER_U32, decodePicoVDB, encodePicoVDB, unloadedLower, type Format, type PicoVDBFile } from './picovdb.ts';
 
 const gpu = wasm && (await hasWebGPU());
 
@@ -11,7 +11,7 @@ const X: Ray['dir'] = [1, 0, 0];
 /** Traces rays through the grids of a file. */
 const trace = (device: GPUDevice, file: PicoVDBFile, rays: Ray[]) => traceRays(device, uploadFile(device, file), rays);
 /** A ball in voxels. */
-const ballFile = (center: Ray['origin'], radius: number) => makeFile((model) => model.union(sphere(center, radius)));
+const ballFile = (center: Ray['origin'], radius: number, format?: Format) => makeFile((model) => model.union(sphere(center, radius)), format);
 
 test.skipIf(!gpu)('rays hit a sphere at its surface, within their range', async () => {
   const device = await requestDevice();
@@ -92,13 +92,10 @@ test.skipIf(!gpu)('normals are smooth where a voxel is wider than a few pixels',
   expect(Math.abs(wide.error - single.error)).toBeLessThan(0.1);
 });
 
-/** A file without the regions of these lower nodes, as if they were not loaded. */
-function unload(file: PicoVDBFile, nodes: number[]): PicoVDBFile {
+/** A file without its first region, as if it was not loaded. */
+function unload(file: PicoVDBFile): PicoVDBFile {
   const lowers = new Uint32Array(file.lowers);
-  for (const node of nodes) {
-    lowers[node * LOWER_U32] = NONE;
-    for (let word = 4; word < LOWER_U32; word += 3) lowers.set([0, 0xffffffff], node * LOWER_U32 + word);
-  }
+  lowers.set(unloadedLower({ upper: lowers[1], slot: lowers[3] }));
   return { ...file, lowers };
 }
 
@@ -109,7 +106,7 @@ test.skipIf(!gpu)('normals fade with the distance, in voxels of the level that w
   const close = (a: number[], b: number[], within: number) => a.forEach((v, i) => expect(Math.abs(v - b[i])).toBeLessThan(within));
   const ray: Ray = { origin: [10, 65.3, 57.1], dir: X, tmin: 0, tmax: 100 };
   // Without the full resolution the coarser level is hit, whose voxels are twice as wide.
-  for (const [levels, scale] of [[file, 1], [unload(file, [0]), 2]] as const) {
+  for (const [levels, scale] of [[file, 1], [unload(file), 2]] as const) {
     const widths = [0, 0.2, 0.375, 0.5].map((pixel) => pixel * scale);
     const byWidth = await trace(device, levels, widths.map((width) => ({ ...ray, width })));
     const byDistance = await trace(device, levels, widths.map((width, i) => ({ ...ray, spread: width / byWidth[i].distance })));
@@ -141,7 +138,7 @@ test.skipIf(!gpu)('normals are right at the side of a region that is not loaded'
   // They leave the region about where they hit.
   const dir: Ray['dir'] = [-0.6, -0.8, 0];
   const rays = Array.from({ length: 2000 }, (_, i): Ray => ({ origin: [143 + (i - 1000) * 1e-5, 120 + Math.sqrt(400 - 0.16), 100.4], dir, tmin: 0, tmax: 100 }));
-  const hits = (await trace(device, unload(file, [0]), rays)).map((hit, i) => ({ ...hit, at: rays[i].origin.map((v, a) => v + dir[a] * hit.distance - c[a]) })).filter((hit) => hit.distance >= 0);
+  const hits = (await trace(device, unload(file), rays)).map((hit, i) => ({ ...hit, at: rays[i].origin.map((v, a) => v + dir[a] * hit.distance - c[a]) })).filter((hit) => hit.distance >= 0);
   expect(hits.length).toBeGreaterThan(100);
   expect(Math.min(...hits.map((hit) => hit.at[0]))).toBeLessThan(1e-4);
   for (const { at, smooth } of hits) expect(smooth.reduce((n, v, a) => n + (v * at[a]) / Math.hypot(...at), 0)).toBeGreaterThan(0.999);
@@ -164,10 +161,10 @@ test.skipIf(!gpu)('unused roots are not tiles', async () => {
 
 test.skipIf(!gpu)('every format and every grid of a file reads the same', async () => {
   const device = await requestDevice();
-  const [a, b] = [await ballFile([100, 100, 100], 20), await ballFile([5000, 100, 100], 12)];
+  const a = await ballFile([100, 100, 100], 20);
   const ray = (x: number, grid: number): Ray => ({ origin: [x, 100.5, 100.5], dir: X, tmin: 0, tmax: 1000, grid });
   for (const format of FORMATS) {
-    const file = await decodePicoVDB(await encodePicoVDB(joinFiles(a, storedAs(b, format))));
+    const file = await decodePicoVDB(await encodePicoVDB(joinFiles(a, await ballFile([5000, 100, 100], 12, format))));
     const [first, second, wrong, value] = await trace(device, file, [ray(40, 0), ray(4950, 1), ray(40, 1), { ...ray(5013, 1), origin: [5013, 100, 100] }]);
     const step = { u8: 6 / 255, u16: 1e-3, f16: 2e-3, f32: 1e-3 }[format];
     expect(Math.abs(first.distance - (60 - Math.sqrt(400 - 0.5)))).toBeLessThan(0.02);
@@ -196,10 +193,10 @@ test.skipIf(!gpu)('a hit reads the paint around it', async () => {
   // Red below x = 100 and green above, with the light of 0.2 and 0.6.
   const device = await requestDevice();
   const bare = await ballFile([100, 100, 100], 40);
-  const halves = await makeFile((model) => model.union(sphere([100, 100, 100], 40)).paint(([x]) => (Math.floor(x) < 100 ? [srgb(0.2), 0, 0, 0.5] : [0, srgb(0.6), 0, 1])));
+  const halves = await makeFile((model) => model.union(sphere([100, 100, 100], 40)).paint(([x]) => (Math.floor(x) < 100 ? [srgb(0.2), 0, 0, 0.5] : [0, srgb(0.6), 0, 1])), 'u8');
   const white = await makeFile((model) => model.union(sphere([100, 100, 100], 30)).paint(color([1, 1, 1])));
   // Painted and bare grids in one file, so that each finds its own colors.
-  const file = await decodePicoVDB(await encodePicoVDB(joinFiles(joinFiles(white, bare), storedAs(halves, 'u8'))));
+  const file = await decodePicoVDB(await encodePicoVDB(joinFiles(joinFiles(white, bare), halves)));
   const down = (x: number, grid: number): Ray => ({ origin: [x, 200, 100.5], dir: [0, -1, 0], tmin: 0, tmax: 1000, grid });
   const [whiteHit, bareHit, red, green, middle, near] = await trace(device, file, [down(90, 0), down(90, 1), down(80, 2), down(120, 2), down(100, 2), down(100.25, 2)]);
   const close = (a: number[], b: number[]) => a.forEach((v, i) => expect(Math.abs(v - b[i])).toBeLessThan(0.01));

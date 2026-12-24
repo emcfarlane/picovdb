@@ -52,22 +52,5 @@ pub const stl = @import("stl.zig");
 pub const mesh_to_grid = @import("mesh_to_grid.zig");
 
 test {
-    _ = picovdb;
-    _ = file;
-    _ = @import("laze.zig");
-    _ = @import("levels.zig");
-    _ = @import("regions.zig");
-    _ = @import("color.zig");
-    _ = @import("room.zig");
-    _ = @import("smooth.zig");
-    _ = @import("move.zig");
-    _ = @import("nearest.zig");
-    _ = @import("grown.zig");
-    _ = @import("solid.zig");
-    _ = @import("paint.zig");
-    _ = model;
-    _ = fill;
-    _ = @import("saver.zig");
-    _ = stl;
-    _ = mesh_to_grid;
+    @import("std").testing.refAllDecls(@This());
 }

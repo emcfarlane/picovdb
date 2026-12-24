@@ -82,23 +82,6 @@ function countNode(node: Uint32Array, at: number, words: number): [number, numbe
   return [(node[last + 2] >>> 16) + popcount(both), (node[last + 2] & 0xffff) + popcount(values)];
 }
 
-/** The leaves of one grid, the index of their first value and the end of their last, and the surface voxels. */
-export function gridLeaves(file: PicoVDBFile, index: number): { leafStart: number; leafCount: number; valueStart: number; valueEnd: number; surfaceVoxels: number } {
-  const { grids, uppers, lowers, leaves } = file;
-  if (!grids[index]) throw new Error(`grid ${index} of a file with ${grids.length}`);
-  // Every node's base is the count of what came before it, also when it has no children.
-  const firstLeaf = (upper: number) => {
-    const lower = upper * UPPER_U32 < uppers.length ? uppers[upper * UPPER_U32] : lowers.length / LOWER_U32;
-    return lower * LOWER_U32 < lowers.length ? lowers[lower * LOWER_U32] : leaves.length / LEAF_U32;
-  };
-  const leafStart = firstLeaf(grids[index].upperStart);
-  const leafCount = firstLeaf(grids[index].upperStart + grids[index].upperCount) - leafStart;
-  if (leafCount === 0) return { leafStart, leafCount, valueStart: 0, valueEnd: 0, surfaceVoxels: 0 };
-  const last = (leafStart + leafCount - 1) * LEAF_U32;
-  const [surface, values] = countNode(leaves, last, LEAF_WORDS);
-  return { leafStart, leafCount, valueStart: leaves[leafStart * LEAF_U32 + 2], valueEnd: leaves[last + 2] + values, surfaceVoxels: leaves[last] + surface };
-}
-
 // Reading
 
 async function through(bytes: Uint8Array<ArrayBuffer>, stream: CompressionStream | DecompressionStream): Promise<Uint8Array<ArrayBuffer>> {
@@ -422,7 +405,7 @@ function gridOf(shape: ReturnType<typeof shapeOf>, { boundsMin, boundsMax, upper
 }
 
 /** The lower node of a region that is not loaded. Its slots are all constants, and shaders look for that. */
-export function unloadedLower({ upper, slot }: Region): Uint32Array<ArrayBuffer> {
+export function unloadedLower({ upper, slot }: Pick<Region, 'upper' | 'slot'>): Uint32Array<ArrayBuffer> {
   const node = new Uint32Array(LOWER_U32);
   node.set([NONE, upper, 0, slot]);
   for (let e = NODE_HEAD; e < LOWER_U32; e += 3) node[e + 1] = 0xffffffff;
@@ -540,15 +523,6 @@ function putValues(out: Uint8Array, { format, components, coding }: Coded, store
   }
 }
 
-/** The colors of each leaf of a lower node, as runs of [first index, count]. */
-function* leafColors({ lowers, leaves }: PicoVDBFile, grid: PicoVDBGrid, lower: number): Generator<[number, number]> {
-  const at = lower * LOWER_U32;
-  const [count] = countNode(lowers, at, LOWER_WORDS);
-  for (let leaf = lowers[at] * LEAF_U32, end = leaf + count * LEAF_U32; leaf < end; leaf += LEAF_U32) {
-    yield [grid.colors + leaves[leaf], countNode(leaves, leaf, LEAF_WORDS)[0]];
-  }
-}
-
 // Writing
 
 /** How a value of the shape is stored. Only integers can be stored as differences. */
@@ -596,17 +570,19 @@ function regionBlock(file: PicoVDBFile, grid: PicoVDBGrid, lower: number): { blo
   takeMasks(file.lowers, at, LOWER_WORDS, masks, 0);
   const leaves = new Uint32Array(count * LEAF_WORDS * 2);
   const runs: [number, number][] = [[file.lowers[at + 2], tiles]];
+  const colors: [number, number][] = [];
   let surface = 0;
   for (let i = 0; i < count; i++) {
     const leaf = (file.lowers[at] + i) * LEAF_U32;
     takeMasks(file.leaves, leaf, LEAF_WORDS, leaves, i * LEAF_WORDS * 2);
     const [crossings, values] = countNode(file.leaves, leaf, LEAF_WORDS);
     runs.push([file.leaves[leaf + 2], values]);
+    colors.push([grid.colors + file.leaves[leaf], crossings]);
     surface += crossings;
   }
   const values = runs.reduce((n, [, run]) => n + run, 0);
   const channels = [takeValues(file.values, shapeCoded(gridType(grid).format), runs)];
-  if (grid.colors !== NONE) channels.push(takeValues(file.values, COLOR, [...leafColors(file, grid, lower)]));
+  if (grid.colors !== NONE) channels.push(takeValues(file.values, COLOR, colors));
   return { block: { masks, leaves, channels }, region: { size: 0, leaves: count, values, surface } };
 }
 

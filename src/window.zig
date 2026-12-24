@@ -159,7 +159,7 @@ pub const Leaves = struct {
             self.known[place] = leaf;
             const grid = self.accessor.grid;
             const file = self.accessor.file;
-            const index = self.accessor.get(leaf).index;
+            const index = self.accessor.get(leaf);
             self.all[place] = if (self.accessor.leaf == picovdb.NONE) file.getValue(grid, index) else null;
             if (self.accessor.leaf != picovdb.NONE) switch (@as(picovdb.Format, @fromBackingInt(@intCast(grid.format)))) {
                 _ => unreachable,

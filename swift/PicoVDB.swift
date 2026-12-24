@@ -300,11 +300,7 @@ extension PicoVDB {
                 let bytes = raw.bindMemory(to: UInt8.self)
                 let type = valueType?.rawValue ?? PICOVDB_VALUE_KEEP
                 guard let base = bytes.baseAddress else { throw PicoVDBError(code: PICOVDB_ERROR_BAD_FILE) }
-                if let name {
-                    try check(picovdb_model_open(base, bytes.count, name, type, &out))
-                } else {
-                    try check(picovdb_model_open(base, bytes.count, nil, type, &out))
-                }
+                try check(picovdb_model_open(base, bytes.count, name, type, &out))
             }
             model = out!
         }
@@ -483,12 +479,10 @@ extension PicoVDB {
         /// The 128³ regions whose shape changed since the last call, by their first voxels.
         public func takeChangedRegions() -> [SIMD3<Int32>] {
             var regions: [SIMD3<Int32>] = []
-            var part = [Int32](repeating: 0, count: 3 * 256)
+            var part = [(Int32, Int32, Int32)](repeating: (0, 0, 0), count: 256)
             while true {
-                let count = part.withUnsafeMutableBytes { raw in
-                    Int(picovdb_take_changed_regions(model, raw.assumingMemoryBound(to: (Int32, Int32, Int32).self).baseAddress, 256))
-                }
-                for i in 0 ..< count { regions.append(SIMD3(part[i * 3], part[i * 3 + 1], part[i * 3 + 2])) }
+                let count = Int(picovdb_take_changed_regions(model, &part, 256))
+                regions += part[..<count].map { SIMD3($0.0, $0.1, $0.2) }
                 if count < 256 { return regions }
             }
         }

@@ -47,7 +47,7 @@ pub const Part = struct {
             const own = if (block == Area.NOTHING) null else &planes[block];
             if (own) |leaf| {
                 self.any_inside = self.any_inside or !std.mem.allEqual(u64, &leaf.negative, 0);
-                const stored = countOf(leaf);
+                const stored = leaf.count();
                 if (stored > 0) {
                     self.value[slot >> 5] |= bit;
                     self.active += stored;
@@ -95,12 +95,6 @@ pub fn storedIn(comptime f: picovdb.Format, area: *Area, block: usize) *[512]pic
     return @ptrCast(&area.next.items[block]);
 }
 
-fn countOf(planes: *const Planes) u32 {
-    var count: u32 = 0;
-    for (planes.stored) |plane| count += @popCount(plane);
-    return count;
-}
-
 /// True if every voxel is stored with the same value, up to rounding.
 fn isConstant(comptime f: picovdb.Format, stored: *const [512]picovdb.Stored(f), count: u32) bool {
     if (count < 512) return false;
@@ -109,7 +103,8 @@ fn isConstant(comptime f: picovdb.Format, stored: *const [512]picovdb.Stored(f),
     return max - min <= @max(@abs(min), @abs(max)) * 1e-6;
 }
 
-fn surfaceOf(area: *const Area, planes: []const Planes, block: u32) [8]u64 {
+/// The voxels of a block whose cells the surface passes through.
+pub fn surfaceOf(area: *const Area, planes: []const Planes, block: u32) [8]u64 {
     const around = &area.leaves.items[block].around;
     var near: [8]*const Planes = undefined;
     for (&near, [8]usize{ 13, 14, 16, 17, 22, 23, 25, 26 }) |*to, n| to.* = switch (around[n]) {

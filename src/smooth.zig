@@ -176,12 +176,7 @@ const First = struct {
             const mean = blend(8, along_y[row], along_y[row + 8], along_y[row + 16]) * @as(Eight, @splat(1.0 / 64.0));
             const at = Area.rowOf(row);
             const value: Eight = wide[at..][0..8].*;
-            const z: Eight = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
-            const weight = weights(8, near, self.strength, .{
-                @splat(@floatFromInt(origin[0] + @as(i32, @intCast(row / 8)))),
-                @splat(@floatFromInt(origin[1] + @as(i32, @intCast(row % 8)))),
-                @as(Eight, @splat(@floatFromInt(origin[2]))) + z,
-            });
+            const weight = weights(8, near, self.strength, Area.placesOf(origin, @splat(0), row));
             next[row * 8 ..][0..8].* = smoothed(8, value, mean, &Area.neighbors(wide, at), weight);
             rest[row * 8 ..][0..8].* = restOf(8, value, pull(8, value, &Area.neighbors(wide, at)), weight, self.outside, self.inside);
         }

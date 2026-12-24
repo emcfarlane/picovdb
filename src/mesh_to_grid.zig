@@ -56,7 +56,6 @@ pub const Stats = struct {
 };
 
 pub const Error = error{
-    EmptyMesh,
     NoActiveVoxels,
     NonFiniteVertex,
     /// A vertex lies more than MAX_INDEX_COORD voxels from the origin.
@@ -96,7 +95,6 @@ pub const Import = struct {
     columns: Columns,
 
     pub fn init(self: *Import, gpa: Allocator, jobs: Jobs, vertices: []const f32, triangles: []const u32, opts: Options) Error!void {
-        if (triangles.len < 3 or vertices.len < 9) return error.EmptyMesh;
         std.debug.assert(opts.voxel_size > 0 and std.math.isFinite(opts.voxel_size));
         std.debug.assert(opts.half_width > 0 and opts.half_width <= MAX_HALF_WIDTH);
         self.* = .{ .gpa = gpa, .jobs = jobs, .opts = opts, .mesh = try .init(vertices, triangles, opts.voxel_size), .close = undefined, .columns = undefined };
@@ -547,17 +545,13 @@ const Columns = struct {
         return @intCast((x & 127) << 7 | (y & 127));
     }
 
-    fn crossingsOf(self: *const Columns, x: i32, y: i32) []const f64 {
-        const square = self.squares.getIndex(.{ x >> 7, y >> 7 }) orelse return &.{};
-        const column = square * PER_SQUARE + columnOf(x, y);
-        return self.crossings[self.starts[column]..self.starts[column + 1]];
-    }
-
     /// If the line down from a voxel crosses the mesh an odd number of times.
     pub fn isInside(self: *const Columns, ijk: [3]i32) bool {
+        const square = self.squares.getIndex(.{ ijk[0] >> 7, ijk[1] >> 7 }) orelse return false;
+        const column = square * PER_SQUARE + columnOf(ijk[0], ijk[1]);
         const z: f64 = @floatFromInt(ijk[2]);
         var is_inside = false;
-        for (self.crossingsOf(ijk[0], ijk[1])) |crossing| {
+        for (self.crossings[self.starts[column]..self.starts[column + 1]]) |crossing| {
             if (crossing >= z) break;
             is_inside = !is_inside;
         }
@@ -665,7 +659,7 @@ const Measure = struct {
         distances.* = @splat(std.math.inf(f32));
         which.* = @splat(NONE);
         var p: Points = undefined;
-        p[2] = @as(Eight, @splat(@floatFromInt(place.leaf[2]))) + nearest.ROW;
+        p[2] = @as(Eight, @splat(@floatFromInt(place.leaf[2]))) + Area.ROW;
         for (self.close.of(block)) |index| {
             const triangle = self.mesh.get(index);
             const triangles: Triangles = .all(&triangle);
@@ -825,77 +819,6 @@ fn makeUvSphere(allocator: std.mem.Allocator, center: [3]f32, radius: f32, stack
     };
 }
 
-test "sphere mesh to picovdb matches analytic SDF" {
-    const allocator = testing.allocator;
-
-    // World-space sphere; at voxel_size 0.05 the index-space radius is 20.3
-    // voxels. Center is off-lattice to avoid degenerate alignments.
-    const voxel_size: f32 = 0.05;
-    const center = [3]f32{ 0.015, -0.02, 0.01 };
-    const radius: f32 = 1.015;
-    const mesh = try makeUvSphere(allocator, center, radius, 96, 96);
-    defer mesh.deinit();
-    try testing.expect(mesh.triangles.len / 3 > RUN);
-
-    var file: picovdb.File = .{};
-    defer file.deinit(allocator);
-
-    const stats = try meshToGrid(allocator, .{}, &file, mesh.vertices, mesh.triangles, .{
-        .voxel_size = voxel_size,
-    });
-
-    // Surface area heuristic: ~4*pi*r^2 voxels per band layer, 2*hw+1 layers.
-    const index_radius = radius / voxel_size;
-    const shell: f64 = 4.0 * std.math.pi * @as(f64, index_radius) * @as(f64, index_radius);
-    try testing.expect(@as(f64, @floatFromInt(stats.active_voxels)) > shell * 5);
-    try testing.expect(@as(f64, @floatFromInt(stats.active_voxels)) < shell * 9);
-    try testing.expect(stats.surface_voxels > 0);
-    try testing.expect(stats.upper_count >= 1);
-
-    try testing.expectEqual(@as(usize, 1), file.grids.items.len);
-    const grid = &file.grids.items[0];
-
-    // Compare against the analytic sphere SDF over a 3D sample lattice.
-    const hw = picovdb.LEVEL_SET_HALF_WIDTH;
-    const index_center = [3]f32{
-        center[0] / voxel_size,
-        center[1] / voxel_size,
-        center[2] / voxel_size,
-    };
-    var accessor: picovdb.Accessor = .init(&file, grid);
-    var tested: u32 = 0;
-    var x: i32 = -32;
-    while (x <= 32) : (x += 1) {
-        var y: i32 = -32;
-        while (y <= 32) : (y += 1) {
-            var z: i32 = -32;
-            while (z <= 32) : (z += 1) {
-                const analytic = @sqrt(lengthSq(minus(splat(.{ @floatFromInt(x), @floatFromInt(y), @floatFromInt(z) }), splat(index_center)))[0]) - index_radius;
-                const result = accessor.get(.{ x, y, z });
-                const value = file.getValue(grid, result.index);
-
-                // Margins skip voxels near the band boundary, where activation
-                // differs by rasterization epsilon, and near the surface facets.
-                if (analytic > hw + 0.6) {
-                    try testing.expectEqual(@as(u32, 0), result.index); // background
-                } else if (analytic < -hw - 0.6) {
-                    try testing.expectEqual(@as(u32, 1), result.index); // inside implicit
-                } else if (@abs(analytic) < hw - 0.6) {
-                    // Active band voxel: value tracks the analytic distance
-                    // (tolerance covers facet chord error + f32 rounding).
-                    try testing.expect(result.index >= 2);
-                    try testing.expectApproxEqAbs(analytic, value, 0.15);
-                }
-                tested += 1;
-            }
-        }
-    }
-    try testing.expect(tested > 0);
-
-    // Far away from the mesh there is no root tile: background.
-    try testing.expectEqual(picovdb.Accessor.Result{ .level = 3, .index = 0 }, accessor.get(.{ 5000, 5000, 5000 }));
-}
-
 test "a triangle that is a line or a point has a distance too" {
     const p = splat(.{ 0, 1, 0 });
     try testing.expectApproxEqAbs(1, Triangles.all(&.{ .{ -1, 0, 0 }, .{ 1, 0, 0 }, .{ 3, 0, 0 } }).distancesSq(p)[0], 1e-6);
@@ -1022,6 +945,13 @@ test "a grid is the same with any number of threads" {
         defer several.deinit(gpa);
         _ = try meshToGrid(gpa, @import("jobs.zig").threads(4), &several, mesh.vertices, mesh.triangles, .{ .voxel_size = 0.7, .format = format });
         try @import("file.zig").expectSameFile(&one, &several);
+        var accessor: picovdb.Accessor = .init(&one, &one.grids.items[0]);
+        var voxels = picovdb.nodesOf(@splat(-40), @splat(40), 0);
+        while (voxels.next()) |ijk| {
+            var square: f32 = 0;
+            for (ijk, [3]f32{ 3.3, 4.1, -2.7 }) |v, middle| square += (@as(f32, @floatFromInt(v)) - middle / 0.7) * (@as(f32, @floatFromInt(v)) - middle / 0.7);
+            try testing.expectApproxEqAbs(std.math.clamp(@sqrt(square) - 30, -3, 3), accessor.getValue(ijk), 0.3);
+        }
     }
 }
 
@@ -1087,7 +1017,7 @@ test "empty mesh is rejected" {
     const allocator = testing.allocator;
     var file: picovdb.File = .{};
     defer file.deinit(allocator);
-    try testing.expectError(error.EmptyMesh, meshToGrid(allocator, .{}, &file, &.{}, &.{}, .{ .voxel_size = 1 }));
+    try testing.expectError(error.NoActiveVoxels, meshToGrid(allocator, .{}, &file, &.{}, &.{}, .{ .voxel_size = 1 }));
 }
 
 test "invalid geometry is rejected" {

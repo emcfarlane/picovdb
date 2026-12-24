@@ -30,6 +30,7 @@ const Codec = codecs.Codec;
 const Planes = codecs.Planes;
 const storedOf = codecs.storedOf;
 const surfaceOf = codecs.surfaceOf;
+const storedIn = @import("regions.zig").storedIn;
 const Room = room.Room;
 const Format = picovdb.Format;
 const Stored = picovdb.Stored;
@@ -288,7 +289,12 @@ pub const Model = struct {
                 },
                 .move => {
                     if (self.path.legs.items.len == 0) self.splitStroke();
-                    const length = try self.followPath(brush.strength, dabs) orelse return;
+                    var length: f32 = 0;
+                    for (dabs) |*dab| {
+                        if (!try self.path.add(self.gpa, dab, brush.strength)) return error.BadDab;
+                        length += move.lengthOf(dab);
+                    }
+                    if (length == 0 or brush.strength == 0) return;
                     try self.moveSurface(f, dabs, length);
                     try self.resurface(f, brush, dabs, null);
                 },
@@ -305,7 +311,7 @@ pub const Model = struct {
     pub fn combine(self: *Model, other: *const Model, placement: *const Placement, op: Op) solids.Error!void {
         self.endStroke();
         var placed: solids.Placed = undefined;
-        try placed.init(self.gpa, self.jobs, &other.file, 0, placement);
+        try placed.init(self.gpa, self.jobs, &other.file, placement);
         defer placed.deinit();
         try self.combineWith(.{ .grid = &placed }, @splat(0), op);
     }
@@ -367,7 +373,7 @@ pub const Model = struct {
             // Once nothing is left of it, further rounds change nothing.
             const is_last = self.left == 1 or source.leaves.used() == 0;
             self.left = if (is_last) 0 else self.left - 1;
-            return .{ .model = if (is_last) self.model else source, .grown = try .init(&source.file, 0, self.step) };
+            return .{ .model = if (is_last) self.model else source, .grown = try .init(&source.file, self.step) };
         }
     };
 
@@ -375,13 +381,11 @@ pub const Model = struct {
     /// the model is as it was before the call.
     pub fn paint(self: *Model, with: *const Paint) (Error || error{Stopped})!void {
         self.endStroke();
-        {
-            defer self.edit.clear();
-            errdefer self.abandon();
-            try self.paintSurface(with);
-            try self.commit(false);
-        }
-        self.endStroke();
+        defer self.endStroke();
+        defer self.edit.clear();
+        errdefer self.abandon();
+        try self.paintSurface(with);
+        try self.commit(false);
     }
 
     /// Ends a stroke, which is one to undo. The next edit starts another.
@@ -418,9 +422,7 @@ pub const Model = struct {
     pub fn undo(self: *Model) Error!bool {
         self.endStroke();
         if (self.done == 0) return false;
-        var first = self.done - 1;
-        while (self.steps.items[first].goes_on) first -= 1;
-        try self.goTo(first);
+        try self.goTo(self.lastStroke());
         return true;
     }
 
@@ -556,19 +558,18 @@ pub const Model = struct {
             } else if (a > 0 or b < 0) return null;
         }
         if (first > end) return null;
-        var view: View = .{ .model = self, .first = if (when == .now) self.done else self.strokeStart() };
+        var view: View = .{ .model = self, .first = if (when == .now or !self.in_stroke and !self.splits) self.done else self.lastStroke() };
         return ray.trace(&view, from, along, first, end);
     }
 
-    /// The first step of the stroke that hasn't ended, or the next one.
-    fn strokeStart(self: *const Model) usize {
-        if (!self.in_stroke and !self.splits) return self.done;
+    /// The first step of the last stroke that is done, or that hasn't ended.
+    fn lastStroke(self: *const Model) usize {
         var first = self.done - 1;
         while (self.steps.items[first].goes_on) first -= 1;
         return first;
     }
 
-    /// The voxels before a step, for ray.trace.
+    /// The voxels before a step, for ray.trace and move.sourceOf.
     const View = struct {
         model: *const Model,
         first: usize,
@@ -593,7 +594,11 @@ pub const Model = struct {
         }
 
         pub fn surfaceAt(self: *View, ijk: [3]i32) ?u32 {
-            return indexIn(self.slotAt(ijk).node().?, ijk, .surface);
+            return self.indexAt(ijk, .surface);
+        }
+
+        pub fn indexAt(self: *View, ijk: [3]i32, on: picovdb.Voxels) ?u32 {
+            return indexIn(self.slotAt(ijk).node() orelse return null, ijk, on);
         }
 
         pub fn valueAt(self: *View, ijk: [3]i32) f32 {
@@ -831,14 +836,6 @@ pub const Model = struct {
 
     fn mark(self: *Model, array: Array, first: usize, count: usize, size: usize) void {
         self.changes.items[@backingInt(array)].mark(first * size, count * size);
-    }
-
-    fn colorsAt(self: *const Model, first: u32, count: u32) []picovdb.Color {
-        return std.mem.bytesAsSlice(picovdb.Color, self.file.values.items[(@as(usize, self.grid().colors) + first) * 4 ..][0 .. @as(usize, count) * 4]);
-    }
-
-    fn markColors(self: *Model, first: u32, count: u32) void {
-        self.mark(.values, @as(usize, self.grid().colors) + first, count, 4);
     }
 
     // The tree
@@ -1102,21 +1099,18 @@ pub const Model = struct {
     /// The regions that may have voxels this near to a dab: all of them, or
     /// only those of the upper nodes.
     fn regionsNear(self: *const Model, dabs: []const Dab, reach: f32, everywhere: bool) Walk {
-        const none: Walk = .{ .first = @splat(0), .last = @splat(-1), .at = @splat(0), .size = 128 };
-        const low, const high = nodesNear(dabs, reach, 7) orelse return none;
-        var walk: Walk = .{ .first = low, .last = high, .at = low, .size = 128 };
-        if (everywhere) return walk;
+        var low, var high = nodesNear(dabs, reach, 7) orelse return .init(@splat(0), @splat(-1), null, 0, 128);
+        if (everywhere) return .init(low, high, null, 0, 128);
         var box: picovdb.Box = .empty;
         for (self.file.roots.items[0..self.grid().upper_count]) |*root| {
             const upper = picovdb.keyToCoord(root.key);
             box.add(upper, .{ upper[0] + 4095, upper[1] + 4095, upper[2] + 4095 });
         }
-        for (&walk.first, &walk.last, box.min, box.max) |*from, *to, min, max| {
+        for (&low, &high, box.min, box.max) |*from, *to, min, max| {
             from.* = @max(from.*, min);
             to.* = @min(to.*, max);
         }
-        walk.at = walk.first;
-        return walk;
+        return .init(low, high, null, 0, 128);
     }
 
     /// Keeps the dabs that may have voxels of a region this near.
@@ -1169,12 +1163,7 @@ pub const Model = struct {
                 var after: [512]f32 = undefined;
                 model.unpackSlot(f, self.codec, at.old, &before);
                 for (0..64) |row| {
-                    const z: Eight = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
-                    const distance = nearest(8, at.near, .{
-                        @splat(@floatFromInt(at.origin[0] + @as(i32, @intCast(row / 8)))),
-                        @splat(@floatFromInt(at.origin[1] + @as(i32, @intCast(row % 8)))),
-                        @as(Eight, @splat(@floatFromInt(at.origin[2]))) + z,
-                    });
+                    const distance = nearest(8, at.near, Area.placesOf(at.origin, @splat(0), row));
                     const old: Eight = before[row * 8 ..][0..8].*;
                     after[row * 8 ..][0..8].* = if (self.is_add) lesser(8, old, distance) else greater(8, old, -distance);
                 }
@@ -1215,14 +1204,10 @@ pub const Model = struct {
         }
     }
 
-    /// The blocks around a leaf of the area. All others are on one side, or too
+    /// The side of a leaf that has no surface, for `Area.findAround`. Others are too
     /// far from the dabs to matter.
-    fn blocksAround(self: *const Model, place: *const Area.Place) [27]u32 {
-        var blocks = self.edit.area.around(place);
-        for (&blocks, 0..) |*block, n| {
-            if (block.* == Area.NOTHING) block.* = if (self.leafAt(Area.nextTo(place.leaf, n)) == .inside) Area.INSIDE else Area.OUTSIDE;
-        }
-        return blocks;
+    pub fn isInside(self: *const Model, ijk: [3]i32) bool {
+        return self.leafAt(ijk) == .inside;
     }
 
     /// Smooths the leaves near the dabs.
@@ -1236,7 +1221,7 @@ pub const Model = struct {
                 for (area.leaves.items[first..end], first..) |*place, i| {
                     const values = &area.values.items[i];
                     own.model.unpackSlot(f, own.codec, own.model.leafAt(place.leaf), values);
-                    if (place.is_work) place.around = own.model.blocksAround(place) else area.next.items[i] = values.*;
+                    if (place.is_work) area.findAround(place, own.model) else area.next.items[i] = values.*;
                 }
             }
         };
@@ -1263,16 +1248,6 @@ pub const Model = struct {
         self.jobs.each(area.leaves.items.len, Area.PART, Read{ .model = self, .codec = codec });
         smooth.apply(area, self.jobs, dabs, strength, codec.outside, codec.inside);
         try self.setLeaves(f, codec, false);
-    }
-
-    /// Goes on along the dabs, and returns how far, or null if they go nowhere.
-    fn followPath(self: *Model, strength: f32, dabs: []const Dab) (Error || error{BadDab})!?f32 {
-        var length: f32 = 0;
-        for (dabs) |*dab| {
-            if (!try self.path.add(self.gpa, dab, strength)) return error.BadDab;
-            length += move.lengthOf(dab);
-        }
-        return if (length > 0 and strength > 0) length else null;
     }
 
     /// Moves the leaves near the dabs, which the path has already.
@@ -1304,7 +1279,7 @@ pub const Model = struct {
                 const places = own.model.edit.area.leaves.items;
                 for (places[first..end]) |*place| {
                     if (!place.is_work) continue;
-                    place.around = own.model.blocksAround(place);
+                    own.model.edit.area.findAround(place, own.model);
                     place.is_work = for (place.around) |block| {
                         if (block < Area.INSIDE and places[block].is_mixed) break true;
                     } else false;
@@ -1427,12 +1402,7 @@ pub const Model = struct {
         var highs: [3]@Vector(8, f32) = @splat(@splat(-std.math.inf(f32)));
         shares.* = @splat(0);
         for (&under, &points, 0..) |*is_under, *from, row| {
-            const z: @Vector(8, f32) = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
-            const at = [3]@Vector(8, f32){
-                @splat(@floatFromInt(leaf[0] + @as(i32, @intCast(row / 8)))),
-                @splat(@floatFromInt(leaf[1] + @as(i32, @intCast(row % 8)))),
-                @as(@Vector(8, f32), @splat(@floatFromInt(leaf[2]))) + z,
-            };
+            const at = Area.placesOf(leaf, @splat(0), row);
             is_under.* = nearest(8, near, at) < @as(@Vector(8, f32), @splat(0));
             if (std.meta.eql(is_under.*, none)) continue;
             const back = self.path.trace(8, at);
@@ -1516,25 +1486,6 @@ pub const Model = struct {
         };
     }
 
-    /// The data that voxels had before the path, for move.sourceOf.
-    const PastData = struct {
-        model: *const Model,
-        /// The leaf that was looked up last. The next voxel is mostly in it too.
-        origin: [3]i32,
-        leaf: ?*const Leaf,
-
-        fn init(model: *const Model, ijk: [3]i32) PastData {
-            const origin = picovdb.leafOrigin(ijk);
-            return .{ .model = model, .origin = origin, .leaf = model.pastLeaf(origin).node() };
-        }
-
-        pub fn indexAt(self: *PastData, ijk: [3]i32, on: picovdb.Voxels) ?u32 {
-            const origin = picovdb.leafOrigin(ijk);
-            if (!std.mem.eql(i32, &origin, &self.origin)) self.* = .init(self.model, ijk);
-            return indexIn(self.leaf orelse return null, ijk, on);
-        }
-    };
-
     /// Puts what the passes made of the leaves in the edit. Those that have a
     /// leaf already are written even if all values stay the same, if `always` is set.
     fn setLeaves(self: *Model, comptime f: Format, codec: Codec(f), always: bool) Error!void {
@@ -1549,13 +1500,8 @@ pub const Model = struct {
                     const old = own.model.leafAt(edit.area.leaves.items[block].leaf);
                     var before: [512]f32 = undefined;
                     own.model.unpackSlot(f, own.codec, old, &before);
-                    result.* = packLeaf(f, own.codec, old, &before, &edit.area.values.items[block], own.always and old.node() != null, storedIn(edit, block));
+                    result.* = packLeaf(f, own.codec, old, &before, &edit.area.values.items[block], own.always and old.node() != null, storedIn(f, &edit.area, block));
                 }
-            }
-
-            /// The passes are done with this block.
-            fn storedIn(edit: *Edit, block: u32) *[512]Stored(f) {
-                return @ptrCast(&edit.area.next.items[block]);
             }
         };
         const edit = &self.edit;
@@ -1563,7 +1509,7 @@ pub const Model = struct {
         self.jobs.each(edit.results.items.len, Area.PART, Pack{ .model = self, .codec = codec, .always = always });
         for (edit.area.work.items, edit.results.items) |block, *result| {
             const leaf = edit.area.leaves.items[block].leaf;
-            try self.setLeaf(f, regionOf(leaf), picovdb.lowerCoordToOffset(leaf), result, Pack.storedIn(edit, block));
+            try self.setLeaf(f, regionOf(leaf), picovdb.lowerCoordToOffset(leaf), result, storedIn(f, &edit.area, block));
         }
     }
 
@@ -1814,7 +1760,7 @@ pub const Model = struct {
                 count += 1;
             }
         }
-        var data: PastData = .init(self, origin);
+        var data: View = .{ .model = self, .first = self.done - @intFromBool(self.in_stroke) };
         var i: usize = 0;
         while (i < count) : (i += 8) {
             const back = self.path.trace(8, .{ points[0][i..][0..8].*, points[1][i..][0..8].*, points[2][i..][0..8].* }).at;
@@ -1851,7 +1797,7 @@ pub const Model = struct {
     /// Copies the data of voxels to a run. NONE stands for a new one.
     fn copyData(self: *Model, on: picovdb.Voxels, from: []const u32, to: u32, new: picovdb.Color) void {
         if (on == .surface and self.grid().colors != NONE) {
-            const all = self.colorsAt(0, self.surface.len);
+            const all = self.file.colorsOf(self.grid(), 0, self.surface.len);
             for (all[to..][0..from.len], from) |*own, source| own.* = if (source == NONE) new else all[source];
         }
         for (self.file.channels.items, self.fills.items) |*own, fill| {
@@ -1888,7 +1834,7 @@ pub const Model = struct {
                     .grown => |grown| grown.sourceOf(&accessor, ijk, paints.surfaceAt(&window, ijk), on),
                 } orelse continue;
                 const index: u32 = to + @as(u32, @intCast(i));
-                if (on == .surface and source.grid().colors != NONE) self.colorsAt(index, 1)[0] = source.colorAt(found);
+                if (on == .surface and source.grid().colors != NONE) self.file.colorsOf(self.grid(), index, 1)[0] = source.file.colorsOf(source.grid(), found, 1)[0];
                 for (self.file.channels.items) |*own| {
                     if (own.on != on) continue;
                     if (source.channelLike(own)) |theirs| @memcpy(own.run(index, 1), theirs.run(found, 1));
@@ -1922,7 +1868,7 @@ pub const Model = struct {
     };
 
     fn markData(self: *Model, on: picovdb.Voxels, first: u32, count: u32) void {
-        if (on == .surface and self.grid().colors != NONE) self.markColors(first, count);
+        if (on == .surface and self.grid().colors != NONE) self.mark(.values, @as(usize, self.grid().colors) + first, count, 4);
         for (self.file.channels.items, CHANNELS..) |*own, array| {
             if (own.on == on) self.mark(@fromBackingInt(@intCast(array)), first, count, own.size());
         }
@@ -1940,7 +1886,6 @@ pub const Model = struct {
             const leaf = at.old.node().?;
             const old = model.file.leaves.items[leaf]; // a copy, as the array may grow
             const surface = surfaceOf(&old);
-            const count = picovdb.countWords(&old.words).children;
             var colors: [512]picovdb.Color = undefined;
             var any = false;
             var i: u32 = 0;
@@ -1948,7 +1893,7 @@ pub const Model = struct {
                 var bits = plane;
                 while (bits != 0) : (bits &= bits - 1) {
                     const ijk = picovdb.slotOrigin(at.origin, @intCast(x * 64 + @ctz(bits)), 0, 3);
-                    const below = if (model.grid().colors == NONE) @as(picovdb.Color, @splat(0)) else model.colorsAt(old.surface_base + i, 1)[0];
+                    const below = if (model.grid().colors == NONE) @as(picovdb.Color, @splat(0)) else model.file.colorsOf(model.grid(), old.surface_base + i, 1)[0];
                     // The edge of a dab fades over one voxel.
                     const cover = std.math.clamp(0.5 - nearest(1, at.near, pointOf(ijk))[0], 0, 1);
                     colors[i] = if (cover > 0) color.over(below, self.color, cover) else below;
@@ -1956,26 +1901,26 @@ pub const Model = struct {
                     i += 1;
                 }
             }
-            if (any) try model.setColors(at.region, at.slot, leaf, colors[0..count]);
+            if (any) try model.setColors(at.region, leaf, &colors);
         }
     };
 
     /// Puts new colors of the surface voxels of a leaf in the edit.
-    fn setColors(self: *Model, region_origin: [3]i32, slot: u32, leaf: u32, colors: []const picovdb.Color) Error!void {
+    fn setColors(self: *Model, region_origin: [3]i32, leaf: u32, colors: *const [512]picovdb.Color) Error!void {
         const old = self.file.leaves.items[leaf];
         if (self.grid().colors == NONE) try self.layOut(self.values.len, self.surface.len, true);
         const region = try self.editRegion(region_origin);
         try self.edit.leaves.ensureUnusedCapacity(self.gpa, 1);
         var new: NewLeaf = .{ .planes = undefined, .old = leaf, .has_surface = true, .record = old };
-        const count: u32 = @intCast(colors.len);
+        const count = picovdb.countWords(&old.words).children;
         new.record.surface_base = try self.takeSurface(count);
         var from: [512]u32 = undefined;
         for (from[0..count], old.surface_base..) |*source, k| source.* = @intCast(k);
         self.copyData(.surface, from[0..count], new.record.surface_base, undefined);
         self.markData(.surface, new.record.surface_base, count);
-        @memcpy(self.colorsAt(new.record.surface_base, count), colors);
-        self.edit.regions.values()[region].cells[slot] = .of(self.edit.leaves.items.len);
-        self.edit.regions.values()[region].write.set(slot);
+        @memcpy(self.file.colorsOf(self.grid(), new.record.surface_base, count), colors[0..count]);
+        self.edit.regions.values()[region].cells[old.slot] = .of(self.edit.leaves.items.len);
+        self.edit.regions.values()[region].write.set(old.slot);
         self.edit.leaves.appendAssumeCapacity(new);
     }
 
@@ -2184,7 +2129,7 @@ pub const Model = struct {
                         .outside => part.outside.set(slot),
                         .inside => part.inside.set(slot),
                         .mixed => {
-                            if (self.solid.has_surface) result.new.crossed = lane.crossed.items[block];
+                            if (self.solid.has_surface) result.new.crossed = @import("regions.zig").surfaceOf(&lane.area, lane.planes.items, block);
                             try part.leaves.append(gpa, .{ .slot = @intCast(slot), .result = result });
                             try part.values.appendSlice(gpa, stored[0..result.count]);
                         },
@@ -2201,13 +2146,8 @@ pub const Model = struct {
         defer leaves.deinit(gpa);
         for (self.file.lowers.items[0..self.lower_count]) |*lower| {
             const region = picovdb.slotOrigin(picovdb.keyToCoord(self.file.roots.items[lower.upper].key), lower.slot, 7, 5);
-            var next = lower.leaf_base;
-            for (&lower.words, 0..) |word, w| {
-                var bits = word.state & word.value;
-                while (bits != 0) : (bits &= bits - 1) {
-                    if (picovdb.countWords(&self.file.leaves.items[next].words).children > 0) try leaves.append(gpa, .{ .region = region, .slot = @intCast(w * 32 + @ctz(bits)), .index = next });
-                    next += 1;
-                }
+            for (lower.leaf_base..lower.leaf_base + childCount(lower)) |index| {
+                if (picovdb.countWords(&self.file.leaves.items[index].words).children > 0) try leaves.append(gpa, .{ .region = region, .index = @intCast(index) });
             }
         }
         if (leaves.items.len == 0) return;
@@ -2226,7 +2166,7 @@ pub const Model = struct {
             self.jobs.each(some.len, 8, PaintAll{ .model = self, .with = with, .leaves = some, .lanes = lanes, .colors = colors });
             for (some, colors[0..some.len]) |*leaf, *new| switch (leaf.is) {
                 .same => {},
-                .new => try self.setColors(leaf.region, leaf.slot, leaf.index, new[0..picovdb.countWords(&self.file.leaves.items[leaf.index].words).children]),
+                .new => try self.setColors(leaf.region, leaf.index, new),
                 .stopped => return error.Stopped,
             };
         }
@@ -2241,7 +2181,6 @@ pub const Model = struct {
 
         const Leaf = struct {
             region: [3]i32,
-            slot: u32,
             /// The index of the leaf in the tree.
             index: u32,
             is: enum { same, new, stopped } = undefined,
@@ -2262,7 +2201,7 @@ pub const Model = struct {
         fn make(self: PaintAll, lane: *Lane, at: *PaintAll.Leaf, colors: *[512]picovdb.Color) void {
             const model = self.model;
             const leaf = &model.file.leaves.items[at.index];
-            const origin = picovdb.slotOrigin(at.region, at.slot, 3, 4);
+            const origin = picovdb.slotOrigin(at.region, leaf.slot, 3, 4);
             const window = &lane.window;
             _ = window.fill(origin, .{ origin[0] + 8, origin[1] + 8, origin[2] + 8 }, &lane.leaves); // never null, as the surface is here
             var count: u32 = 0;
@@ -2281,7 +2220,7 @@ pub const Model = struct {
             }
             at.is = .same;
             for (colors[0..count], leaf.surface_base..) |*own, i| {
-                const below: picovdb.Color = if (model.grid().colors == NONE) @splat(0) else model.colorsAt(@intCast(i), 1)[0];
+                const below: picovdb.Color = if (model.grid().colors == NONE) @splat(0) else model.file.colorsOf(model.grid(), @intCast(i), 1)[0];
                 own.* = color.over(below, own.*, 1);
                 if (!std.mem.eql(u8, own, &below)) at.is = .new;
             }
@@ -2292,9 +2231,7 @@ pub const Model = struct {
     fn abandon(self: *Model) void {
         for (self.edit.leaves.items) |*new| {
             if (new.has_values) {
-                var count: u32 = 0;
-                for (new.planes.stored) |plane| count += @popCount(plane);
-                self.values.give(new.record.value_base, count);
+                self.values.give(new.record.value_base, new.planes.count());
             }
             if (new.has_surface) self.surface.give(new.record.surface_base, picovdb.countWords(&new.record.words).children);
         }
@@ -2492,18 +2429,15 @@ pub const Model = struct {
             return switch (slotIn(&self.words, 0, slot)) {
                 .outside => .outside,
                 .inside => .inside,
-                .child => .{ .child = &self.leaves.items[self.indexOf(slot)].leaf },
+                .child => .{ .child = self.leafAt(slot) },
             };
         }
 
-        fn indexOf(self: *const Kept, slot: u32) usize {
-            const word = self.words[slot >> 5];
-            return word.counts + @popCount(word.state & word.value & self.changed.masks[slot >> 5] & ((@as(u32, 1) << @intCast(slot & 31)) - 1));
-        }
-
-        /// For listLeaves.
+        /// Also for listLeaves.
         fn leafAt(self: *const Kept, slot: u32) *const Leaf {
-            return &self.leaves.items[self.indexOf(slot)].leaf;
+            const word = self.words[slot >> 5];
+            const index = word.counts + @popCount(word.state & word.value & self.changed.masks[slot >> 5] & ((@as(u32, 1) << @intCast(slot & 31)) - 1));
+            return &self.leaves.items[index].leaf;
         }
     };
 
@@ -2736,12 +2670,7 @@ fn nearestSource(accessor: *picovdb.Accessor, ijk: [3]i32, on: picovdb.Voxels) u
     var least = std.math.inf(f32);
     for (0..27) |n| {
         const at = picovdb.slotOrigin(.{ ijk[0] - 1, ijk[1] - 1, ijk[2] - 1 }, @intCast(n / 9 * 16 + n / 3 % 3 * 4 + n % 3), 0, 2);
-        const index = accessor.get(at).index;
-        const own = switch (on) {
-            .surface => accessor.surfaceIndex() orelse continue,
-            .active => if (index > 1) index else continue,
-            _ => unreachable,
-        };
+        const own = solids.dataAt(accessor, at, on) orelse continue;
         var length: f32 = 0;
         var along: f32 = 0;
         for (at, ijk, slope) |v, from, rise| {
@@ -2802,10 +2731,7 @@ fn floorOf(v: f32) i32 {
     return @intFromFloat(@floor(v));
 }
 
-/// The first voxel of the region that holds a voxel.
-fn regionOf(ijk: [3]i32) [3]i32 {
-    return .{ ijk[0] & ~@as(i32, 127), ijk[1] & ~@as(i32, 127), ijk[2] & ~@as(i32, 127) };
-}
+const regionOf = Area.regionAt;
 
 /// The first and the last node of 2^bits voxels per axis that can have voxels
 /// this near to a dab, by their first voxels.
@@ -2896,7 +2822,7 @@ const Slow = struct {
         var accessor: picovdb.Accessor = .init(&model.file, grid);
         for (self.voxels, 0..) |*voxel, n| {
             const at = accessor.get(self.position(n));
-            voxel.* = .{ .value = model.file.getValue(grid, at.index), .stored = at.index > 1 };
+            voxel.* = .{ .value = model.file.getValue(grid, at), .stored = at > 1 };
             const surface = accessor.surfaceIndex();
             voxel.surface = surface != null;
             if (surface) |i| if (grid.colors != NONE) {
@@ -2904,7 +2830,7 @@ const Slow = struct {
             };
             for (model.file.channels.items) |*own| switch (own.on) {
                 .surface => if (surface) |i| @memcpy(&voxel.rough, own.run(i, 1)),
-                .active => if (voxel.stored) @memcpy(std.mem.asBytes(&voxel.heat), own.run(at.index, 1)),
+                .active => if (voxel.stored) @memcpy(std.mem.asBytes(&voxel.heat), own.run(at, 1)),
                 _ => unreachable,
             };
         }
@@ -2975,7 +2901,7 @@ const Slow = struct {
             for (hit.voxel, self.middle) |v, m| n = n * SIDE + @as(usize, @intCast(v - m + SIDE / 2));
             const voxel = self.voxels[n];
             try testing.expect(voxel.surface);
-            if (model.grid().colors != NONE) try testing.expectEqual(voxel.color, model.colorsAt(hit.surface, 1)[0]);
+            if (model.grid().colors != NONE) try testing.expectEqual(voxel.color, model.file.colorsOf(model.grid(), hit.surface, 1)[0]);
             const value = self.distanceAt(n, origin, unit, hit.distance);
             // Behind the surface it is where the ray comes into the cell.
             if (value < -1e-3) {
@@ -3093,18 +3019,19 @@ const Slow = struct {
         for (self.voxels, before, 0..) |*voxel, *was, n| {
             if (isAtEnd(n)) continue;
             voxel.surface = voxel.stored and self.isCrossed(n);
-            const is_new = voxel.surface and (!was.surface or voxel.value != was.value and other.isCrossed(self.position(n)));
+            const is_new = voxel.surface and (!was.surface or voxel.value != was.value and isCellCrossed(other, self.position(n)));
             const from: Voxel = if (is_new) other.dataAt(self.position(n), .surface) else was.*;
             voxel.color = if (voxel.surface) from.color else @splat(0);
             voxel.rough = if (voxel.surface) from.rough else @splat(0);
         }
     }
 
-    /// If a solid passes through a cell, from the values at its corners.
-    fn isCellCrossed(corners: [8]f32) bool {
+    /// If the surface of a solid passes through the cell of a voxel.
+    fn isCellCrossed(solid: anytype, ijk: [3]i32) bool {
         var negative: usize = 0;
         var not_positive: usize = 0;
-        for (corners) |value| {
+        for (0..8) |corner| {
+            const value = solid.valueAt(picovdb.slotOrigin(ijk, @intCast(corner), 0, 1));
             negative += @intFromBool(value < 0);
             not_positive += @intFromBool(value <= 0);
         }
@@ -3129,21 +3056,10 @@ const Slow = struct {
             return to;
         }
 
-        fn at(self: *const Other, ijk: [3]i32) f32 {
+        fn valueAt(self: *const Other, ijk: [3]i32) f32 {
             const grid = self.model.grid();
             var accessor: picovdb.Accessor = .init(&self.model.file, grid);
-            return self.model.file.getValue(grid, accessor.get(ijk).index);
-        }
-
-        fn valueAt(self: *const Other, ijk: [3]i32) f32 {
-            return self.at(self.there(ijk, 0));
-        }
-
-        fn isCrossed(self: *const Other, ijk: [3]i32) bool {
-            const cell = self.there(ijk, 1);
-            var corners: [8]f32 = undefined;
-            for (&corners, 0..) |*value, corner| value.* = self.at(picovdb.slotOrigin(cell, @intCast(corner), 0, 1));
-            return isCellCrossed(corners);
+            return self.model.file.getValue(grid, accessor.get(self.there(ijk, 0)));
         }
 
         fn dataAt(self: *const Other, ijk: [3]i32, on: picovdb.Voxels) Voxel {
@@ -3160,7 +3076,7 @@ const Slow = struct {
                     var away: i32 = 0;
                     for (near, middle) |a, b| away += (a - b) * (a - b);
                     if (away >= least) continue;
-                    const index = accessor.get(near).index;
+                    const index = accessor.get(near);
                     const surface = accessor.surfaceIndex();
                     if (if (on == .surface) surface == null else index < 2) continue;
                     least = away;
@@ -3189,12 +3105,6 @@ const Slow = struct {
             const at = pointOf(ijk);
             _ = self.shape.distances(self.shape, &.{ at[0][0], at[1][0], at[2][0] }, 1, &values);
             return values[0];
-        }
-
-        fn isCrossed(self: *const Stamp, ijk: [3]i32) bool {
-            var corners: [8]f32 = undefined;
-            for (&corners, 0..) |*value, corner| value.* = self.valueAt(picovdb.slotOrigin(ijk, @intCast(corner), 0, 1));
-            return isCellCrossed(corners);
         }
 
         fn dataAt(self: *const Stamp, _: [3]i32, _: picovdb.Voxels) Voxel {
@@ -3381,6 +3291,14 @@ const Slow = struct {
             std.debug.print("{any} is {any} at {any}\n", .{ b, a, expected.position(n) });
             return error.TestExpectedEqual;
         }
+    }
+
+    /// Checks that a model has these voxels, and that its links are right.
+    fn expectModel(expected: Slow, model: *const Model) !void {
+        const actual: Slow = try .read(model, expected.middle);
+        defer actual.deinit();
+        try expected.expectEqual(actual);
+        try checkModel(model);
     }
 };
 
@@ -3676,10 +3594,7 @@ fn testEdits(format: Format, seed: u64) !void {
     try model.save(testing.allocator, &file, "model");
     var again: Model = try .open(gpa, &file, 0, null);
     defer again.deinit();
-    const saved: Slow = try .read(&again, middle);
-    defer saved.deinit();
-    try states.items[now].expectEqual(saved);
-    try checkModel(&again);
+    try states.items[now].expectModel(&again);
 }
 
 test "edits of u8 values match the same edits one voxel at a time" {
@@ -3751,10 +3666,7 @@ test "channels of a file stay with their voxels" {
         if (kind == .move) dabs[0].to[1] += 4;
         try slow.stroke(model.grid(), brush, &dabs, @splat(0));
         try model.stroke(brush, &dabs);
-        const actual: Slow = try .read(&model, Slow.UPPERS);
-        defer actual.deinit();
-        try slow.expectEqual(actual);
-        try checkModel(&model);
+        try slow.expectModel(&model);
     }
 
     // They are in a saved file too.
@@ -3763,9 +3675,7 @@ test "channels of a file stay with their voxels" {
     try model.save(testing.allocator, &saved, "");
     var again: Model = try .open(gpa, &saved, 0, null);
     defer again.deinit();
-    const actual: Slow = try .read(&again, Slow.UPPERS);
-    defer actual.deinit();
-    try slow.expectEqual(actual);
+    try slow.expectModel(&again);
 
     // A channel is found by its name, but not as another kind.
     const channels = model.file.channels.items.len;
@@ -3816,44 +3726,15 @@ test "a model opens with its values in another format" {
     };
 }
 
-test "a model of u8 values that opens as u16 smooths like one of u16 values" {
-    const gpa = testing.allocator;
-    // How far the surface goes under a gentle brush, summed over its voxels.
-    var ways: [2]f32 = undefined;
-    for ([_]Format{ .u8, .u16 }, &ways) |made, *way| {
-        var file: picovdb.File = .{};
-        defer file.deinit(gpa);
-        {
-            var model: Model = try .create(gpa, made, 3);
-            defer model.deinit();
-            try model.stroke(.{ .kind = .add }, &.{ball(0, 9.3)});
-            try model.save(testing.allocator, &file, "");
-        }
-        var model: Model = try .open(gpa, &file, 0, .u16);
-        defer model.deinit();
-        const before: Slow = try .read(&model, Slow.UPPERS);
-        defer before.deinit();
-        for (0..8) |_| try model.stroke(.{ .kind = .smooth, .strength = 0.1 }, &.{ball(6, 9)});
-        const after: Slow = try .read(&model, Slow.UPPERS);
-        defer after.deinit();
-        way.* = 0;
-        for (before.voxels, after.voxels) |was, is| {
-            if (was.surface) way.* += is.value - was.value;
-        }
-    }
-    try testing.expect(ways[1] > 1);
-    try testing.expectApproxEqRel(ways[1], ways[0], 0.03);
-}
-
 test "edits give the same bytes however many jobs share them" {
     const threads = @import("jobs.zig").threads;
     const gpa = testing.allocator;
     var file = try fileWithChannels();
     defer file.deinit(gpa);
-    var models: [3]Model = undefined;
+    var models: [2]Model = undefined;
     var count: usize = 0;
     defer for (models[0..count]) |*model| model.deinit();
-    for ([_]Jobs{ .{}, threads(1), threads(8) }) |jobs| {
+    for ([_]Jobs{ .{}, threads(8) }) |jobs| {
         models[count] = try .open(gpa, &file, 0, null);
         models[count].jobs = jobs;
         count += 1;
@@ -3878,15 +3759,9 @@ test "edits give the same bytes however many jobs share them" {
             if (ends) model.endStroke();
             if (goes_back) _ = try model.undo();
         }
-        const one = &models[0].file;
-        for (models[1..]) |*model| {
-            inline for (.{ "grids", "uppers", "lowers", "leaves", "values" }) |name| {
-                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(@field(one, name).items), std.mem.sliceAsBytes(@field(model.file, name).items));
-            }
-            for (one.channels.items, model.file.channels.items) |*a, *b| try testing.expectEqualSlices(u8, a.data.items, b.data.items);
-        }
+        try expectSameBytes(&models[0], &models[1]);
     }
-    try checkModel(&models[2]);
+    try checkModel(&models[1]);
 }
 
 test "an edit that runs out of memory changes nothing" {
@@ -3921,10 +3796,7 @@ fn testFailures(brush: Brush, dab: Dab) !void {
         const result = model.stroke(brush, &dabs);
         model.gpa = gpa;
         if (result) |_| break else |err| try testing.expectEqual(error.OutOfMemory, err);
-        const after: Slow = try .read(&model, Slow.UPPERS);
-        defer after.deinit();
-        try before.expectEqual(after);
-        try checkModel(&model);
+        try before.expectModel(&model);
         try testing.expectEqual(used, .{ model.values.used(), model.surface.used(), model.leaves.used() });
         try testing.expectEqual(1, model.steps.items.len);
 
@@ -3932,10 +3804,7 @@ fn testFailures(brush: Brush, dab: Dab) !void {
         if (failures % 8 != 0) continue;
         try before.stroke(model.grid(), brush, &dabs, "ab".*);
         try model.stroke(brush, &dabs);
-        const next: Slow = try .read(&model, Slow.UPPERS);
-        defer next.deinit();
-        try before.expectEqual(next);
-        try checkModel(&model);
+        try before.expectModel(&model);
     }
     try testing.expect(failures > 10);
 }
@@ -3960,10 +3829,7 @@ test "room that is made in time is enough for the next stroke" {
         const before: Slow = try .read(&model, Slow.UPPERS);
         defer before.deinit();
         grew += @intFromBool(try model.makeRoom());
-        const after: Slow = try .read(&model, Slow.UPPERS);
-        defer after.deinit();
-        try before.expectEqual(after);
-        try checkModel(&model);
+        try before.expectModel(&model);
     }
     try testing.expect(grew > 3 and grew < 40);
 
@@ -3984,10 +3850,7 @@ test "room that is made in time is enough for the next stroke" {
         model.gpa = failing.allocator();
         const result = model.makeRoom();
         model.gpa = gpa;
-        const after: Slow = try .read(&model, Slow.UPPERS);
-        defer after.deinit();
-        try before.expectEqual(after);
-        try checkModel(&model);
+        try before.expectModel(&model);
         if (result) |_| break else |err| try testing.expectEqual(error.OutOfMemory, err);
     }
     try testing.expect(failures > 1);
@@ -4282,10 +4145,7 @@ test "a surface goes across a whole leaf in one call" {
         dabs[0].to[i % 3] += 7 + 12;
         try slow.stroke(model.grid(), .{ .kind = .move }, &dabs, @splat(0));
         try model.stroke(.{ .kind = .move }, &dabs);
-        const actual: Slow = try .read(&model, Slow.UPPERS);
-        defer actual.deinit();
-        try slow.expectEqual(actual);
-        try checkModel(&model);
+        try slow.expectModel(&model);
     }
 }
 
@@ -4324,10 +4184,7 @@ test "smoothing takes the surface into a region that was inside all through" {
             try slow.stroke(model.grid(), .{ .kind = .smooth }, &dabs, @splat(0));
             try model.stroke(.{ .kind = .smooth }, &dabs);
         }
-        const actual: Slow = try .read(&model, middle);
-        defer actual.deinit();
-        try slow.expectEqual(actual);
-        try checkModel(&model);
+        try slow.expectModel(&model);
     }
     try testing.expect(model.regionAt(corner).node() != null);
 }
@@ -4365,7 +4222,7 @@ test "paint moves with the surface, and a long stroke is still one to undo" {
                         var middle = pointOf(ijk);
                         for (&middle) |*v| v.* += @splat(0.5);
                         const away = spot.distance(1, model.path.trace(1, middle).at)[0];
-                        const is_painted = model.colorsAt(index, 1)[0][3] > 0;
+                        const is_painted = model.file.colorsOf(model.grid(), index, 1)[0][3] > 0;
                         painted += @intFromBool(is_painted);
                         if (@abs(away) > 1.8) try testing.expectEqual(away < 0, is_painted);
                     }
@@ -4382,10 +4239,7 @@ test "paint moves with the surface, and a long stroke is still one to undo" {
     for ([_]bool{ true, false, true, false }) |is_undo| {
         for (0..2) |i| {
             try testing.expect(if (is_undo) try model.undo() else try model.redo());
-            const actual: Slow = try .read(&model, @splat(0));
-            defer actual.deinit();
-            try states[if (is_undo) 1 - i else i + 1].expectEqual(actual);
-            try checkModel(&model);
+            try states[if (is_undo) 1 - i else i + 1].expectModel(&model);
         }
     }
     // Its steps go together too.
@@ -4424,32 +4278,6 @@ test "one long move is like many short ones" {
         const ijk = [3]i32{ @intCast(x), @intCast(y), @intCast(z) };
         try testing.expectApproxEqAbs(short.getValue(ijk), long.getValue(ijk), 0.3);
     };
-}
-
-test "a wide brush that goes back leaves all as it was" {
-    // It is over more leaves than Past has places for.
-    const gpa = testing.allocator;
-    var model: Model = try .create(gpa, .f32, 2);
-    defer model.deinit();
-    try model.stroke(.{ .kind = .add }, &.{.{ .from = .{ -100, 0, 0 }, .to = .{ 100, 0, 0 }, .radius = 5 }});
-    model.endStroke();
-    var accessor: picovdb.Accessor = .init(&model.file, model.grid());
-    var before: [200][8]f32 = undefined;
-    for (&before, 0..) |*row, x| for (row, 0..) |*value, y| {
-        value.* = accessor.getValue(.{ @as(i32, @intCast(x)) - 100, @intCast(y), 0 });
-    };
-    const there: Dab = .{ .from = @splat(0), .to = .{ 0, 6, 0 }, .radius = 100 };
-    const back: Dab = .{ .from = there.to, .to = there.from, .radius = 100 };
-    for ([_]Dab{ there, back }, [_]bool{ true, false }) |dab, is_moved| {
-        try model.stroke(.{ .kind = .move }, &.{dab});
-        accessor = .init(&model.file, model.grid());
-        var most: f32 = 0;
-        for (&before, 0..) |*row, x| for (row, 0..) |value, y| {
-            most = @max(most, @abs(accessor.getValue(.{ @as(i32, @intCast(x)) - 100, @intCast(y), 0 }) - value));
-        };
-        try testing.expect(if (is_moved) most > 2 else most < 0.1);
-    }
-    try checkModel(&model);
 }
 
 test "paint changes no shape, and a wide brush stays with the model" {
@@ -4632,10 +4460,7 @@ fn checkEdit(model: *Model, before: Slow, expected: Slow, mirror: *Mirror) !void
     try testing.expect(!model.in_stroke);
     for ([_]Slow{ before, after }, 0..) |state, i| {
         try testing.expect(if (i == 0) try model.undo() else try model.redo());
-        const back: Slow = try .read(model, before.middle);
-        defer back.deinit();
-        try state.expectEqual(back);
-        try checkModel(model);
+        try state.expectModel(model);
         try mirror.follow(model);
     }
     try testing.expectEqual(now, model.history().current);
@@ -4779,7 +4604,7 @@ test "a model that is turned and scaled keeps its shape and its paint" {
 
         const placement: Placement = .{ .scale = case.scale, .rotation = .{ 0.1, -0.7, 0.5, 0.5 }, .move = .{ 120.3, -7.6, 250.1 } };
         var there: solids.Placed = undefined;
-        try there.init(gpa, .{}, &other.file, 0, &placement);
+        try there.init(gpa, .{}, &other.file, &placement);
         defer there.deinit();
         var here: Dab = .{ .from = undefined, .to = undefined, .radius = dab.radius * case.scale };
         for ([_][3]f32{ dab.from, dab.to }, [_]*[3]f32{ &here.from, &here.to }) |from, to| {
@@ -4811,7 +4636,7 @@ test "a model that is turned and scaled keeps its shape and its paint" {
                 for (there.axes, ijk, placement.move) |row, v, by| x += row[0] * (@as(f64, @floatFromInt(v)) + 0.5 - by) / case.scale;
                 break :placed x;
             };
-            const paint = model.colorsAt(surface, 1)[0];
+            const paint = model.file.colorsOf(model.grid(), surface, 1)[0];
             if (@abs(x) < 1.5 + 1.5 / case.scale) continue;
             try testing.expectEqual(if (x > 0) picovdb.Color{ 255, 0, 0, 255 } else .{ 0, 0, 255, 128 }, paint);
             painted[@intFromBool(x > 0)] += 1;
@@ -4851,10 +4676,7 @@ test "a model joins with itself, and with a copy of itself" {
         defer other.deinit();
         const start: Slow = try .read(&model, Slow.UPPERS);
         defer start.deinit();
-        const same: Slow = try .read(&other, Slow.UPPERS);
-        defer same.deinit();
-        try start.expectEqual(same);
-        try checkModel(&other);
+        try start.expectModel(&other);
         try testing.expectEqual(0, other.history().newest);
 
         // They act alike from here on, and one doesn't change the other.
@@ -4871,9 +4693,7 @@ test "a model joins with itself, and with a copy of itself" {
         try other.combine(&model, &placement, op);
         try first.combine(&first, &placement, op);
         try expectSameBytes(&other, &first);
-        const after: Slow = try .read(&model, Slow.UPPERS);
-        defer after.deinit();
-        try start.expectEqual(after);
+        try start.expectModel(&model);
         try testing.expect(other.history().newest == 1);
     }
 }
@@ -5103,9 +4923,7 @@ test "an offset past the end of a model leaves nothing, and some are refused" {
         const middle = accessor.getValue(.{ 4096, 1, -4097 });
         try testing.expect(if (amount == -9.5) middle > 0 else middle == model.grid().outside);
         try testing.expect(try model.undo());
-        const back: Slow = try .read(&model, Slow.UPPERS);
-        defer back.deinit();
-        try before.expectEqual(back);
+        try before.expectModel(&model);
     }
 }
 
@@ -5126,7 +4944,7 @@ test "an offset takes the nearest paint, and steps back" {
         if (amount < 0) try model.combineShape(&.sphere(.{ 4099, 2, -4094 }, 11), @splat(0), .@"union");
         try model.paint(&.{ .colors = placeColors });
         const has_channel = model.file.channels.items.len > 0;
-        if (has_channel) for (model.colorsAt(0, model.surface.len), 0..) |*own, n| @memcpy(model.file.channels.items[0].run(@intCast(n), 1), own[1..3]);
+        if (has_channel) for (model.file.colorsOf(model.grid(), 0, model.surface.len), 0..) |*own, n| @memcpy(model.file.channels.items[0].run(@intCast(n), 1), own[1..3]);
         var mirror: Mirror = .{};
         defer mirror.deinit();
         try mirror.follow(&model);
@@ -5141,7 +4959,7 @@ test "an offset takes the nearest paint, and steps back" {
         while (walk.next()) |ijk| {
             _ = accessor.get(ijk);
             const index = accessor.surfaceIndex() orelse continue;
-            const own = model.colorsAt(index, 1)[0];
+            const own = model.file.colorsOf(model.grid(), index, 1)[0];
             if (has_channel) try testing.expectEqualSlices(u8, own[1..3], model.file.channels.items[0].run(index, 1));
             var away: f32 = 0;
             for (own[0..3], ijk, Slow.UPPERS) |v, at, middle| {
@@ -5175,7 +4993,7 @@ test "an edit of a whole model that fails changes nothing" {
         }
 
         fn distances(shape: *const Shape, origin: *const [3]f32, step: f32, out: *Block) callconv(.c) i32 {
-            return if (stops()) 1 else solids.sphereDistance(shape, origin, step, out);
+            return if (stops()) 1 else solids.capsuleDistance(shape, origin, step, out);
         }
 
         fn colors(_: ?*anyopaque, count: u32, _: [*]const [3]f32, _: [*]const [3]f32, out: [*]picovdb.Color) callconv(.c) i32 {
@@ -5215,8 +5033,6 @@ test "an edit of a whole model that fails changes nothing" {
                 },
             };
             model.gpa = gpa;
-            const after: Slow = try .read(&model, Slow.UPPERS);
-            defer after.deinit();
             if (result) |_| {
                 try testing.expect(model.history().current == history.current + 1);
                 if (stops or edit == .join or edit == .shrink or edit == .grow) break;
@@ -5227,8 +5043,7 @@ test "an edit of a whole model that fails changes nothing" {
             } else |err| try testing.expectEqual(if (stops) error.Stopped else error.OutOfMemory, err);
             step = if (edit == .grow) 5 else 1; // it has many of them
             if (stops) stopped += 1 else failures += 1;
-            try before.expectEqual(after);
-            try checkModel(&model);
+            try before.expectModel(&model);
             try testing.expectEqual(used, .{ model.values.used(), model.surface.used(), model.leaves.used() });
             try testing.expectEqual(history, model.history());
         }

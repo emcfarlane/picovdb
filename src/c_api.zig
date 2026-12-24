@@ -111,12 +111,8 @@ pub const Buffer = extern struct {
     stats: GridStats,
 };
 
-pub const BrushKind = enum(u32) { add, carve, paint, smooth, move, _ };
-
-pub const TraceWhen = enum(u32) { now, before_stroke, _ };
-
 pub const Brush = extern struct {
-    kind: BrushKind,
+    kind: u32,
     color: picovdb.Color,
     strength: f32,
 };
@@ -188,7 +184,7 @@ export fn picovdb_error_string(code: i32) [*:0]const u8 {
 
 /// Cheap pre-voxelization pass over an STL: triangle count + world bounds.
 export fn picovdb_stl_info(bytes: [*]const u8, len: usize, out: *MeshInfo) i32 {
-    var mesh = picovdb.stl.parse(gpa, bytes[0..len]) catch |err| return mapStlError(err);
+    var mesh = picovdb.stl.parse(gpa, bytes[0..len]) catch |err| return mapError(err);
     defer mesh.deinit(gpa);
     if (mesh.vertices.len < 3) return ERROR_EMPTY_MESH;
     const b = mesh.bounds();
@@ -228,7 +224,7 @@ export fn picovdb_mesh_to_grid(
 export fn picovdb_stl_to_grid(bytes: [*]const u8, len: usize, opts: *const MeshToGridOptions, out: *Buffer) i32 {
     out.* = std.mem.zeroes(Buffer);
     if (!validOptions(opts)) return ERROR_BAD_OPTIONS;
-    var mesh = picovdb.stl.parse(pages, bytes[0..len]) catch |err| return mapStlError(err);
+    var mesh = picovdb.stl.parse(pages, bytes[0..len]) catch |err| return mapError(err);
     defer mesh.deinit(pages);
     rotate(mesh.vertices, opts.rotate_deg);
     return meshToGrid(mesh.vertices, mesh.triangles, opts, out);
@@ -313,24 +309,18 @@ fn encodeMesh(jobs: picovdb.Jobs, file: *picovdb.File, stats: picovdb.mesh_to_gr
     return 0;
 }
 
-fn mapStlError(err: picovdb.stl.Error) i32 {
-    return switch (err) {
-        error.OutOfMemory => ERROR_OOM,
-        else => ERROR_PARSE,
-    };
-}
-
-fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadShape, BadPlacement, BadAmount, BadImage, BadOrder, BandTooWide, EmptyMesh, NoActiveVoxels, NonFiniteVertex, VertexOutOfRange, TriangleIndexOutOfRange, Stopped }) i32 {
+fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadShape, BadPlacement, BadAmount, BadImage, BadOrder, BandTooWide, NoActiveVoxels, NonFiniteVertex, VertexOutOfRange, TriangleIndexOutOfRange, Stopped, InvalidFormat, UnsupportedPolygon, InvalidCharacter }) i32 {
     return switch (err) {
         error.OutOfMemory => ERROR_OOM,
         error.GridTooLarge, error.FileTooLarge => ERROR_TOO_MANY_VOXELS,
         error.NotPicoVDB, error.InvalidData => ERROR_BAD_FILE,
         error.UnsupportedVersion, error.UnsupportedGrid => ERROR_UNSUPPORTED,
         error.BadDab, error.BadBrush, error.BadChannel, error.BadRay, error.BadShape, error.BadPlacement, error.BadAmount, error.BadImage, error.BadOrder, error.BandTooWide => ERROR_BAD_OPTIONS,
-        error.EmptyMesh, error.NoActiveVoxels => ERROR_EMPTY_MESH,
+        error.NoActiveVoxels => ERROR_EMPTY_MESH,
         error.NonFiniteVertex => ERROR_NON_FINITE,
         error.VertexOutOfRange, error.TriangleIndexOutOfRange => ERROR_BAD_GEOMETRY,
         error.Stopped => ERROR_STOPPED,
+        error.InvalidFormat, error.UnsupportedPolygon, error.InvalidCharacter => ERROR_PARSE,
     };
 }
 
@@ -343,36 +333,30 @@ export fn picovdb_model_open(bytes: [*]const u8, len: usize, name: ?[*:0]const u
     const index = for (file.names.items, 0..) |own, i| {
         if (name == null or std.mem.eql(u8, own, std.mem.span(name.?))) break i;
     } else return ERROR_NO_GRID;
-    const model = gpa.create(picovdb.Model) catch return ERROR_OOM;
-    model.* = picovdb.Model.open(gpa, &file, index, format) catch |err| {
-        gpa.destroy(model);
-        return mapError(err);
-    };
-    out.* = model;
-    return 0;
+    return give(picovdb.Model.open(gpa, &file, index, format), out);
 }
 
 export fn picovdb_model_create(half_width: f32, value_type: ValueType, out: *?*picovdb.Model) i32 {
     out.* = null;
     const format = value_type.format() orelse return ERROR_BAD_OPTIONS;
     if (!(half_width >= 0 and half_width <= picovdb.mesh_to_grid.MAX_HALF_WIDTH)) return ERROR_BAD_OPTIONS;
-    const model = gpa.create(picovdb.Model) catch return ERROR_OOM;
-    model.* = picovdb.Model.create(gpa, format, if (half_width > 0) half_width else picovdb.LEVEL_SET_HALF_WIDTH) catch |err| {
-        gpa.destroy(model);
-        return mapError(err);
-    };
-    out.* = model;
-    return 0;
+    return give(picovdb.Model.create(gpa, format, if (half_width > 0) half_width else picovdb.LEVEL_SET_HALF_WIDTH), out);
 }
 
 export fn picovdb_model_copy(model: *const picovdb.Model, out: *?*picovdb.Model) i32 {
     out.* = null;
-    const other = gpa.create(picovdb.Model) catch return ERROR_OOM;
-    other.* = model.copy() catch |err| {
-        gpa.destroy(other);
-        return mapError(err);
+    return give(model.copy(), out);
+}
+
+/// Hands a new model to the caller.
+fn give(made: anytype, out: *?*picovdb.Model) i32 {
+    var model = made catch |err| return mapError(err);
+    const own = gpa.create(picovdb.Model) catch {
+        model.deinit();
+        return ERROR_OOM;
     };
-    out.* = other;
+    own.* = model;
+    out.* = own;
     return 0;
 }
 
@@ -440,14 +424,7 @@ export fn picovdb_saver_write(saver: *picovdb.Saver, out: *?[*]const u8, out_len
 
 export fn picovdb_stroke(model: *picovdb.Model, brush: *const Brush, dabs: [*]const picovdb.model.Dab, count: u32) i32 {
     if (model.fills_open > 0) return ERROR_IN_USE;
-    const kind: picovdb.model.Brush.Kind = switch (brush.kind) {
-        .add => .add,
-        .carve => .carve,
-        .paint => .paint,
-        .smooth => .smooth,
-        .move => .move,
-        _ => return ERROR_BAD_OPTIONS,
-    };
+    const kind = std.enums.fromInt(picovdb.model.Brush.Kind, brush.kind) orelse return ERROR_BAD_OPTIONS;
     model.stroke(.{ .kind = kind, .color = brush.color, .strength = brush.strength }, dabs[0..count]) catch |err| return mapError(err);
     return 0;
 }
@@ -513,7 +490,7 @@ export fn picovdb_fill_combine(model: *picovdb.Model, other: *picovdb.Model, pla
 export fn picovdb_fill_stl(bytes: [*]const u8, len: usize, opts: *const MeshToGridOptions, out: *?*picovdb.Fill) i32 {
     out.* = null;
     if (!validOptions(opts)) return ERROR_BAD_OPTIONS;
-    var mesh = picovdb.stl.parse(pages, bytes[0..len]) catch |err| return mapStlError(err);
+    var mesh = picovdb.stl.parse(pages, bytes[0..len]) catch |err| return mapError(err);
     rotate(mesh.vertices, opts.rotate_deg);
     return fillMesh(&mesh, opts, out);
 }
@@ -659,12 +636,8 @@ export fn picovdb_redo(model: *picovdb.Model) i32 {
 }
 
 /// Returns 1 for a hit, 0 for none, or an error.
-export fn picovdb_trace(model: *const picovdb.Model, origin: *const [3]f32, direction: *const [3]f32, furthest: f32, when: TraceWhen, out: *picovdb.ray.Hit) i32 {
-    const hit = model.trace(origin.*, direction.*, furthest, switch (when) {
-        .now => .now,
-        .before_stroke => .before_stroke,
-        _ => return ERROR_BAD_OPTIONS,
-    }) catch |err| return mapError(err);
+export fn picovdb_trace(model: *const picovdb.Model, origin: *const [3]f32, direction: *const [3]f32, furthest: f32, when: u32, out: *picovdb.ray.Hit) i32 {
+    const hit = model.trace(origin.*, direction.*, furthest, std.enums.fromInt(picovdb.Model.When, when) orelse return ERROR_BAD_OPTIONS) catch |err| return mapError(err);
     out.* = hit orelse return 0;
     return 1;
 }
@@ -787,22 +760,6 @@ test "levels of a mesh" {
     }
 }
 
-test "mesh_to_grid matches stl_to_grid" {
-    var stl_buf: [134]u8 = undefined;
-    writeTestStl(&stl_buf);
-    var from_stl: Buffer = undefined;
-    try std.testing.expectEqual(@as(i32, 0), picovdb_stl_to_grid(&stl_buf, stl_buf.len, &test_options, &from_stl));
-    defer picovdb_buffer_free(&from_stl);
-
-    const points = [9]f32{ 0, 0, 0, 1, 0, 0, 0, 1, 0 };
-    const triangles = [3]u32{ 0, 1, 2 };
-    var from_mesh: Buffer = undefined;
-    try std.testing.expectEqual(@as(i32, 0), picovdb_mesh_to_grid(&points, 3, &triangles, 1, &test_options, &from_mesh));
-    defer picovdb_buffer_free(&from_mesh);
-
-    try std.testing.expectEqualSlices(u8, from_stl.data.?[0..from_stl.len], from_mesh.data.?[0..from_mesh.len]);
-}
-
 test "error codes" {
     var stl_buf: [134]u8 = undefined;
     writeTestStl(&stl_buf);
@@ -851,21 +808,21 @@ test "models are edited and saved through C" {
     defer picovdb_model_free(body);
 
     const dabs = [_]picovdb.model.Dab{.{ .from = .{ 0, 0, 0 }, .to = .{ 20, 0, 0 }, .radius = 10 }};
-    const add: Brush = .{ .kind = .add, .color = .{ 255, 0, 0, 255 }, .strength = 0 };
+    const add: Brush = .{ .kind = @backingInt(picovdb.model.Brush.Kind.add), .color = .{ 255, 0, 0, 255 }, .strength = 0 };
     try std.testing.expectEqual(0, picovdb_stroke(arms.?, &add, &dabs, 1));
     try std.testing.expectEqual(0, picovdb_stroke(body.?, &add, &dabs, 1));
     // From above onto the arm, and past it.
     var hit: picovdb.ray.Hit = undefined;
-    try std.testing.expectEqual(1, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -2 }, 100, .now, &hit));
+    try std.testing.expectEqual(1, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -2 }, 100, 0, &hit));
     try std.testing.expectApproxEqAbs(40, hit.distance, 0.01);
     try std.testing.expectApproxEqAbs(1, hit.normal[2], 0.01);
-    try std.testing.expectEqual(0, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -2 }, 100, .before_stroke, &hit));
-    try std.testing.expectEqual(0, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -2 }, 39, .now, &hit));
-    try std.testing.expectEqual(0, picovdb_trace(arms.?, &.{ 5, 11, 50 }, &.{ 0, 0, -2 }, std.math.inf(f32), .now, &hit));
+    try std.testing.expectEqual(0, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -2 }, 100, 1, &hit));
+    try std.testing.expectEqual(0, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -2 }, 39, 0, &hit));
+    try std.testing.expectEqual(0, picovdb_trace(arms.?, &.{ 5, 11, 50 }, &.{ 0, 0, -2 }, std.math.inf(f32), 0, &hit));
     const nan = std.math.nan(f32);
-    for ([_][3]f32{ .{ 0, 0, 0 }, .{ 0, nan, 1 }, .{ std.math.inf(f32), 0, 0 } }) |bad| try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &bad, 100, .now, &hit));
-    for ([_]f32{ -1, nan }) |bad| try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -1 }, bad, .now, &hit));
-    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -1 }, 100, @fromBackingInt(@intCast(2)), &hit));
+    for ([_][3]f32{ .{ 0, 0, 0 }, .{ 0, nan, 1 }, .{ std.math.inf(f32), 0, 0 } }) |bad| try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &bad, 100, 0, &hit));
+    for ([_]f32{ -1, nan }) |bad| try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -1 }, bad, 0, &hit));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -1 }, 100, 2, &hit));
     picovdb_stroke_end(arms.?);
     try std.testing.expectEqual(1, picovdb_undo(arms.?));
     try std.testing.expectEqual(0, picovdb_undo(arms.?));
@@ -874,7 +831,7 @@ test "models are edited and saved through C" {
     try std.testing.expectEqual(picovdb.Model.History{ .oldest = 0, .current = 0, .newest = 1 }, history);
     try std.testing.expectEqual(1, picovdb_redo(arms.?));
     try std.testing.expectEqual(0, picovdb_redo(arms.?));
-    var smooth: Brush = .{ .kind = .smooth, .color = @splat(0), .strength = 0 };
+    var smooth: Brush = .{ .kind = @backingInt(picovdb.model.Brush.Kind.smooth), .color = @splat(0), .strength = 0 };
     const end = [_]picovdb.model.Dab{.{ .from = .{ 30, 0, 0 }, .to = .{ 30, 0, 0 }, .radius = 8 }};
     try std.testing.expectEqual(0, picovdb_stroke(arms.?, &smooth, &end, 1));
     try std.testing.expect(!arms.?.in_stroke);
@@ -884,7 +841,7 @@ test "models are edited and saved through C" {
     smooth.strength = 2;
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stroke(arms.?, &smooth, &end, 1));
     picovdb_stroke_end(arms.?);
-    const move: Brush = .{ .kind = .move, .color = @splat(0), .strength = 1 };
+    const move: Brush = .{ .kind = @backingInt(picovdb.model.Brush.Kind.move), .color = @splat(0), .strength = 1 };
     try std.testing.expectEqual(0, picovdb_stroke(arms.?, &move, &end, 1)); // it goes nowhere
     try std.testing.expect(!arms.?.in_stroke);
     try std.testing.expectEqual(0, picovdb_stroke(arms.?, &move, &.{.{ .from = .{ 30, 0, 0 }, .to = .{ 30, 4, 0 }, .radius = 8 }}, 1));
@@ -939,7 +896,7 @@ test "models are edited and saved through C" {
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_model_create(std.math.nan(f32), .u16, &again));
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_model_create(3, @fromBackingInt(@intCast(9)), &again));
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_model_create(3, .keep, &again));
-    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stroke(arms.?, &.{ .kind = @fromBackingInt(@intCast(9)), .color = @splat(0), .strength = 1 }, &dabs, 1));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stroke(arms.?, &.{ .kind = 9, .color = @splat(0), .strength = 1 }, &dabs, 1));
     var bad = dabs;
     bad[0].radius = std.math.nan(f32);
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_stroke(arms.?, &add, &bad, 1));
@@ -960,9 +917,9 @@ test "whole models are joined, copied and painted through C" {
     try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_cylinder(&.{ 0, -9, 0 }, &.{ 0, 9, 0 }, 3), &red, cut));
     try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_capsule(&.{ -9, 0, 0 }, &.{ 30, 0, 0 }, 12), &bare, both));
     var hit: picovdb.ray.Hit = undefined;
-    try std.testing.expectEqual(1, picovdb_trace(body.?, &.{ 20, 50, 0 }, &.{ 0, -1, 0 }, 100, .now, &hit));
+    try std.testing.expectEqual(1, picovdb_trace(body.?, &.{ 20, 50, 0 }, &.{ 0, -1, 0 }, 100, 0, &hit));
     try std.testing.expectApproxEqAbs(41, hit.distance, 0.01);
-    try std.testing.expectEqual(0, picovdb_trace(body.?, &.{ 0.5, 50, 0.5 }, &.{ 0, -1, 0 }, 100, .now, &hit));
+    try std.testing.expectEqual(0, picovdb_trace(body.?, &.{ 0.5, 50, 0.5 }, &.{ 0, -1, 0 }, 100, 0, &hit));
 
     var other: ?*picovdb.Model = null;
     try std.testing.expectEqual(0, picovdb_model_copy(body.?, &other));
@@ -970,10 +927,10 @@ test "whole models are joined, copied and painted through C" {
     // Half as large, turned about z so that x is up, and off to the side.
     const placement: picovdb.Placement = .{ .scale = 0.5, .rotation = .{ 0, 0, 0.70710678, 0.70710678 }, .move = .{ 0, 0, 100 } };
     try std.testing.expectEqual(0, picovdb_combine(body.?, other.?, &placement, join));
-    try std.testing.expectEqual(1, picovdb_trace(body.?, &.{ 0, 50, 100 }, &.{ 0, -1, 0 }, 100, .now, &hit));
+    try std.testing.expectEqual(1, picovdb_trace(body.?, &.{ 0, 50, 100 }, &.{ 0, -1, 0 }, 100, 0, &hit));
     try std.testing.expectApproxEqAbs(50 - 14.5, hit.distance, 0.05);
     try std.testing.expectEqual(0, picovdb_combine(body.?, other.?, null, cut));
-    try std.testing.expectEqual(0, picovdb_trace(body.?, &.{ 20, 50, 0 }, &.{ 0, -1, 0 }, 100, .now, &hit));
+    try std.testing.expectEqual(0, picovdb_trace(body.?, &.{ 20, 50, 0 }, &.{ 0, -1, 0 }, 100, 0, &hit));
 
     const Halves = struct {
         fn color(context: ?*anyopaque, count: u32, points: [*]const [3]f32, _: [*]const [3]f32, out: [*]picovdb.Color) callconv(.c) i32 {
@@ -985,18 +942,18 @@ test "whole models are joined, copied and painted through C" {
     const limit: f32 = 20;
     try std.testing.expectEqual(ERROR_STOPPED, picovdb_paint(other.?, &.{ .colors = Halves.color }));
     try std.testing.expectEqual(0, picovdb_paint(other.?, &.{ .colors = Halves.color, .context = @constCast(&limit) }));
-    try std.testing.expectEqual(1, picovdb_trace(other.?, &.{ 24, 50, 0 }, &.{ 0, -1, 0 }, 100, .now, &hit));
+    try std.testing.expectEqual(1, picovdb_trace(other.?, &.{ 24, 50, 0 }, &.{ 0, -1, 0 }, 100, 0, &hit));
     const file = &other.?.file;
     try std.testing.expectEqual(picovdb.Color{ 4, 5, 6, 255 }, file.colorsOf(&file.grids.items[0], hit.surface, 1)[0]);
     try std.testing.expectEqual(0, picovdb_paint_color(other.?, &red));
-    try std.testing.expectEqual(1, picovdb_trace(other.?, &.{ 24, 50, 0 }, &.{ 0, -1, 0 }, 100, .now, &hit));
+    try std.testing.expectEqual(1, picovdb_trace(other.?, &.{ 24, 50, 0 }, &.{ 0, -1, 0 }, 100, 0, &hit));
     try std.testing.expectEqual(red, file.colorsOf(&file.grids.items[0], hit.surface, 1)[0]);
     try std.testing.expectEqual(0, picovdb_paint_image(other.?, &.{ .{ 9, 9, 9, 255 }, .{ 9, 9, 9, 255 } }, 2, 1, 30));
-    try std.testing.expectEqual(1, picovdb_trace(other.?, &.{ 24, 50, 0 }, &.{ 0, -1, 0 }, 100, .now, &hit));
+    try std.testing.expectEqual(1, picovdb_trace(other.?, &.{ 24, 50, 0 }, &.{ 0, -1, 0 }, 100, 0, &hit));
     try std.testing.expectEqual(picovdb.Color{ 9, 9, 9, 255 }, file.colorsOf(&file.grids.items[0], hit.surface, 1)[0]);
 
     try std.testing.expectEqual(0, picovdb_offset(other.?, 1.5));
-    try std.testing.expectEqual(1, picovdb_trace(other.?, &.{ 20, 50, 0 }, &.{ 0, -1, 0 }, 100, .now, &hit));
+    try std.testing.expectEqual(1, picovdb_trace(other.?, &.{ 20, 50, 0 }, &.{ 0, -1, 0 }, 100, 0, &hit));
     try std.testing.expectApproxEqAbs(39.5, hit.distance, 0.02);
     try std.testing.expectEqual(picovdb.Color{ 9, 9, 9, 255 }, file.colorsOf(&file.grids.items[0], hit.surface, 1)[0]);
 
@@ -1047,7 +1004,7 @@ test "distances of a kernel go in through C" {
             var array: u32 = undefined;
             var other: ?*picovdb.Fill = null;
             const dab: picovdb.model.Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 4 };
-            try std.testing.expectEqual(ERROR_IN_USE, picovdb_stroke(model, &.{ .kind = .add, .color = red, .strength = 1 }, @ptrCast(&dab), 1));
+            try std.testing.expectEqual(ERROR_IN_USE, picovdb_stroke(model, &.{ .kind = @backingInt(picovdb.model.Brush.Kind.add), .color = red, .strength = 1 }, @ptrCast(&dab), 1));
             try std.testing.expectEqual(ERROR_IN_USE, picovdb_combine(model, ball.?, null, cut));
             try std.testing.expectEqual(ERROR_IN_USE, picovdb_combine_shape(model, &picovdb_sphere(&.{ 0, 0, 0 }, 4), &red, join));
             try std.testing.expectEqual(ERROR_IN_USE, picovdb_offset(model, 1));
@@ -1062,7 +1019,7 @@ test "distances of a kernel go in through C" {
         }
         if (is_finished) try std.testing.expectEqual(0, picovdb_fill_finish(fill.?));
         picovdb_fill_free(fill);
-        try std.testing.expectEqual(1, picovdb_trace(body.?, &.{ 100, 0, 0 }, &.{ -1, 0, 0 }, 100, .now, &hit));
+        try std.testing.expectEqual(1, picovdb_trace(body.?, &.{ 100, 0, 0 }, &.{ -1, 0, 0 }, 100, 0, &hit));
         try std.testing.expectApproxEqAbs(if (is_finished) @as(f32, 67.5) else 79, hit.distance, 0.02);
     }
     try std.testing.expectEqual(1, picovdb_undo(body.?));
@@ -1096,6 +1053,10 @@ test "a kernel measures a mesh through C" {
     defer unturned.deinit(std.testing.allocator);
     try std.testing.expectEqual(0, picovdb_fill_stl(&stl, stl.len, &opts, &fills[0]));
     try std.testing.expectEqual(0, picovdb_fill_mesh(unturned.vertices.ptr, @intCast(unturned.vertexCount()), unturned.triangles.ptr, @intCast(unturned.triangleCount()), &opts, &fills[1]));
+    var from_mesh: Buffer = undefined;
+    try std.testing.expectEqual(0, picovdb_mesh_to_grid(unturned.vertices.ptr, @intCast(unturned.vertexCount()), unturned.triangles.ptr, @intCast(unturned.triangleCount()), &opts, &from_mesh));
+    defer picovdb_buffer_free(&from_mesh);
+    try std.testing.expectEqualSlices(u8, expected.data.?[0..expected.len], from_mesh.data.?[0..from_mesh.len]);
     for (fills) |fill| {
         defer picovdb_fill_free(fill);
         var actual: Buffer = undefined;

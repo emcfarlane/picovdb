@@ -6,7 +6,6 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const picovdb = @import("picovdb.zig");
 const Jobs = @import("jobs.zig").Jobs;
 const Area = @import("area.zig").Area;
 const Eight = @import("area.zig").Eight;
@@ -14,8 +13,6 @@ const Eight = @import("area.zig").Eight;
 /// Eight points.
 pub const Points = [3]Eight;
 /// Where the voxels of a row are in it.
-pub const ROW: Eight = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
-
 /// The nearest thing of each voxel of a leaf, or NONE.
 pub const Things = [512]u32;
 pub const NONE = std.math.maxInt(u32);

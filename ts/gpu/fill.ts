@@ -27,17 +27,7 @@ const KERNELS = ['offset', 'place', 'mesh'] as const;
 /** Bytes of picovdb_fill_batch in the module. */
 const BATCH_BYTES = 21 * 4;
 
-/** picovdb_fill_batch. The bytes are in the memory of the library. */
-interface Batch {
-  kernel: number;
-  leafCount: number;
-  resultCount: number;
-  passCount: number;
-  source: number;
-  params: Uint8Array<ArrayBuffer>;
-  leaves: Uint8Array<ArrayBuffer>;
-  arrays: Uint8Array<ArrayBuffer>[];
-}
+type Batch = ReturnType<typeof readBatch>;
 
 const treeWgsl = picovdbWgsl.replaceAll('//@group', '@group');
 
@@ -194,7 +184,8 @@ export class FillKernels {
   }
 }
 
-function readBatch(ex: Exports, ptr: number): Batch {
+/** picovdb_fill_batch. The bytes are in the memory of the library. */
+function readBatch(ex: Exports, ptr: number) {
   const [kernel, leafCount, resultCount, passCount, source, ...rest] = new Uint32Array(ex.memory.buffer, ptr, BATCH_BYTES / 4);
   const bytes = (i: number) => new Uint8Array(ex.memory.buffer, rest[2 * i], rest[2 * i + 1]);
   return { kernel, leafCount, resultCount, passCount, source, params: bytes(0), leaves: bytes(1), arrays: [2, 3, 4, 5, 6, 7].map(bytes) };

@@ -4,9 +4,9 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { Editor, type Model, type Vec3 } from '../edit.ts';
 import * as gpu from '../gen/gpu.ts';
-import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, gridBytes, decodePicoVDB, gridLeaves, gridType, rootOrigin, type Format, type PicoVDBFile } from '../picovdb.ts';
+import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, gridBytes, decodePicoVDB, gridType, rootOrigin, type Format, type PicoVDBFile } from '../picovdb.ts';
 import { picovdbWgsl } from '../shaders.ts';
-import { createU32Buffer } from './device.ts';
+import { uploadBuffer } from './device.ts';
 import { Kernels } from './kernels.ts';
 
 /** The sRGB value of an amount of light, as paint has it. */
@@ -45,10 +45,10 @@ function submitPass(device: GPUDevice, record: (pass: GPUComputePassEncoder) => 
 /** Whether `zig build wasm` has run. Tests make their models with the library. */
 export const wasm = existsSync(new URL('../../zig-out/wasm/picovdb.wasm', import.meta.url));
 
-/** A file with the full resolution of one grid of f32 values, which edits of an empty model make. */
-export async function makeFile(edit: (model: Model) => unknown, name = ''): Promise<PicoVDBFile> {
+/** A file with the full resolution of one grid, which edits of an empty model make. */
+export async function makeFile(edit: (model: Model) => unknown, format: Format = 'f32', name = ''): Promise<PicoVDBFile> {
   const editor = await Editor.load();
-  using model = editor.create({ format: 'f32' });
+  using model = editor.create({ format });
   edit(model);
   return decodePicoVDB(editor.save({ [name]: model }, { maxLevels: 0 }));
 }
@@ -124,20 +124,11 @@ export function mulberry32(seed: number): () => number {
 
 export type Voxel = { value: number; surface: boolean; color: number };
 
-/** The place of each of count leaves from first, in leaves. */
-export function leafCoords({ roots, lowers, leaves }: PicoVDBFile, first: number, count: number): Int32Array {
-  const coords = new Int32Array(count * 3);
-  for (let i = 0; i < count; i++) {
-    const [, parent, , slot] = leaves.subarray((first + i) * LEAF_U32);
-    const [, upper, , lowerSlot] = lowers.subarray(parent * LOWER_U32);
-    const origin = rootOrigin(roots[upper * 2], roots[upper * 2 + 1]);
-    for (let a = 0; a < 3; a++) {
-      const inUpper = (lowerSlot >> (10 - 5 * a)) & 31;
-      const inLower = (slot >> (8 - 4 * a)) & 15;
-      coords[i * 3 + a] = (origin[a] >> 3) + inUpper * 16 + inLower;
-    }
-  }
-  return coords;
+/** The first voxel of a leaf. */
+function leafOrigin({ roots, lowers, leaves }: PicoVDBFile, leaf: number): number[] {
+  const [, parent, , slot] = leaves.subarray(leaf * LEAF_U32);
+  const [, upper, , lowerSlot] = lowers.subarray(parent * LOWER_U32);
+  return rootOrigin(roots[upper * 2], roots[upper * 2 + 1]).map((v, a) => v + ((lowerSlot >> (10 - 5 * a)) & 31) * 128 + ((slot >> (8 - 4 * a)) & 15) * 8);
 }
 
 /** The voxels of a file with one grid that have a value, by place. */
@@ -147,17 +138,16 @@ export function voxelsOf(file: PicoVDBFile): Map<string, Voxel> {
   const { buffer, byteOffset, byteLength } = file.values;
   const values = format === 'f32' ? new Float32Array(buffer, byteOffset, byteLength >> 2) : new Uint16Array(buffer, byteOffset, byteLength >> 1);
   const colors = new Uint32Array(buffer, byteOffset, byteLength >> 2);
-  const { leafCount } = gridLeaves(file, 0);
-  const coords = leafCoords(file, 0, leafCount);
+  const leafCount = file.leaves.length / LEAF_U32;
   const voxels = new Map<string, Voxel>();
   for (let i = 0; i < leafCount; i++) {
     let [surfaceIndex, , valueIndex] = file.leaves.subarray(i * LEAF_U32);
+    const [x, y, z] = leafOrigin(file, i);
     for (let n = 0; n < 512; n++) {
       const word = i * LEAF_U32 + 4 + (n >> 5) * 3;
       if (((file.leaves[word + 1] >>> (n & 31)) & 1) === 0) continue;
       const surface = ((file.leaves[word] >>> (n & 31)) & 1) === 1;
-      const place = [coords[i * 3] * 8 + (n >> 6), coords[i * 3 + 1] * 8 + ((n >> 3) & 7), coords[i * 3 + 2] * 8 + (n & 7)];
-      voxels.set(place.join(), {
+      voxels.set([x + (n >> 6), y + ((n >> 3) & 7), z + (n & 7)].join(), {
         value: grid.valueMin + grid.valueScale * values[valueIndex++],
         surface,
         color: surface && grid.colors !== NONE ? colors[grid.colors + surfaceIndex] : 0,
@@ -176,32 +166,6 @@ function shiftNodes(nodes: Uint32Array, words: number, by: [number, number, numb
   const copy = new Uint32Array(nodes);
   for (let i = 0; i < copy.length; i += words) by.forEach((n, k) => (copy[i + k] += n));
   return copy;
-}
-
-/** A file with one f32 grid of half width 3, with its values in another format. */
-export function storedAs(file: PicoVDBFile, format: Format): PicoVDBFile {
-  const { colors } = file.grids[0];
-  const painted = colors !== NONE;
-  const distances = new Float32Array(file.values.buffer).slice(2, painted ? colors : undefined);
-  const max = { u8: 255, u16: 65535, f16: 1, f32: 1 }[format];
-  const integer = max > 1;
-  const first = VALUES_START / FORMAT_SIZE[format];
-  const end = Math.ceil((VALUES_START + distances.length * FORMAT_SIZE[format]) / 4) * 4;
-  const paint = file.values.subarray(painted ? colors * 4 : file.values.length);
-  const values = new Uint8Array(Math.ceil((end + paint.length) / 16) * 16);
-  values.set(paint, end);
-  const stored = { u8: Uint8Array, u16: Uint16Array, f16: Float16Array, f32: Float32Array }[format];
-  new stored(values.buffer).set(integer ? distances.map((v) => Math.round(((v + 3) / 6) * max)) : distances, first);
-  const range = integer ? { valueMin: -3, valueScale: Math.fround(6 / max) } : { valueMin: 0, valueScale: 1 };
-  return {
-    names: file.names,
-    grids: [{ ...file.grids[0], ...range, format: FORMATS.indexOf(format), colors: painted ? end / 4 : NONE }],
-    roots: file.roots,
-    uppers: shiftNodes(file.uppers, UPPER_U32, [0, 0, first - 2]),
-    lowers: shiftNodes(file.lowers, LOWER_U32, [0, 0, first - 2]),
-    leaves: shiftNodes(file.leaves, LEAF_U32, [0, 0, first - 2]),
-    values,
-  };
 }
 
 /** Two files with one grid each as one file. */
@@ -320,7 +284,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
 /** The arrays of a file as buffers, in the order that shaders bind them. */
 export function uploadFile(device: GPUDevice, file: PicoVDBFile): GPUBuffer[] {
-  return [gridBytes(file.grids), file.roots, file.uppers, file.lowers, file.leaves, file.values].map((array) => createU32Buffer(device, new Uint32Array(array.buffer, array.byteOffset, array.byteLength / 4)));
+  return [gridBytes(file.grids), file.roots, file.uppers, file.lowers, file.leaves, file.values].map((array) => uploadBuffer(device, array));
 }
 
 /** Traces rays through the grids of a file, and looks up the value at each origin. */
@@ -355,8 +319,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
 /** How far each ray goes in a cell of its own before it meets the surface, or -1. The values at the corners are in the order of PicoVDBStencil. */
 export async function intersectCells(device: GPUDevice, cells: { origin: Vec3; dir: Vec3; tmax: number; corners: number[] }[]): Promise<Float32Array> {
-  const floats = (values: number[]) => createU32Buffer(device, new Uint32Array(new Float32Array(values).buffer));
-  const results = createU32Buffer(device, new Uint32Array(cells.length));
+  const floats = (values: number[]) => uploadBuffer(device, new Float32Array(values));
+  const results = uploadBuffer(device, new Uint32Array(cells.length));
   const kernels = new Kernels(device, 'cells', raysWgsl + cellWgsl + picovdbWgsl);
   const rays = floats(cells.flatMap((c) => [...c.origin, 0, ...c.dir, c.tmax, 0, 0, 0, 0]));
   submitPass(device, (pass) => kernels.dispatch(pass, 'main', Math.ceil(cells.length / 64), { 6: rays, 7: results, 8: floats(cells.flatMap((c) => c.corners)) }));
@@ -370,10 +334,10 @@ const marchers = new WeakMap<GPUDevice, Kernels>();
 /** Runs a shader for each ray, and reads back so many words of each. */
 async function runRays(device: GPUDevice, arrays: GPUBuffer[], rays: (Ray & { limit?: number })[], wgsl: string, cache: WeakMap<GPUDevice, Kernels>, size: number): Promise<Uint32Array<ArrayBuffer>> {
   const rayData = new Float32Array(rays.flatMap((r) => [...r.origin, r.tmin, ...r.dir, r.tmax, r.grid ?? 0, r.width ?? 0, r.spread ?? 0, r.limit ?? 1e9]));
-  const results = createU32Buffer(device, new Uint32Array(rays.length * size));
+  const results = uploadBuffer(device, new Uint32Array(rays.length * size));
   let kernels = cache.get(device);
   if (!kernels) cache.set(device, (kernels = new Kernels(device, 'rays', raysWgsl + wgsl + picovdbWgsl)));
-  submitPass(device, (pass) => kernels.dispatch(pass, 'main', rays.length, { ...arrays, 6: createU32Buffer(device, new Uint32Array(rayData.buffer)), 7: results }));
+  submitPass(device, (pass) => kernels.dispatch(pass, 'main', rays.length, { ...arrays, 6: uploadBuffer(device, rayData), 7: results }));
   return readBackU32(device, results, rays.length * size);
 }
 

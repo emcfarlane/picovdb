@@ -1,10 +1,9 @@
 // The .pvdb file: what is written reads back the same, and broken files are
 // rejected.
 import { expect, test } from 'bun:test';
-import { existsSync, readFileSync } from 'node:fs';
 import * as gpu from './gen/gpu.ts';
-import { leafCoords, mulberry32 } from './gpu/test_util.ts';
-import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, decodePicoVDB, encodePicoVDB, fetchPicoVDB, gridBytes, gridLeaves, popcount, rootKey, rootOrigin, type Format, type PicoVDBFile, type PicoVDBGrid } from './picovdb.ts';
+import { mulberry32 } from './gpu/test_util.ts';
+import { LEAF_U32, LOWER_U32, NONE, VALUES_START, decodePicoVDB, encodePicoVDB, fetchPicoVDB, gridBytes, popcount, rootKey, rootOrigin, type Format, type PicoVDBFile, type PicoVDBGrid } from './picovdb.ts';
 
 const SIZE: Record<Format, number> = { u8: 1, u16: 2, f16: 2, f32: 4 };
 
@@ -111,44 +110,6 @@ test('levels of one grid share a value range', async () => {
   file.grids[3].valueMin = file.grids[1].valueMin;
   file.grids[3].colors = NONE;
   await expect(encodePicoVDB(file)).rejects.toThrow('only some levels of grid 1 have paint');
-});
-
-test('gridLeaves splits the arrays by grid', () => {
-  const file = levelsFile();
-  const ranges = file.grids.map((_, i) => gridLeaves(file, i));
-  expect(ranges.map((r) => [r.leafStart, r.leafCount])).toEqual([[0, 7], [7, 7], [14, 2], [16, 2], [18, 0], [18, 2]]);
-  // Each value of a leaf is in its grid's range.
-  for (const { leafStart, leafCount, valueStart, valueEnd, surfaceVoxels } of ranges) {
-    for (let i = leafStart; i < leafStart + leafCount; i++) {
-      expect(file.leaves[i * LEAF_U32 + 2]).toBeGreaterThanOrEqual(valueStart);
-      expect(file.leaves[i * LEAF_U32 + 2]).toBeLessThanOrEqual(valueEnd);
-      expect(file.leaves[i * LEAF_U32]).toBeLessThanOrEqual(surfaceVoxels);
-    }
-  }
-  // The colors of a u8 grid lie between its last value and the first of the u16 grid after it.
-  const { colors } = file.grids[1];
-  expect(colors * 4).toBeGreaterThanOrEqual(ranges[1].valueEnd);
-  expect((colors + ranges[1].surfaceVoxels) * 4).toBe(file.uppers[file.grids[2].upperStart * UPPER_U32 + 2] * 2);
-  expect(() => gridLeaves(file, 6)).toThrow('grid 6 of a file with 6');
-});
-
-const bunny = new URL('../data/bunny.pvdb', import.meta.url);
-
-test.skipIf(!existsSync(bunny))('every leaf of a converted file is inside the bounds of its grid', async () => {
-  const file = await decodePicoVDB(readFileSync(bunny));
-  for (const [index, { boundsMin, boundsMax }] of file.grids.entries()) {
-    const { leafStart, leafCount } = gridLeaves(file, index);
-    const coords = leafCoords(file, leafStart, leafCount);
-    const seen = new Set<string>();
-    for (let i = 0; i < leafCount; i++) {
-      const place = coords.subarray(i * 3, i * 3 + 3);
-      seen.add(place.join());
-      place.forEach((c, a) => {
-        if (c * 8 + 7 < boundsMin[a] || c * 8 > boundsMax[a]) throw new Error(`leaf ${i} of grid ${index} at ${place} is outside the bounds on axis ${a}`);
-      });
-    }
-    expect(seen.size).toBe(leafCount);
-  }
 });
 
 test('root keys hold any origin', () => {

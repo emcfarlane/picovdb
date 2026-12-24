@@ -20,7 +20,6 @@ const solids = @import("solid.zig");
 const Area = @import("area.zig").Area;
 const Eight = @import("area.zig").Eight;
 const Lane = solids.Lane;
-const LeavesOf = solids.LeavesOf;
 const Points = nearest.Points;
 const greater = picovdb.greater;
 const lesser = picovdb.lesser;
@@ -30,7 +29,7 @@ const voxelOf = solids.voxelOf;
 pub const Grown = struct {
     file: *const picovdb.File,
     /// The index of the grid, and the grid.
-    index: usize,
+    index: usize = 0,
     grid: *const picovdb.Grid,
     /// How far out, in voxels. Below zero it is in.
     amount: f32,
@@ -43,11 +42,11 @@ pub const Grown = struct {
     /// disk. A corner can be missing from the disks, and they stick out a little.
     const SLACK = [2]f32{ -0.25, 0.05 };
 
-    pub fn init(file: *const picovdb.File, index: usize, amount: f32) error{GridTooLarge}!Grown {
+    pub fn init(file: *const picovdb.File, amount: f32) error{GridTooLarge}!Grown {
         std.debug.assert(@abs(amount) <= FURTHEST_STEP);
-        const grid = &file.grids.items[index];
+        const grid = &file.grids.items[0];
         for (grid.bounds_min ++ grid.bounds_max) |v| if (v <= -solids.FURTHEST or v >= solids.FURTHEST) return error.GridTooLarge;
-        return .{ .file = file, .index = index, .grid = grid, .amount = amount, .band = @min(grid.outside, -grid.inside) };
+        return .{ .file = file, .grid = grid, .amount = amount, .band = @min(grid.outside, -grid.inside) };
     }
 
     /// How far a voxel in the band of the model can be from the surface of the grid.
@@ -68,10 +67,10 @@ pub const Grown = struct {
 
     /// The box with all voxels that can be in the band because of a leaf, or null
     /// if the surface isn't in it.
-    fn boxOf(own: LeavesOf.Own, reach: f64) ?[2][3]f64 {
+    fn boxOf(origin: [3]i32, leaf: *const picovdb.Leaf, reach: f64) ?[2][3]f64 {
         var box: picovdb.Box = .empty;
-        const surface = codecs.surfaceOf(own.leaf);
-        box.addVoxels(own.origin, &surface);
+        const surface = codecs.surfaceOf(leaf);
+        box.addVoxels(origin, &surface);
         if (box.min[0] > box.max[0]) return null;
         return .{ pointOf(box.min, -reach), pointOf(box.max, 1 + reach) }; // a cell has its corners one up
     }
@@ -83,9 +82,9 @@ pub const Grown = struct {
             for (&upper.words, 0..) |word, w| {
                 var bits = word.value & word.state;
                 while (bits != 0) : (bits &= bits - 1) {
-                    var leaves: LeavesOf = .init(&accessor, picovdb.slotOrigin(picovdb.keyToCoord(root.key), @intCast(w * 32 + @ctz(bits)), 7, 5));
-                    while (leaves.next()) |own| {
-                        const low, const high = boxOf(own, self.around(limit)) orelse continue;
+                    const from = picovdb.slotOrigin(picovdb.keyToCoord(root.key), @intCast(w * 32 + @ctz(bits)), 7, 5);
+                    for (solids.leavesOf(&accessor, from)) |*leaf| {
+                        const low, const high = boxOf(picovdb.slotOrigin(from, leaf.slot, 3, 4), leaf, self.around(limit)) orelse continue;
                         var near = picovdb.nodesOf(voxelOf(low, .up), voxelOf(high, .down), 7);
                         while (near.next()) |region| try found.put(gpa, region, {});
                     }
@@ -103,10 +102,10 @@ pub const Grown = struct {
         const last = voxelOf(pointOf(lane.first, @as(f64, @floatFromInt(8 * lane.side)) + reach), .up);
         var regions = picovdb.nodesOf(first, last, 7);
         while (regions.next()) |region| {
-            var leaves: LeavesOf = .init(&lane.leaves.accessor, region);
-            while (leaves.next()) |own| {
-                if (!own.isIn(first, last)) continue;
-                const low, const high = boxOf(own, reach) orelse continue;
+            for (solids.leavesOf(&lane.leaves.accessor, region)) |*leaf| {
+                const origin = picovdb.slotOrigin(region, leaf.slot, 3, 4);
+                if (!Area.isIn(origin, first, last)) continue;
+                const low, const high = boxOf(origin, leaf, reach) orelse continue;
                 lane.markNear(low, high);
             }
         }
@@ -202,7 +201,7 @@ pub const Grown = struct {
                 steepness += part.* * part.*;
             }
             const by = values / greater(8, @sqrt(steepness), @splat(1e-6));
-            const at = placesOf(place.leaf, lane.first, row);
+            const at = Area.placesOf(place.leaf, lane.first, row);
             var foot: [3][8]f32 = undefined;
             for (&foot, at, slope, 0..) |*to, v, part, axis| to.* = v - part * by - @as(Eight, @splat(@floatFromInt(place.leaf[axis] - lane.first[axis])));
             const has_own: u8 = @truncate((marks.fresh[0][row / 8] | marks.fresh[1][row / 8]) >> @intCast(row % 8 * 8));
@@ -247,14 +246,6 @@ pub const Grown = struct {
             if ((fresh[0][x % 8] | fresh[1][x % 8]) >> @intCast(y % 8 * 8 + z % 8) & 1 == 1) return nearest.thingsIn(area, block)[(x % 8 * 8 + y % 8) * 8 + z % 8];
         }
         return null;
-    }
-
-    /// Where the voxels of a row are.
-    fn placesOf(leaf: [3]i32, origin: [3]i32, row: usize) Points {
-        var at: Points = undefined;
-        for (&at, picovdb.slotOrigin(leaf, @intCast(row * 8), 0, 3), origin) |*to, v, first| to.* = @splat(@floatFromInt(v - first));
-        at[2] += nearest.ROW;
-        return at;
     }
 
     fn nearOf(self: *const Grown, lane: *Lane, limit: f32) Near {
@@ -354,7 +345,7 @@ pub const Grown = struct {
             var to: [3][8]f32 = undefined;
             var center: [3][8]f32 = undefined;
             var normal: [3][8]f32 = undefined;
-            for (&to, &center, &normal, placesOf(area.leaves.items[block].leaf, lane.first, row), slope, way) |*off, *middle, *facing, v, part, step| {
+            for (&to, &center, &normal, Area.placesOf(area.leaves.items[block].leaf, lane.first, row), slope, way) |*off, *middle, *facing, v, part, step| {
                 const unit = part * by;
                 const moved = @select(f32, is_smooth | is_sharp, -unit * values, step * along);
                 off.* = moved;
@@ -524,7 +515,7 @@ pub const Grown = struct {
             if (!@reduce(.Or, has_disk)) return infinite;
             const which: [8]u32 = @select(u32, has_disk, @as(@Vector(8, u32), things.*), @as(@Vector(8, u32), @splat(0)));
             const place = &self.area.leaves.items[block];
-            const at = placesOf(place.leaf, origin, row);
+            const at = Area.placesOf(place.leaf, origin, row);
             const disks = Disks.get(self.disks, &which);
             const measured = disks.measure(at);
             var bits: u8 = wanted & @as(u8, @bitCast(has_disk & (measured.side > disks.radius)));

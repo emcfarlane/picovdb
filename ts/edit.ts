@@ -21,7 +21,7 @@
 //   }
 
 import type { Format } from './picovdb.ts';
-import { Staged, VALUE_KEEP, VALUE_TYPES, check, checkIdle, instantiate, runWith, stage, type Exports } from './wasm.ts';
+import { Staged, VALUE_KEEP, VALUE_TYPES, check, checkIdle, instantiate, runWith, type Exports } from './wasm.ts';
 
 export type Vec3 = [number, number, number];
 

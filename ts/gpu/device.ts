@@ -11,7 +11,8 @@ export function createStorage(device: GPUDevice, bytes: number, label: string): 
   });
 }
 
-export function createU32Buffer(device: GPUDevice, data: Uint32Array<ArrayBuffer>, label = 'upload'): GPUBuffer {
+/** The same with these bytes in it. */
+export function uploadBuffer(device: GPUDevice, data: Uint8Array<ArrayBuffer> | Uint32Array<ArrayBuffer> | Float32Array<ArrayBuffer>, label = 'upload'): GPUBuffer {
   const buffer = createStorage(device, data.byteLength, label);
   device.queue.writeBuffer(buffer, 0, data);
   return buffer;
