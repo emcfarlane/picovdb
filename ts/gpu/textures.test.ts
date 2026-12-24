@@ -102,7 +102,7 @@ test.skipIf(!gpu)('bricks of fog have its densities, however small or large they
   const device = await requestDevice();
   const [center, r] = [[125, 3, 2], 21];
   const ball = asFog(await makeFile((model) => model.union(sphere(center as Vec3, r))));
-  for (const most of [1, 3e-9, 2e5]) {
+  for (const most of [1, 1e-24, 1e20]) {
     const file = { ...ball, grids: ball.grids.map((grid) => ({ ...grid, valueMin: grid.valueMin * most, valueScale: grid.valueScale * most, inside: most })) };
     const textures = PicoVDBTextures.fromFile(device, uploadFile(device, file), file);
     const [leaps, bricks] = [await readTexture(device, textures.leaps, 4), await readTexture(device, textures.bricks, 1)];
@@ -118,8 +118,9 @@ test.skipIf(!gpu)('bricks of fog have its densities, however small or large they
         const first = [slot >> 8, (slot >> 4) & 15, slot & 15].map((v, a) => origin[a] + v * 8);
         // The densest of the first so many voxels along each side is the one nearest to the center.
         const topOf = (size: number) => densityAt(first.map((v, a) => Math.min(Math.max(center[a], v), v + size - 1)));
-        const code = (entry >>> 22) & 511;
-        if (entry < 0x40000000 || (entry >= 0x80000000 && code === 0)) {
+        // What a sample of 255 stands for.
+        const unit = toFloat(entry & 0x7fc00000);
+        if (entry < 0x40000000 || (entry >= 0x80000000 && unit === 0)) {
           if (topOf(8) > rounding) wrong.push(`${first} has no fog`);
           continue;
         }
@@ -128,9 +129,8 @@ test.skipIf(!gpu)('bricks of fog have its densities, however small or large they
           continue;
         }
         count++;
-        // What a sample of 255 stands for is the largest density of the brick, or up to an eighth more.
-        const unit = toFloat((code + 696) << 20);
-        if (unit < topOf(9) - rounding || unit > topOf(9) * 1.125 + rounding) wrong.push(`${first} goes up to ${unit}, not ${topOf(9)}`);
+        // It is the largest density of the brick, or up to half as much again.
+        if (unit < topOf(9) - rounding || unit > topOf(9) * 1.5 + rounding) wrong.push(`${first} goes up to ${unit}, not ${topOf(9)}`);
         const brick = entry & 0x3fffff;
         const corner = [brick % 128, Math.floor(brick / 128) % 128, Math.floor(brick / 16384)].map((v) => v * 9);
         for (let n = 0; n < 729; n++) {

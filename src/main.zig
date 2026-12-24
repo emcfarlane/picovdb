@@ -407,7 +407,6 @@ fn convertGrid(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.Fi
     // so it adds nothing to the box around several grids.
     const min = c.pnanovdb_root_get_bbox_min(buf, root);
     const max = c.pnanovdb_root_get_bbox_max(buf, root);
-    const background = c.pnanovdb_read_float(buf, c.pnanovdb_root_get_background_address(GRID_TYPE, buf, root));
 
     // Distances count in voxels. Densities stay as they are.
     const is_fog = header.grid_class == c.PNANOVDB_GRID_CLASS_FOG_VOLUME;
@@ -417,8 +416,9 @@ fn convertGrid(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.Fi
         if ((format == .u8 or format == .u16) and header.flags & c.PNANOVDB_GRID_FLAGS_HAS_MIN_MAX == 0) return error.MissingValueRange;
         const densest = c.pnanovdb_read_float(buf, c.pnanovdb_root_get_max_address(GRID_TYPE, buf, root));
         // Fog of only zeros gets a tiny range, or it would seem to be the densest of a sequence.
-        break :fog .init(.density, format, 0, if (densest > 0) densest else 1e-6, background, 1);
-    } else .distance(format, background / unit);
+        // There is no fog outside, also if the background says so. It would go on forever.
+        break :fog .init(.density, format, 0, if (densest > 0) densest else 1e-6, 0, 1);
+    } else .distance(format, c.pnanovdb_read_float(buf, c.pnanovdb_root_get_background_address(GRID_TYPE, buf, root)) / unit);
 
     var converter: Converter = .{
         .buf = buf,
@@ -783,7 +783,7 @@ test "files with several segments, and segments with several grids" {
 test "a grid without voxels converts in every format" {
     const allocator = std.testing.allocator;
     const jobs = jobsOf(&std.testing.io);
-    // NanoVDB writes a root without tiles. The background and the range are 0.
+    // NanoVDB writes a root without tiles. The range is 0. So is fog outside, whatever the background.
     const Empty = extern struct { grid: c.pnanovdb_grid_t, tree: c.pnanovdb_tree_t, root: c.pnanovdb_root_t, values: [8]u32 };
     var empty = std.mem.zeroes(Empty);
     empty.grid.magic = c.PNANOVDB_MAGIC_GRID;
@@ -799,6 +799,7 @@ test "a grid without voxels converts in every format" {
     const largest = std.math.maxInt(i32);
     empty.root.bbox_min = .{ .x = largest, .y = largest, .z = largest };
     empty.root.bbox_max = .{ .x = least, .y = least, .z = least };
+    empty.root.pad1 = @bitCast(@as(f32, 0.25)); // the background of a grid of floats
 
     for ([_]picovdb.Format{ .u8, .u16, .f16, .f32 }) |format| {
         var file: picovdb.File = .{};

@@ -159,7 +159,7 @@ var<workgroup> tops: array<atomic<u32>, 4>; // the largest density of each brick
 // sample is over 1.
 fn densityBits(density: f32) -> u32 {
     if (!(density > 0.0)) { return 0u; }
-    return (clamp((bitcast<u32>(density) + 0xFFFFFu) >> 20u, 697u, 1207u) - 696u) << 22u;
+    return (bitcast<u32>(density) + 0x3FFFFFu) & 0x7FC00000u;
 }
 
 @compute @workgroup_size(81)

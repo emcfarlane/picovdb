@@ -103,6 +103,21 @@ test.skipIf(!gpu)('frames keep their coarser levels, also when a grid is missing
   sequence.destroy();
 });
 
+test.skipIf(!gpu)('rays do not look for anything in a grid without voxels', async () => {
+  const device = await requestDevice();
+  // The converter writes such a box, as it adds nothing to the one around several grids.
+  const [least, largest] = [-(2 ** 31), 2 ** 31 - 1];
+  for (const isFog of [true, false]) {
+    const files = await Promise.all([0, 9].map((r) => makeFile((model) => r > 0 && model.union(sphere([0, 1, 2], r)), 'u8', 'ball')));
+    const file = files.map((file) => (isFog ? asFog(file) : file)).reduce(joinFiles);
+    Object.assign(file.grids[0], { boundsMin: [largest, largest, largest], boundsMax: [least, least, least] });
+    const { buffers, textures } = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB(file)));
+    const rays: Ray[] = [[1, 0, 0], [0.6, -0.48, 0.64], [-0.6, -0.48, -0.64]].map((dir) => ({ origin: [5, 6, 7], dir: dir as Ray['dir'], tmin: 0, tmax: 1e5 }));
+    const found = isFog ? await marchRays(device, Object.values(buffers), textures, rays) : await traceRays(device, Object.values(buffers), textures, rays);
+    expect(found.map(({ steps }) => steps)).toEqual([0, 0, 0]);
+  }
+});
+
 test.skipIf(!gpu)('solids play too, with their paint', async () => {
   const device = await requestDevice();
   const frames = [{ r: 5, color: [1, 0, 0, 1] }, { r: 9, color: [0, 1, 0, 1] }] as const;

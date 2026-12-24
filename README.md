@@ -230,6 +230,8 @@ it gets per voxel. They pick the level. If both are 0, the ray reads the full re
 
 Fog has no surface to hit. A ray adds up the densities on its way instead. It goes from one node of
 8³ voxels to the next, and leaps over empty space. In a node it takes about one sample for each voxel.
+A shader that draws only fog doesn't read `picovdb_lowers` and `picovdb_leaves`. With the layout
+`auto`, leave them out of the bind group.
 
 ```wgsl
 // Fog in front of a color. End the ray at the surface that has the color.

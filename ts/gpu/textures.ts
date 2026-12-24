@@ -94,7 +94,7 @@ export class PicoVDBTextures {
   /**
    * Makes the textures of a whole file. Its arrays have to be in the buffers already, in the
    * order that shaders bind them: grids, roots, uppers, lowers, leaves, and values. The
-   * buffers need the usage `STORAGE`.
+   * buffers need the usage `STORAGE`, and room for one node, also if the file has none.
    */
   static fromFile(device: GPUDevice, buffers: GPUBuffer[], file: PicoVDBFile): PicoVDBTextures {
     const textures = new PicoVDBTextures(device, buffers);

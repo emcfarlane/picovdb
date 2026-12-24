@@ -2,8 +2,8 @@
 // Reads the arrays of a file: values, colors, fog, and surfaces along rays.
 //
 // A shader that includes this file has to declare these, with any group and binding numbers.
-// Only picovdbTrace reads all of the textures and the sampler. picovdbFind and picovdbSolve do
-// without the leaps. Entry points don't have to bind what they don't read. PicoVDBTextures in
+// Entry points don't have to bind what they don't read. picovdbFind and picovdbSolve do without
+// the leaps, and fog without the lower nodes and the leaves. PicoVDBTextures in
 // ts/gpu/textures.ts makes the textures.
 //
 //@group(0) @binding(0) var<storage> picovdb_grids: array<PicoVDBGrid>;
@@ -296,7 +296,9 @@ fn picovdbReadAccessorPeek(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) 
     return index;
 }
 
-// Clips the ray's range to a bounding box. Returns false when nothing is left.
+// Clips the ray's range to a bounding box. Returns false when nothing is left. The box of a grid
+// without voxels may be inside out along all axes, and no ray hits that. Looking at one axis is
+// enough, and all three take 5% of the time of fog on an Apple GPU.
 fn picovdbHDDARayClip(
     bbox_min: vec3f,
     bbox_max: vec3f,
@@ -313,7 +315,7 @@ fn picovdbHDDARayClip(
     let tfar = min(tmax3.x, min(tmax3.y, tmax3.z));
     *tmin = max(*tmin, tnear);
     *tmax = min(*tmax, tfar);
-    return *tmin <= *tmax;
+    return *tmin <= *tmax && bbox_min.x <= bbox_max.x;
 }
 
 // The stored value at an index, before valueMin and valueScale. It has no branch,
@@ -514,10 +516,9 @@ fn picovdbPageTexel(page: u32, slot: u32) -> vec3u {
 }
 
 // The density that a sample of 1 stands for in a brick of fog, from the texel of its slot. The 9
-// bits are the exponent and the first 3 digits of an f32, from 2^-40 to 2^24. 0 stands for no fog.
+// bits are where an f32 has them: the exponent and the first digit after the point.
 fn picovdbBrickDensity(entry: u32) -> f32 {
-    let code = (entry >> 22u) & 511u;
-    return select(bitcast<f32>((code + 696u) << 20u), 0.0, code == 0u);
+    return bitcast<f32>(entry & 0x7FC00000u);
 }
 
 // Where a leap has the 3 bits for a ray. The octant counts 4, 2 and 1 for x, y and z forward.
