@@ -235,7 +235,7 @@ export class PicoVDBStream {
     const starts = reader.uppers.map((upper, i) => {
       const start = words;
       const size = reader.valueSize(upper.grid);
-      reader.putUpper(i, (start * 4) / size, uppers.subarray(i * UPPER_U32, (i + 1) * UPPER_U32), constants[i].subarray(0, upper.constants * size));
+      reader.putUpper(i, { lower: upper.firstRegion, value: (start * 4) / size }, uppers.subarray(i * UPPER_U32, (i + 1) * UPPER_U32), constants[i].subarray(0, upper.constants * size));
       words += constants[i].length / 4;
       return start;
     });
@@ -398,14 +398,14 @@ export class PicoVDBStream {
       if (this.isDestroyed) return;
       const entry = batch[i];
       const { leaves, words } = entry.room!;
-      const { grid, values, surface } = this.reader.regions[entry.index];
+      const { grid, upper, values, surface } = this.reader.regions[entry.index];
       const size = this.reader.valueSize(grid);
       const lower = new Uint32Array(LOWER_U32);
       const nodes = new Uint32Array(leaves.size * LEAF_U32);
       const bytes = new Uint8Array(words.size * 4);
       const colors = words.size * 4 - (this.reader.isPainted(grid) ? surface * 4 : 0);
       put(
-        { leaf: leaves.start, value: (words.start * 4) / size, surface: words.start + colors / 4 },
+        { upper, lower: entry.index, leaf: leaves.start, value: (words.start * 4) / size, surface: words.start + colors / 4 },
         { lower, leaves: nodes, values: bytes.subarray(0, values * size), colors: bytes.subarray(colors) },
       );
       const { queue } = this.device;

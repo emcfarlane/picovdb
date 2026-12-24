@@ -1,5 +1,5 @@
-// Draws grids with scene.wgsl. The light of each pixel adds up in a buffer: one sample without
-// noise while something moves, or many samples when nothing does.
+// Draws grids with scene.wgsl, or what else has pipelines like it. The light of each pixel adds up
+// in a buffer: one sample without noise while something moves, or many samples when nothing does.
 
 import type { PicoVDBTextures } from '../ts/gpu/textures.ts';
 import { picovdbWgsl } from '../ts/shaders.ts';
@@ -34,6 +34,19 @@ export interface View {
   grids: [number, number];
 }
 
+/** How something is drawn. */
+export interface Drawing {
+  /** For a frame while something moves, and to add a sample to a still picture. Group 0 has the layout of the renderer. */
+  moving: GPUComputePipeline;
+  still: GPUComputePipeline;
+  /** Group 1: what they read. */
+  group: GPUBindGroup;
+  /** Works out what a moving picture needs first. The still one after it uses the same. Group 0 is set. */
+  prepare?(pass: GPUComputePassEncoder): void;
+  /** Frees what was made for it. */
+  destroy?(): void;
+}
+
 /** Pixels in a workgroup, along each side. */
 const GROUP = 8;
 
@@ -42,6 +55,8 @@ export class Renderer {
   width = 0;
   height = 0;
   readonly device: GPUDevice;
+  /** Group 0 of all that draws: the view and the sums. */
+  readonly pictureLayout: GPUBindGroupLayout;
   private readonly moving: GPUComputePipeline;
   private readonly still: GPUComputePipeline;
   private readonly shown: GPURenderPipeline;
@@ -49,7 +64,7 @@ export class Renderer {
   private readonly data = new ArrayBuffer(112);
   private sums: GPUBuffer | null = null;
   private picture: GPUBindGroup | null = null;
-  private grids: GPUBindGroup | null = null;
+  private drawing: Drawing | null = null;
 
   /** Makes the pipelines. The pictures are for textures with this format. */
   static async create(device: GPUDevice, format: GPUTextureFormat): Promise<Renderer> {
@@ -62,15 +77,16 @@ export class Renderer {
     const grids = layoutOf(COMPUTE, [read, read, read, read, read, read, { texture: { sampleType: 'uint', viewDimension: '3d' } }, { texture: { viewDimension: '3d' } }, { sampler: {} }]);
     const draw = (constants?: Record<string, number>) =>
       device.createComputePipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: [picture, grids] }), compute: { module, entryPoint: 'draw', constants } });
-    return new Renderer(device, ...(await Promise.all([
+    return new Renderer(device, picture, ...(await Promise.all([
       draw({ IS_MOVING: 1 }),
       draw(),
       device.createRenderPipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: [picture] }), vertex: { module }, fragment: { module, targets: [{ format }] } }),
     ])));
   }
 
-  private constructor(device: GPUDevice, moving: GPUComputePipeline, still: GPUComputePipeline, shown: GPURenderPipeline) {
+  private constructor(device: GPUDevice, pictureLayout: GPUBindGroupLayout, moving: GPUComputePipeline, still: GPUComputePipeline, shown: GPURenderPipeline) {
     this.device = device;
+    this.pictureLayout = pictureLayout;
     this.moving = moving;
     this.still = still;
     this.shown = shown;
@@ -80,7 +96,13 @@ export class Renderer {
   /** Draws the grids of these arrays from now on. */
   setGrids(buffers: GPUBuffer[], { leaps, bricks, sampler }: PicoVDBTextures): void {
     const resources = [...buffers.map((buffer) => ({ buffer })), leaps.createView(), bricks.createView(), sampler];
-    this.grids = this.device.createBindGroup({ layout: this.still.getBindGroupLayout(1), entries: resources.map((resource, binding) => ({ binding, resource })) });
+    const group = this.device.createBindGroup({ layout: this.still.getBindGroupLayout(1), entries: resources.map((resource, binding) => ({ binding, resource })) });
+    this.setDrawing({ moving: this.moving, still: this.still, group });
+  }
+
+  /** Draws something else from now on. */
+  setDrawing(drawing: Drawing): void {
+    this.drawing = drawing;
   }
 
   /** Sets the size of the next picture and what it is of. */
@@ -93,12 +115,12 @@ export class Renderer {
     if (this.sums && this.sums.size >= size) return;
     this.sums?.destroy();
     this.sums = this.device.createBuffer({ label: 'sums', size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    this.picture = this.device.createBindGroup({ layout: this.still.getBindGroupLayout(0), entries: [this.uniforms, this.sums].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+    this.picture = this.device.createBindGroup({ layout: this.pictureLayout, entries: [this.uniforms, this.sums].map((buffer, binding) => ({ binding, resource: { buffer } })) });
   }
 
   /** Draws the whole picture without noise. One that stops after an earlier section is only good to measure the time. */
   drawMoving(last: Section = 'light'): void {
-    this.draw(this.moving, 0, this.rows, last);
+    this.draw(true, 0, this.rows, last);
   }
 
   /** How many rows of workgroups the picture has. */
@@ -118,7 +140,7 @@ export class Renderer {
     while (count > 0) {
       const from = row % this.rows;
       const rows = Math.min(count, this.rows - from);
-      this.draw(this.still, from, rows);
+      this.draw(false, from, rows);
       row += rows;
       count -= rows;
     }
@@ -135,16 +157,18 @@ export class Renderer {
     this.device.queue.submit([encoder.finish()]);
   }
 
-  private draw(pipeline: GPUComputePipeline, row: number, rows: number, last: Section = 'light'): void {
+  private draw(isMoving: boolean, row: number, rows: number, last: Section = 'light'): void {
     const numbers = new Uint32Array(this.data);
     numbers[19] = row * GROUP;
     numbers[23] = SECTIONS.indexOf(last);
     this.device.queue.writeBuffer(this.uniforms, 0, this.data);
     const encoder = this.device.createCommandEncoder();
     const pass = encoder.beginComputePass();
-    pass.setPipeline(pipeline);
+    const { moving, still, group, prepare } = this.drawing!;
     pass.setBindGroup(0, this.picture);
-    pass.setBindGroup(1, this.grids);
+    if (isMoving) prepare?.(pass);
+    pass.setPipeline(isMoving ? moving : still);
+    pass.setBindGroup(1, group);
     pass.dispatchWorkgroups(Math.ceil(this.width / GROUP), rows);
     pass.end();
     this.device.queue.submit([encoder.finish()]);

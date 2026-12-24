@@ -140,6 +140,10 @@ zig build
 # A NanoVDB file of a surface or of fog. The type is u8, u16, f16, or f32, the default.
 ./zig-out/bin/picovdb convert --type u8 bunny.nvdb bunny.pvdb
 
+# A sequence, with a NanoVDB file for each frame. It has no use for coarser levels.
+# --grids picks the grids to take from each file.
+./zig-out/bin/picovdb convert --type u8 --levels 0 --grids density,flame fire.*.nvdb fire.pvdb
+
 # An STL mesh. A voxel is 0.05 units of the mesh wide. The rotation turns z-up into y-up.
 ./zig-out/bin/picovdb mesh --voxel 0.05 --rotate-x -90 skeleton.stl skeleton.pvdb
 ```
@@ -278,6 +282,33 @@ answers range requests. From any other server, the stream downloads the whole fi
 
 Add `?budget=16` to the address of the [live demo](https://emcfarlane.github.io/picovdb/viewer/) to
 stream its models into 16 MB.
+
+### Play fire and smoke
+
+`PicoVDBSequence` plays a file with many frames of fog. A frame starts at each grid that has the
+name of the first grid. The sequence unpacks each frame into the same 3D texture, which rays read
+faster than the tree. The texture takes 8 bytes for each voxel in the box around all frames.
+
+```ts
+import { PicoVDBSequence } from '@emcfarlane/picovdb/sequence';
+
+const fire = await PicoVDBSequence.open(device, 'fire.pvdb');
+const { texture, origin, size } = fire; // bind the texture once
+
+let next = 0;
+let due = 0;
+
+function frame(seconds: number) {
+	// 30 frames a second. If one isn't loaded yet, the texture keeps the last one.
+	if (seconds >= due && fire.show(next)) {
+		next = (next + 1) % fire.count;
+		due = Math.max(due + 1 / 30, seconds);
+	}
+	// The first grid of a frame is red, and the second is green. Voxel p is at (p - origin + 0.5) / size.
+}
+```
+
+[`viewer/fire.wgsl`](viewer/fire.wgsl) draws smoke and flames that light it.
 
 ## Modelling
 

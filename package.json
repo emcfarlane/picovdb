@@ -10,6 +10,7 @@
     "./kernels": "./ts/gpu/fill.ts",
     "./wasm": "./ts/wasm.ts",
     "./shaders": "./ts/shaders.ts",
+    "./sequence": "./ts/sequence.ts",
     "./stream": "./ts/stream.ts",
     "./textures": "./ts/gpu/textures.ts"
   },

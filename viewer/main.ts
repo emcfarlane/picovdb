@@ -5,24 +5,31 @@ import { Grid, Kind } from '../ts/gen/gpu.ts';
 import { uploadBuffer } from '../ts/gpu/device.ts';
 import { PicoVDBTextures } from '../ts/gpu/textures.ts';
 import { Reader } from '../ts/laze.ts';
-import { PicoVDBStream } from '../ts/stream.ts';
+import { readHead, urlRange, type ReadRange } from '../ts/picovdb.ts';
+import { PicoVDBSequence, framesOf } from '../ts/sequence.ts';
+import { PicoVDBStream, type StreamOptions } from '../ts/stream.ts';
 import { Camera } from './camera.ts';
 import { addConsole } from './console.ts';
 import type { Job, Result } from './convert.ts';
+import { drawFire } from './fire.ts';
 import { Loop, type Picture } from './loop.ts';
-import { Renderer, type Section, type View } from './renderer.ts';
+import { Player } from './player.ts';
+import { Renderer, type Drawing, type Section, type View } from './renderer.ts';
 
 const EXAMPLES = [
   { name: 'Bunny', file: 'bunny.u8.pvdb' },
   { name: 'Dragon', file: 'dragon.u8.pvdb' },
   { name: 'Smoke', file: 'smoke.pvdb' },
   { name: 'Cloud', file: 'bunny_cloud.pvdb' },
+  { name: 'Fire', file: 'fire.pvdb' },
 ];
 const HINT = `Ready. Drag to turn, ${matchMedia('(pointer: coarse)').matches ? 'pinch' : 'scroll'} to zoom`;
 /** The most pixels of a picture. Each takes 16 bytes, and a still picture draws it up to 64 times. */
 const MOST_PIXELS = 1 << 22;
 /** The depth of fog with density 1 along the longest side of the model. */
 const FOG_DEPTH = 150;
+/** The same for the thickest smoke of a sequence. */
+const SMOKE_DEPTH = 25;
 /** How high the key light is, in radians. */
 const LIGHT_HEIGHT = 0.73;
 const SECTION_NAMES: Record<Section, string> = { surface: 'Camera rays', fog: 'Fog', light: 'Light and shadows' };
@@ -58,12 +65,15 @@ const budget = (parseFloat(query.get('budget') ?? '') || 256) * (1 << 20);
 /** What is drawn. */
 interface Scene {
   name: string;
-  buffers: GPUBuffer[];
-  textures: PicoVDBTextures;
-  /** At the full resolution. */
+  /** At the full resolution, of all frames. */
   grids: Grid[];
-  /** One of them loads a file, and the other is edited in the console. */
-  file?: { source: Source; stream: PicoVDBStream; mesh?: Mesh };
+  /** The arrays of the grids, and their textures. A sequence has its own. */
+  buffers: GPUBuffer[];
+  textures?: PicoVDBTextures;
+  /** A file is loaded by a stream or played as a fire. A model is edited in the console. */
+  file?: { source: Source; mesh?: Mesh };
+  stream?: PicoVDBStream;
+  fire?: { sequence: PicoVDBSequence; drawing: Drawing; player: Player };
   model?: Model;
 }
 /** The name of a file next to the examples, or a file of the device. */
@@ -138,6 +148,16 @@ camera.listen(canvas, () => {
   if ($('note').textContent === HINT) say('');
   redraw();
 });
+$('play').onclick = () => {
+  const { player } = scene!.fire!;
+  if (player.isPlaying) player.pause();
+  else player.play();
+  showPlayer();
+};
+$('frame').oninput = () => {
+  scene!.fire!.player.seek($<HTMLInputElement>('frame').valueAsNumber);
+  showPlayer();
+};
 $('full').hidden = !document.fullscreenEnabled;
 $('full').onclick = () => void (document.fullscreenElement ? document.exitFullscreen() : $('stage').requestFullscreen());
 $('stage').onfullscreenchange = () => void ($('full').textContent = document.fullscreenElement ? 'Leave full screen' : 'Full screen');
@@ -179,6 +199,8 @@ async function start() {
   });
   void device.lost.then(() => {
     loop.stop();
+    scene?.fire?.player.pause();
+    $('player').hidden = true;
     say('The GPU stopped. Reload the page to go on.', true);
     isLost = true;
   });
@@ -197,14 +219,16 @@ function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
     const sharpest = Math.min(has('density') ? 1 : devicePixelRatio, Math.sqrt(MOST_PIXELS / (clientWidth * clientHeight)));
     const [width, height] = [clientWidth, clientHeight].map((v) => Math.max(1, Math.floor(v * Math.min(ratio, sharpest))));
     const { min, max } = boxOf(scene!.grids);
-    const extinction = (FOG_DEPTH * 2 ** density.valueAsNumber) / Math.max(...max.map((v, a) => v - min[a]));
+    const { fire, stream } = scene!;
+    const depth = fire ? SMOKE_DEPTH / fire.sequence.largest[0] : FOG_DEPTH;
+    const extinction = (depth * 2 ** density.valueAsNumber) / Math.max(...max.map((v, a) => v - min[a]));
     const turn = (light.valueAsNumber * Math.PI) / 180;
     const toKey = [Math.cos(LIGHT_HEIGHT) * Math.sin(turn), Math.sin(LIGHT_HEIGHT), Math.cos(LIGHT_HEIGHT) * Math.cos(turn)];
     const show = document.querySelector<HTMLElement>('#shows [aria-pressed=true]')!.dataset.show as View['show'];
     renderer.setView(width, height, { ...camera.view(width, height), floor: min[1], extinction, toKey, show, grids: range() });
     // What the still picture needs, or each frame that moves would take back what it asked for.
     const view = camera.view(clientWidth * sharpest, clientHeight * sharpest);
-    scene!.file?.stream.update(scene!.grids.map((_, grid) => ({ ...view, grid })).slice(...range()));
+    stream?.update(scene!.grids.map((_, grid) => ({ ...view, grid })).slice(...range()));
   };
   const show = () => {
     // A new size clears the canvas, so it has to wait until there is something to show.
@@ -290,16 +314,19 @@ function fail(text: string): void {
 
 async function open(name: string, source: Source, mesh?: Mesh): Promise<void> {
   const turn = begin(`Loading ${name}`);
-  const { device } = await starting;
+  await starting;
   const trouble = `Parts of ${name} did not load.`;
-  let stream: PicoVDBStream;
+  let opened: Opened;
   try {
-    const range = typeof source === 'string' ? addressOf(source) : async (offset: number, size: number) => new Uint8Array(await source.slice(offset, offset + size).arrayBuffer());
-    stream = await PicoVDBStream.open(device, range, {
-      budget,
+    const range = typeof source === 'string' ? urlRange(addressOf(source)) : async (offset: number, size: number) => new Uint8Array(await source.slice(offset, offset + size).arrayBuffer());
+    const { grids } = await readHead(range);
+    const isSequence = framesOf(grids.map(({ name }) => name)).length > 1 && grids.every(({ channels }) => channels[0]?.name === 'density');
+    opened = await (isSequence ? openSequence : openStream)(range, {
       onload: () => {
+        if (!scene) return; // a sequence loads its next frames before the first one is drawn
         showFacts();
-        redraw(true);
+        if (scene.fire) scene.fire.player.loaded();
+        else redraw(true);
         if ($('note').textContent === trouble) say(''); // if one still fails, the next try says so
       },
       onerror: (error) => {
@@ -311,9 +338,9 @@ async function open(name: string, source: Source, mesh?: Mesh): Promise<void> {
     if (turn === asked) fail(`${name} did not open: ${messageOf(error)}`);
     return;
   }
-  if (turn !== asked) return stream.destroy();
-  if (stream.grids.every(({ upperCount }) => upperCount === 0)) {
-    stream.destroy();
+  if (turn !== asked || isLost) return destroy(opened);
+  if (opened.grids.every(({ upperCount }) => upperCount === 0)) {
+    destroy(opened);
     return fail(`${name} is empty.`);
   }
   if (typeof source === 'string') query.set('model', source);
@@ -321,7 +348,35 @@ async function open(name: string, source: Source, mesh?: Mesh): Promise<void> {
   history.replaceState(null, '', `?${query}`);
   const last = scene?.file?.mesh;
   const isSameMesh = mesh !== undefined && last?.stl === mesh.stl && last.isZUp === mesh.isZUp;
-  setScene({ name, buffers: Object.values(stream.buffers), textures: stream.textures, grids: stream.grids.slice(0, stream.names.length), file: { source, stream, mesh } }, isSameMesh ? 'scaled' : 'new');
+  setScene({ ...opened, name, file: { source, mesh } }, isSameMesh ? 'scaled' : 'new');
+}
+
+/** What a file is drawn with. */
+type Opened = Omit<Scene, 'name' | 'file'>;
+type Events = Pick<StreamOptions, 'onload' | 'onerror'>;
+
+async function openStream(range: ReadRange, events: Events): Promise<Opened> {
+  const stream = await PicoVDBStream.open(gpu!.device, range, { budget, ...events });
+  return { buffers: Object.values(stream.buffers), textures: stream.textures, grids: stream.grids.slice(0, stream.names.length), stream };
+}
+
+async function openSequence(range: ReadRange, events: Events): Promise<Opened> {
+  const sequence = await PicoVDBSequence.open(gpu!.device, range, events);
+  const player = new Player(sequence, () => {
+    $<HTMLInputElement>('frame').value = String(player.frame);
+    redraw();
+  });
+  return { grids: sequence.grids, buffers: [], fire: { sequence, drawing: await drawFire(gpu!.renderer, sequence), player } };
+}
+
+/** Frees what a scene has. */
+function destroy({ stream, fire, buffers, textures }: Opened): void {
+  stream?.destroy(); // with its buffers and textures, but a second time does nothing
+  buffers.forEach((buffer) => buffer.destroy());
+  textures?.destroy();
+  fire?.player.pause();
+  fire?.drawing.destroy?.();
+  fire?.sequence.destroy();
 }
 
 /** Reads all of the file that is drawn. */
@@ -352,11 +407,11 @@ function modelFile(model: Model): Uint8Array<ArrayBuffer> {
 
 /** Draws something else from now on. The camera stays where it is for the same model, and keeps its view of one with more or fewer voxels. */
 function setScene(next: Scene, place: 'new' | 'same' | 'scaled'): void {
-  scene?.file?.stream.destroy(); // with its buffers and textures, but a second time does nothing
-  scene?.buffers.forEach((buffer) => buffer.destroy());
-  scene?.textures.destroy();
+  if (scene) destroy(scene);
   scene = next;
-  gpu!.renderer.setGrids(next.buffers, next.textures);
+  const { fire } = next;
+  if (fire) gpu!.renderer.setDrawing(fire.drawing);
+  else gpu!.renderer.setGrids(next.buffers, next.textures!);
   const { min, max } = boxOf(next.grids);
   if (place === 'new') {
     camera.fit(min, max, canvas.clientWidth / canvas.clientHeight);
@@ -365,10 +420,12 @@ function setScene(next: Scene, place: 'new' | 'same' | 'scaled'): void {
   } else if (place === 'scaled') camera.scale(min, max);
   press('examples', $('examples').children[EXAMPLES.findIndex(({ file }) => file === next.file?.source)]);
   $<HTMLButtonElement>('save').disabled = false;
-  const names = next.file?.stream.names ?? [];
+  const names = next.stream?.names ?? [];
   grid.replaceChildren(new Option('All', ''), ...names.map((name, i) => new Option(name || `Grid ${i + 1}`, String(i))));
   $('grids').hidden = names.length < 2;
   showFacts();
+  if (fire && !matchMedia('(prefers-reduced-motion: reduce)').matches) fire.player.play();
+  showPlayer();
   if (place !== 'same') say(HINT);
   pickGrids();
 }
@@ -394,16 +451,31 @@ function boxOf(grids: Grid[]): { min: number[]; max: number[] } {
   };
 }
 
+/** The controls of a sequence. */
+function showPlayer(): void {
+  const fire = scene!.fire;
+  $('player').hidden = !fire;
+  // Its texture has only one level.
+  const levels = document.querySelector<HTMLButtonElement>('#shows [data-show=levels]')!;
+  levels.disabled = !!fire;
+  if (!fire) return;
+  if (levels.ariaPressed === 'true') document.querySelector<HTMLButtonElement>('#shows [data-show=light]')!.click();
+  $('play').textContent = fire.player.isPlaying ? 'Pause' : 'Play';
+  const frame = $<HTMLInputElement>('frame');
+  frame.max = String(fire.sequence.count - 1);
+  frame.value = String(fire.player.frame);
+}
+
 function showFacts(): void {
-  const { name, grids, file, buffers, textures } = scene!;
+  const { name, grids, file, stream, fire, buffers, textures } = scene!;
   const min = [0, 1, 2].map((a) => Math.min(...grids.map(({ boundsMin }) => boundsMin[a])));
   const size = [0, 1, 2].map((a) => Math.max(...grids.map(({ boundsMax }) => boundsMax[a])) - min[a] + 1);
   const megabytes = (bytes: number) => (bytes / 1e6).toFixed(1);
   $('name').textContent = name;
-  $('size').textContent = `${size.join(' × ')} voxels${file?.mesh ? `, each ${Number(file.mesh.voxel.toPrecision(3))} units wide` : ''}`;
-  $('memory').textContent = file
-    ? `${megabytes(file.stream.status.loadedBytes)} of ${megabytes(file.stream.status.totalBytes)} MB loaded`
-    : `${megabytes(buffers.reduce((sum, { size }) => sum + size, textures.size))} MB of GPU memory`;
+  $('size').textContent = `${size.join(' × ')} voxels${file?.mesh ? `, each ${Number(file.mesh.voxel.toPrecision(3))} units wide` : ''}${fire ? `, ${fire.sequence.count} frames` : ''}`;
+  $('memory').textContent = stream
+    ? `${megabytes(stream.status.loadedBytes)} of ${megabytes(stream.status.totalBytes)} MB loaded`
+    : `${megabytes(buffers.reduce((sum, { size }) => sum + size, textures?.size ?? fire!.sequence.bytes))} MB of GPU memory`;
 }
 
 // --- A model of the console ---
@@ -427,7 +499,7 @@ function updateModel(): void {
   if (changes.length === 0) return;
   if (changes.some(({ array, size }) => buffers[array].size !== size)) return showModel(model, true); // one grew
   for (const { array, offset, bytes } of changes) gpu!.device.queue.writeBuffer(buffers[array], offset, bytes);
-  textures.updateModel(model, model.takeChangedRegions());
+  textures!.updateModel(model, model.takeChangedRegions());
   scene.grids = [Grid.read(new Reader(model.array(0)), 0)];
   showFacts();
   redraw(true);
@@ -445,7 +517,7 @@ addConsole(gpu!.device, {
     const bytes = new Uint8Array(await (await read()).arrayBuffer());
     await ready;
     if (turn !== asked || from !== scene) throw new Error('the model changed while it was loading');
-    return { bytes, name: grid.value === '' ? undefined : from!.file!.stream.names[Number(grid.value)] };
+    return { bytes, name: grid.value === '' ? undefined : from!.stream!.names[Number(grid.value)] };
   },
   show(model, isSamePlace) {
     showModel(model, isSamePlace);

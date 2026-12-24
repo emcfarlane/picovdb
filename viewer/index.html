@@ -35,7 +35,14 @@ canvas:active { cursor: grabbing }
 canvas:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px }
 #note { position: absolute; left: 12px; bottom: 12px; max-width: calc(100% - 24px); padding: 9px 13px; border-radius: 6px; background: var(--page); font-size: 14px; pointer-events: none }
 #note.error { box-shadow: inset 0 0 0 1px var(--error) }
-#full { position: absolute; top: 12px; right: 12px }
+/* At the top, as a fire is brightest at the bottom. The model can be turned between the two. */
+#over { position: absolute; inset: 12px 12px auto; display: flex; gap: 12px; pointer-events: none }
+#over > * { pointer-events: auto }
+#full { flex: none; margin-left: auto }
+#player { flex: 0 1 300px; min-width: 0; display: flex; gap: 12px; align-items: center; padding-right: 14px; border-radius: 6px; background: var(--page) }
+#player[hidden] { display: none }
+#play { flex: none; min-width: 76px }
+#frame { min-width: 0 }
 legend, .quiet { padding: 0; font-size: 14px; color: var(--quiet) }
 legend { margin-bottom: 6px }
 #kinds { margin-top: 6px }
@@ -80,7 +87,13 @@ select { display: block; width: 100%; min-height: 44px; margin-top: 6px; padding
   <div class="left">
     <div id="stage">
       <canvas id="canvas" tabindex="0" role="application" aria-label="The model. Drag to turn it, scroll or pinch to zoom, and drag with Shift to move it. The arrow keys, plus, minus, and Home do the same."></canvas>
-      <button id="full">Full screen</button>
+      <div id="over">
+        <div id="player" hidden>
+          <button id="play">Play</button>
+          <input id="frame" type="range" min="0" value="0" aria-label="Frame" autocomplete="off">
+        </div>
+        <button id="full">Full screen</button>
+      </div>
       <div id="note" role="status">Loading</div>
     </div>
     <fieldset>
@@ -113,11 +126,11 @@ select { display: block; width: 100%; min-height: 44px; margin-top: 6px; padding
     <fieldset>
       <legend>Show</legend>
       <div class="row" id="shows">
-        <button data-show="light" title="Soft shadows and light from all around, once nothing moves." aria-pressed="true">Light</button>
+        <button data-show="light" title="Light and shadows. The picture gets better once nothing moves." aria-pressed="true">Light</button>
         <button data-show="levels" title="Each color is a level of detail. Lines on solids are the edges of regions." aria-pressed="false">Levels</button>
         <button data-show="steps" title="The brighter a pixel, the more steps its ray took." aria-pressed="false">Steps</button>
       </div>
-      <p class="quiet" id="about">Soft shadows and light from all around, once nothing moves.</p>
+      <p class="quiet" id="about">Light and shadows. The picture gets better once nothing moves.</p>
     </fieldset>
     <label class="quiet">Light from<input id="light" type="range" min="-180" max="180" value="-20" autocomplete="off"></label>
     <label class="quiet" id="fog" hidden>Fog density<input id="density" type="range" min="-5" max="5" step="any" value="0" autocomplete="off"></label>

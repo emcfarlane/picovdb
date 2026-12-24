@@ -30,6 +30,8 @@ const REST = 150;
 const GOOD = 12;
 const SLOW = 20;
 const FAST = 8;
+/** Frames in a row with room for more pixels, until they get them. */
+const FAST_FRAMES = 60;
 /** The fewest pixels for each pixel of the page. */
 const LEAST_RATIO = 0.25;
 /** Milliseconds of work that wait for the GPU when it draws all the time, so that it never rests. */
@@ -55,6 +57,7 @@ export class Loop {
   /** Pixels for each pixel of the page while something changes, and the milliseconds that a frame took. */
   private ratio = 1;
   private took = GOOD;
+  private fastFrames = 0;
   /** The still picture: rows of one sample, rows done in all samples, rows to do at once, and milliseconds of the GPU. */
   private rows = 0;
   private row = 0;
@@ -139,15 +142,24 @@ export class Loop {
       if (isFirst || isUpload) return;
       this.took = ms;
       if (ms > SLOW) this.ratio = Math.max(LEAST_RATIO, ratio * Math.sqrt(GOOD / ms));
+      // While a sequence plays, there is no rest that could do it.
+      this.fastFrames = ms < FAST ? this.fastFrames + 1 : 0;
+      if (this.fastFrames === FAST_FRAMES) this.addPixels();
     });
     this.request();
+  }
+
+  /** Uses the time that is left for more pixels in the frames to come. */
+  private addPixels(): void {
+    this.ratio = Math.min(this.ratio * Math.sqrt(GOOD / this.took), devicePixelRatio);
+    this.fastFrames = 0;
   }
 
   /** Adds as many rows to the still picture as the GPU can do in one frame, so that the page stays quick. */
   private sharpen(): void {
     const { picture } = this;
     if (this.row === 0) {
-      if (this.took < FAST) this.ratio = Math.min(this.ratio * Math.sqrt(GOOD / this.took), devicePixelRatio); // for the next move
+      if (this.took < FAST) this.addPixels(); // for the next move
       this.took = GOOD;
       this.batch = Math.ceil(this.batch / 8); // the view may cost more than the last one
       this.rows = picture.startStill();

@@ -80,14 +80,16 @@ fn jobsOf(io: *const std.Io) picovdb.Jobs {
 fn printUsage() void {
     std.debug.print("Usage: picovdb <command> [args]\n", .{});
     std.debug.print("\nCommands:\n", .{});
-    std.debug.print("  convert [--type <type>] [--levels <n>] <src>.nvdb <dst>.pvdb\n", .{});
-    std.debug.print("                                                   Convert a NanoVDB file to PicoVDB\n", .{});
+    std.debug.print("  convert [--type <type>] [--levels <n>] [--grids <name>,...] <src>.nvdb... <dst>.pvdb\n", .{});
+    std.debug.print("                                                   Convert NanoVDB files to one PicoVDB file\n", .{});
+    std.debug.print("                                                   (several files are the frames of a sequence)\n", .{});
     std.debug.print("  mesh --voxel <size> [--width <hw>] [--rotate-x|y|z <deg>]... [--type <type>] [--levels <n>] <src>.stl <dst>.pvdb\n", .{});
     std.debug.print("                                                   Voxelize an STL mesh to a PicoVDB level set\n", .{});
     std.debug.print("                                                   (rotations apply in command-line order)\n", .{});
     std.debug.print("  levels [--levels <n>] <src>.pvdb <dst>.pvdb      Add coarser levels to the grids that have none\n", .{});
     std.debug.print("\nThe type is how values are stored: " ++ FORMATS ++ ". The default is f32.\n", .{});
     std.debug.print("Levels is how many coarser versions of each grid to add at most, each at half the resolution\nof the one before. The default is to add them until one is at most 128 voxels across.\n", .{});
+    std.debug.print("Grids is which grids to take from each source, in this order. The default is all of them.\n", .{});
 }
 
 /// The two positional <src> <dst> arguments, checked for their extensions.
@@ -116,7 +118,9 @@ fn parseLevels(value: []const u8) u32 {
 fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !void {
     var format: picovdb.Format = .f32;
     var max_levels: u32 = std.math.maxInt(u32);
-    var paths: Paths = .{};
+    var names: ?[]const u8 = null;
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer paths.deinit(allocator);
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--type")) {
@@ -127,22 +131,58 @@ fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []cons
             i += 1;
             if (i >= args.len) fatal("--levels requires a value", .{});
             max_levels = parseLevels(args[i]);
+        } else if (std.mem.eql(u8, args[i], "--grids")) {
+            i += 1;
+            if (i >= args.len) fatal("--grids requires a value: <name>,...", .{});
+            names = args[i];
         } else {
-            paths.add(args[i]);
+            if (std.mem.startsWith(u8, args[i], "--")) fatal("unknown flag '{s}'", .{args[i]});
+            try paths.append(allocator, args[i]);
         }
     }
-    paths.check(".nvdb");
-    const src_path, const dst_path = paths.args;
-
-    std.debug.print("Converting '{s}' to '{s}' (type: {t})...\n", .{ src_path, dst_path, format });
-    const buffer = readFile(io, allocator, src_path) catch |err| fatal("could not read '{s}': {t}", .{ src_path, err });
-    defer allocator.free(buffer);
+    if (paths.items.len < 2) fatal("expected <src>.nvdb... <dst>.pvdb", .{});
+    const dst_path = paths.pop().?;
+    for (paths.items) |src_path| (Paths{ .args = .{ src_path, dst_path }, .count = 2 }).check(".nvdb");
 
     var file: picovdb.File = .{};
     defer file.deinit(allocator);
-    convertNanoVDB(allocator, buffer, &file, format) catch |err| fatal("could not convert '{s}': {t}", .{ src_path, err });
-    picovdb.addLevels(allocator, jobsOf(&io), &file, max_levels) catch |err| fatal("could not add levels to '{s}': {t}", .{ src_path, err });
+    for (paths.items) |src_path| {
+        std.debug.print("Converting '{s}' to '{s}' (type: {t})...\n", .{ src_path, dst_path, format });
+        const buffer = readFile(io, allocator, src_path) catch |err| fatal("could not read '{s}': {t}", .{ src_path, err });
+        defer allocator.free(buffer);
+        const grids = listGrids(allocator, buffer) catch |err| fatal("could not convert '{s}': {t}", .{ src_path, err });
+        defer allocator.free(grids);
+
+        const first = file.names.items.len;
+        if (names) |list| {
+            var wanted = std.mem.splitScalar(u8, list, ',');
+            while (wanted.next()) |name| {
+                const grid = findGrid(grids, name) orelse {
+                    std.debug.print("The grids of '{s}' are:\n", .{src_path});
+                    for (grids) |grid| std.debug.print("  {s}\n", .{grid.name});
+                    fatal("'{s}' must have exactly one grid named '{s}'", .{ src_path, name });
+                };
+                convertGrid(allocator, grid, &file, format) catch |err| failGrid(src_path, grid.name, err);
+            }
+        } else {
+            for (grids) |grid| convertGrid(allocator, grid, &file, format) catch |err| failGrid(src_path, grid.name, err);
+        }
+        // A frame starts at each grid with the name of the first one.
+        if (!std.mem.eql(u8, file.names.items[first], file.names.items[0])) {
+            fatal("'{s}' starts with grid '{s}', but the first source with '{s}'. All must start with the same one", .{ src_path, file.names.items[first], file.names.items[0] });
+        }
+    }
+    picovdb.addLevels(allocator, jobsOf(&io), &file, max_levels) catch |err| fatal("could not add levels: {t}", .{err});
     try writeFile(io, allocator, dst_path, &file);
+}
+
+fn failGrid(src_path: []const u8, name: []const u8, err: anyerror) noreturn {
+    const hint = switch (err) {
+        error.UnsupportedGridType => ". Only float grids can be converted, and --grids can leave this one out",
+        error.GridTooLarge => ". A file has room for 2^32 values in all of its grids together",
+        else => "",
+    };
+    fatal("could not convert grid '{s}' of '{s}': {t}{s}", .{ name, src_path, err, hint });
 }
 
 fn levelsCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !void {
@@ -283,13 +323,28 @@ fn writeFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, file: *
     std.debug.print("Wrote '{s}', {} bytes\n", .{ path, bytes.len });
 }
 
-/// Adds every grid of a NanoVDB file.
-fn convertNanoVDB(allocator: std.mem.Allocator, buffer: []const u8, file: *picovdb.File, format: picovdb.Format) !void {
+/// A grid of a NanoVDB file. Both slices point into the file.
+const NanoGrid = struct { name: []const u8, bytes: []const u8 };
+
+/// The one grid with a name. Null if there is none, or more than one.
+fn findGrid(grids: []const NanoGrid, name: []const u8) ?NanoGrid {
+    var found: ?NanoGrid = null;
+    for (grids) |grid| {
+        if (!std.mem.eql(u8, grid.name, name)) continue;
+        if (found != null) return null;
+        found = grid;
+    }
+    return found;
+}
+
+/// Lists every grid of a NanoVDB file.
+fn listGrids(allocator: std.mem.Allocator, buffer: []const u8) ![]NanoGrid {
+    var grids: std.ArrayList(NanoGrid) = .empty;
+    defer grids.deinit(allocator);
     var offset: usize = 0;
     // A raw file is only grids.
     if (try readStruct(u64, buffer, 0) == c.PNANOVDB_MAGIC_GRID) {
-        while (offset < buffer.len) offset += try convertGrid(allocator, buffer, offset, null, file, format);
-        return;
+        while (offset < buffer.len) offset += try listGrid(allocator, buffer, offset, null, &grids);
     }
     // Any other file is a series of segments: a header, the metadata and name
     // of each grid, then the grids.
@@ -308,9 +363,23 @@ fn convertNanoVDB(allocator: std.mem.Allocator, buffer: []const u8, file: *picov
             const metadata = try readStruct(NanoVDBFileMetaData, buffer, entry);
             const name = buffer[entry + @sizeOf(NanoVDBFileMetaData) ..][0..metadata.name_size];
             entry += @sizeOf(NanoVDBFileMetaData) + name.len;
-            offset += try convertGrid(allocator, buffer, offset, std.mem.sliceTo(name, 0), file, format);
+            offset += try listGrid(allocator, buffer, offset, std.mem.sliceTo(name, 0), &grids);
         }
     }
+    if (grids.items.len == 0) return error.NoGrids;
+    return grids.toOwnedSlice(allocator);
+}
+
+/// Lists the grid at an offset, and returns its size in the file.
+fn listGrid(allocator: std.mem.Allocator, buffer: []const u8, offset: usize, name: ?[]const u8, grids: *std.ArrayList(NanoGrid)) !usize {
+    const header = try readStruct(c.pnanovdb_grid_t, buffer, offset);
+    if (header.magic != c.PNANOVDB_MAGIC_GRID) return error.InvalidGridMagic;
+    const size = std.math.cast(usize, header.grid_size) orelse return error.FileTooSmall;
+    if (size > buffer.len - offset or size < @sizeOf(c.pnanovdb_grid_t) + @sizeOf(c.pnanovdb_tree_t)) return error.FileTooSmall;
+    const bytes = buffer[offset..][0..size];
+    const own_name = std.mem.sliceTo(bytes[@offsetOf(c.pnanovdb_grid_t, "grid_name")..][0..@sizeOf(@TypeOf(header.grid_name))], 0);
+    try grids.append(allocator, .{ .name = name orelse own_name, .bytes = bytes });
+    return size;
 }
 
 /// Copy a struct out of the file. Grid names have any length, so what follows
@@ -320,23 +389,22 @@ fn readStruct(comptime T: type, buffer: []const u8, offset: usize) !T {
     return std.mem.bytesToValue(T, buffer[offset..][0..@sizeOf(T)]);
 }
 
-/// Adds the grid at an offset, and returns its size in the file.
-fn convertGrid(allocator: std.mem.Allocator, buffer: []const u8, offset: usize, name: ?[]const u8, file: *picovdb.File, format: picovdb.Format) !usize {
-    const header = try readStruct(c.pnanovdb_grid_t, buffer, offset);
-    if (header.magic != c.PNANOVDB_MAGIC_GRID) return error.InvalidGridMagic;
+/// Adds a grid of a NanoVDB file.
+fn convertGrid(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.File, format: picovdb.Format) !void {
+    const header = try readStruct(c.pnanovdb_grid_t, source.bytes, 0);
     if (header.grid_type != c.PNANOVDB_GRID_TYPE_FLOAT) return error.UnsupportedGridType;
-    const size = std.math.cast(usize, header.grid_size) orelse return error.FileTooSmall;
-    if (size > buffer.len - offset or size < @sizeOf(c.pnanovdb_grid_t) + @sizeOf(c.pnanovdb_tree_t)) return error.FileTooSmall;
 
     // The C accessors read the grid as aligned words.
-    const words = try allocator.alloc(u32, size / 4 + 1);
+    const words = try allocator.alloc(u32, source.bytes.len / 4 + 1);
     defer allocator.free(words);
     words[words.len - 1] = 0;
-    @memcpy(std.mem.sliceAsBytes(words)[0..size], buffer[offset..][0..size]);
+    @memcpy(std.mem.sliceAsBytes(words)[0..source.bytes.len], source.bytes);
     const buf: c.pnanovdb_buf_t = .{ .data = words.ptr, .size_in_words = @intCast(words.len) };
 
     const grid: c.pnanovdb_grid_handle_t = .{ .address = .{ .byte_offset = 0 } };
     const root = c.pnanovdb_tree_get_root(buf, c.pnanovdb_grid_get_tree(buf, grid));
+    // Without active voxels the box goes from the largest number to the least,
+    // so it adds nothing to the box around several grids.
     const min = c.pnanovdb_root_get_bbox_min(buf, root);
     const max = c.pnanovdb_root_get_bbox_max(buf, root);
     const background = c.pnanovdb_read_float(buf, c.pnanovdb_root_get_background_address(GRID_TYPE, buf, root));
@@ -348,7 +416,8 @@ fn convertGrid(allocator: std.mem.Allocator, buffer: []const u8, offset: usize, 
         // An integer format needs to know the densest voxel.
         if ((format == .u8 or format == .u16) and header.flags & c.PNANOVDB_GRID_FLAGS_HAS_MIN_MAX == 0) return error.MissingValueRange;
         const densest = c.pnanovdb_read_float(buf, c.pnanovdb_root_get_max_address(GRID_TYPE, buf, root));
-        break :fog .init(.density, format, 0, if (densest > 0) densest else 1, background, 1);
+        // Fog of only zeros gets a tiny range, or it would seem to be the densest of a sequence.
+        break :fog .init(.density, format, 0, if (densest > 0) densest else 1e-6, background, 1);
     } else .distance(format, background / unit);
 
     var converter: Converter = .{
@@ -360,9 +429,7 @@ fn convertGrid(allocator: std.mem.Allocator, buffer: []const u8, offset: usize, 
     };
     c.pnanovdb_readaccessor_init(&converter.nano, root);
     try converter.convertRoot();
-    const own_name = std.mem.sliceTo(std.mem.asBytes(&header.grid_name), 0);
-    try converter.builder.finish(name orelse own_name);
-    return size;
+    try converter.builder.finish(source.name);
 }
 
 const GRID_TYPE = c.PNANOVDB_GRID_TYPE_FLOAT; // convertGrid rejects every other type
@@ -469,6 +536,13 @@ fn readTestFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         error.FileNotFound => error.SkipZigTest,
         else => err,
     };
+}
+
+/// Adds every grid of a NanoVDB file.
+fn convertNanoVDB(allocator: std.mem.Allocator, buffer: []const u8, file: *picovdb.File, format: picovdb.Format) !void {
+    const grids = try listGrids(allocator, buffer);
+    defer allocator.free(grids);
+    for (grids) |grid| try convertGrid(allocator, grid, file, format);
 }
 
 /// Reads a grid of a NanoVDB file with NanoVDB's own accessor.
@@ -685,6 +759,67 @@ test "files with several segments, and segments with several grids" {
         for (names, file.names.items) |expected, name| try std.testing.expectEqualStrings(expected, name);
         const last = &file.grids.items[names.len - 1];
         try expectSameVoxels(allocator, source, &file, last, null, halfStep(.u8, last.outside - last.inside));
+    }
+
+    // Only the grids that are picked have to be floats, and to have a name of their own.
+    const grids = try listGrids(allocator, buffer.items);
+    defer allocator.free(grids);
+    const second: TestGrid = .{ .offset = grids[1].bytes.ptr - buffer.items.ptr };
+    second.field(buffer.items, "grid_type").* = c.PNANOVDB_GRID_TYPE_VEC3F;
+    var file: picovdb.File = .{};
+    defer file.deinit(allocator);
+    for ([_][]const u8{ "third", "ab" }, 1..) |name, count| {
+        try convertGrid(allocator, findGrid(grids, name).?, &file, .u8);
+        try std.testing.expectEqual(count, file.names.items.len);
+        try std.testing.expectEqualStrings(name, file.names.items[count - 1]);
+    }
+    try std.testing.expectError(error.UnsupportedGridType, convertGrid(allocator, findGrid(grids, "second").?, &file, .u8));
+    try std.testing.expectEqual(null, findGrid(grids, "fourth"));
+    const same = try listGrids(allocator, raw);
+    defer allocator.free(same);
+    try std.testing.expectEqual(null, findGrid(same, "ls_sphere"));
+}
+
+test "a grid without voxels converts in every format" {
+    const allocator = std.testing.allocator;
+    const jobs = jobsOf(&std.testing.io);
+    // NanoVDB writes a root without tiles. The background and the range are 0.
+    const Empty = extern struct { grid: c.pnanovdb_grid_t, tree: c.pnanovdb_tree_t, root: c.pnanovdb_root_t, values: [8]u32 };
+    var empty = std.mem.zeroes(Empty);
+    empty.grid.magic = c.PNANOVDB_MAGIC_GRID;
+    empty.grid.grid_size = @sizeOf(Empty);
+    empty.grid.flags = c.PNANOVDB_GRID_FLAGS_HAS_MIN_MAX;
+    empty.grid.grid_class = c.PNANOVDB_GRID_CLASS_FOG_VOLUME;
+    empty.grid.grid_type = c.PNANOVDB_GRID_TYPE_FLOAT;
+    // The name fills its field. A raw file has no other.
+    const name = "flame" ++ @as([250]u8, @splat('-'));
+    @memcpy(std.mem.asBytes(&empty.grid.grid_name)[0..name.len], name);
+    empty.tree.node_offset_root = @sizeOf(c.pnanovdb_tree_t);
+    const least = std.math.minInt(i32);
+    const largest = std.math.maxInt(i32);
+    empty.root.bbox_min = .{ .x = largest, .y = largest, .z = largest };
+    empty.root.bbox_max = .{ .x = least, .y = least, .z = least };
+
+    for ([_]picovdb.Format{ .u8, .u16, .f16, .f32 }) |format| {
+        var file: picovdb.File = .{};
+        defer file.deinit(allocator);
+        for (0..2) |_| try convertNanoVDB(allocator, std.mem.asBytes(&empty), &file, format);
+        try picovdb.addLevels(allocator, jobs, &file, 4);
+        const bytes = try picovdb.encode(allocator, jobs, &file, .gzip);
+        defer allocator.free(bytes);
+        var read = try picovdb.decode(allocator, bytes);
+        defer read.deinit(allocator);
+        try std.testing.expectEqual(2, read.grids.items.len);
+        for (read.grids.items, read.names.items) |*grid, own_name| {
+            try std.testing.expectEqualStrings(name, own_name);
+            try std.testing.expectEqual(0, grid.upper_count);
+            try std.testing.expectEqual([3]i32{ largest, largest, largest }, grid.bounds_min);
+            try std.testing.expectEqual([3]i32{ least, least, least }, grid.bounds_max);
+            try std.testing.expect(grid.value_scale > 0);
+            if (format == .u8) try std.testing.expect(grid.value_scale * 255 < 1e-5);
+            var accessor: picovdb.Accessor = .init(&read, grid);
+            try std.testing.expectEqual(0, accessor.getValue(.{ 1, 2, 3 }));
+        }
     }
 }
 
