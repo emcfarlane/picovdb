@@ -2,7 +2,8 @@
 // they are edited.
 import { expect, test } from 'bun:test';
 import { ARRAYS, Editor, type Dab, type Model, type Vec3 } from './edit.ts';
-import { around, ballField, capsuleField, checkField, hasWebGPU, mulberry32, requestDevice, traceRays, uploadFile, wasm, type Field, type Ray } from './gpu/test_util.ts';
+import { around, ballField, capsuleField, checkField, hasWebGPU, mulberry32, requestDevice, traceFile, traceRays, wasm, type Field, type Ray } from './gpu/test_util.ts';
+import { PicoVDBTextures } from './gpu/textures.ts';
 import { decodePicoVDB, gridType } from './picovdb.ts';
 
 const gpu = await hasWebGPU();
@@ -77,21 +78,24 @@ test.skipIf(!gpu || !wasm)('shaders draw a model while it is edited', async () =
       if (kind === 'undo') expect(model.undo()).toBe(true);
       else if (kind === 'redo') expect(model.redo()).toBe(true);
       else model.stroke({ kind, color: [0, 0.2, random(), 1] }, [0, 1, 2].map(() => ({ from: point(40), to: point(40), radius: 6 + random() * 8 })));
-      const drawn = await traceRays(device, mirror.follow(model), rays);
-      const saved = await traceRays(device, uploadFile(device, await decodePicoVDB(editor.save({ '': model }, { maxLevels: 0 }))), rays);
+      const buffers = mirror.follow(model);
+      const textures = new PicoVDBTextures(device, buffers);
+      textures.updateModel(model, []);
+      const drawn = await traceRays(device, buffers, textures, rays);
+      textures.destroy();
+      const saved = await traceFile(device, await decodePicoVDB(editor.save({ '': model }, { maxLevels: 0 })), rays);
       expect(drawn).toEqual(saved);
       let others = 0;
       for (const [i, hit] of drawn.entries()) {
-        // A ray that only just touches the surface may miss it in one of them.
+        // A ray that only just touches the surface may miss it in one of them. One that
+        // starts inside stops where it enters a cell with a surface, which can be another cell.
         const found = model.trace(rays[i].origin, rays[i].dir, { maxDistance: rays[i].tmax });
-        if (found === null || hit.distance <= 0 || Math.abs(found.distance - hit.distance) > 0.01) {
-          if (found !== null || hit.distance > 0) others++;
-          continue;
-        }
+        if (found === null && hit.distance < 0) continue;
         const length = Math.hypot(...hit.normal);
-        expect(hit.normal.reduce((sum, v, axis) => sum + (v / length) * found.normal[axis], 0)).toBeGreaterThan(0.99);
+        const facing = found?.normal.reduce((sum, v, axis) => sum + (v * hit.normal[axis]) / length, 0) ?? 0;
+        if (!(facing > 0.99) || Math.abs(found!.distance - hit.distance) > 0.01) others++;
       }
-      expect(others).toBeLessThan(5);
+      expect(others).toBeLessThan(rays.length / 50);
       hits += drawn.filter((hit) => hit.distance > 0).length;
       if (kind === 'undo') {
         // The leaves are written again. The values never went away.

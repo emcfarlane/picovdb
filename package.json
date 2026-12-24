@@ -10,7 +10,8 @@
     "./kernels": "./ts/gpu/fill.ts",
     "./wasm": "./ts/wasm.ts",
     "./shaders": "./ts/shaders.ts",
-    "./stream": "./ts/stream.ts"
+    "./stream": "./ts/stream.ts",
+    "./textures": "./ts/gpu/textures.ts"
   },
   "scripts": {
     "check": "tsc",

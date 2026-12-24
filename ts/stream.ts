@@ -2,15 +2,17 @@
 // its distance, into GPU buffers of a fixed size.
 //
 //   const stream = await PicoVDBStream.open(device, 'dragon.pvdb', { budget: 64 << 20 });
-//   // Bind stream.buffers once. They stay the same.
+//   // Bind stream.buffers and stream.textures once. They stay the same.
 //   // Before each frame, or whenever the camera moves:
 //   stream.update([{ eye, spread: pixelRadius, planes: frustumPlanes(clipFromVoxel) }]);
 //
 // The coarsest level of every grid is always there. A ray that comes to a
 // region that isn't loaded crosses it in the next coarser level, so there is
-// something to draw at any time. picovdbTrace of the shader library does that,
-// and it picks a level by the same rule as this file.
+// something to draw at any time. picovdbTrace does that, and it picks a level by the
+// same rule as this file.
 
+import { Kind } from './gen/gpu.ts';
+import { BRICK_BYTES, PAGE_BYTES, PicoVDBTextures } from './gpu/textures.ts';
 import { createStorage, uploadBuffer } from './gpu/device.ts';
 import { LEAF_U32, LOWER_U32, NONE, PicoVDBReader, UPPER_U32, VALUES_START, gridBytes, unloadedLower, urlRange, type PicoVDBGrid, type ReadRange } from './picovdb.ts';
 
@@ -30,7 +32,12 @@ export interface View {
 }
 
 export interface StreamOptions {
-  /** Bytes of GPU memory for leaves and values, which are nearly all of a file. The default is 256 MB. */
+  /**
+   * Bytes of GPU memory for the leaves, their values, and the textures, which are nearly all
+   * that a file takes. The default is 256 MB. The textures are rounded up to whole rows and
+   * slices, and need a buffer to make them with. That is up to 21 MB on top of the budget, and
+   * more if it has room for over 16,384 regions.
+   */
   budget?: number;
   /** Options for the requests to a URL. */
   request?: RequestInit;
@@ -94,11 +101,13 @@ export class Pool {
   }
 }
 
-/** Where a region is in the pools, in leaves and in words of values. */
-interface Room {
-  leaves: Run;
-  words: Run;
-}
+/**
+ * What a region needs room for, and how many bytes one of each takes. Words are of values and
+ * colors. Pages and bricks are of the textures, which only distance grids have.
+ */
+const ITEM_BYTES = { leaves: LEAF_U32 * 4, words: 4, pages: PAGE_BYTES, bricks: BRICK_BYTES };
+type PoolName = keyof typeof ITEM_BYTES;
+const POOLS = Object.keys(ITEM_BYTES) as PoolName[];
 
 /** A cube of a grid that views may see. */
 interface Cube {
@@ -113,10 +122,11 @@ interface Cube {
 /** A region of the file and what is known of it here. */
 interface Entry extends Cube {
   index: number;
-  leaves: number;
-  words: number;
+  /** How many items it needs from each pool. */
+  needs: Record<PoolName, number>;
+  /** Where they are, or null when it has no room. */
+  room: Record<PoolName, Run> | null;
   state: 'absent' | 'loading' | 'loaded';
-  room: Room | null;
   /**
    * What to keep. In view it is how many pixels wide the voxels of the next
    * coarser level are, which is what shows without this region. It is over 1.
@@ -141,16 +151,17 @@ export class PicoVDBStream {
   readonly names: string[];
   /** The records of the grids. */
   readonly grids: PicoVDBGrid[];
-  /** The arrays that shaders bind. They stay the same until destroy. */
+  /** The arrays that shaders bind, in the order of their bindings. They stay the same until destroy. */
   readonly buffers: { grids: GPUBuffer; roots: GPUBuffer; uppers: GPUBuffer; lowers: GPUBuffer; leaves: GPUBuffer; values: GPUBuffer };
+  /** The textures that shaders bind to trace surfaces. They stay the same too. */
+  readonly textures: PicoVDBTextures;
   private readonly reader: PicoVDBReader;
   private readonly options: StreamOptions;
   private readonly entries: Entry[];
   /** The nodes whose regions come and go: all but those of the coarsest levels. */
   private readonly nodes: Node[];
   private readonly loaded = new Set<Entry>();
-  private readonly leafPool: Pool;
-  private readonly wordPool: Pool;
+  private readonly pools: Record<PoolName, Pool>;
   /** In view when update last ran, the highest score first. */
   private visible: Entry[] = [];
   private readonly requests = new Set<Promise<void>>();
@@ -189,14 +200,19 @@ export class PicoVDBStream {
     });
     this.entries = reader.regions.map((region, index) => {
       const { grid, scale } = place[region.grid];
+      const hasTextures = Kind.cases[this.grids[region.grid].kind] === 'distance';
       return {
         index,
         grid,
         scale,
         origin: region.origin.map((v) => v * scale),
         size: 128 * scale,
-        leaves: region.leaves,
-        words: Math.ceil((region.values * reader.valueSize(region.grid)) / 4) + (reader.isPainted(region.grid) ? region.surface : 0),
+        needs: {
+          leaves: region.leaves,
+          words: Math.ceil((region.values * reader.valueSize(region.grid)) / 4) + (reader.isPainted(region.grid) ? region.surface : 0),
+          pages: hasTextures ? 1 : 0,
+          bricks: hasTextures ? region.leaves : 0,
+        },
         state: 'absent',
         room: null,
         score: this.grids[region.grid].coarser === NONE ? Infinity : -Infinity,
@@ -227,24 +243,25 @@ export class PicoVDBStream {
     reader.regions.forEach((region, i) => lowers.set(unloadedLower(region), i * LOWER_U32));
 
     // Split the budget as the file needs it, and don't take more than all of it.
-    const leafBytes = this.entries.reduce((n, entry) => n + entry.leaves, 0) * LEAF_U32 * 4;
-    const wordBytes = this.entries.reduce((n, entry) => n + entry.words, 0) * 4;
-    const part = Math.min(1, (options.budget ?? 256 << 20) / (leafBytes + wordBytes));
+    const needs = mapPools((name) => this.entries.reduce((n, entry) => n + entry.needs[name], 0));
+    const share = Math.min(1, (options.budget ?? 256 << 20) / POOLS.reduce((n, name) => n + needs[name] * ITEM_BYTES[name], 0));
+    const capacity = mapPools((name) => Math.floor(needs[name] * share));
     const limit = device.limits.maxStorageBufferBindingSize;
-    const leaves = Math.floor(Math.min(leafBytes * part, limit) / (LEAF_U32 * 4));
-    const poolWords = Math.floor(Math.min(wordBytes * part, limit - words * 4) / 4);
-    this.leafPool = new Pool(0, leaves);
-    this.wordPool = new Pool(words, poolWords);
+    capacity.leaves = Math.min(capacity.leaves, Math.floor(limit / ITEM_BYTES.leaves));
+    capacity.words = Math.min(capacity.words, Math.floor(limit / 4) - words);
+    capacity.bricks = Math.min(capacity.bricks, capacity.leaves);
+    this.pools = mapPools((name) => new Pool(name === 'words' ? words : 0, capacity[name]));
 
     this.buffers = {
       grids: uploadBuffer(device, gridBytes(this.grids), 'picovdb grids'),
       roots: uploadBuffer(device, reader.roots(), 'picovdb roots'),
       uppers: uploadBuffer(device, uppers, 'picovdb uppers'),
       lowers: uploadBuffer(device, lowers, 'picovdb lowers'),
-      leaves: createStorage(device, leaves * LEAF_U32 * 4, 'picovdb leaves'),
-      values: createStorage(device, (words + poolWords) * 4, 'picovdb values'),
+      leaves: createStorage(device, capacity.leaves * ITEM_BYTES.leaves, 'picovdb leaves'),
+      values: createStorage(device, (words + capacity.words) * 4, 'picovdb values'),
     };
     constants.forEach((bytes, i) => device.queue.writeBuffer(this.buffers.values, starts[i] * 4, bytes));
+    this.textures = new PicoVDBTextures(device, Object.values(this.buffers), capacity);
   }
 
   /** How many regions are in view and not loaded yet. */
@@ -290,9 +307,11 @@ export class PicoVDBStream {
     while (this.requests.size > 0) await Promise.all(this.requests);
   }
 
+  /** Frees the buffers and the textures. */
   destroy(): void {
     this.isDestroyed = true;
     for (const buffer of Object.values(this.buffers)) buffer.destroy();
+    this.textures.destroy();
   }
 
   private requestVisible(): void {
@@ -338,13 +357,12 @@ export class PicoVDBStream {
   private makeRoom(entry: Entry): boolean {
     let victims: Entry[] | null = null;
     for (;;) {
-      const leaves = this.leafPool.take(entry.leaves);
-      const words = leaves && this.wordPool.take(entry.words);
-      if (leaves && words) {
-        entry.room = { leaves, words };
+      const runs = mapPools((name) => this.pools[name].take(entry.needs[name]));
+      if (POOLS.every((name) => runs[name])) {
+        entry.room = runs as Record<PoolName, Run>;
         return true;
       }
-      if (leaves) this.leafPool.give(leaves);
+      for (const name of POOLS) if (runs[name]) this.pools[name].give(runs[name]);
       victims ??= [...this.loaded].filter(({ score }) => score * (score > 0 ? TAKEOVER : 1) < entry.score).sort((a, b) => b.score - a.score);
       const victim = victims.pop();
       if (!victim) return false;
@@ -353,8 +371,7 @@ export class PicoVDBStream {
   }
 
   private freeRoom(entry: Entry): void {
-    this.leafPool.give(entry.room!.leaves);
-    this.wordPool.give(entry.room!.words);
+    for (const name of POOLS) this.pools[name].give(entry.room![name]);
     entry.room = null;
     entry.state = 'absent';
     this.loaded.delete(entry);
@@ -363,6 +380,14 @@ export class PicoVDBStream {
   private unload(entry: Entry): void {
     this.device.queue.writeBuffer(this.buffers.lowers, entry.index * LOWER_U32 * 4, unloadedLower(this.reader.regions[entry.index]));
     this.freeRoom(entry);
+    this.updateTextures(entry);
+  }
+
+  /** Makes the textures again after a region was loaded or unloaded. */
+  private updateTextures({ index, needs, room }: Entry): void {
+    if (needs.pages === 0) return;
+    const { grid, origin } = this.reader.regions[index];
+    this.textures.update([{ grid, origin, lower: index, leafStart: room?.leaves.start ?? 0, leafCount: needs.leaves, page: room?.pages.start ?? null, brickStart: room?.bricks.start ?? 0 }]);
   }
 
   /** Fetches regions into the room that they have. */
@@ -389,9 +414,15 @@ export class PicoVDBStream {
       queue.writeBuffer(this.buffers.lowers, entry.index * LOWER_U32 * 4, lower);
       entry.state = 'loaded';
       this.loaded.add(entry);
+      this.updateTextures(entry);
       entry.failures = 0;
     });
   }
+}
+
+/** A record with a value for each pool. */
+function mapPools<T>(of: (name: PoolName) => T): Record<PoolName, T> {
+  return { leaves: of('leaves'), words: of('words'), pages: of('pages'), bricks: of('bricks') };
 }
 
 /** The highest score of a cube in the views of its grid. */

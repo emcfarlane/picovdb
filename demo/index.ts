@@ -4,6 +4,7 @@ import ComputeShader from "./compute.wgsl" with { type: "text" };
 import { picovdbWgsl as PicoVDBShader } from "../ts/shaders.ts";
 import { ARRAYS, Editor, box, capsule, color, cylinder, shape, sphere, triplanar, type Model } from '../ts/edit.ts';
 import { Grid } from '../ts/gen/gpu.ts';
+import { PicoVDBTextures } from '../ts/gpu/textures.ts';
 import { FillKernels } from '../ts/gpu/fill.ts';
 import { Reader } from '../ts/laze.ts';
 import { PicoVDBStream, frustumPlanes } from '../ts/stream.ts';
@@ -168,9 +169,10 @@ let currentModelConfig: ModelConfig = models[0];
 let stream: PicoVDBStream | null = null;
 /** Frees what is rendered. */
 let freeScene = () => {};
-/** The model from the modelling console, while it is what is rendered, and its arrays. */
+/** The model from the modelling console, while it is what is rendered, and its arrays and textures. */
 let model: Model | null = null;
 let modelBuffers: GPUBuffer[] = [];
+let modelTextures: PicoVDBTextures | null = null;
 /** Where that is edited. Each loaded model gets another one, so the memory of the last goes. */
 let editor: Editor | null = null;
 /** Counts scene changes, so a slow one that has been superseded is dropped. */
@@ -261,15 +263,15 @@ function upload(label: string, bytes: Uint8Array<ArrayBuffer> | Uint32Array<Arra
   return buffer;
 }
 
-// Renders the first grids of these arrays from now on, in place of the scene before.
-function setScene(arrays: GPUBuffer[], gridCount: number, free: () => void) {
+// Renders the first grids of these arrays and textures from now on, in place of the scene before.
+function setScene(arrays: GPUBuffer[], textures: PicoVDBTextures, gridCount: number, free: () => void) {
   freeScene();
   freeScene = free;
   createObjects(gridCount);
   dataBindGroup = device.createBindGroup({
     label: 'Data bind group',
     layout: dataBindGroupLayout,
-    entries: arrays.map((buffer, binding) => ({ binding, resource: { buffer } })),
+    entries: [...arrays.map((buffer) => ({ buffer })), textures.leaps.createView(), textures.bricks.createView(), textures.sampler].map((resource, binding) => ({ binding, resource })),
   });
 }
 
@@ -291,7 +293,13 @@ function showStream(name: string, { grids, status }: PicoVDBStream) {
 function showModel(shown: Model) {
   shown.takeChanges(); // they are in the arrays
   const buffers = ARRAYS.map((name, array) => upload(`PicoVDB ${name}`, shown.array(array)));
-  setScene(buffers, 1, () => buffers.forEach((buffer) => buffer.destroy()));
+  const textures = new PicoVDBTextures(device, buffers);
+  textures.updateModel(shown, shown.takeChangedRegions());
+  setScene(buffers, textures, 1, () => {
+    buffers.forEach((buffer) => buffer.destroy());
+    textures.destroy();
+  });
+  modelTextures = textures;
   stream = null;
   model = shown;
   modelBuffers = buffers;
@@ -299,7 +307,7 @@ function showModel(shown: Model) {
 }
 
 function showModelInfo(shown: Model) {
-  const bytes = modelBuffers.reduce((sum, { size }) => sum + size, 0);
+  const bytes = modelBuffers.reduce((sum, { size }) => sum + size, modelTextures!.size);
   showInfo('Edited', Grid.read(new Reader(shown.array(0)), 0), `Memory: ${megabytes(bytes)} MB`);
 }
 
@@ -311,6 +319,7 @@ function updateModel() {
   if (changes.length === 0) return;
   if (changes.some(({ array, size }) => modelBuffers[array]?.size !== size)) return showModel(model); // one grew
   for (const { array, offset, bytes } of changes) device.queue.writeBuffer(modelBuffers[array], offset, bytes);
+  modelTextures!.updateModel(model, model.takeChangedRegions());
   showModelInfo(model);
 }
 
@@ -337,7 +346,7 @@ async function loadModel(config: ModelConfig) {
     return;
   }
   currentModelConfig = config;
-  setScene(Object.values(opened.buffers), opened.names.length, () => opened.destroy());
+  setScene(Object.values(opened.buffers), opened.textures, opened.names.length, () => opened.destroy());
   stream = opened;
   model = null;
   editor = null;
@@ -556,6 +565,9 @@ const dataBindGroupLayout = device.createBindGroupLayout({
     { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
     { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
     { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+    { binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'uint', viewDimension: '3d' } },
+    { binding: 7, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float', viewDimension: '3d' } },
+    { binding: 8, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
   ]
 });
 

@@ -1,0 +1,193 @@
+// Compares the texels of the leaps and bricks with the arrays, and rays through them with
+// Model.trace, which reads the arrays.
+import { expect, test } from 'bun:test';
+import { ARRAYS, Editor, box, sphere, type Model, type Vec3 } from '../edit.ts';
+import { LEAF_U32, LOWER_U32, type PicoVDBFile } from '../picovdb.ts';
+import { PicoVDBTextures, regionsOf } from './textures.ts';
+import { createStorage, uploadBuffer } from './device.ts';
+import { asFog, countStale, hasWebGPU, joinFiles, makeFile, mulberry32, pageTexel, readTexture, requestDevice, traceFile, traceRays, uploadFile, wasm, type Ray } from './test_util.ts';
+
+const gpu = wasm && (await hasWebGPU());
+const LEAP_SIZES = [1, 2, 3, 4, 6, 8, 12, 16];
+
+const hasSurface = (file: PicoVDBFile, leaf: number) => Array.from({ length: 16 }, (_, i) => leaf * LEAF_U32 + 4 + i * 3).some((at) => file.leaves[at] & file.leaves[at + 1]);
+
+/** Traces rays through a model on the GPU. Returns the distance of each hit, or -1. */
+async function draw(device: GPUDevice, model: Model, rays: Ray[]): Promise<number[]> {
+  const buffers = ARRAYS.map((_, array) => uploadBuffer(device, model.array(array).slice()));
+  const textures = new PicoVDBTextures(device, buffers);
+  textures.updateModel(model, []);
+  return (await traceRays(device, buffers, textures, rays)).map(({ distance }) => distance);
+}
+
+/**
+ * Checks that rays hit where Model.trace does. A few only just touch something and may differ, so
+ * each pair is a distance, and the share of the rays that may be off by more than that.
+ */
+async function checkRays(device: GPUDevice, model: Model, rays: Ray[], shares: [number, number][] = [[0.1, 0.001], [0.01, 0.01]]): Promise<void> {
+  const drawn = await draw(device, model, rays);
+  const errors = drawn.map((distance, i) => {
+    const { origin, dir } = rays[i];
+    const hit = model.trace(origin, dir);
+    // The shader counts distances in lengths of the direction.
+    return [i, distance, hit ? hit.distance / Math.hypot(...dir) : -1];
+  });
+  for (const [within, share] of shares) {
+    const wrong = errors.filter(([, distance, expected]) => Math.abs(distance - expected) > within);
+    if (wrong.length > rays.length * share) throw new Error(`${wrong.length} of ${rays.length} rays differ by over ${within}: ${JSON.stringify(wrong.slice(0, 5))}`);
+  }
+}
+
+const random = mulberry32(12);
+const unit = (v: Vec3): Vec3 => v.map((c) => c / Math.hypot(...v)) as Vec3;
+/** From somewhere around a point to somewhere near it. */
+const randomRays = (count: number, c: Vec3, r: number): Ray[] => Array.from({ length: count }, () => {
+  const from = unit([random() - 0.5, random() - 0.5, random() - 0.5]).map((v, a) => c[a] + v * r * 3) as Vec3;
+  const to = c.map((v) => v + (random() - 0.5) * 2 * r);
+  return { origin: from, dir: unit(to.map((v, a) => v - from[a]) as Vec3), tmin: 0, tmax: 1e5 };
+});
+
+/** Solids across several regions and upper nodes. The faces are off the voxels, as samples of 8 bits don't tell on which side a ray is that lies in a face. */
+const solids = (model: Model) => model.union(sphere([0, 0, 0], 70)).union(box([130.4, 20, -29.6], [40, 12.3, 50]));
+
+test.skipIf(!gpu)('leaps are as long as they can be, and lead to the leaves', async () => {
+  const device = await requestDevice();
+  const file = await makeFile(solids);
+  expect(file.lowers.length / LOWER_U32).toBeGreaterThan(8);
+  const textures = PicoVDBTextures.fromFile(device, uploadFile(device, file), file);
+  const texels = await readTexture(device, textures.leaps, 4);
+  const wrong: string[] = [];
+  for (const { lower } of regionsOf(file)) {
+    const page = texels.at(...pageTexel(lower >> 12, lower & 4095));
+    const leaves = new Map<number, number>();
+    for (let leaf = 0; leaf < file.leaves.length / LEAF_U32; leaf++) {
+      if (file.leaves[leaf * LEAF_U32 + 1] === lower && hasSurface(file, leaf)) leaves.set(file.leaves[leaf * LEAF_U32 + 3], leaf);
+    }
+    for (let slot = 0; slot < 4096; slot++) {
+      const s = [slot >> 8, (slot >> 4) & 15, slot & 15];
+      const entry = texels.at(...pageTexel(page, slot));
+      let expected = leaves.has(slot) ? (0x80000000 | leaves.get(slot)!) >>> 0 : 0;
+      for (let octant = 0; octant < 8 && !leaves.has(slot); octant++) {
+        const isFree = (size: number) => {
+          const lo = s.map((v, a) => (octant & (4 >> a) ? v : v - size + 1));
+          if (lo.some((v) => v < 0 || v + size > 16)) return false;
+          return ![...leaves.keys()].some((leaf) => [leaf >> 8, (leaf >> 4) & 15, leaf & 15].every((v, a) => v >= lo[a] && v < lo[a] + size));
+        };
+        expected |= LEAP_SIZES.findLastIndex(isFree) << (octant * 3);
+      }
+      if (entry !== expected) wrong.push(`region ${lower} slot ${s}: ${entry.toString(16)}, not ${expected.toString(16)}`);
+    }
+  }
+  expect(wrong.slice(0, 5)).toEqual([]);
+});
+
+test.skipIf(!gpu)('fog takes no room in the textures', async () => {
+  const device = await requestDevice();
+  const [solid, other] = [await makeFile(solids), await makeFile((model) => model.union(sphere([300, 0, 0], 50)))];
+  const make = (file: PicoVDBFile) => PicoVDBTextures.fromFile(device, uploadFile(device, file), file);
+  const { size } = make(solid);
+  expect(make(joinFiles(asFog(other), solid)).size).toBe(size);
+  expect(make(asFog(other)).size).toBeLessThan(20_000);
+  // Behind the fog, whose nodes are the first.
+  const [hit] = await traceFile(device, joinFiles(asFog(other), solid), [{ grid: 1, origin: [-200, 0.3, 0.3], dir: [1, 0, 0], tmin: 0, tmax: 1e5 }]);
+  expect(hit.distance).toBeCloseTo(130, 1);
+});
+
+test.skipIf(!gpu)('rays hit where Model.trace does', async () => {
+  const device = await requestDevice();
+  using model = (await Editor.load()).create();
+  solids(model);
+  const rays = randomRays(20_000, [40, 0, 0], 120);
+  await checkRays(device, model, rays);
+  // A direction of any length.
+  for (const length of [0.1, 4]) {
+    const scaled = rays.slice(0, 5000).map((ray) => ({ ...ray, dir: ray.dir.map((v) => v * length) as Vec3 }));
+    await checkRays(device, model, scaled, [[0.1 / length, 0.001], [0.01 / length, 0.01]]);
+  }
+  // From a little above the surface where the others hit, as shadow rays, and from inside of it.
+  for (const [above, within, share] of [[0.005, 0.3, 0.005], [-0.3, 2, 0.015]]) {
+    const leaving = rays.flatMap(({ origin, dir }): Ray[] => {
+      const hit = model.trace(origin, dir);
+      if (!hit) return [];
+      return [{ origin: origin.map((v, a) => v + dir[a] * hit.distance + hit.normal[a] * above) as Vec3, dir: unit(hit.normal.map((v) => v + (random() - 0.5) * 3) as Vec3), tmin: 0, tmax: 1e5 }];
+    });
+    expect(leaving.length).toBeGreaterThan(4000);
+    await checkRays(device, model, leaving, [[within, share]]);
+  }
+  // Along the axes, on the sides of voxels and slots.
+  const axes = Array.from({ length: 6000 }, (_, i): Ray => {
+    const dir = [0, 0, 0];
+    dir[i % 3] = i % 2 ? 1 : -1;
+    const origin = [40, 0, 0].map((v, a) => (dir[a] ? v - dir[a] * 300 : v + Math.round((random() - 0.5) * 240) + 0.001));
+    return { origin: origin as Vec3, dir: dir as Vec3, tmin: 0, tmax: 1e5 };
+  });
+  await checkRays(device, model, axes);
+  // Rays that aren't numbers end.
+  const lost: Ray[] = [{ origin: [NaN, 0, 0], dir: [1, 0, 0], tmin: 0, tmax: 1 }, { origin: [-200, 0, 0], dir: [NaN, 0, 0], tmin: 0, tmax: 1e5 }];
+  for (const hit of await traceFile(device, await makeFile(solids), lost)) expect(hit.steps).toBeLessThan(100);
+}, 60_000);
+
+test.skipIf(!gpu)('rays from inside of a solid hit where they leave it', async () => {
+  // The faces are at 104.1, just after the side of a slot. The slots before it have no surface.
+  const file = await makeFile((model) => model.union(box([64.1, 64.1, 64.1], [40, 40, 40])));
+  const rays = randomRays(10_000, [64, 64, 64], 5);
+  const hits = await traceFile(await requestDevice(), file, rays);
+  hits.forEach(({ distance }, i) => {
+    const exact = Math.min(...rays[i].dir.map((d, a) => (64.1 + Math.sign(d) * 40 - rays[i].origin[a]) / d));
+    expect(Math.abs(distance - exact)).toBeLessThan(2); // it is enough to come to the cell of the face
+  });
+});
+
+test.skipIf(!gpu)('rays hit what is thinner than a voxel', async () => {
+  const file = await makeFile((model) => model.union(box([64, 100.3, 64], [40, 0.35, 40])));
+  const rays = Array.from({ length: 10_000 }, (): Ray => ({ origin: [64 + (random() - 0.5) * 60, 160, 64 + (random() - 0.5) * 60], dir: unit([(random() - 0.5) * 0.2, -1, (random() - 0.5) * 0.2]), tmin: 0, tmax: 1e5 }));
+  const hits = await traceFile(await requestDevice(), file, rays);
+  expect(hits.filter(({ distance }) => distance >= 0).length).toBeGreaterThan(rays.length * 0.999);
+});
+
+test.skipIf(!gpu)('rays that skim a ball from just above it do not hit it', async () => {
+  const file = await makeFile((model) => model.union(sphere([0, 0, 0], 70)));
+  const rays = Array.from({ length: 20_000 }, (): Ray => {
+    const n = unit([random() - 0.5, random() - 0.5, random() - 0.5]);
+    const other = unit([random() - 0.5, random() - 0.5, random() - 0.5]);
+    const along = other.map((v, a) => v - n[a] * other.reduce((sum, w, b) => sum + w * n[b], 0)) as Vec3;
+    return { origin: n.map((v) => v * 70.005) as Vec3, dir: unit(unit(along).map((v, a) => v + n[a] * 0.02) as Vec3), tmin: 0, tmax: 1e5 };
+  });
+  const hits = await traceFile(await requestDevice(), file, rays);
+  expect(hits.filter(({ distance }) => distance >= 0).length).toBeLessThan(rays.length * 0.01);
+});
+
+test.skipIf(!gpu)('a model with room for more nodes shows all of its regions', async () => {
+  const device = await requestDevice();
+  const editor = await Editor.load();
+  using made = editor.create().union(sphere([21.3, 20, 20], 10));
+  using model = editor.open(editor.save({ '': made }, { maxLevels: 0 }));
+  expect(model.array(3).length / (LOWER_U32 * 4)).toBeGreaterThan(1);
+  const [distance] = await draw(device, model, [{ origin: [-80, 20, 20], dir: [1, 0, 0], tmin: 0, tmax: 1e5 }]);
+  expect(distance).toBeCloseTo(91.3, 1);
+});
+
+test.skipIf(!gpu)('the textures follow the edits of a model', async () => {
+  const device = await requestDevice();
+  const editor = await Editor.load();
+  using model = editor.create().union(sphere([0, 0, 0], 60));
+  // With room for all that the edits add, so that nodes and leaves move in the same textures.
+  const buffers = ARRAYS.map((name, array) => createStorage(device, Math.max(model.array(array).length * 16, (LOWER_U32 * 4) << 6), name));
+  const textures = new PicoVDBTextures(device, [...buffers, createStorage(device, 4, 'channel')]);
+  let moves = 0; // of lower nodes in their array
+  const places = new Map<string, number>();
+  const point = (reach: number) => [0, 0, 0].map(() => (random() - 0.5) * reach) as Vec3;
+  for (let step = 0; step < 20; step++) {
+    model.endStroke();
+    if (step % 6 === 5) model.undo();
+    else if (step > 0) model.stroke({ kind: (['add', 'carve', 'smooth', 'move', 'add'] as const)[step % 5] }, [{ from: point(200), to: point(step % 2 ? 200 : 700), radius: 6 + random() * 20 }]);
+    for (const { array, offset, bytes } of model.takeChanges()) if (array < ARRAYS.length) device.queue.writeBuffer(buffers[array], offset, bytes);
+    textures.updateModel(model, model.takeChangedRegions());
+    const words = (array: number) => new Uint32Array(model.array(array).slice().buffer);
+    const regions = regionsOf({ grids: [{ upperStart: 0, upperCount: 99 }], roots: words(1), lowers: words(3) });
+    moves += regions.filter(({ origin, lower }) => (places.get(String(origin)) ?? lower) !== lower).length;
+    regions.forEach(({ origin, lower }) => places.set(String(origin), lower));
+    expect([step, await countStale(device, textures, buffers, regions)]).toEqual([step, 0]);
+  }
+  expect(moves).toBeGreaterThan(10);
+}, 60_000);

@@ -166,6 +166,15 @@ const buffers = arrays.map((array) => {
 });
 ```
 
+To find surfaces, rays also need two textures. The GPU makes them from the buffers. They take at
+least 729 bytes for each leaf and 16 KB for each region:
+
+```ts
+import { PicoVDBTextures } from '@emcfarlane/picovdb/textures';
+
+const { leaps, bricks, sampler } = PicoVDBTextures.fromFile(device, buffers, file);
+```
+
 Then trace rays in a shader. Put `picovdbWgsl` from `@emcfarlane/picovdb/shaders` before
 your code:
 
@@ -176,6 +185,9 @@ your code:
 @group(0) @binding(5) var<storage> picovdb_lowers: array<PicoVDBLower>;
 @group(0) @binding(6) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
 @group(0) @binding(7) var<storage> picovdb_buffer: array<u32>;
+@group(0) @binding(8) var picovdb_leaps: texture_3d<u32>;
+@group(0) @binding(9) var picovdb_bricks: texture_3d<f32>;
+@group(0) @binding(10) var picovdb_sampler: sampler;
 
 // The light from the first grid of the file. All sizes are in voxels. The model is between
 // boundsMin and boundsMax of file.grids[0]. spread is how much wider a pixel gets per voxel
@@ -193,7 +205,7 @@ fn surface_light(eye: vec3f, direction: vec3f, spread: f32, to_sun: vec3f) -> ve
 	let paint = picovdbHitColor(ray, hit);
 	let albedo = mix(vec3f(0.8), paint.rgb, paint.a);
 
-	// This ray keeps its width. A shadow ray that spreads can hit the voxel it leaves.
+	// This ray keeps its width. It stays in the level that was hit.
 	let width = hit.distance * spread;
 	let start = eye + direction * hit.distance + normal * max(0.01, width);
 	let shadow = picovdbTrace(0u, PicoVDBRay(start, 0.0, to_sun, 1e5, width, 0.0));
@@ -206,7 +218,8 @@ it gets per voxel. They pick the level. If both are 0, the ray reads the full re
 
 ### Draw fog
 
-Fog has no surface to hit. A ray adds up the densities on its way instead.
+Fog has no surface to hit. A ray adds up the densities on its way instead. A shader
+that draws only fog also declares the textures and the sampler. It doesn't have to bind them.
 
 ```wgsl
 // Fog in front of a color. End the ray at the surface that has the color.
@@ -241,10 +254,11 @@ fn sunlight(position: vec3f, to_sun: vec3f) -> f32 {
 import { PicoVDBStream, frustumPlanes } from '@emcfarlane/picovdb/stream';
 
 const stream = await PicoVDBStream.open(device, 'dragon.pvdb', {
-	budget: 64 << 20, // bytes of GPU memory for leaves and values
+	budget: 64 << 20, // bytes of GPU memory for leaves, values, and textures
 	onload: requestFrame, // for apps that draw only when something changes
 });
 const { grids, roots, uppers, lowers, leaves, values } = stream.buffers; // bind them once
+const { leaps, bricks, sampler } = stream.textures; // these too
 
 function frame() {
 	// The camera, in voxels. spread is the same as in the shader above.
@@ -413,14 +427,20 @@ apart. That is too coarse for a gentle smooth brush. To sculpt a `u8` file, open
 ### Draw a model while it changes
 
 A model has the same arrays as a loaded file, at full resolution only. Before each frame, copy
-what changed:
+what changed and update the textures:
 
 ```ts
 for (const { array, size, offset, bytes } of model.takeChanges()) {
 	// The arrays are in the order of the bindings above. An array that grew needs a new buffer.
-	if (buffers[array]?.size !== size) buffers[array] = createBuffer(size);
+	if (buffers[array]?.size !== size) {
+		buffers[array] = createBuffer(size);
+		textures?.destroy();
+		textures = undefined;
+	}
 	device.queue.writeBuffer(buffers[array], offset, bytes);
 }
+textures ??= new PicoVDBTextures(device, buffers); // bind the new ones
+textures.updateModel(model, model.takeChangedRegions());
 ```
 
 ### Run large edits on the GPU
@@ -482,8 +502,9 @@ All three can read the boxes straight from the list. Its stride is 32 bytes.
 
 1. Build an acceleration structure for each region that `picovdb_take_changed_regions` returns. At
    first it returns all regions. After an edit, it returns only the ones to build again.
-2. Write an intersection shader that finds the surface in a leaf. Voxels at the end of a leaf also
-   need values from the leaves next to it.
+2. Write an intersection shader that finds the surface in a leaf. `picovdbReadAccessorInitLeaf`
+   starts to read at a leaf. Voxels at the end of a leaf also need values from the leaves next to
+   it.
 3. Show the new structures in the same frame as the changes from `picovdb_take_changes`. An edit
    can move leaves in their array.
 

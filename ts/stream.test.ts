@@ -3,7 +3,7 @@
 import { expect, test } from 'bun:test';
 import { mat4 } from 'wgpu-matrix';
 import { Editor, sphere } from './edit.ts';
-import { FORMATS, hasWebGPU, joinFiles, makeFile, mulberry32, readBackU32, requestDevice, srgb, traceRays, uploadFile, wasm, type Hit, type Ray } from './gpu/test_util.ts';
+import { FORMATS, countStale, hasWebGPU, joinFiles, makeFile, mulberry32, readBackU32, requestDevice, srgb, traceFile, traceRays, wasm, type Hit, type Ray } from './gpu/test_util.ts';
 import { LOWER_U32, NONE, VALUES_START, decodePicoVDB, encodePicoVDB, memoryRange, urlRange, type Format } from './picovdb.ts';
 import { PicoVDBStream, Pool, frustumPlanes, type StreamOptions, type View } from './stream.ts';
 
@@ -57,10 +57,16 @@ function checkHits(rays: Ray[], hits: Hit[]): void {
     if (Math.abs(out - R) > 0.03 + 0.05 * (scale - 1)) fail(`off the surface by ${out - R}`);
     // The paint is a code of the normal, so it shows that the colors are those of this place.
     if (at.some((v, a) => Math.abs(hit.paint[a] - (0.5 + (0.5 * v) / out)) > 0.02 * scale)) fail('the paint of another place');
-    // Also next to regions that are not loaded.
-    if (at.reduce((n, v, a) => n + (v / out) * hit.smooth[a], 0) < Math.cos(Math.PI / 180)) fail('a normal that is off by over 1 degree');
+    // Next to regions that are not loaded, normals are from samples of 8 bits.
+    if (!(at.reduce((n, v, a) => n + (v / out) * hit.smooth[a], 0) >= Math.cos(Math.PI / 90))) fail('a normal that is off by over 2 degrees');
     if (hit.steps >= 400) fail('took too many steps');
   });
+}
+
+/** Two textures of the same grids give the same hits. The filter rounds a little differently where a brick is in another place. */
+function checkSame(hits: Hit[], others: Hit[]): void {
+  expect(hits.map(({ grid, distance }) => [grid, distance < 0])).toEqual(others.map(({ grid, distance }) => [grid, distance < 0]));
+  expect(Math.max(...hits.map(({ distance }, i) => Math.abs(distance - others[i].distance)))).toBeLessThan(0.01);
 }
 
 const everything: View = { eye: C, spread: 0, width: 1 };
@@ -117,16 +123,16 @@ test.skipIf(!gpu)('a grid that is all loaded reads as the file does', async () =
   const { loaded, loadedBytes, total, totalBytes } = stream.status;
   expect([loaded, loadedBytes]).toEqual([total, totalBytes]);
   const rays = randomRays(2000, 2);
-  const hits = await traceRays(stream.device, arrays(stream), rays);
+  const hits = await traceRays(stream.device, arrays(stream), stream.textures, rays);
   checkHits(rays, hits);
-  expect(hits).toEqual(await traceRays(stream.device, uploadFile(stream.device, await decodePicoVDB(bytes)), rays));
+  checkSame(hits, await traceFile(stream.device, await decodePicoVDB(bytes), rays));
   stream.destroy();
 });
 
 test.skipIf(!gpu)('the coarsest level is there from the start, and stands in for the others', async () => {
   const stream = await open();
   const rays = randomRays(2000, 3);
-  const hits = await traceRays(stream.device, arrays(stream), rays);
+  const hits = await traceRays(stream.device, arrays(stream), stream.textures, rays);
   checkHits(rays, hits);
   expect(new Set(hits.filter((h) => h.distance >= 0).map((h) => h.grid))).toEqual(new Set([2]));
   stream.destroy();
@@ -145,11 +151,11 @@ test.skipIf(!gpu)('no ray slips through where levels meet', async () => {
     stream.update([{ eye: C.map((v) => v + (random() - 0.5) * 2 * R), spread: 0.004, width: 0.5, planes }]);
     await stream.settled();
     const rays = [...randomRays(3000, 5 + k), ...randomRays(1000, 50 + k).map((ray) => ({ ...ray, width: 0.7, spread: 0.003 }))];
-    const hits = await traceRays(stream.device, arrays(stream), rays);
+    const hits = await traceRays(stream.device, arrays(stream), stream.textures, rays);
     checkHits(rays.slice(0, 3000), hits.slice(0, 3000));
     for (const h of hits) if (h.distance >= 0) grids.add(h.grid);
-    // A ray that spreads hits too, but where the voxel starts.
-    const exact = await traceRays(stream.device, arrays(stream), rays.slice(3000).map((ray) => ({ ...ray, width: 0, spread: 0 })));
+    // A ray that spreads hits too, but perhaps in a coarser level.
+    const exact = await traceRays(stream.device, arrays(stream), stream.textures, rays.slice(3000).map((ray) => ({ ...ray, width: 0, spread: 0 })));
     hits.slice(3000).forEach((h, i) => {
       if (h.distance >= 0 && exact[i].distance >= 0) expect(Math.abs(h.distance - exact[i].distance)).toBeLessThan(40);
     });
@@ -158,12 +164,23 @@ test.skipIf(!gpu)('no ray slips through where levels meet', async () => {
   stream.destroy();
 });
 
+test.skipIf(!gpu)('bricks have samples of regions that came after them', async () => {
+  const stream = await open();
+  stream.update([{ eye: C, spread: 0 }]);
+  await stream.settled();
+  expect(stream.pending).toBe(0);
+  const regions = [...stream.textures['regions'].values()];
+  expect(regions.length).toBe(stream.status.total);
+  expect(await countStale(stream.device, stream.textures, arrays(stream), regions)).toBe(0);
+  stream.destroy();
+}, 60_000);
+
 test.skipIf(!gpu)('a small budget holds what is most visible', async () => {
   let reads = 0;
   const read = memoryRange(bytes);
   const budget = 6 << 20;
   const stream = await PicoVDBStream.open(await requestDevice(), (offset, size) => (reads++, read(offset, size)), { budget });
-  expect(stream.buffers.leaves.size + stream.buffers.values.size).toBeLessThan(budget + 1024);
+  expect(stream.buffers.leaves.size + stream.buffers.values.size + stream.textures.size).toBeLessThan(budget * 1.01);
   const loaded = async () => {
     const lowers = await readBackU32(stream.device, stream.buffers.lowers, stream.buffers.lowers.size / 4);
     return Array.from({ length: lowers.length / LOWER_U32 }, (_, i) => lowers[i * LOWER_U32] !== NONE);
@@ -185,11 +202,11 @@ test.skipIf(!gpu)('a small budget holds what is most visible', async () => {
       { origin: eye, dir: [-side, 0, 0], tmin: 0, tmax: 1e4 },
       { origin: [C[0] - side * (R + 30), C[1], C[2]], dir: [side, 0, 0], tmin: 0, tmax: 1e4 },
     ];
-    const [near, far] = await traceRays(stream.device, arrays(stream), rays);
+    const [near, far] = await traceRays(stream.device, arrays(stream), stream.textures, rays);
     expect(near.grid).toBe(0);
     expect(far.grid).toBeGreaterThan(0);
     const all = randomRays(1000, 9);
-    checkHits(all, await traceRays(stream.device, arrays(stream), all));
+    checkHits(all, await traceRays(stream.device, arrays(stream), stream.textures, all));
   }
   stream.destroy();
   await expect(open({ budget: 1 << 16 })).rejects.toThrow('over the budget');
@@ -215,8 +232,8 @@ test.skipIf(!gpu)('a view loads the levels that its rays read', async () => {
         rays.push({ origin: eye, dir: to.map((v) => v / length) as P, tmin: 0, tmax: 1e5, spread });
       }
     }
-    const [streamed, whole] = [await traceRays(stream.device, arrays(stream), rays), await traceRays(stream.device, uploadFile(stream.device, await decodePicoVDB(bytes)), rays)];
-    expect(streamed).toEqual(whole);
+    const [streamed, whole] = [await traceRays(stream.device, arrays(stream), stream.textures, rays), await traceFile(stream.device, await decodePicoVDB(bytes), rays)];
+    checkSame(streamed, whole);
     expect(streamed.filter((h) => h.distance >= 0).length).toBeGreaterThan(20);
   }
   stream.destroy();
@@ -241,7 +258,7 @@ test.skipIf(!gpu)('a failed request is tried again', async () => {
   while (stream.pending > 0) await Bun.sleep(50);
   expect(loads).toBeGreaterThan(100);
   const rays = randomRays(500, 12);
-  checkHits(rays, await traceRays(stream.device, arrays(stream), rays));
+  checkHits(rays, await traceRays(stream.device, arrays(stream), stream.textures, rays));
   stream.destroy();
 });
 
@@ -267,7 +284,7 @@ test.skipIf(!gpu)('a file comes in ranges, or whole from a server without them',
     stream.update([view]);
     await stream.settled();
     expect(stream.pending).toBe(0);
-    const [hit] = await traceRays(device, arrays(stream), [{ origin: view.eye as P, dir: [-1, 0, 0], tmin: 0, tmax: 1e4 }]);
+    const [hit] = await traceRays(device, arrays(stream), stream.textures, [{ origin: view.eye as P, dir: [-1, 0, 0], tmin: 0, tmax: 1e4 }]);
     expect(hit.grid).toBe(0);
     expect(Math.abs(hit.distance - 100)).toBeLessThan(0.05);
     expect(total()).toBeLessThanOrEqual(most);
@@ -294,15 +311,14 @@ test.skipIf(!gpu)('each grid of a file has views of its own', async () => {
     const bytes = await encodePicoVDB(file);
     const stream = await PicoVDBStream.open(device, memoryRange(bytes));
     const rays = [0, 1, 2].map((grid): Ray => ({ grid, origin: [100, 1, 2], dir: [-1, 0, 0], tmin: 0, tmax: 1000 }));
-    const levels = async () => (await traceRays(device, arrays(stream), rays)).map((h) => (h.distance < 0 ? null : h.grid));
+    const levels = async () => (await traceRays(device, arrays(stream), stream.textures, rays)).map((h) => (h.distance < 0 ? null : h.grid));
     expect(await levels()).toEqual([3, 4, null]);
     stream.update([{ grid: 1, eye: [100, 0, 0], spread: 0.001 }]);
     await stream.settled();
     expect(await levels()).toEqual([3, 1, null]);
     stream.update([{ grid: 0, eye: [100, 0, 0], spread: 0.001 }, { grid: 2, eye: [0, 0, 0], spread: 0.001 }]);
     await stream.settled();
-    const whole = await traceRays(device, uploadFile(device, await decodePicoVDB(bytes)), rays);
-    expect(await traceRays(device, arrays(stream), rays)).toEqual(whole);
+    checkSame(await traceRays(device, arrays(stream), stream.textures, rays), await traceFile(device, await decodePicoVDB(bytes), rays));
     stream.destroy();
   }
 });

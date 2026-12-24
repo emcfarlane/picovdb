@@ -40,6 +40,9 @@ struct Material { // 32
 @group(1) @binding(3) var<storage> picovdb_lowers: array<PicoVDBLower>;
 @group(1) @binding(4) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
 @group(1) @binding(5) var<storage> picovdb_buffer: array<u32>;
+@group(1) @binding(6) var picovdb_leaps: texture_3d<u32>;
+@group(1) @binding(7) var picovdb_bricks: texture_3d<f32>;
+@group(1) @binding(8) var picovdb_sampler: sampler;
 
 // --- Bind group 2: pass ---
 @group(2) @binding(0) var output_texture: texture_storage_2d<rgba8unorm, write>;
