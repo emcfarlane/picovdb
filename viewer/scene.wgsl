@@ -11,11 +11,11 @@ struct View {
     forward: vec3f,
     extinction: f32, // of fog with density 1, per voxel
     to_key: vec3f, // the way to the key light
-    grids: u32, // how many of the first grids to draw
+    row: u32, // the first one of the picture to draw
     size: vec2u, // of the picture, in pixels
-    row: u32, // the first one to draw
     show: u32, // see SHOW_LIGHT
     section: u32, // the last one to draw, see SECTION_SURFACE
+    grids: vec2u, // the first one to draw, and the one after the last
 }
 
 const SHOW_LIGHT = 0u;
@@ -89,7 +89,7 @@ fn light_around(position: vec3f, direction: vec3f) -> vec3f {
 // How much is in the way: exp(-depth) of the light passes.
 fn depth_along(position: vec3f, direction: vec3f, width: f32, limit: f32) -> f32 {
     var depth = 0.0;
-    for (var grid = 0u; grid < view.grids && depth < limit; grid++) {
+    for (var grid = view.grids.x; grid < view.grids.y && depth < limit; grid++) {
         if (picovdb_grids[grid].kind == PICOVDB_KIND_DISTANCE) {
             if (picovdbTrace(grid, PicoVDBRay(position, 0.0, direction, FAR, width, 0.0)).hit) { return FAR; }
         } else {
@@ -120,7 +120,7 @@ struct Surface { distance: f32, normal: vec3f, color: vec3f }
 
 fn first_surface(ray: PicoVDBRay) -> Surface {
     var found = Surface(FAR, vec3f(0.0), vec3f(0.0));
-    for (var grid = 0u; grid < view.grids; grid++) {
+    for (var grid = view.grids.x; grid < view.grids.y; grid++) {
         if (picovdb_grids[grid].kind != PICOVDB_KIND_DISTANCE) { continue; }
         let hit = picovdbTrace(grid, ray);
         steps += hit.steps;
@@ -166,7 +166,7 @@ struct Fog {
 fn fog_before(ray: PicoVDBRay, distance: f32) -> Fog {
     var found = Fog(distance, 1.0, 1.0);
     var mean = 0.0;
-    for (var grid = 0u; grid < view.grids; grid++) {
+    for (var grid = view.grids.x; grid < view.grids.y; grid++) {
         if (picovdb_grids[grid].kind == PICOVDB_KIND_DISTANCE) { continue; }
         // The loop stops at 0.01, so every place has to come before.
         let turns_at = mix(0.01, 1.0, random(16u + grid).x);

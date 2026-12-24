@@ -1,6 +1,6 @@
 // The page: opens a model, draws it when something changes, and shows its size.
 
-import { ARRAYS, type Model } from '../ts/edit.ts';
+import { ARRAYS, Saver, type Model } from '../ts/edit.ts';
 import { Grid, Kind } from '../ts/gen/gpu.ts';
 import { uploadBuffer } from '../ts/gpu/device.ts';
 import { PicoVDBTextures } from '../ts/gpu/textures.ts';
@@ -8,6 +8,7 @@ import { Reader } from '../ts/laze.ts';
 import { PicoVDBStream } from '../ts/stream.ts';
 import { Camera } from './camera.ts';
 import { addConsole } from './console.ts';
+import type { Job, Result } from './convert.ts';
 import { Loop, type Picture } from './loop.ts';
 import { Renderer, type Section, type View } from './renderer.ts';
 
@@ -17,7 +18,7 @@ const EXAMPLES = [
   { name: 'Smoke', file: 'smoke.pvdb' },
   { name: 'Cloud', file: 'bunny_cloud.pvdb' },
 ];
-const HINT = `Drag to turn, ${matchMedia('(pointer: coarse)').matches ? 'pinch' : 'scroll'} to zoom`;
+const HINT = `Ready. Drag to turn, ${matchMedia('(pointer: coarse)').matches ? 'pinch' : 'scroll'} to zoom`;
 /** The most pixels of a picture. Each takes 16 bytes, and a still picture draws it up to 64 times. */
 const MOST_PIXELS = 1 << 22;
 /** The depth of fog with density 1 along the longest side of the model. */
@@ -30,6 +31,10 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 const canvas = $<HTMLCanvasElement>('canvas');
 const light = $<HTMLInputElement>('light');
 const always = $<HTMLInputElement>('always');
+const density = $<HTMLInputElement>('density');
+const grid = $<HTMLSelectElement>('grid');
+const zUp = $<HTMLInputElement>('z-up');
+const picker = $<HTMLInputElement>('file');
 
 /** Without the GPU, the last note stays until the page is loaded again. */
 let isLost = false;
@@ -58,12 +63,20 @@ interface Scene {
   /** At the full resolution. */
   grids: Grid[];
   /** One of them loads a file, and the other is edited in the console. */
-  stream?: PicoVDBStream;
+  file?: { source: Source; stream: PicoVDBStream; mesh?: Mesh };
   model?: Model;
 }
+/** The name of a file next to the examples, or a file of the device. */
+type Source = string | Blob;
+/** What a file was converted from. */
+interface Mesh extends Job {
+  stl: File;
+  voxel: number;
+}
 let scene: Scene | null = null;
-/** The last file that was drawn. */
-let file = '';
+/** The mesh that the controls convert again. */
+let stl: File | null = null;
+let worker: Worker | undefined;
 /** How often something else was asked for, so that a file that opens too late is dropped. */
 let asked = 0;
 
@@ -79,14 +92,36 @@ const press = (group: string, pressed?: Element) => {
 $('examples').append(...EXAMPLES.map(({ name, file }) => {
   const button = document.createElement('button');
   button.textContent = name;
-  button.dataset.file = file;
-  button.onclick = () => {
-    query.set('model', file);
-    history.replaceState(null, '', `?${query}`);
-    void open(file);
-  };
+  button.onclick = () => void openExample(file);
   return button;
 }));
+$('pick').onclick = () => picker.click();
+picker.onchange = () => {
+  if (picker.files![0]) openFile(picker.files![0]);
+  picker.value = ''; // or the same file could not be opened again
+};
+document.ondragover = (event) => event.preventDefault(); // or the browser opens the file
+document.ondrop = (event) => {
+  event.preventDefault();
+  const file = event.dataTransfer?.files[0];
+  if (file) openFile(file);
+};
+$('save').onclick = () => {
+  const { name } = scene!;
+  save().catch((error) => say(`${name} was not saved: ${messageOf(error)}`, true));
+};
+for (const button of document.querySelectorAll<HTMLButtonElement>('#details button')) {
+  button.onclick = () => {
+    press('details', button);
+    convert();
+  };
+}
+zUp.onchange = () => convert();
+grid.onchange = () => pickGrids();
+density.oninput = () => {
+  sayDensity();
+  redraw();
+};
 for (const button of document.querySelectorAll<HTMLButtonElement>('#shows button')) {
   button.onclick = () => {
     press('shows', button);
@@ -150,8 +185,11 @@ async function start() {
   return (gpu = { device, renderer, loop });
 }
 
+/** The first grid that is drawn, and the one after the last. */
+const range = (): [number, number] => (grid.value === '' ? [0, scene!.grids.length] : [Number(grid.value), Number(grid.value) + 1]);
+const has = (kind: 'distance' | 'density') => scene!.grids.slice(...range()).some((grid) => Kind.cases[grid.kind] === kind);
+
 function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
-  const has = (kind: 'distance' | 'density') => scene!.grids.some((grid) => Kind.cases[grid.kind] === kind);
   /** Sets up a picture with some pixels for each pixel of the page. */
   const look = (ratio: number) => {
     const { clientWidth, clientHeight } = canvas;
@@ -159,14 +197,14 @@ function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
     const sharpest = Math.min(has('density') ? 1 : devicePixelRatio, Math.sqrt(MOST_PIXELS / (clientWidth * clientHeight)));
     const [width, height] = [clientWidth, clientHeight].map((v) => Math.max(1, Math.floor(v * Math.min(ratio, sharpest))));
     const { min, max } = boxOf(scene!.grids);
-    const extinction = FOG_DEPTH / Math.max(...max.map((v, a) => v - min[a]));
+    const extinction = (FOG_DEPTH * 2 ** density.valueAsNumber) / Math.max(...max.map((v, a) => v - min[a]));
     const turn = (light.valueAsNumber * Math.PI) / 180;
     const toKey = [Math.cos(LIGHT_HEIGHT) * Math.sin(turn), Math.sin(LIGHT_HEIGHT), Math.cos(LIGHT_HEIGHT) * Math.cos(turn)];
     const show = document.querySelector<HTMLElement>('#shows [aria-pressed=true]')!.dataset.show as View['show'];
-    renderer.setView(width, height, { ...camera.view(width, height), floor: min[1], extinction, toKey, show });
+    renderer.setView(width, height, { ...camera.view(width, height), floor: min[1], extinction, toKey, show, grids: range() });
     // What the still picture needs, or each frame that moves would take back what it asked for.
     const view = camera.view(clientWidth * sharpest, clientHeight * sharpest);
-    scene!.stream?.update(scene!.grids.map((_, grid) => ({ ...view, grid })));
+    scene!.file?.stream.update(scene!.grids.map((_, grid) => ({ ...view, grid })).slice(...range()));
   };
   const show = () => {
     // A new size clears the canvas, so it has to wait until there is something to show.
@@ -196,46 +234,155 @@ function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
 
 // --- What is drawn ---
 
-async function open(next: string): Promise<void> {
-  const turn = ++asked;
-  const example = EXAMPLES.findIndex(({ file }) => file === next);
-  const name = EXAMPLES[example]?.name ?? next;
-  press('examples', $('examples').children[example]);
-  say(`Loading ${name}`);
+const addressOf = (file: string) => `models/${encodeURIComponent(file)}`;
+
+/** Opens a file next to the examples. */
+function openExample(file: string): Promise<void> {
+  stl = null;
+  return open(EXAMPLES.find((example) => example.file === file)?.name ?? file, file);
+}
+
+/** Opens a file of the device. */
+function openFile(file: File): void {
+  const type = file.name.split('.').pop()!.toLowerCase();
+  if (type !== 'pvdb' && type !== 'stl') return say(`${file.name} is not a .pvdb or .stl file.`, true);
+  stl = type === 'stl' ? file : null;
+  if (stl) convert();
+  else void open(file.name, file);
+}
+
+/** Makes a .pvdb file of the mesh in a worker, and opens it. */
+function convert(): void {
+  if (!stl) return;
+  const across = Number(document.querySelector<HTMLElement>('#details [aria-pressed=true]')!.dataset.across);
+  const job = { stl, across, isZUp: zUp.checked };
+  begin(`Converting ${stl.name}`);
+  const { name } = stl;
+  worker = new Worker('convert.js', { type: 'module' });
+  worker.onmessage = ({ data }: MessageEvent<Result>) => {
+    if ('error' in data) fail(`${name} did not convert: ${data.error}`);
+    else void open(name, new Blob([data.bytes]), { ...job, voxel: data.voxel });
+  };
+  worker.onerror = () => fail(`${name} did not convert.`);
+  worker.postMessage(job satisfies Job);
+}
+
+/** Drops what is still on its way, for something else. */
+function begin(text: string): number {
+  worker?.terminate(); // with its memory
+  $('mesh').hidden = !stl;
+  say(text);
+  return ++asked;
+}
+
+/** Says why something else is not drawn. The controls go back to the mesh that still is. */
+function fail(text: string): void {
+  worker?.terminate();
+  const mesh = scene?.file?.mesh;
+  if (mesh) {
+    stl = mesh.stl;
+    zUp.checked = mesh.isZUp;
+    press('details', document.querySelector(`#details [data-across="${mesh.across}"]`)!);
+  }
+  $('mesh').hidden = !stl;
+  say(text, true);
+}
+
+async function open(name: string, source: Source, mesh?: Mesh): Promise<void> {
+  const turn = begin(`Loading ${name}`);
   const { device } = await starting;
+  const trouble = `Parts of ${name} did not load.`;
   let stream: PicoVDBStream;
   try {
-    stream = await PicoVDBStream.open(device, `models/${encodeURIComponent(next)}`, {
+    const range = typeof source === 'string' ? addressOf(source) : async (offset: number, size: number) => new Uint8Array(await source.slice(offset, offset + size).arrayBuffer());
+    stream = await PicoVDBStream.open(device, range, {
       budget,
       onload: () => {
-        if (scene?.stream !== stream) return;
         showFacts();
         redraw(true);
+        if ($('note').textContent === trouble) say(''); // if one still fails, the next try says so
+      },
+      onerror: (error) => {
+        console.error(error);
+        if (turn === asked) say(trouble, true); // it tries again
       },
     });
   } catch (error) {
-    if (turn === asked) say(`${name} did not open: ${messageOf(error)}`, true);
+    if (turn === asked) fail(`${name} did not open: ${messageOf(error)}`);
     return;
   }
   if (turn !== asked) return stream.destroy();
-  file = next;
-  setScene({ name, buffers: Object.values(stream.buffers), textures: stream.textures, grids: stream.grids.slice(0, stream.names.length), stream });
+  if (stream.grids.every(({ upperCount }) => upperCount === 0)) {
+    stream.destroy();
+    return fail(`${name} is empty.`);
+  }
+  if (typeof source === 'string') query.set('model', source);
+  else query.delete('model');
+  history.replaceState(null, '', `?${query}`);
+  const last = scene?.file?.mesh;
+  const isSameMesh = mesh !== undefined && last?.stl === mesh.stl && last.isZUp === mesh.isZUp;
+  setScene({ name, buffers: Object.values(stream.buffers), textures: stream.textures, grids: stream.grids.slice(0, stream.names.length), file: { source, stream, mesh } }, isSameMesh ? 'scaled' : 'new');
 }
 
-/** Draws something else from now on. */
-function setScene(next: Scene, isSamePlace = false): void {
-  const { renderer, loop } = gpu!;
-  scene?.stream?.destroy(); // with its buffers and textures, but a second time does nothing
+/** Reads all of the file that is drawn. */
+async function read(): Promise<Blob> {
+  if (!scene?.file) throw new Error('No file is open.');
+  const { source } = scene.file;
+  if (typeof source !== 'string') return source;
+  // Without this, Chrome mixes the answer up with those to the stream, which asks for ranges of the same file.
+  const response = await fetch(addressOf(source), { cache: 'no-store' });
+  if (!response.ok) throw new Error(`the server answered ${response.status}`);
+  return response.blob();
+}
+
+/** Lets the browser save what is drawn. */
+async function save(): Promise<void> {
+  const { name, model } = scene!;
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(model ? new Blob([modelFile(model)]) : await read());
+  link.download = `${name.replace(/\.\w+$/, '')}.pvdb`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60_000); // the browser reads it after the click
+}
+
+function modelFile(model: Model): Uint8Array<ArrayBuffer> {
+  using saver = new Saver(model.ex);
+  return saver.save({ model });
+}
+
+/** Draws something else from now on. The camera stays where it is for the same model, and keeps its view of one with more or fewer voxels. */
+function setScene(next: Scene, place: 'new' | 'same' | 'scaled'): void {
+  scene?.file?.stream.destroy(); // with its buffers and textures, but a second time does nothing
   scene?.buffers.forEach((buffer) => buffer.destroy());
   scene?.textures.destroy();
   scene = next;
-  renderer.setGrids(next.buffers, next.textures, next.grids.length);
+  gpu!.renderer.setGrids(next.buffers, next.textures);
   const { min, max } = boxOf(next.grids);
-  if (!isSamePlace) camera.fit(min, max, canvas.clientWidth / canvas.clientHeight);
+  if (place === 'new') {
+    camera.fit(min, max, canvas.clientWidth / canvas.clientHeight);
+    density.value = '0';
+    sayDensity();
+  } else if (place === 'scaled') camera.scale(min, max);
+  press('examples', $('examples').children[EXAMPLES.findIndex(({ file }) => file === next.file?.source)]);
+  $<HTMLButtonElement>('save').disabled = false;
+  const names = next.file?.stream.names ?? [];
+  grid.replaceChildren(new Option('All', ''), ...names.map((name, i) => new Option(name || `Grid ${i + 1}`, String(i))));
+  $('grids').hidden = names.length < 2;
   showFacts();
-  say(HINT);
-  for (const id of ['time', 'rate', 'sections']) $(id).textContent = ''; // they are of the last scene
-  loop.always = always.checked;
+  if (place !== 'same') say(HINT);
+  pickGrids();
+}
+
+/** Draws what is picked in the list of grids from now on. */
+function pickGrids(): void {
+  $('fog').hidden = !has('density');
+  for (const id of ['time', 'rate', 'sections']) $(id).textContent = ''; // they are of the last picture
+  gpu!.loop.always = always.checked;
+}
+
+/** The slider holds a power of 2, which says nothing to a screen reader. */
+function sayDensity(): void {
+  density.ariaValueText = `${Math.round(100 * 2 ** density.valueAsNumber)}%`;
 }
 
 /** The box around some grids. The values of a solid reach a little further than its surface. */
@@ -248,14 +395,14 @@ function boxOf(grids: Grid[]): { min: number[]; max: number[] } {
 }
 
 function showFacts(): void {
-  const { name, grids, stream, buffers, textures } = scene!;
+  const { name, grids, file, buffers, textures } = scene!;
   const min = [0, 1, 2].map((a) => Math.min(...grids.map(({ boundsMin }) => boundsMin[a])));
   const size = [0, 1, 2].map((a) => Math.max(...grids.map(({ boundsMax }) => boundsMax[a])) - min[a] + 1);
   const megabytes = (bytes: number) => (bytes / 1e6).toFixed(1);
   $('name').textContent = name;
-  $('size').textContent = `${size.join(' × ')} voxels`;
-  $('memory').textContent = stream
-    ? `${megabytes(stream.status.loadedBytes)} of ${megabytes(stream.status.totalBytes)} MB loaded`
+  $('size').textContent = `${size.join(' × ')} voxels${file?.mesh ? `, each ${Number(file.mesh.voxel.toPrecision(3))} units wide` : ''}`;
+  $('memory').textContent = file
+    ? `${megabytes(file.stream.status.loadedBytes)} of ${megabytes(file.stream.status.totalBytes)} MB loaded`
     : `${megabytes(buffers.reduce((sum, { size }) => sum + size, textures.size))} MB of GPU memory`;
 }
 
@@ -268,7 +415,7 @@ function showModel(model: Model, isSamePlace: boolean): void {
   const buffers = ARRAYS.map((name, array) => uploadBuffer(device, model.array(array), `picovdb ${name}`));
   const textures = new PicoVDBTextures(device, buffers);
   textures.updateModel(model, model.takeChangedRegions());
-  setScene({ name: 'Edited', buffers, textures, grids: [Grid.read(new Reader(model.array(0)), 0)], model }, isSamePlace);
+  setScene({ name: 'Edited', buffers, textures, grids: [Grid.read(new Reader(model.array(0)), 0)], model }, isSamePlace ? 'same' : 'new');
 }
 
 /** Draws the edits since the last call. */
@@ -287,23 +434,22 @@ function updateModel(): void {
 }
 setInterval(updateModel, 50);
 
-await open(query.get('model') || EXAMPLES[0].file);
+await openExample(query.get('model') || EXAMPLES[0].file);
 
 addConsole(gpu!.device, {
   get model() {
     return scene?.model;
   },
-  async read() {
+  async read(ready) {
     const [turn, from] = [asked, scene];
-    const response = await fetch(`models/${encodeURIComponent(file)}`);
-    if (!response.ok) throw new Error(`models/${file}: ${response.status}`);
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    const bytes = new Uint8Array(await (await read()).arrayBuffer());
+    await ready;
     if (turn !== asked || from !== scene) throw new Error('the model changed while it was loading');
-    return bytes;
+    return { bytes, name: grid.value === '' ? undefined : from!.file!.stream.names[Number(grid.value)] };
   },
   show(model, isSamePlace) {
     showModel(model, isSamePlace);
-    asked++;
-    press('examples');
+    stl = null;
+    begin(HINT);
   },
 });

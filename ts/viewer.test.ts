@@ -5,7 +5,7 @@ import { Camera } from '../viewer/camera.ts';
 import { Loop, type Picture } from '../viewer/loop.ts';
 import { Renderer, type View } from '../viewer/renderer.ts';
 import { box, sphere } from './edit.ts';
-import { hasWebGPU, makeFile, readTexture, requestDevice, uploadFile, wasm } from './gpu/test_util.ts';
+import { asFog, hasWebGPU, joinFiles, makeFile, readTexture, requestDevice, uploadFile, wasm } from './gpu/test_util.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
 
 // --- The loop, with a browser and a GPU that only count time ---
@@ -162,11 +162,11 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a painted ball on the floor, while i
   const file = await makeFile((model) => model.union(sphere([0.3, 0.3, 0.3], 20), { color: [0.1, 0.2, 0.9, 1] }).union(box([0.3, 26, 0.3], [4, 6, 4])));
   const buffers = uploadFile(device, file);
   const renderer = await Renderer.create(device, 'rgba8unorm');
-  renderer.setGrids(buffers, PicoVDBTextures.fromFile(device, buffers, file), 1);
+  renderer.setGrids(buffers, PicoVDBTextures.fromFile(device, buffers, file));
 
   const camera = new Camera();
   camera.fit([-20, -20, -20], [20, 32, 20], 1);
-  const view: View = { ...camera.view(SIZE, SIZE), floor: -20, extinction: 1, toKey: [0.2, 0.8, 0.565], show: 'light' };
+  const view: View = { ...camera.view(SIZE, SIZE), floor: -20, extinction: 1, toKey: [0.2, 0.8, 0.565], show: 'light', grids: [0, 1] };
   renderer.setView(SIZE, SIZE, view);
   // Without the light, the backdrop is black, and then as bright as what gets through the fog.
   for (const [last, red] of [['surface', 0], ['fog', 243], ['light', 0xc9]] as const) {
@@ -202,6 +202,31 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a painted ball on the floor, while i
   expect(below[2]).toBeGreaterThan(1.5 * below[0]);
 });
 
+test.skipIf(!wasm || !(await hasWebGPU()))('one grid of a file, or all of them', async () => {
+  const device = await requestDevice();
+  const renderer = await Renderer.create(device, 'rgba8unorm');
+  const [left, right] = [-10, 10];
+  const [ball, other] = [await makeFile((model) => model.union(sphere([left, 0, 0], 6))), await makeFile((model) => model.union(sphere([right, 0, 0], 6)))];
+  for (const first of [ball, asFog(ball)]) {
+    const file = joinFiles(first, other);
+    const buffers = uploadFile(device, file);
+    renderer.setGrids(buffers, PicoVDBTextures.fromFile(device, buffers, file));
+    /** How blue the picture is at some x of the model. The light comes from the left, so the left one shades the right one. */
+    const blueOf = async (grids: [number, number]) => {
+      renderer.setView(SIZE, SIZE, { eye: [0, 0, 100], spread: 0.6 / SIZE, right: [0.3, 0, 0], up: [0, 0.3, 0], forward: [0, 0, -1], radius: 20, floor: -1000, extinction: 1, toKey: [-1, 0, 0], show: 'levels', grids });
+      renderer.drawMoving();
+      const at = await pixelsOf(device, renderer);
+      return (x: number) => at(Math.round(SIZE / 2 + (x / 30) * (SIZE / 2)), SIZE / 2)[2];
+    };
+    const [one, two, both] = [await blueOf([0, 1]), await blueOf([1, 2]), await blueOf([0, 2])];
+    const backdrop = both(-25);
+    for (const [blue, isLeft, isRight] of [[one, true, false], [two, false, true], [both, true, true]] as const) {
+      expect([left, right].map((x) => Math.abs(blue(x) - backdrop) > 20)).toEqual([isLeft, isRight]);
+    }
+    expect(two(right - 4)).toBeGreaterThan(both(right - 4) + 20);
+  }
+});
+
 test('the camera looks at all of a model, whatever the shape of the picture', () => {
   const camera = new Camera();
   for (const [width, height] of [[960, 600], [300, 700]]) {
@@ -220,6 +245,24 @@ test('the camera looks at all of a model, whatever the shape of the picture', ()
       expect(Math.abs(dot(way, up) / dot(up, up) / dot(way, forward))).toBeLessThan(1);
     }
   }
+});
+
+test('the camera keeps its view of a model with twice the voxels', () => {
+  const camera = new Camera();
+  camera.fit([-10, 0, -5], [30, 20, 15], 1.5);
+  const before = camera.view(150, 100);
+  camera.scale([-20, 0, -10], [60, 40, 30]);
+  const after = camera.view(150, 100);
+  after.eye.forEach((v, a) => expect(v).toBeCloseTo(2 * before.eye[a], 4));
+  expect(after.radius).toBeCloseTo(2 * before.radius, 4);
+  expect(after.forward).toEqual(before.forward);
+
+  // A plate can have no width left in a coarse model.
+  camera.fit([0, 0, 0], [1, 100, 80], 1.5);
+  const { eye } = camera.view(150, 100);
+  camera.scale([0, 0, 0], [0, 50, 40]);
+  camera.scale([0, 0, 0], [1, 100, 80]);
+  camera.view(150, 100).eye.forEach((v, a) => expect(Math.abs(v - eye[a])).toBeLessThan(2));
 });
 
 test('a pinch that opens comes closer, on a trackpad and on a screen', () => {

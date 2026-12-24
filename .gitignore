@@ -2,6 +2,7 @@ node_modules/
 docs/
 dist/
 viewer/main.js
+viewer/convert.js
 viewer/picovdb.wasm
 viewer/models/
 zig-pkg/
