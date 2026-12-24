@@ -15,11 +15,18 @@ struct View {
     size: vec2u, // of the picture, in pixels
     row: u32, // the first one to draw
     show: u32, // see SHOW_LIGHT
+    section: u32, // the last one to draw, see SECTION_SURFACE
 }
 
 const SHOW_LIGHT = 0u;
 const SHOW_LEVELS = 1u; // a color for each level, and lines around its regions
 const SHOW_STEPS = 2u; // that the rays of the camera take
+
+// The sections of a frame, in order. To time them, some frames stop early. Those are never shown,
+// and return what they found so that the compiler has to keep it.
+const SECTION_SURFACE = 0u;
+const SECTION_FOG = 1u;
+const SECTION_LIGHT = 2u; // the whole frame
 
 @group(0) @binding(0) var<uniform> view: View;
 // The light of each pixel, and in the last number how many samples it is the sum of.
@@ -224,10 +231,12 @@ fn surface_light(ray: PicoVDBRay, surface: Surface, to_floor: f32, to_key: vec3f
 
 fn light_of(ray: PicoVDBRay) -> vec3f {
     let surface = first_surface(ray);
+    if (view.section == SECTION_SURFACE) { return surface.color + surface.normal * surface.distance; }
     var to_floor = (view.floor - ray.origin.y) / ray.direction.y;
     // From below it doesn't show, or it would hide the model.
     if (!(ray.direction.y < 0.0 && to_floor > 0.0 && to_floor < FAR)) { to_floor = FAR; }
     let fog = fog_before(ray, min(surface.distance, to_floor));
+    if (view.section == SECTION_FOG) { return surface.color + surface.normal * fog.distance + fog.through; }
     if (view.show == SHOW_STEPS) {
         // Black, then red, yellow and white at 128 steps.
         return clamp(f32(steps) / 128.0 * 3.0 - vec3f(0.0, 1.0, 2.0), vec3f(0.0), vec3f(1.0));

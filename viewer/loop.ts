@@ -2,10 +2,14 @@
 // GPU is slow. Once nothing did for a moment, a still picture gets sharper sample by sample, and
 // then the GPU rests.
 
+import type { Section } from './renderer.ts';
+
 /** What draws the pictures. */
 export interface Picture {
-  /** Draws a frame while something changes, with some pixels for each pixel of the page. */
-  drawMoving(ratio: number): void;
+  /** The sections of a frame that take time, in order. */
+  readonly sections: Section[];
+  /** Draws a frame while something changes, with some pixels for each pixel of the page. It isn't shown if it stops before the last section. */
+  drawMoving(ratio: number, last?: Section): void;
   /** Starts the still picture, and returns how many rows it has. */
   startStill(): number;
   /** Adds a sample to some rows. They go on from the last row at the first one. */
@@ -30,11 +34,13 @@ const FAST = 8;
 const LEAST_RATIO = 0.25;
 /** Milliseconds of work that wait for the GPU when it draws all the time, so that it never rests. */
 const QUEUE = 40;
+/** Milliseconds of the GPU that a measurement is the mean of. */
+const MEASURE = 1000;
 
 export class Loop {
   private readonly picture: Picture;
-  /** Gets the milliseconds that the GPU takes for a frame, about twice a second while it draws all the time. */
-  private readonly onmeasure: (ms: number) => void;
+  /** Gets the milliseconds from the start of a frame to the end of each section, about once a second while it draws all the time. */
+  private readonly onmeasure: (ends: Map<Section, number>) => void;
   private isStopped = false;
   private isAlways = false;
   private isChanged = false;
@@ -54,9 +60,10 @@ export class Loop {
   private row = 0;
   private batch = 1;
   private spent = 0;
-  private measured = { frames: 0, ms: 0 };
+  /** Frames sent, rounds of all sections that are done, and the sum of their milliseconds. */
+  private measured = { sent: 0, rounds: 0, ms: new Map<Section, number>() };
 
-  constructor(picture: Picture, onmeasure: (ms: number) => void) {
+  constructor(picture: Picture, onmeasure: (ends: Map<Section, number>) => void) {
     this.picture = picture;
     this.onmeasure = onmeasure;
   }
@@ -73,7 +80,7 @@ export class Loop {
   /** Draws all the time to measure the GPU, one pixel for each of the page. Set it for each new scene too. */
   set always(isAlways: boolean) {
     this.isAlways = isAlways;
-    this.measured = { frames: 0, ms: 0 };
+    this.measured = { sent: 0, rounds: 0, ms: new Map() };
     this.ratio = 1;
     this.changed(true); // a new scene comes with an upload
   }
@@ -101,18 +108,22 @@ export class Loop {
     } else this.sharpen();
   }
 
+  /** Draws frames that stop after each section in turn. A section takes as long as its frame takes longer than the one before. */
   private drawAlways(): void {
+    const { measured, picture, picture: { sections } } = this;
     const most = Math.min(Math.ceil(QUEUE / this.took), 64);
     while (this.waiting < most) {
-      this.picture.drawMoving(1);
+      const last = sections[measured.sent++ % sections.length];
+      picture.drawMoving(1, last);
       this.submitted((ms) => {
         this.took += (ms - this.took) / 10; // the GPU may report several at once
-        const { measured } = this;
-        measured.frames++;
-        measured.ms += ms;
-        if (measured.ms < 500) return;
-        this.onmeasure(measured.ms / measured.frames);
-        this.measured = { frames: 0, ms: 0 };
+        measured.ms.set(last, (measured.ms.get(last) ?? 0) + ms);
+        if (measured !== this.measured || last !== sections.at(-1)) return;
+        const rounds = ++measured.rounds;
+        const ends = [...measured.ms];
+        if (ends.reduce((sum, [, ms]) => sum + ms, 0) < MEASURE) return;
+        this.onmeasure(new Map(ends.map(([section, ms]) => [section, ms / rounds])));
+        this.measured = { sent: 0, rounds: 0, ms: new Map() };
       });
     }
     this.request();

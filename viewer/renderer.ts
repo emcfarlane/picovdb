@@ -8,6 +8,10 @@ import sceneWgsl from './scene.wgsl' with { type: 'text' };
 /** What a picture can show, in the order of the constants of the shader. */
 const SHOWS = ['light', 'levels', 'steps'] as const;
 
+/** The sections of a frame, in the order of the constants of the shader: what the rays of the camera hit, the fog on their way, and the light there. */
+const SECTIONS = ['surface', 'fog', 'light'] as const;
+export type Section = (typeof SECTIONS)[number];
+
 /** What the camera sees, in voxels. */
 export interface View {
   eye: number[];
@@ -40,7 +44,7 @@ export class Renderer {
   private readonly still: GPUComputePipeline;
   private readonly shown: GPURenderPipeline;
   private readonly uniforms: GPUBuffer;
-  private readonly data = new ArrayBuffer(96);
+  private readonly data = new ArrayBuffer(112);
   private sums: GPUBuffer | null = null;
   private picture: GPUBindGroup | null = null;
   private grids: GPUBindGroup | null = null;
@@ -91,9 +95,9 @@ export class Renderer {
     this.picture = this.device.createBindGroup({ layout: this.still.getBindGroupLayout(0), entries: [this.uniforms, this.sums].map((buffer, binding) => ({ binding, resource: { buffer } })) });
   }
 
-  /** Draws the whole picture without noise. */
-  drawMoving(): void {
-    this.draw(this.moving, 0, this.rows);
+  /** Draws the whole picture without noise. One that stops after an earlier section is only good to measure the time. */
+  drawMoving(last: Section = 'light'): void {
+    this.draw(this.moving, 0, this.rows, last);
   }
 
   /** How many rows of workgroups the picture has. */
@@ -130,8 +134,10 @@ export class Renderer {
     this.device.queue.submit([encoder.finish()]);
   }
 
-  private draw(pipeline: GPUComputePipeline, row: number, rows: number): void {
-    new Uint32Array(this.data)[22] = row * GROUP;
+  private draw(pipeline: GPUComputePipeline, row: number, rows: number, last: Section = 'light'): void {
+    const numbers = new Uint32Array(this.data);
+    numbers[22] = row * GROUP;
+    numbers[24] = SECTIONS.indexOf(last);
     this.device.queue.writeBuffer(this.uniforms, 0, this.data);
     const encoder = this.device.createCommandEncoder();
     const pass = encoder.beginComputePass();

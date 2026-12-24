@@ -18,13 +18,14 @@ function fakeLoop(frameMs: number, sampleMs = frameMs * 3) {
   jest.useFakeTimers();
   globalThis.devicePixelRatio = 2;
   globalThis.requestAnimationFrame = (run) => Number(setTimeout(run, 16 - (performance.now() % 16)));
-  const seen = { ratios: [] as number[], rows: 0, longest: 0, shows: 0, measures: [] as number[] };
+  const seen = { ratios: [] as number[], rows: 0, longest: 0, shows: 0, measures: [] as [string, number][][] };
   let busyUntil = 0;
   const work = (ms: number) => (busyUntil = Math.max(busyUntil, performance.now()) + ms);
   const picture: Picture = {
-    drawMoving(ratio) {
-      seen.ratios.push(ratio);
-      work(frameMs * ratio * ratio);
+    sections: ['surface', 'fog', 'light'],
+    drawMoving(ratio, last = 'light') {
+      if (last === 'light') seen.ratios.push(ratio);
+      work(frameMs * ratio * ratio * { surface: 0.25, fog: 0.5, light: 1 }[last]);
     },
     startStill() {
       seen.rows = 0;
@@ -39,7 +40,7 @@ function fakeLoop(frameMs: number, sampleMs = frameMs * 3) {
     showStill: () => seen.shows++,
     done: () => new Promise((resolve) => setTimeout(resolve, busyUntil - performance.now())),
   };
-  return { loop: new Loop(picture, (ms) => seen.measures.push(ms)), seen };
+  return { loop: new Loop(picture, (ends) => seen.measures.push([...ends])), seen };
 }
 const pass = (ms: number) => jest.advanceTimersByTimeAsync(ms);
 
@@ -125,10 +126,13 @@ test('it draws all the time to measure, until it is told not to', async () => {
   const { loop, seen } = fakeLoop(4);
   loop.always = true;
   await pass(3000);
-  expect(seen.ratios.length).toBeGreaterThan(700); // of 750 that fit
+  expect(seen.ratios.length).toBeGreaterThan(400); // of 428 that fit, as each comes with two that stop early
   expect(new Set(seen.ratios)).toEqual(new Set([1]));
-  expect(seen.measures.length).toBeGreaterThanOrEqual(5);
-  for (const ms of seen.measures) expect(ms).toBeCloseTo(4, 1);
+  expect(seen.measures.length).toBeGreaterThanOrEqual(2);
+  for (const ends of seen.measures) {
+    expect(ends.map(([section]) => section)).toEqual(['surface', 'fog', 'light']);
+    ends.forEach(([, ms], i) => expect(ms).toBeCloseTo([1, 2, 4][i], 1));
+  }
   loop.always = false;
   await pass(10_000);
   expect(jest.getTimerCount()).toBe(0);
@@ -164,7 +168,11 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a painted ball on the floor, while i
   camera.fit([-20, -20, -20], [20, 32, 20], 1);
   const view: View = { ...camera.view(SIZE, SIZE), floor: -20, extinction: 1, toKey: [0.2, 0.8, 0.565], show: 'light' };
   renderer.setView(SIZE, SIZE, view);
-  renderer.drawMoving();
+  // Without the light, the backdrop is black, and then as bright as what gets through the fog.
+  for (const [last, red] of [['surface', 0], ['fog', 243], ['light', 0xc9]] as const) {
+    renderer.drawMoving(last);
+    expect(Math.abs((await pixelsOf(device, renderer))(2, 2)[0] - red)).toBeLessThanOrEqual(2);
+  }
   const moving = await pixelsOf(device, renderer);
   renderer.clear();
   // The pieces don't show, whatever their size.

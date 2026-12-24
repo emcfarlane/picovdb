@@ -9,7 +9,7 @@ import { PicoVDBStream } from '../ts/stream.ts';
 import { Camera } from './camera.ts';
 import { addConsole } from './console.ts';
 import { Loop, type Picture } from './loop.ts';
-import { Renderer, type View } from './renderer.ts';
+import { Renderer, type Section, type View } from './renderer.ts';
 
 const EXAMPLES = [
   { name: 'Bunny', file: 'bunny.u8.pvdb' },
@@ -24,6 +24,7 @@ const MOST_PIXELS = 1 << 22;
 const FOG_DEPTH = 150;
 /** How high the key light is, in radians. */
 const LIGHT_HEIGHT = 0.73;
+const SECTION_NAMES: Record<Section, string> = { surface: 'Camera rays', fog: 'Fog', light: 'Light and shadows' };
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const canvas = $<HTMLCanvasElement>('canvas');
@@ -40,6 +41,7 @@ function say(text: string, isError = false): void {
   note.hidden = text === '';
   note.classList.toggle('error', isError);
 }
+const inMs = (ms: number) => `${ms.toFixed(ms < 10 ? 1 : 0)} ms`;
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 window.addEventListener('error', ({ error, message }) => say(error ? messageOf(error) : message, true));
 window.addEventListener('unhandledrejection', ({ reason }) => say(messageOf(reason), true));
@@ -128,9 +130,17 @@ async function start() {
   const format = navigator.gpu.getPreferredCanvasFormat();
   context.configure({ device, format });
   const renderer = await Renderer.create(device, format);
-  const loop = new Loop(pictureOf(renderer, context), (ms) => {
-    $('time').textContent = `${ms.toFixed(ms < 10 ? 1 : 0)} ms`;
-    $('rate').textContent = `for a frame of ${renderer.width} × ${renderer.height} pixels, or ${(1000 / ms).toFixed(0)} frames a second`;
+  const loop = new Loop(pictureOf(renderer, context), (ends) => {
+    let ms = 0;
+    $('sections').replaceChildren(...[...ends].flatMap(([section, end]) => {
+      const [name, time] = [document.createElement('dt'), document.createElement('dd')];
+      name.textContent = SECTION_NAMES[section];
+      time.textContent = inMs(Math.max(end - ms, 0));
+      ms = end;
+      return [name, time];
+    }));
+    $('time').textContent = inMs(ms);
+    $('rate').textContent = `for a frame of ${renderer.width} × ${renderer.height} pixels, enough for ${(1000 / ms).toFixed(0)} frames a second`;
   });
   void device.lost.then(() => {
     loop.stop();
@@ -141,12 +151,12 @@ async function start() {
 }
 
 function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
+  const has = (kind: 'distance' | 'density') => scene!.grids.some((grid) => Kind.cases[grid.kind] === kind);
   /** Sets up a picture with some pixels for each pixel of the page. */
   const look = (ratio: number) => {
     const { clientWidth, clientHeight } = canvas;
     // Fog has no sharp edges, and is too slow for all the pixels of a sharp screen.
-    const hasFog = scene!.grids.some(({ kind }) => Kind.cases[kind] === 'density');
-    const sharpest = Math.min(hasFog ? 1 : devicePixelRatio, Math.sqrt(MOST_PIXELS / (clientWidth * clientHeight)));
+    const sharpest = Math.min(has('density') ? 1 : devicePixelRatio, Math.sqrt(MOST_PIXELS / (clientWidth * clientHeight)));
     const [width, height] = [clientWidth, clientHeight].map((v) => Math.max(1, Math.floor(v * Math.min(ratio, sharpest))));
     const { min, max } = boxOf(scene!.grids);
     const extinction = FOG_DEPTH / Math.max(...max.map((v, a) => v - min[a]));
@@ -165,10 +175,13 @@ function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
     renderer.show(context.getCurrentTexture());
   };
   return {
-    drawMoving(ratio) {
+    get sections(): Section[] {
+      return [...(has('distance') ? ['surface' as const] : []), ...(has('density') ? ['fog' as const] : []), 'light'];
+    },
+    drawMoving(ratio, last = 'light') {
       look(ratio);
-      renderer.drawMoving();
-      show();
+      renderer.drawMoving(last);
+      if (last === 'light') show();
     },
     startStill() {
       look(devicePixelRatio);
@@ -221,6 +234,7 @@ function setScene(next: Scene, isSamePlace = false): void {
   if (!isSamePlace) camera.fit(min, max, canvas.clientWidth / canvas.clientHeight);
   showFacts();
   say(HINT);
+  for (const id of ['time', 'rate', 'sections']) $(id).textContent = ''; // they are of the last scene
   loop.always = always.checked;
 }
 
