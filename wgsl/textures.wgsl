@@ -1,5 +1,6 @@
 // Makes the textures that picovdbWalk goes through, region by region. PicoVDBTextures in
 // ts/gpu/textures.ts runs the two entry points. wgsl/picovdb.wgsl says what a texel means.
+// wgsl/store_bricks.wgsl has another way to make the bricks, for native apps.
 
 @group(0) @binding(9) var<storage> jobs: array<vec4u>;
 @group(0) @binding(10) var leaps: texture_storage_3d<r32uint, write>;
@@ -82,6 +83,23 @@ fn makeLeaps(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_inde
     }
 }
 
+// A sample of a brick, from 0 to 255. The accessor is at the first voxel of the leaf, and at
+// counts from there.
+fn brickSample(acc: ptr<function, PicoVDBReadAccessor>, at: vec3i) -> u32 {
+    let grid = (*acc).grid;
+    let origin = (*acc).key;
+    let inside = picovdb_grids[grid].inside;
+    let range = picovdb_grids[grid].outside - inside;
+    var value = picovdbGetValue(grid, picovdbReadAccessorPeek(acc, origin + at));
+    if (value == PICOVDB_UNKNOWN) {
+        // The next region isn't loaded. Continue the slope of the last two voxels.
+        let near = min(at, vec3i(7));
+        value = (2.0 * picovdbGetValue(grid, picovdbReadAccessorPeek(acc, origin + near)))
+            - picovdbGetValue(grid, picovdbReadAccessorPeek(acc, origin + near - (at - near)));
+    }
+    return u32(round(clamp((value - inside) / range, 0.0, 1.0) * 255.0));
+}
+
 // --- Bricks: a workgroup for each 4 leaves, as 4 rows of 9 samples fill 9 whole words ---
 
 // From one row of samples to the next, and from one row of bricks to the next, in words.
@@ -95,9 +113,6 @@ fn makeBricks(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_ind
     let job = jobs[group.x]; // at most 32 for each of MAX_BRICK_ROWS
     let y = local % 9u;
     let z = local / 9u;
-    let grid = job.w;
-    let inside = picovdb_grids[grid].inside;
-    let range = picovdb_grids[grid].outside - inside;
     var words: array<u32, 9>;
     for (var i = 0u; i < 4u; i++) {
         let leaf = job.x + i;
@@ -105,19 +120,10 @@ fn makeBricks(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_ind
         // the first leaf wraps around, so it is past the end as well.
         if (leaf >= arrayLength(&picovdb_leaves)) { continue; }
         var acc: PicoVDBReadAccessor;
-        picovdbReadAccessorInitLeaf(&acc, grid, leaf);
-        let origin = acc.key;
+        picovdbReadAccessorInitLeaf(&acc, job.w, leaf);
         for (var x = 0u; x < 9u; x++) {
-            let at = vec3i(vec3u(x, y, z));
-            var value = picovdbGetValue(grid, picovdbReadAccessorPeek(&acc, origin + at));
-            if (value == PICOVDB_UNKNOWN) {
-                // The next region isn't loaded. Continue the slope of the last two voxels.
-                let near = min(at, vec3i(7));
-                value = (2.0 * picovdbGetValue(grid, picovdbReadAccessorPeek(&acc, origin + near)))
-                    - picovdbGetValue(grid, picovdbReadAccessorPeek(&acc, origin + near - (at - near)));
-            }
             let byte = (i * 9u) + x;
-            words[byte >> 2u] |= u32(round(clamp((value - inside) / range, 0.0, 1.0) * 255.0)) << ((byte & 3u) * 8u);
+            words[byte >> 2u] |= brickSample(&acc, vec3i(vec3u(x, y, z))) << ((byte & 3u) * 8u);
         }
     }
     let start = (job.y * BRICK_ROW_WORDS) + (((z * 9u) + y) * ROW_WORDS) + (job.z * 9u);

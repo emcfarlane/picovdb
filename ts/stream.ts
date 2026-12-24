@@ -12,7 +12,7 @@
 // same rule as this file.
 
 import { Kind } from './gen/gpu.ts';
-import { BRICK_BYTES, PAGE_BYTES, PicoVDBTextures } from './gpu/textures.ts';
+import { BRICK_BYTES, PAGE_BYTES, PicoVDBTextures, sidesOf } from './gpu/textures.ts';
 import { createStorage, uploadBuffer } from './gpu/device.ts';
 import { LEAF_U32, LOWER_U32, NONE, PicoVDBReader, UPPER_U32, VALUES_START, gridBytes, unloadedLower, urlRange, type PicoVDBGrid, type ReadRange } from './picovdb.ts';
 
@@ -383,11 +383,11 @@ export class PicoVDBStream {
     this.updateTextures(entry);
   }
 
-  /** Makes the textures again after a region was loaded or unloaded. */
-  private updateTextures({ index, needs, room }: Entry): void {
+  /** Makes the textures again after a region was loaded, with these leaves, or unloaded. */
+  private updateTextures({ index, needs, room }: Entry, leaves = new Uint32Array()): void {
     if (needs.pages === 0) return;
     const { grid, origin } = this.reader.regions[index];
-    this.textures.update([{ grid, origin, lower: index, leafStart: room?.leaves.start ?? 0, leafCount: needs.leaves, page: room?.pages.start ?? null, brickStart: room?.bricks.start ?? 0 }]);
+    this.textures.update([{ grid, origin, lower: index, leafStart: room?.leaves.start ?? 0, leafCount: needs.leaves, page: room?.pages.start ?? null, brickStart: room?.bricks.start ?? 0, sides: sidesOf(leaves, { leafStart: 0, leafCount: leaves.length / LEAF_U32 }) }]);
   }
 
   /** Fetches regions into the room that they have. */
@@ -414,7 +414,7 @@ export class PicoVDBStream {
       queue.writeBuffer(this.buffers.lowers, entry.index * LOWER_U32 * 4, lower);
       entry.state = 'loaded';
       this.loaded.add(entry);
-      this.updateTextures(entry);
+      this.updateTextures(entry, nodes);
       entry.failures = 0;
     });
   }
