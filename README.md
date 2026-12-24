@@ -1,57 +1,158 @@
-![WebGPU PicoVDB](bunny.png)
+<div align="center" markdown="1">
 
-**[Live Demo →](https://emcfarlane.github.io/picovdb/demo/)**
+<img src="bunny.png" alt="The Stanford bunny, drawn with PicoVDB" width="640">
 
 # PicoVDB
 
-Compact sparse volumetric data format optimized for WebGPU real-time rendering.
+**A compact format for sparse volumes, optimized for real-time rendering on the web with WebGPU.**
+
+[Live demo](https://emcfarlane.github.io/picovdb/demo/) · [How it works](#how-it-works) · [Get started](#convert-a-model) · [Modelling](#modelling)
+
+</div>
 
 > [!WARNING]
-> This project is under active development. The data format and API are subject to change.
+> The file format and the API can still change.
 
 ## Overview
 
-- **Small files.** The [bunny](http://graphics.stanford.edu/data/3Dscanrep/) is 67 MB as NanoVDB, 13.7 MB with
-  `f32` distances, and 4.0 MB with `u8` distances
-- **WebGPU-native** data layout with WGSL shader library
-- **32-bit addressing** for better GPU compatibility
-- **Fast traversal** with hierarchical raymarching (HDDA)
-- **Loads what is in view.** Coarse levels come first, then the regions that the camera sees, within a memory budget
-- **Paint.** A surface can have a color per voxel, which edits carry along
-- **Fog.** Smoke and clouds are grids of density in the same tree, and a shader marches through them voxel by voxel
+PicoVDB stores a value only for the active voxels of a volume, such as those near a surface or in
+fog. The space around them takes almost no memory.
 
-This repository includes a WGSL shader library, a TypeScript loader, an editor
-for modelling and sculpting, and a converter from NanoVDB and STL files.
+- **Small files.** The [Stanford bunny](http://graphics.stanford.edu/data/3Dscanrep/) is 67 MB
+  as a NanoVDB file and 5.5 MB as a PicoVDB file with `u8` values.
+- **Made for shaders.** A file loads as six arrays that you copy to storage buffers. A WGSL
+  library reads values from them, traces rays, and works out normals.
+- **Fast rays.** A ray crosses an empty block of 128³ voxels in one step. Far from the camera, it
+  reads a coarser copy of the model.
+- **Loads what is in view.** The whole model shows first at a low resolution. Finer parts load
+  where the camera looks, up to the memory budget that you set.
+- **Solids and fog.** A voxel holds its distance to a surface or a density of fog. Both kinds use
+  the same tree, files, and shader library.
+- **Modelling and sculpting.** You join and cut solids, change them with brushes, and undo each
+  step.
+- **Your own data.** You can store more numbers for each voxel on the surface, such as its
+  roughness. Edits keep them.
+- **Browser and native.** The editor is a Zig library that you call from TypeScript, Swift, or C.
 
-## How It Works
+## How it works
 
-A volume is a tree of nodes with 32³, 16³, and 8³ slots. Each node has two
-bits per slot, and only active voxels have a value. There are two layouts
-of the same tree:
+A file holds one or more volumes, called grids. Each grid is a tree of cubes, called nodes. A node
+is divided into slots, and a slot can hold a smaller node:
 
-- **On the GPU**, the nodes and values are arrays of fixed size structs. A
-  count next to every mask word finds a voxel's value with one bit count.
-  Values are `u8`, `u16`, `f16`, or `f32`.
-- **In a file**, there are only masks and values. Integers are stored as
-  differences and every 128³ region is compressed on its own, so that a
-  reader can fetch only the parts in view. Counts and offsets are worked out
-  on loading.
+```
+root    a list of upper nodes
+upper   32³ slots, each 128³ voxels
+lower   16³ slots, each 8³ voxels
+leaf    8³ voxels
+```
 
-A painted grid also has an RGBA color for each surface voxel, one whose cell
-the surface passes through. The colors come after the grid's values.
+The tree reaches down to leaves only where voxels are active. Of the 191 million voxels in the
+box around the bunny, 5.5 million are active. A lower node with its leaves is called a region.
 
-A grid holds the distances to a surface or the densities of fog. Distances
-count in voxels. A file has no voxel size or world transform: the
-scale and place of a volume belong to the scene that shows it.
+All other voxels are outside or inside. The grid has one value for all that are outside and one
+for all that are inside. There are two kinds of grids:
 
-[`laze/file.json`](laze/file.json) declares the file and
-[`laze/gpu.json`](laze/gpu.json) declares the arrays, in
-[laze](https://github.com/lazebuild/laze). The Zig, TypeScript, and WGSL structs are
-generated from them.
+| Kind | Example | Value | Active voxels | Outside | Inside |
+|---|---|---|---|--:|--:|
+| `distance` | the bunny | voxels to the surface, negative inside | up to 3 from the surface | 3 | -3 |
+| `density` | a cloud | how dense the fog is | in the fog | 0 | not used |
 
-## Usage
+Every slot of a node and every voxel of a leaf has two bits:
 
-Load a file and make a buffer of each array:
+| `state` | `value` | Slot of a node | Voxel of a leaf |
+|:-:|:-:|---|---|
+| 0 | 0 | outside | outside |
+| 1 | 0 | inside | inside |
+| 0 | 1 | one value for all its voxels | active |
+| 1 | 1 | a child node | active and on the surface |
+
+A voxel and the next ones along x, y, and z are the corners of a cube. The voxel is on the surface
+if the surface passes through that cube.
+
+All sizes are in voxels. A file doesn't say how large a voxel is or where the model belongs in a
+scene.
+
+### Levels of detail
+
+A grid can have coarser levels. Each is a tree of its own with half the resolution of the one
+before. The file has the coarsest level first. This is the file of a dragon, from start to end:
+
+| Part of the file | Voxels across | Regions | Size |
+|---|--:|--:|--:|
+| Head and upper nodes | | | 12 KB |
+| Level 5 | 69 | 8 | 23 KB |
+| Level 4 | 132 | 8 | 91 KB |
+| Level 3 | 258 | 10 | 368 KB |
+| Level 2 | 510 | 20 | 1.4 MB |
+| Level 1 | 1015 | 75 | 5.4 MB |
+| Level 0, the full resolution | 2023 | 318 | 19.6 MB |
+
+A pixel covers more voxels the further a ray goes. At each distance, the ray reads the coarsest
+level whose voxels fit in the pixel. Where a pixel is as wide as 4 voxels of level 0, it reads
+level 2. Close to the camera, it reads level 0.
+
+A coarser level can lose parts of a solid that are thinner than its voxels.
+
+### Range requests
+
+Each region is compressed on its own. The head lists the grids and their upper nodes. Each upper
+node says which bytes of the file hold its regions. A range request fetches only those bytes. This
+is how `PicoVDBStream` loads the dragon:
+
+1. The first request reads 64 KB. It contains the head, the upper nodes, and the coarsest level.
+   That is enough to draw the whole dragon.
+2. The stream looks for the regions in view that would add detail. It starts with those that
+   replace the largest voxels on screen. Regions that are close together in the file share a
+   request.
+3. Each region that arrives is copied to GPU buffers of a fixed size. Until then, rays cross that
+   part in the next coarser level that is loaded.
+4. When the buffers are full, the stream first drops the regions that have been out of view the
+   longest.
+
+A dragon that is 770 pixels wide on screen needs 7.4 MB of the 26.9 MB file.
+
+### Two layouts
+
+[`laze/file.json`](laze/file.json) and [`laze/gpu.json`](laze/gpu.json) declare the two layouts
+of the tree. [Laze](https://github.com/lazebuild/laze) generates the structs for Zig,
+TypeScript, and WGSL from them.
+
+- **In a file**, a region starts with the two bits of each slot and voxel. Its channels follow. A
+  channel holds one kind of value. The first one holds the distances or densities. The others,
+  such as colors, have values for all active voxels or only for those on the surface.
+- **On the GPU**, the nodes are arrays of structs, and the values are packed into words. Each
+  word of bits comes with the number of values before it. A shader finds a value with a single
+  bit count.
+
+## Convert a model
+
+Build the converter with Zig 0.17.1. It reads closed STL meshes and uncompressed NanoVDB files with
+`float` values:
+
+```bash
+zig build
+
+# A NanoVDB file of a surface or of fog. The type is u8, u16, f16, or f32, the default.
+./zig-out/bin/picovdb convert --type u8 bunny.nvdb bunny.pvdb
+
+# An STL mesh. A voxel is 0.05 units of the mesh wide. The rotation turns z-up into y-up.
+./zig-out/bin/picovdb mesh --voxel 0.05 --rotate-x -90 skeleton.stl skeleton.pvdb
+```
+
+Both commands add [coarser levels](#levels-of-detail) until one is at most 128 voxels across. To
+add them later, pass `--levels 0` first:
+
+```bash
+# Only the full resolution, 4.0 MB
+./zig-out/bin/picovdb convert --type u8 --levels 0 bunny.nvdb full.pvdb
+
+# With all levels, 5.5 MB
+./zig-out/bin/picovdb levels full.pvdb bunny.pvdb
+```
+
+## Draw it
+
+Load the file and copy each array to a storage buffer:
 
 ```ts
 import { fetchPicoVDB, gridBytes } from '@emcfarlane/picovdb';
@@ -59,17 +160,16 @@ import { fetchPicoVDB, gridBytes } from '@emcfarlane/picovdb';
 const file = await fetchPicoVDB('bunny.pvdb');
 const arrays = [gridBytes(file.grids), file.roots, file.uppers, file.lowers, file.leaves, file.values];
 const buffers = arrays.map((array) => {
-  const buffer = device.createBuffer({ size: array.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-  device.queue.writeBuffer(buffer, 0, array);
-  return buffer;
+	const buffer = device.createBuffer({ size: array.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+	device.queue.writeBuffer(buffer, 0, array);
+	return buffer;
 });
 ```
 
-Then trace rays in a shader:
+Then trace rays in a shader. Put `picovdbWgsl` from `@emcfarlane/picovdb/shaders` before
+your code:
 
 ```wgsl
-// Put `picovdbWgsl` from '@emcfarlane/picovdb/shaders' before your shader code.
-
 @group(0) @binding(2) var<storage> picovdb_grids: array<PicoVDBGrid>;
 @group(0) @binding(3) var<storage> picovdb_roots: array<PicoVDBRoot>;
 @group(0) @binding(4) var<storage> picovdb_uppers: array<PicoVDBUpper>;
@@ -77,155 +177,139 @@ Then trace rays in a shader:
 @group(0) @binding(6) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
 @group(0) @binding(7) var<storage> picovdb_buffer: array<u32>;
 
-@compute @workgroup_size(16, 16)
-fn main(@builtin(global_invocation_id) global_id: vec3u) {
-    // Rays are in voxels. The last two are the width of the pixel at the
-    // origin and how much wider it gets per unit of distance.
-    let ray = PicoVDBRay(ray_origin, t_near, ray_direction, t_far, 0.0, pixel_radius);
-    let hit = picovdbTrace(0u, ray); // grid index
-    if (hit.hit) {
-        let position = ray_origin + ray_direction * hit.distance;
-        let normal = normalize(picovdbHitNormal(ray, hit));
-    }
+// The light from the first grid of the file. All sizes are in voxels. The model is between
+// boundsMin and boundsMax of file.grids[0]. spread is how much wider a pixel gets per voxel
+// of distance. It is 2 * tan(fov / 2) / height for an image with that many rows.
+fn surface_light(eye: vec3f, direction: vec3f, spread: f32, to_sun: vec3f) -> vec3f {
+	// From 0 to 1e5 along the ray. The width at the eye is 0.
+	let ray = PicoVDBRay(eye, 0.0, direction, 1e5, 0.0, spread);
+	let hit = picovdbTrace(0u, ray);
+	if (!hit.hit) { return vec3f(0.0); }
+
+	// Smooth across voxels, unlike hit.normal. Using both costs more than using one.
+	let normal = normalize(picovdbHitNormal(ray, hit));
+
+	// The color is linear. All of it is 0 where the surface has no paint.
+	let paint = picovdbHitColor(ray, hit);
+	let albedo = mix(vec3f(0.8), paint.rgb, paint.a);
+
+	// This ray keeps its width. A shadow ray that spreads can hit the voxel it leaves.
+	let width = hit.distance * spread;
+	let start = eye + direction * hit.distance + normal * max(0.01, width);
+	let shadow = picovdbTrace(0u, PicoVDBRay(start, 0.0, to_sun, 1e5, width, 0.0));
+	return select(albedo * max(dot(normal, to_sun), 0.0), vec3f(0.0), shadow.hit);
 }
 ```
 
-`picovdbHitNormal` gives a normal that is smooth from voxel to voxel, which
-shows once a voxel is wider than a few pixels. It fades in with the width of the
-pixel, so what is further away costs nothing extra. `hit.normal` is that of the
-surface in a single voxel. Read only one of them: a shader that uses both pays
-for both.
+The last two numbers of a `PicoVDBRay` are the width of the pixel at the start and how much wider
+it gets per voxel. They pick the level. If both are 0, the ray reads the full resolution.
 
-A grid can have coarser levels, each at half the resolution of the one
-before. The trace reads the coarsest level whose voxels still fit in the
-pixel, and moves on to the next level as the pixel gets wider. A width and a
-spread of zero always read the full resolution. For a shadow ray, pass the
-width of the pixel at the surface and no spread: a ray that spreads to half a
-voxel stops at the first surface voxel, which could be the one it leaves.
+### Draw fog
 
-On a painted grid, read the color at the hit. It is linear, and alpha is how
-much paint covers the material: 0 where the surface is bare.
+Fog has no surface to hit. A ray adds up the densities on its way instead.
 
 ```wgsl
-let paint = picovdbHitColor(ray, hit);
-let albedo = mix(material.color, paint.rgb, paint.a);
-```
-
-### Fog
-
-A grid of densities has no surface to hit. March through it instead. Each turn
-gives a stretch of the ray and its mean density, and how the fog looks is up to
-the shader:
-
-```wgsl
-var fog = picovdbFogStart(1u, ray); // grid index
-var light = vec3f(0.0);
-var transmittance = 1.0; // how much of what is behind the fog gets through
-while (transmittance > 0.01 && picovdbFogNext(&fog)) {
-    let passed = exp(-fog.density * fog.length * extinction);
-    light += transmittance * (1.0 - passed) * fog_color;
-    transmittance *= passed;
+// Fog in front of a color. End the ray at the surface that has the color.
+fn fog_over(color: vec3f, ray: PicoVDBRay) -> vec3f {
+	var fog = picovdbFogStart(1u, ray); // the second grid
+	var light = vec3f(0.0);
+	var passed = 1.0; // how much of the color gets through
+	while (passed > 0.01 && picovdbFogNext(&fog)) {
+		// One voxel or a whole node of constant density.
+		let through = exp(-fog.density * fog.length * EXTINCTION);
+		light += passed * (1.0 - through) * FOG_COLOR;
+		passed *= through;
+	}
+	return light + passed * color;
 }
-color = light + transmittance * color;
+
+// The share of sunlight that reaches a point through the fog. The ray ends once it is below 1%.
+fn sunlight(position: vec3f, to_sun: vec3f) -> f32 {
+	// A ray that is 4 voxels wide is faster. Shadows in fog are too soft to show the difference.
+	let ray = PicoVDBRay(position, 0.0, to_sun, 1e5, 4.0, 0.0);
+	return exp(-EXTINCTION * picovdbFogDepth(1u, ray, 5.0 / EXTINCTION));
+}
 ```
 
-There is no step size to choose. A stretch is the part of the ray in one
-voxel, or in a whole node where the density is constant. A turn can also give
-an empty stretch. To stop at a surface, trace it first and end the ray there.
-
-`picovdbFogDepth(grid, ray, limit)` adds up the density along a ray, for
-shadows: `exp(-depth * extinction)` of the light gets through. It stops when the
-sum is over the limit. Shadows in fog are soft, so a ray with a width of a few
-voxels, which reads a coarser level, looks the same and is faster.
-
-[`demo/compute.wgsl`](demo/compute.wgsl) lights the fog by the sun and the sky,
-and draws solids in it.
+[`demo/compute.wgsl`](demo/compute.wgsl) draws solids in fog under a sun and a sky.
 
 ### Load what is in view
 
-`PicoVDBStream` loads a file by region, into buffers that never grow. Bind
-them once, and tell it before each frame what the camera sees:
+`PicoVDBStream` makes the [range requests](#range-requests) for you. Its buffers never grow.
 
 ```ts
 import { PicoVDBStream, frustumPlanes } from '@emcfarlane/picovdb/stream';
 
-const stream = await PicoVDBStream.open(device, 'dragon.pvdb', { budget: 64 << 20 }); // bytes
-const { grids, roots, uppers, lowers, leaves, values } = stream.buffers;
+const stream = await PicoVDBStream.open(device, 'dragon.pvdb', {
+	budget: 64 << 20, // bytes of GPU memory for leaves and values
+	onload: requestFrame, // for apps that draw only when something changes
+});
+const { grids, roots, uppers, lowers, leaves, values } = stream.buffers; // bind them once
 
 function frame() {
-  // Everything is in voxels. spread is the pixel_radius of the shader.
-  stream.update([{ eye, spread: pixelRadius, planes: frustumPlanes(clipFromVoxel) }]);
-  // ... trace as above
+	// The camera, in voxels. spread is the same as in the shader above.
+	// Give one view for each place that shows the model.
+	stream.update([{ eye, spread, planes: frustumPlanes(clipFromVoxel) }]);
+	// Trace as above.
 }
 ```
 
-`open` loads the coarsest level, so there is a whole model to draw from the
-start. Each region then comes at the level that its distance needs, the ones
-that would look coarsest first. A ray that comes to a region that isn't loaded
-crosses it in the next coarser level. When the budget is full, the regions that
-were in view longest ago make room.
+`open` returns once the coarsest level is loaded. Use a file with coarser levels and a server that
+answers range requests. From any other server, the stream downloads the whole file.
 
-A model that shows up several times on screen needs one view for each place,
-in the same `update`. Apps that draw only on a change can pass `onload`.
-
-This needs a file with coarser levels, which the converter adds, and a server
-that answers range requests. Any other server sends the whole file, and the
-stream takes its regions from that.
+Add `?budget=16` to the address of the [live demo](https://emcfarlane.github.io/picovdb/demo/) to
+stream its models into 16 MB.
 
 ## Modelling
 
-An `Editor` makes models and changes them: as a whole, or under a brush many times
-a second. It is the Zig library as a wasm module, so it needs no GPU and no
-`await`:
+An `Editor` makes and edits solids. It can't open fog. It runs the wasm module that `zig build wasm`
+makes. All sizes are in voxels.
 
 ```ts
 import { Editor, box, cylinder, sphere } from '@emcfarlane/picovdb/edit';
 
-const editor = await Editor.load();
+const editor = await Editor.load(); // the edits below need no await and no GPU
 
-// A bolt: a ball and a cylinder with a slot cut out.
 using bolt = editor.create()
-  .union(sphere([0, 0, 0], 20))
-  .union(cylinder([0, -30, 0], [0, 30, 0], 6))
-  .subtract(box([0, 0, 0], [30, 4, 4]));
+	.union(sphere([0, 0, 0], 20)) // the head
+	.union(cylinder([0, -30, 0], [0, 30, 0], 6))
+	.subtract(box([0, 0, 0], [30, 4, 4])); // a slot
 
-using model = editor.open(bytes, { format: 'u16' }); // a .pvdb file
+using model = editor.open(bytes); // a .pvdb file
+// Scaled, then turned, then moved. The rotation is a quaternion in the order x, y, z, w.
 model.union(bolt, { scale: 0.5, rotation: [0, 0, 0.7071, 0.7071], move: [0, 40, 0] });
 
-using core = model.copy().offset(-2); // the same, but two voxels smaller on every side
-model.subtract(core); // so what is left is a shell
+using core = model.copy().offset(-2); // 2 voxels smaller on every side
+model.subtract(core); // leaves a shell
+model.undo(); // takes back the last call. The model is solid again
 
-const file = editor.save({ model, bolt }); // with coarser levels
+const file = editor.save({ model, bolt }); // one file with two grids and their coarser levels
 ```
 
-These calls change the model and return it. Each is one step for `undo` and `redo`,
-and an error leaves the model as it was. All sizes and places are in voxels.
+If a call throws, the model stays as it was. Undo keeps up to 64 MiB of steps. Change that with
+`model.setUndoLimit(bytes)`.
 
-`union`, `subtract` and `intersect` take a model or a shape. A shape can be any
-function that gives the distance of a point from its surface, negative inside, with
-a box that the surface is in:
+To make any other shape, write a function that returns the distance from a point to the surface.
+Inside, the distance is negative. `min` and `max` are the corners of a box that contains the whole
+surface.
 
 ```ts
 import { shape } from '@emcfarlane/picovdb/edit';
 
-const torus = shape((x, y, z) => Math.hypot(Math.hypot(x, z) - 18, y) - 6, { min: [-24, -6, -24], max: [24, 6, 24] });
-model.intersect(shape((x, y, z) => Math.hypot(x, z) - 60, { min: [-60, -Infinity, -60], max: [60, Infinity, 60] }));
+const torus = shape((x, y, z) => Math.hypot(Math.hypot(x, z) - 60, y) - 6, { min: [-66, -6, -66], max: [66, 6, 66] });
+using ring = editor.create().union(torus);
+for (let i = 0; i < 8; i++) {
+	const half = (i * Math.PI) / 8;
+	ring.union(bolt, { rotation: [0, Math.sin(half), 0, Math.cos(half)], move: [60 * Math.cos(2 * half), 0, -60 * Math.sin(2 * half)] });
+}
 ```
 
-A model that only moves by whole voxels, or turns by quarters, keeps its exact
-distances. Otherwise they are taken from between its voxels, which rounds off details
-of a voxel or two each time. So keep the original, and place that again: `copy` makes
-another model. To turn a model, add it to an empty one.
+Place the original each time, not a copy that is already placed. Each placement rounds off details
+of a voxel or two. Only moves by whole voxels and turns by 90° are exact. After `offset`, edges can
+be off by half a voxel or more.
 
-`offset` moves all of the surface out by some voxels, or in. Out makes edges
-round and closes gaps, and in removes what is thin. Round shapes stay right within a
-few hundredths of a voxel. Where sides meet it can be off by about half of one, and by
-more at a sharp rim.
-
-**Try it in the demo.** The [live demo](https://emcfarlane.github.io/picovdb/demo/)
-has `scene.model` in the browser console, a promise of the loaded model. Its edits
-show with the next frame. `sphere` and the other functions are there too. This makes
-a half shell out of the model:
+To try it, open the browser console of the [live demo](https://emcfarlane.github.io/picovdb/demo/).
+This cuts the model in half and leaves only a shell:
 
 ```js
 const model = await scene.model;
@@ -234,177 +318,182 @@ await kernels.offset(model, 2); // on the GPU, or model.offset(2)
 model.subtract(core).subtract(box([4000, 0, 0], [4000, 4000, 4000]));
 ```
 
-Assign another one to see it: `scene.model = (await scene.editor).create().union(sphere([0, 200, 0], 90))`.
-Add `?budget=16` to the address to see a file stream into 16 MB of GPU memory.
+To see another model, assign it:
+
+```js
+scene.model = (await scene.editor).create().union(sphere([0, 200, 0], 90));
+```
 
 ### Paint
 
-Each voxel of the surface can have a color. It stays with the surface through later
-edits. What an edit adds or cuts has the paint of the solid that did it, so a cut
-shows the paint of what it was cut with:
+Every voxel on the surface can have a color. Later edits keep the colors.
 
 ```ts
-import { color, sphere, triplanar } from '@emcfarlane/picovdb/edit';
+import { sphere, triplanar } from '@emcfarlane/picovdb/edit';
 
-model.paint(triplanar(image, 200)); // pixels such as ImageData, repeated every 200 voxels
-model.subtract(sphere([0, 300, 200], 80), { color: [0.8, 0.1, 0.1, 1] }); // the bite is red
+// Projects an image, such as ImageData, along each axis. It repeats every 200 voxels.
+model.paint(triplanar(image, 200));
+
+// The bite is red. Without a color it would be bare.
+model.subtract(sphere([0, 300, 200], 80), { color: [0.8, 0.1, 0.1, 1] });
+
+// Snow on everything that faces up. Colors are sRGB. Alpha is how much the paint covers.
+model.paint((point, normal) => [1, 1, 1, Math.max(normal[1], 0)]);
 ```
 
-`triplanar` projects an image along each axis, so a volume needs no texture
-coordinates. A shape without a color leaves bare surface.
+### Add your own data
 
-A paint can also be a function. It gets a point on the surface and the normal there,
-and returns an sRGB color, with how much that covers in alpha:
+Paint is the channel with the name `color`. A channel of your own has up to 255 numbers for each
+voxel on the surface:
 
 ```ts
-model.paint(color([0.3, 0.25, 0.2])).paint((point, [, up]) => [1, 1, 1, Math.max(up, 0)]); // snow
+// Roughness, metalness, glow, and clear coat. New surface gets the values of the last argument.
+const material = model.channel('material', 'u8', 4, new Uint8Array([128, 0, 0, 0]));
+
+// Make the voxel under the pointer polished metal. undo doesn't revert this.
+const hit = model.trace(eye, direction);
+if (hit) model.array(material).set([20, 255, 0, 0], hit.surface * 4);
 ```
 
-### Sculpting
+Copy the array to a buffer of its own each time you write to it. After an edit, copy only what
+[`takeChanges`](#draw-a-model-while-it-changes) returns. This shader reads the buffer where a ray
+hits:
 
-A brush only touches the voxels near it, so it keeps up with the hand:
+```wgsl
+@group(1) @binding(0) var<storage> materials: array<u32>;
 
-```ts
-// A dab is a ball, or one moved from one point to another. The new surface is red.
-model.stroke({ kind: 'carve', color: [0.8, 0.1, 0.1, 1] }, [{ from: [0, 0, 0], to: [30, 0, 0], radius: 12 }]);
-model.endStroke(); // all since the last end are one step to undo
-model.undo(); // steps take at most 64 MiB, or what setUndoLimit says
-```
-
-`kind` is one of these:
-
-- `add` and `carve` put a dab on, or take it away.
-- `paint` changes only the color.
-- `smooth` rounds off what is under it, a little with each call.
-- `move` takes the surface and its paint along from one end of a dab to the
-  other, like clay. Give it the way of the pointer since the last call.
-
-The `strength` of the last two, from 0 to 1, can follow the pressure of a pen.
-
-`trace` finds what is under the pointer. Let a stroke follow the surface from
-before it began, or a brush that adds climbs up its own clay:
-
-```ts
-const hit = model.trace(eye, direction, { beforeStroke: true }); // distance, voxel, surface index, normal
-```
-
-Sculpt in `u16`, the default for new models: a step is 0.0001 voxels, at half the
-size of `f32`. A step of `u8` is 0.02 voxels, more than a gentle smooth brush
-does in a call. A file opens in its own format unless `format` names another one,
-which is then also the one that it is saved in. Other channels of a file stay with
-their voxels, and `channel` adds one.
-
-### Draw a model while it changes
-
-A model is in the same arrays as a loaded file, with free room between the
-nodes, so the shaders draw it as it is. Copy what changed to the GPU before each
-frame:
-
-```ts
-for (const { array, size, offset, bytes } of model.takeChanges()) {
-  // The arrays are in the order of the bindings above. One that grew needs a new buffer.
-  if (buffers[array]?.size !== size) buffers[array] = createBuffer(size);
-  device.queue.writeBuffer(buffers[array], offset, bytes);
+fn hit_material(hit: PicoVDBHit) -> vec4f {
+	var voxels: PicoVDBReadAccessor;
+	picovdbReadAccessorInit(&voxels, hit.level.grid);
+	picovdbReadAccessorGetLevelIndex(&voxels, hit.voxel); // finds the leaf of the voxel
+	return unpack4x8unorm(materials[picovdbGetSurfaceIndex(&voxels, hit.voxel)]);
 }
 ```
 
-Call `makeRoom` between strokes. An array that is full would otherwise grow in
-the middle of one, and all of it has to be sent again.
+`editor.save` and `editor.open` keep the channel. `fetchPicoVDB` and `PicoVDBStream` skip it.
 
-### Faster with a GPU
+### Sculpt
 
-Edits of a whole model and mesh imports can take seconds when they are large, as the
-library has one thread in a browser. A GPU works the distances out faster. The library
-then does all the rest, and the result is the same but for rounding:
+Call `stroke` each time the pointer moves. It changes only the voxels near the brush.
+
+```ts
+import type { Vec3 } from '@emcfarlane/picovdb/edit';
+
+let last: Vec3 | undefined;
+canvas.onpointermove = (event) => {
+	if (!event.buttons) return;
+	const direction = directionOf(event); // from the eye through the pointer, with a length of 1
+	// Trace the surface from before the stroke. Otherwise the brush climbs up what it adds.
+	const hit = model.trace(eye, direction, { beforeStroke: true });
+	if (!hit) return;
+	const at = eye.map((v, axis) => v + direction[axis] * hit.distance) as Vec3;
+	model.stroke({ kind: 'add' }, [{ from: last ?? at, to: at, radius: 12 }]);
+	last = at;
+};
+canvas.onpointerup = () => {
+	model.endStroke(); // undo takes back the whole stroke
+	model.makeRoom(); // grows arrays that are nearly full
+	last = undefined;
+};
+```
+
+These are the other brushes. `dabs` is a list like the one above:
+
+```ts
+model.stroke({ kind: 'carve', color: [0.8, 0.1, 0.1, 1] }, dabs); // cuts into the surface and paints the cut
+model.stroke({ kind: 'paint', color: [0.8, 0.1, 0.1, 1] }, dabs);
+model.stroke({ kind: 'smooth', strength: event.pressure }, dabs); // smooths a little more with each call
+model.stroke({ kind: 'move', strength: event.pressure }, dabs); // moves the surface from `from` to `to`
+```
+
+Sculpt with `u16` values, the default for new models. In the bunny, `u8` values are 0.02 voxels
+apart. That is too coarse for a gentle smooth brush. To sculpt a `u8` file, open it with
+`editor.open(bytes, { format: 'u16' })`.
+
+### Draw a model while it changes
+
+A model has the same arrays as a loaded file, at full resolution only. Before each frame, copy
+what changed:
+
+```ts
+for (const { array, size, offset, bytes } of model.takeChanges()) {
+	// The arrays are in the order of the bindings above. An array that grew needs a new buffer.
+	if (buffers[array]?.size !== size) buffers[array] = createBuffer(size);
+	device.queue.writeBuffer(buffers[array], offset, bytes);
+}
+```
+
+### Run large edits on the GPU
+
+Mesh imports and edits of a whole model can take seconds. `FillKernels` does most of the work on the
+GPU for mesh imports, `offset`, and edits with another model. The results differ only by rounding.
 
 ```ts
 import { FillKernels } from '@emcfarlane/picovdb/kernels';
 import { importSTL } from '@emcfarlane/picovdb/stl';
 
 const kernels = new FillKernels(device); // the default limits are enough
-await kernels.offset(model, 2);
+await kernels.offset(model, 2); // wait for it before you change the model again
 await kernels.union(model, bolt, { scale: 0.5 }); // or subtract, or intersect
 const { bytes } = await importSTL(stl, { voxelsPerUnit: 8, kernels });
 ```
 
-Neither model can change until such a call is done. Shapes and brushes stay with the
-library, where they are quick.
-
 ### Save often
 
-An app that saves often keeps a `Saver`. It takes the parts that are the same as
-in its last file from there, and only compresses the rest:
+A `Saver` compresses only what changed since the last save.
 
 ```ts
 using saver = editor.saver();
 const file = saver.save({ model }); // after each stroke, for example
 ```
 
-### In C and Swift
+### Use it from Swift and C
 
-Apps have the same functions in
-[`include/picovdb.h`](include/picovdb.h). `zig build xcframework` builds the
-library for Apple platforms, and [`swift/PicoVDB.swift`](swift/PicoVDB.swift)
-wraps it for Swift. The library starts no threads, but smooth, move, the edits of
-whole models, saves, and the mesh import can use those of the app, with the same
-result to the byte:
-`picovdb_set_jobs` lends them to a model, `picovdb_saver_set_jobs` to a saver, and
-the options of the import have the same fields. `picovdb_fill_next` hands out the
-work for a GPU. The kernels in [`wgsl/`](wgsl/) that start with `fill` do it, and
-`naga` translates them to Metal.
+Build the library for Apple platforms with `zig build xcframework`. Add it to your app together
+with [`swift/PicoVDB.swift`](swift/PicoVDB.swift):
 
-A save has two steps there, so that editing goes on while the file is written:
-`picovdb_saver_copy` copies the models, and `picovdb_saver_write` can run on
-another thread. Give that thread a low priority, or the brushes stall.
+```swift
+let model = try PicoVDB.Model(opening: Data(contentsOf: url), valueType: .u16)
+model.setThreads(4) // the result is the same with any number
+try model.stroke(.init(.add), [.init(from: [20, 20, 0], to: [40, 20, 0], radius: 12)])
+model.endStroke()
 
-## Converting Files
-```bash
-# Build converter (Zig 0.17.1)
-zig build
-
-# Convert NanoVDB to PicoVDB. --type is how values are stored: u8, u16, f16, or
-# f32 (the default).
-./zig-out/bin/picovdb convert --type u8 input.nvdb output.pvdb
-
-# Voxelize an STL mesh directly to a PicoVDB level set (no OpenVDB required).
-# --voxel is the voxel size in mesh units; repeatable --rotate-x|y|z flags
-# apply in command-line order (e.g. -90 about X re-orients Z-up meshes to Y-up).
-./zig-out/bin/picovdb mesh --voxel 0.05 --rotate-x -90 input.stl output.pvdb
+// You can edit while the file is written. A queue with a higher priority makes brushes stall.
+let saver = try PicoVDB.Saver()
+try saver.copy([(name: "model", model: model)])
+DispatchQueue.global(qos: .utility).async {
+	do { try saver.write().write(to: url) } catch { print(error) }
+}
 ```
 
-Both commands add coarser levels until one is at most 128 voxels across.
-`--levels <n>` sets how many to add at most, and `--levels 0` adds none.
-Parts of a surface that are thinner than a voxel of a level are missing
-from it. A painted level has the mean color of the voxels it covers.
+[`include/picovdb.h`](include/picovdb.h) has the same functions for C. The library starts no
+threads of its own. To share its work between threads of your app, call `picovdb_set_jobs` for a
+model and `picovdb_saver_set_jobs` for a saver.
 
-Files with only the full resolution get their levels with:
-
-```bash
-./zig-out/bin/picovdb levels input.pvdb output.pvdb
-```
+For large edits on the GPU, translate the kernels [`wgsl/fill*.wgsl`](wgsl/) to your shader
+language with [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga). `picovdb_fill_next` returns
+the work for them.
 
 ## Development
 
-The TypeScript library and demo use [Bun](https://bun.sh), and the wasm module of
-the Zig library.
+The TypeScript library and the demo use [Bun](https://bun.sh).
 
 ```bash
 bun install
-zig build wasm     # zig-out/wasm/picovdb.wasm
+zig build wasm     # the editor, the demo, and most tests need it
+zig build test
 bun run check      # type check
-bun test           # those with a GPU run on Dawn, and skip without an adapter
-bun run build      # bundle the library to dist/
-bun run dev        # build the demo, watch, and serve at http://localhost:8000
-bun run gen        # generate the structs again after a change in laze/
+bun test           # skips the GPU tests without a GPU
+bun run dev        # serve the demo at http://localhost:8000
+bun run build      # bundle the file reader to dist/
+bun run gen        # generate the structs from laze/ with the laze command
 ```
 
-The generated code is in the repository, so only `bun run gen` needs `laze`.
+Before `bun run dev`, convert the bunny to `data/bunny.pvdb`. [`demo/index.ts`](demo/index.ts) lists
+the other files that the demo can open.
 
-`zig build test` runs the tests of the library. Tests that need the wasm module or a
-model in `data/` skip without it.
+## Related projects
 
-## Related Projects
-
-- **[OpenVDB](https://github.com/AcademySoftwareFoundation/openvdb)** - Industry standard sparse volume library
-- **[NanoVDB](https://developer.nvidia.com/nanovdb)** - GPU-optimized sparse volumes
-- **[WebGPU NanoVDB](https://github.com/emcfarlane/webgpu-nanovdb)** - WebGPU port of NanoVDB
+- [OpenVDB](https://github.com/AcademySoftwareFoundation/openvdb) is the industry standard library for sparse volumes
+- [NanoVDB](https://developer.nvidia.com/nanovdb) stores sparse volumes in a form optimized for GPUs
+- [WebGPU NanoVDB](https://github.com/emcfarlane/webgpu-nanovdb) is a port of NanoVDB to WebGPU
