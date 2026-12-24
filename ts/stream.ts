@@ -103,7 +103,7 @@ export class Pool {
 
 /**
  * What a region needs room for, and how many bytes one of each takes. Words are of values and
- * colors. Pages and bricks are of the textures, which only distance grids have.
+ * colors. Pages and bricks are of the textures.
  */
 const ITEM_BYTES = { leaves: LEAF_U32 * 4, words: 4, pages: PAGE_BYTES, bricks: BRICK_BYTES };
 type PoolName = keyof typeof ITEM_BYTES;
@@ -153,7 +153,7 @@ export class PicoVDBStream {
   readonly grids: PicoVDBGrid[];
   /** The arrays that shaders bind, in the order of their bindings. They stay the same until destroy. */
   readonly buffers: { grids: GPUBuffer; roots: GPUBuffer; uppers: GPUBuffer; lowers: GPUBuffer; leaves: GPUBuffer; values: GPUBuffer };
-  /** The textures that shaders bind to trace surfaces. They stay the same too. */
+  /** The textures that shaders bind. They stay the same too. */
   readonly textures: PicoVDBTextures;
   private readonly reader: PicoVDBReader;
   private readonly options: StreamOptions;
@@ -200,7 +200,6 @@ export class PicoVDBStream {
     });
     this.entries = reader.regions.map((region, index) => {
       const { grid, scale } = place[region.grid];
-      const hasTextures = Kind.cases[this.grids[region.grid].kind] === 'distance';
       return {
         index,
         grid,
@@ -210,8 +209,8 @@ export class PicoVDBStream {
         needs: {
           leaves: region.leaves,
           words: Math.ceil((region.values * reader.valueSize(region.grid)) / 4) + (reader.isPainted(region.grid) ? region.surface : 0),
-          pages: hasTextures ? 1 : 0,
-          bricks: hasTextures ? region.leaves : 0,
+          pages: 1,
+          bricks: region.leaves,
         },
         state: 'absent',
         room: null,
@@ -385,9 +384,9 @@ export class PicoVDBStream {
 
   /** Makes the textures again after a region was loaded, with these leaves, or unloaded. */
   private updateTextures({ index, needs, room }: Entry, leaves = new Uint32Array()): void {
-    if (needs.pages === 0) return;
     const { grid, origin } = this.reader.regions[index];
-    this.textures.update([{ grid, origin, lower: index, leafStart: room?.leaves.start ?? 0, leafCount: needs.leaves, page: room?.pages.start ?? null, brickStart: room?.bricks.start ?? 0, sides: sidesOf(leaves, { leafStart: 0, leafCount: leaves.length / LEAF_U32 }) }]);
+    const isFog = Kind.cases[this.grids[grid].kind] === 'density';
+    this.textures.update([{ grid, isFog, origin, lower: index, leafStart: room?.leaves.start ?? 0, leafCount: needs.leaves, page: room?.pages.start ?? null, brickStart: room?.bricks.start ?? 0, sides: sidesOf(leaves, { leafStart: 0, leafCount: leaves.length / LEAF_U32, isFog }) }]);
   }
 
   /** Fetches regions into the room that they have. */

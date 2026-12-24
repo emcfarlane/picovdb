@@ -168,21 +168,27 @@ fn fog_before(ray: PicoVDBRay, distance: f32) -> Fog {
     var mean = 0.0;
     for (var grid = view.grids.x; grid < view.grids.y; grid++) {
         if (picovdb_grids[grid].kind == PICOVDB_KIND_DISTANCE) { continue; }
-        // The loop stops at 0.01, so every place has to come before.
-        let turns_at = mix(0.01, 1.0, random(16u + grid).x);
+        // The light turns where this much gets through. No ray goes on below 0.01.
+        let turns = !IS_MOVING && view.show != SHOW_STEPS;
+        let least = select(0.01, mix(0.01, 1.0, random(16u + grid).x), turns);
         var part = ray;
         part.tmax = found.distance;
         var fog = picovdbFogStart(grid, part);
         var through = 1.0;
-        while (through > 0.01 && picovdbFogNext(&fog)) {
-            let after = through * exp(-fog.density * fog.length * view.extinction);
-            if (!IS_MOVING && view.show != SHOW_STEPS && after < turns_at) {
-                found = Fog(fog.distance + log(through / turns_at) / (fog.density * view.extinction), 0.0, fog.level.scale);
-                break;
+        while (through > least && picovdbFogNext(&fog)) {
+            for (var i = 0u; i < fog.count; i++) {
+                let start = fog.start + f32(i) * fog.step;
+                let density = picovdbFogDensity(&fog, start + 0.5 * fog.step) * view.extinction;
+                let after = through * exp(-density * fog.step);
+                if (turns && after <= least) {
+                    found = Fog(start + log(through / least) / density, 0.0, fog.level.scale);
+                    through = 0.0;
+                    break;
+                }
+                if (IS_MOVING && after < through) { found.scale = fog.level.scale; }
+                mean += found.through * (through - after) * (start + 0.5 * fog.step);
+                through = after;
             }
-            if (IS_MOVING && after < through) { found.scale = fog.level.scale; }
-            mean += found.through * (through - after) * (fog.distance + 0.5 * fog.length);
-            through = after;
         }
         if (IS_MOVING) { found.through *= through; }
         steps += fog.steps;

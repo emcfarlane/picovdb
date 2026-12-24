@@ -1,5 +1,6 @@
-// Makes the textures that picovdbWalk goes through, region by region. PicoVDBTextures in
-// ts/gpu/textures.ts runs the two entry points. wgsl/picovdb.wgsl says what a texel means.
+// Makes the textures that picovdbWalk and picovdbFogNext go through, region by region.
+// PicoVDBTextures in ts/gpu/textures.ts runs the entry points. wgsl/picovdb.wgsl says what a texel
+// means.
 // wgsl/store_bricks.wgsl has another way to make the bricks, for native apps.
 
 @group(0) @binding(9) var<storage> jobs: array<vec4u>;
@@ -11,12 +12,12 @@
 // How many slots a leap can cross, as in picovdbWalk.
 const LEAP_SIZES = array(1u, 2u, 3u, 4u, 6u, 8u, 12u, 16u);
 
-// A ray can leap over a cube of slots without a surface. The ray's own slot is at one
+// A ray can leap over a cube of slots without a surface or fog. The ray's own slot is at one
 // corner of it, and which one depends on the octant of its direction. For each octant,
 // the cubes start one slot wide and get wider size by size. In the first three arrays,
 // a word is a row: a bit for each of the 16 slots along z at one x and y.
-var<workgroup> full: array<array<atomic<u32>, 16>, 16>; // slots with a surface
-var<workgroup> free: array<array<u32, 16>, 16>; // slots whose cube has none
+var<workgroup> full: array<array<atomic<u32>, 16>, 16>; // slots with something in them
+var<workgroup> free: array<array<u32, 16>, 16>; // slots whose cube has nothing
 var<workgroup> wider: array<array<u32, 16>, 16>; // the same for the next size
 var<workgroup> entries: array<atomic<u32>, 2048>; // the texels of this half
 
@@ -36,21 +37,36 @@ fn widenCubes(x: u32, y: u32, by: u32, octant: u32) -> u32 {
 
 @compute @workgroup_size(64)
 fn makeLeaps(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) local: u32) {
-    // The lower node, its page, what to add to the index of a leaf for that of its brick, and the half.
+    // The lower node, its page, what to add to the index of a leaf for that of its brick, and the
+    // half, with twice the grid.
     let index = (group.y * 65535u) + group.x;
     if (index >= arrayLength(&jobs)) { return; } // the last row has more workgroups than jobs
     let job = jobs[index];
-    let first = job.w * 2048u; // slot
+    let half = job.w & 1u;
+    let grid = job.w >> 1u;
+    let is_fog = picovdb_grids[grid].kind == PICOVDB_KIND_DENSITY;
+    let first = half * 2048u; // slot
     let lower = &picovdb_lowers[job.x];
     for (var slot = local; slot < 4096u; slot += 64u) {
         let word = (*lower).words[slot >> 5u];
-        if ((((word.value & word.state) >> (slot & 31u)) & 1u) == 0u) { continue; }
-        let leaf = picovdbWordChildIndex(word, (*lower).leafBase, slot & 31u);
-        var surface = 0u;
-        for (var i = 0u; i < 16u; i++) { surface |= picovdb_leaves[leaf].words[i].value & picovdb_leaves[leaf].words[i].state; }
-        if (surface == 0u) { continue; }
+        let bit = 1u << (slot & 31u);
+        var entry = 0u;
+        if ((word.value & word.state & bit) != 0u) {
+            let leaf = picovdbWordChildIndex(word, (*lower).leafBase, slot & 31u);
+            var needs_brick = u32(is_fog);
+            for (var i = 0u; i < 16u; i++) { needs_brick |= picovdb_leaves[leaf].words[i].value & picovdb_leaves[leaf].words[i].state; }
+            if (needs_brick == 0u) { continue; }
+            entry = PICOVDB_LEAP_LEAF | (leaf + job.z); // makeFogBricks adds the density
+        } else if (is_fog && ((word.value | word.state) & bit) != 0u) {
+            let index = select(1u, picovdbWordTileIndex(word, (*lower).tileBase, slot & 31u), (word.value & bit) != 0u);
+            let density = picovdbGetValue(grid, index);
+            if (!(density > 0.0)) { continue; }
+            entry = PICOVDB_LEAP_CONSTANT | (bitcast<u32>(density) >> 2u);
+        } else {
+            continue;
+        }
         atomicOr(&full[slot >> 8u][(slot >> 4u) & 15u], 1u << (slot & 15u));
-        if (slot >> 11u == job.w) { atomicStore(&entries[slot & 2047u], PICOVDB_LEAP_LEAF | (leaf + job.z)); }
+        if (slot >> 11u == half) { atomicStore(&entries[slot & 2047u], entry); }
     }
     for (var octant = 0u; octant < 8u; octant++) {
         workgroupBarrier();
@@ -71,7 +87,7 @@ fn makeLeaps(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_inde
                 let still_free = wider[x][y];
                 free[x][y] = still_free;
                 // Each size that is free adds one to the index of the leap.
-                for (var bits = select(0u, still_free, row >> 7u == job.w); bits != 0u; bits &= bits - 1u) {
+                for (var bits = select(0u, still_free, row >> 7u == half); bits != 0u; bits &= bits - 1u) {
                     atomicAdd(&entries[((row & 127u) << 4u) | countTrailingZeros(bits)], 1u << (octant * 3u));
                 }
             }
@@ -126,6 +142,65 @@ fn makeBricks(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_ind
             words[byte >> 2u] |= brickSample(&acc, vec3i(vec3u(x, y, z))) << ((byte & 3u) * 8u);
         }
     }
-    let start = (job.y * BRICK_ROW_WORDS) + (((z * 9u) + y) * ROW_WORDS) + (job.z * 9u);
+    storeSamples(job.y, job.z, y, z, words);
+}
+
+// Puts a row of samples of 4 bricks in the buffer.
+fn storeSamples(row: u32, place: u32, y: u32, z: u32, words: array<u32, 9>) {
+    let start = (row * BRICK_ROW_WORDS) + (((z * 9u) + y) * ROW_WORDS) + (place * 9u);
     for (var i = 0u; i < 9u; i++) { samples[start + i] = words[i]; }
+}
+
+// --- Bricks of fog: the same, and the leaps get the density that a sample of 1 stands for ---
+
+var<workgroup> tops: array<atomic<u32>, 4>; // the largest density of each brick, as bits
+
+// The bits for a density, as picovdbBrickDensity reads them. They are rounded up, so that no
+// sample is over 1.
+fn densityBits(density: f32) -> u32 {
+    if (!(density > 0.0)) { return 0u; }
+    return (clamp((bitcast<u32>(density) + 0xFFFFFu) >> 20u, 697u, 1207u) - 696u) << 22u;
+}
+
+@compute @workgroup_size(81)
+fn makeFogBricks(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) local: u32) {
+    // As for makeBricks. Then a bit for each of the 4 leaves that is to be made, the page of their
+    // region, and what to add to the index of a leaf for that of its brick.
+    let job = jobs[group.x * 2u];
+    let region = jobs[(group.x * 2u) + 1u];
+    let grid = job.w;
+    let y = local % 9u;
+    let z = local / 9u;
+    var densities: array<f32, 36>;
+    for (var i = 0u; i < 4u; i++) {
+        if ((region.x & (1u << i)) == 0u) { continue; }
+        var acc: PicoVDBReadAccessor;
+        picovdbReadAccessorInitLeaf(&acc, grid, job.x + i);
+        let origin = acc.key;
+        var top = 0.0;
+        for (var x = 0u; x < 9u; x++) {
+            let at = vec3i(vec3u(x, y, z));
+            var value = picovdbGetValue(grid, picovdbReadAccessorPeek(&acc, origin + at));
+            // The next region isn't loaded. The fog goes on as in the last voxel.
+            if (value == PICOVDB_UNKNOWN) { value = picovdbGetValue(grid, picovdbReadAccessorPeek(&acc, origin + min(at, vec3i(7)))); }
+            value = max(value, 0.0);
+            densities[(i * 9u) + x] = value;
+            top = max(top, value);
+        }
+        atomicMax(&tops[i], bitcast<u32>(top)); // floats from 0 up have the order of their bits
+    }
+    workgroupBarrier();
+    var words: array<u32, 9>;
+    for (var i = 0u; i < 4u; i++) {
+        let bits = densityBits(bitcast<f32>(atomicLoad(&tops[i])));
+        let most = picovdbBrickDensity(bits);
+        for (var x = 0u; x < 9u; x++) {
+            let byte = (i * 9u) + x;
+            if (most > 0.0) { words[byte >> 2u] |= u32(round(min(densities[byte] / most, 1.0) * 255.0)) << ((byte & 3u) * 8u); }
+        }
+        if (local != 0u || (region.x & (1u << i)) == 0u) { continue; }
+        let leaf = job.x + i;
+        textureStore(leaps, picovdbPageTexel(region.y, picovdb_leaves[leaf].slot), vec4u(PICOVDB_LEAP_LEAF | bits | (leaf + region.z)));
+    }
+    storeSamples(job.y, job.z, y, z, words);
 }

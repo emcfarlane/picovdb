@@ -301,26 +301,32 @@ struct Result {
     depth: f32,
     limited: f32, // the depth that picovdbFogDepth gives with the limit
     steps: u32,
-    isInOrder: u32, // whether each stretch starts at or after the end of the one before
+    isInOrder: u32, // whether each part starts where the one before ends
 }
 
 @compute @workgroup_size(1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
+    _ = &picovdb_lowers;
+    _ = &picovdb_leaves;
     let grid = u32(rays[id.x][2].x);
     let ray = PicoVDBRay(rays[id.x][0].xyz, rays[id.x][0].w, rays[id.x][1].xyz, rays[id.x][1].w, rays[id.x][2].y, rays[id.x][2].z);
     var fog = picovdbFogStart(grid, ray);
     var depth = 0.0;
-    var end = ray.tmin;
-    var is_in_order = true;
+    var end = fog.end;
+    var is_in_order = !(end < ray.tmin);
     // A limit, so that a ray that doesn't end fails the test and not the GPU.
     var turns = 0u;
     while (picovdbFogNext(&fog)) {
         turns++;
         if (turns == 10000u) { return; }
-        if (fog.length == 0.0) { continue; }
-        is_in_order &= fog.length > 0.0 && fog.density >= 0.0 && fog.distance >= end - 1e-2 && fog.distance + fog.length <= ray.tmax + 1e-2;
-        end = fog.distance + fog.length;
-        depth += fog.density * fog.length;
+        is_in_order &= fog.start == end && fog.end >= end && (fog.count == 0u || fog.end <= ray.tmax + 1e-2);
+        end = fog.end;
+        for (var i = 0u; i < fog.count; i++) {
+            let density = picovdbFogDensity(&fog, fog.start + ((f32(i) + 0.5) * fog.step));
+            is_in_order &= density >= 0.0;
+            depth += density * fog.step;
+        }
+        is_in_order &= fog.count > 0u || fog.end == fog.start || picovdbFogDensity(&fog, fog.start) == 0.0;
     }
     results[id.x] = Result(depth, picovdbFogDepth(grid, ray, rays[id.x][2].w), fog.steps, u32(is_in_order));
 }
@@ -379,9 +385,11 @@ export async function countStale(device: GPUDevice, made: PicoVDBTextures, array
   return stale;
 }
 
+const bindingsOf = ({ leaps, bricks, sampler }: PicoVDBTextures): Bindings => ({ 9: leaps.createView(), 10: bricks.createView(), 11: sampler });
+
 /** Traces rays through the grids of a file, and looks up the value at each origin. */
 export async function traceRays(device: GPUDevice, arrays: GPUBuffer[], textures: PicoVDBTextures, rays: Ray[]): Promise<Hit[]> {
-  const words = await runRays(device, arrays, rays, traceWgsl, tracers, 16, { 9: textures.leaps.createView(), 10: textures.bricks.createView(), 11: textures.sampler });
+  const words = await runRays(device, arrays, rays, traceWgsl, tracers, 16, bindingsOf(textures));
   const out = new Float32Array(words.buffer);
   return rays.map((_, i) => {
     const at = i * 16;
@@ -408,8 +416,8 @@ export async function traceLeaves(device: GPUDevice, file: PicoVDBFile, rays: Ra
 }
 
 /** Adds up the fog along rays through the grids of a file. */
-export async function marchRays(device: GPUDevice, arrays: GPUBuffer[], rays: (Ray & { limit?: number })[]): Promise<{ depth: number; limited: number; steps: number; isInOrder: boolean }[]> {
-  const words = await runRays(device, arrays, rays, fogWgsl, marchers, 4);
+export async function marchRays(device: GPUDevice, arrays: GPUBuffer[], textures: PicoVDBTextures, rays: (Ray & { limit?: number })[]): Promise<{ depth: number; limited: number; steps: number; isInOrder: boolean }[]> {
+  const words = await runRays(device, arrays, rays, fogWgsl, marchers, 4, bindingsOf(textures));
   const out = new Float32Array(words.buffer);
   return rays.map((_, i) => ({ depth: out[i * 4], limited: out[i * 4 + 1], steps: words[i * 4 + 2], isInOrder: words[i * 4 + 3] === 1 }));
 }

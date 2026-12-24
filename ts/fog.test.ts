@@ -1,9 +1,10 @@
 // The fog march of the renderer library: what a ray adds up in density grids,
 // against the integral of a ball of fog.
 import { expect, test } from 'bun:test';
-import { sphere } from './edit.ts';
+import { box, sphere } from './edit.ts';
 import { FORMATS, asFog, hasWebGPU, joinLevels, makeFile, marchRays, mulberry32, requestDevice, uploadFile, wasm, type Ray } from './gpu/test_util.ts';
-import { NONE, decodePicoVDB, encodePicoVDB, memoryRange, type Format, type PicoVDBFile } from './picovdb.ts';
+import { PicoVDBTextures } from './gpu/textures.ts';
+import { LOWER_U32, NONE, decodePicoVDB, encodePicoVDB, memoryRange, type Format, type PicoVDBFile } from './picovdb.ts';
 import { PicoVDBStream } from './stream.ts';
 
 const gpu = wasm && (await hasWebGPU());
@@ -17,7 +18,15 @@ const SCALES = [1, 2, 4];
 const balls: PicoVDBFile[] = [];
 const makeBall = (scale: number, format?: Format) => makeFile((model) => model.union(sphere(C.map((v) => v / scale) as P, R / scale)), format, 'ball');
 if (gpu) for (const scale of SCALES) balls.push(await makeBall(scale));
+/** How far the fog on a ray through all of the ball may be off, in voxels with density 1. Samples have 8 bits, and are up to a voxel apart. */
+const TOLERANCE = 0.03;
 const fogFile = () => asFog(joinLevels(balls));
+
+/** The buffers and textures of a file, as marchRays takes them. */
+function upload(device: GPUDevice, file: PicoVDBFile): [GPUBuffer[], PicoVDBTextures] {
+  const arrays = uploadFile(device, file);
+  return [arrays, PicoVDBTextures.fromFile(device, arrays, file)];
+}
 
 /** The density of a voxel of a level. */
 function density(x: number, y: number, z: number, scale: number): number {
@@ -88,46 +97,53 @@ test.skipIf(!gpu)('fog adds up to the integral of its density, in every format',
   expect(expected.filter((v) => v === 0).length).toBeGreaterThan(0);
   for (const format of FORMATS) {
     const file = await decodePicoVDB(await encodePicoVDB(asFog(await makeBall(1, format))));
-    const marches = await marchRays(device, uploadFile(device, file), rays);
-    // A u8 is off by up to 0.002, all along a ray in the soft edge of the ball.
-    const tolerance = { u8: 0.15, u16: 0.02, f16: 0.02, f32: 0.02 }[format];
+    const marches = await marchRays(device, ...upload(device, file), rays);
     marches.forEach(({ depth, isInOrder }, i) => {
-      if (!(Math.abs(depth - expected[i]) < tolerance)) throw new Error(`${format}, ray ${i}: ${depth} is not ${expected[i]}`);
-      if (!isInOrder) throw new Error(`${format}, ray ${i}: stretches overlap`);
+      if (!(Math.abs(depth - expected[i]) < TOLERANCE)) throw new Error(`${format}, ray ${i}: ${depth} is not ${expected[i]}`);
+      if (!isInOrder) throw new Error(`${format}, ray ${i}: the parts are not in order`);
     });
   }
 });
 
 test.skipIf(!gpu)('a pixel reads the fog of the coarsest level whose voxels fit in it', async () => {
   const device = await requestDevice();
-  const arrays = uploadFile(device, fogFile());
+  const arrays = upload(device, fogFile());
   const rays = randomRays(100, 2);
   for (const [width, level] of [[0, 0], [1.9, 0], [2, 1], [3.9, 1], [4, 2], [1000, 2]]) {
-    const marches = await marchRays(device, arrays, rays.map((ray) => ({ ...ray, width })));
+    const marches = await marchRays(device, ...arrays, rays.map((ray) => ({ ...ray, width })));
     marches.forEach(({ depth }, i) => {
       const expected = integral(rays[i], rays[i].tmin, rays[i].tmax, SCALES[level]);
-      if (!(Math.abs(depth - expected) < 0.03)) throw new Error(`width ${width}, ray ${i}: ${depth} is not ${expected}`);
+      if (!(Math.abs(depth - expected) < TOLERANCE * SCALES[level])) throw new Error(`width ${width}, ray ${i}: ${depth} is not ${expected}`);
     });
   }
   // A pixel that widens along the ray fits the second level at one distance and the third at another.
   const spread = 0.025;
   const [second, third] = [2 / spread, 4 / spread];
-  const marches = await marchRays(device, arrays, rays.map((ray) => ({ ...ray, spread })));
+  const marches = await marchRays(device, ...arrays, rays.map((ray) => ({ ...ray, spread })));
   marches.forEach(({ depth, isInOrder }, i) => {
     const { tmin, tmax } = rays[i];
     const parts = [[tmin, second], [second, third], [third, tmax]].map(([from, to], level) => integral(rays[i], Math.max(from, tmin), Math.min(to, tmax), SCALES[level]));
     const expected = parts.reduce((n, v) => n + v, 0);
-    if (!(Math.abs(depth - expected) < 0.03)) throw new Error(`ray ${i}: ${depth} is not ${expected}, ${parts}`);
-    if (!isInOrder) throw new Error(`ray ${i}: stretches overlap`);
+    if (!(Math.abs(depth - expected) < TOLERANCE * SCALES[2])) throw new Error(`ray ${i}: ${depth} is not ${expected}, ${parts}`);
+    if (!isInOrder) throw new Error(`ray ${i}: the parts are not in order`);
   });
+});
+
+test.skipIf(!gpu)('a region that is fog all over has no leaves, but counts', async () => {
+  const device = await requestDevice();
+  const file = asFog(await makeFile((model) => model.union(box([64, 64, 64], [80, 80, 80]))));
+  expect(file.lowers.length / LOWER_U32).toBe(26); // around the one in the middle
+  const [{ depth, isInOrder }] = await marchRays(device, ...upload(device, file), [{ origin: [-100, 60, 60], dir: [1, 0, 0], tmin: 0, tmax: 1e5 }]);
+  expect(depth).toBeCloseTo(160, 1);
+  expect(isInOrder).toBe(true);
 });
 
 test.skipIf(!gpu)('the depth stops at its limit', async () => {
   const device = await requestDevice();
   const through: Ray = { origin: [0, 90, 110], dir: [1, 0, 0], tmin: 0, tmax: 1e6 };
-  const [all, some] = await marchRays(device, uploadFile(device, asFog(balls[0])), [through, { ...through, limit: 30 }]);
+  const [all, some] = await marchRays(device, ...upload(device, asFog(balls[0])), [through, { ...through, limit: 30 }]);
   expect(all.limited).toBe(all.depth);
-  // One stretch over at most.
+  // One node over at most.
   expect(some.limited).toBeGreaterThanOrEqual(30);
   expect(some.limited).toBeLessThan(39);
 });
@@ -137,7 +153,7 @@ test.skipIf(!gpu)('every ray ends', async () => {
   const ray: Ray = { origin: C, dir: [1, 0, 0], tmin: 0, tmax: 1e6 };
   const NaNs: P = [NaN, NaN, NaN];
   const odd = [{ dir: NaNs }, { origin: NaNs }, { dir: [0, 0, 0] as P }, { tmin: 5, tmax: 5 }, { tmin: 50, tmax: 5 }, { origin: [-1e7, 90, 110] as P, tmax: 1e8 }];
-  const marches = await marchRays(device, uploadFile(device, fogFile()), odd.map((part) => ({ ...ray, ...part })));
+  const marches = await marchRays(device, ...upload(device, fogFile()), odd.map((part) => ({ ...ray, ...part })));
   // The results of a ray that doesn't end stay zero.
   expect(marches.map(({ isInOrder }) => isInOrder)).toEqual(odd.map(() => true));
   expect(marches[5].depth).toBeGreaterThan(90);
@@ -148,7 +164,7 @@ test.skipIf(!gpu)('fog that is not loaded is that of the next coarser level', as
   const stream = await PicoVDBStream.open(device, memoryRange(await encodePicoVDB(fogFile())));
   const rays = randomRays(300, 3);
   const check = async (what: string, isRight: (depth: number, i: number) => boolean) => {
-    (await marchRays(device, Object.values(stream.buffers), rays)).forEach(({ depth, isInOrder }, i) => {
+    (await marchRays(device, Object.values(stream.buffers), stream.textures, rays)).forEach(({ depth, isInOrder }, i) => {
       if (!isRight(depth, i) || !isInOrder) throw new Error(`${what}, ray ${i}: ${depth}, in order: ${isInOrder}`);
     });
   };
@@ -163,7 +179,7 @@ test.skipIf(!gpu)('fog that is not loaded is that of the next coarser level', as
     }));
     return integral(ray, start, end, scale);
   }));
-  await check('only the coarsest', (depth, i) => Math.abs(depth - byLevel[2][i]) < 0.03);
+  await check('only the coarsest', (depth, i) => Math.abs(depth - byLevel[2][i]) < TOLERANCE * SCALES[2]);
   // Half of the regions, so that rays go from one level to the next and back.
   // The last voxels of these need corners from regions that aren't loaded.
   stream.update([{ eye: C, spread: 0, width: 1, planes: [[-1, 0, 0, 126]] }]);
@@ -174,6 +190,6 @@ test.skipIf(!gpu)('fog that is not loaded is that of the next coarser level', as
   stream.update([{ eye: C, spread: 0, width: 1 }]);
   await stream.settled();
   expect(stream.status.loaded).toBe(stream.status.total);
-  await check('all', (depth, i) => Math.abs(depth - byLevel[0][i]) < 0.02);
+  await check('all', (depth, i) => Math.abs(depth - byLevel[0][i]) < TOLERANCE);
   stream.destroy();
 });

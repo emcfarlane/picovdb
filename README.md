@@ -176,8 +176,8 @@ const buffers = arrays.map((array) => {
 });
 ```
 
-To find surfaces, rays also need two textures. The GPU makes them from the buffers. They take at
-least 729 bytes for each leaf and 16 KB for each region:
+Rays also need two textures. The GPU makes them from the buffers. They take at least 729 bytes for
+each leaf and 16 KB for each region:
 
 ```ts
 import { PicoVDBTextures } from '@emcfarlane/picovdb/textures';
@@ -228,8 +228,8 @@ it gets per voxel. They pick the level. If both are 0, the ray reads the full re
 
 ### Draw fog
 
-Fog has no surface to hit. A ray adds up the densities on its way instead. A shader
-that draws only fog also declares the textures and the sampler. It doesn't have to bind them.
+Fog has no surface to hit. A ray adds up the densities on its way instead. It goes from one node of
+8³ voxels to the next, and leaps over empty space. In a node it takes about one sample for each voxel.
 
 ```wgsl
 // Fog in front of a color. End the ray at the surface that has the color.
@@ -238,10 +238,13 @@ fn fog_over(color: vec3f, ray: PicoVDBRay) -> vec3f {
 	var light = vec3f(0.0);
 	var passed = 1.0; // how much of the color gets through
 	while (passed > 0.01 && picovdbFogNext(&fog)) {
-		// One voxel or a whole node of constant density.
-		let through = exp(-fog.density * fog.length * EXTINCTION);
-		light += passed * (1.0 - through) * FOG_COLOR;
-		passed *= through;
+		// No samples in empty space, and only one in a node with the same density all over.
+		for (var i = 0u; i < fog.count; i++) {
+			let density = picovdbFogDensity(&fog, fog.start + (f32(i) + 0.5) * fog.step);
+			let through = exp(-density * fog.step * EXTINCTION);
+			light += passed * (1.0 - through) * FOG_COLOR;
+			passed *= through;
+		}
 	}
 	return light + passed * color;
 }
