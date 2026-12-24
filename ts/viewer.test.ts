@@ -317,7 +317,7 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a fire lights the smoke and the floo
   const sequence = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB([smoke, flame, smoke].reduce(joinFiles))));
   const renderer = await Renderer.create(device, 'rgba8unorm');
   const drawing = await drawFire(renderer, sequence);
-  renderer.setDrawing(drawing);
+  renderer.setGrids(Object.values(sequence.buffers), sequence.textures, drawing);
   const camera = new Camera();
   camera.fit([-18, 0, -18], [18, 46, 18], 1);
   renderer.setView(SIZE, SIZE, { ...camera.view(SIZE, SIZE), floor: 0, extinction: 0.2, toKey: [0, 1, 0], show: 'light', grids: [0, 3] });
@@ -354,7 +354,7 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a fire lights the smoke and the floo
 test.skipIf(!wasm || !(await hasWebGPU()))('a fire with a box that is too large says so', async () => {
   const device = await requestDevice();
   const frames = await Promise.all([20, 9020].map((x) => makeFile((model) => model.union(sphere([x, 0, 0], 8)), 'u8', 'density')));
-  const sequence = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB(frames.map(asFog).reduce(joinFiles))));
+  const sequence = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB(asFog(frames.reduce(joinFiles)))));
   await expect(drawFire(await Renderer.create(device, 'rgba8unorm'), sequence)).rejects.toThrow('too large');
   sequence.destroy();
 });

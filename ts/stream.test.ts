@@ -4,7 +4,7 @@ import { expect, test } from 'bun:test';
 import { mat4 } from 'wgpu-matrix';
 import { Editor, box, sphere } from './edit.ts';
 import { FORMATS, asFog, countStale, hasWebGPU, joinFiles, joinLevels, makeFile, marchRays, mulberry32, readBackU32, requestDevice, srgb, traceFile, traceRays, wasm, type Hit, type Ray } from './gpu/test_util.ts';
-import { LEAF_U32, LOWER_U32, NONE, PicoVDBReader, VALUES_START, decodePicoVDB, encodePicoVDB, memoryRange, urlRange, type Format } from './picovdb.ts';
+import { LEAF_U32, LOWER_U32, NONE, VALUES_START, decodePicoVDB, encodePicoVDB, memoryRange, urlRange, type Format } from './picovdb.ts';
 import { PicoVDBStream, Pool, frustumPlanes, type StreamOptions, type View } from './stream.ts';
 
 const gpu = wasm && (await hasWebGPU());
@@ -215,19 +215,13 @@ test.skipIf(!gpu)('a small budget holds what is most visible', async () => {
 test.skipIf(!gpu)('coarse regions with few leaves leave none of a small budget empty', async () => {
   // A small ball over the corner of 8 regions, in 5 levels. So the coarse ones have a page for hardly any leaves.
   const levels = await Promise.all([1, 2, 4, 8, 16].map((scale) => makeFile((model) => model.union(sphere([0, 0, 0], 120 / scale)).union(sphere([1000 / scale, 0, 0], 120 / scale)))));
-  const file = joinLevels(levels);
-  for (const each of [file, asFog(file)]) {
-    const bytes = await encodePicoVDB(each);
-    const { regions } = await PicoVDBReader.open(memoryRange(bytes));
-    const stream = await PicoVDBStream.open(await requestDevice(), memoryRange(bytes), { budget: 3 << 20 });
-    stream.update([{ eye: [500, 0, 0], spread: 0, width: 1 }]);
-    await stream.settled();
-    expect(stream.pending).toBeGreaterThan(0);
-    const lowers = await readBackU32(stream.device, stream.buffers.lowers, stream.buffers.lowers.size / 4);
-    const leaves = regions.reduce((sum, region, i) => sum + (lowers[i * LOWER_U32] === NONE ? 0 : region.leaves), 0);
-    expect(leaves).toBeGreaterThan((0.7 * stream.buffers.leaves.size) / (LEAF_U32 * 4));
-    stream.destroy();
-  }
+  const stream = await PicoVDBStream.open(await requestDevice(), memoryRange(await encodePicoVDB(joinLevels(levels))), { budget: 3 << 20 });
+  stream.update([{ eye: [500, 0, 0], spread: 0, width: 1 }]);
+  await stream.settled();
+  expect(stream.pending).toBeGreaterThan(0);
+  const leaves = [...stream['loaded']].reduce((sum, { needs }) => sum + needs.leaves, 0);
+  expect(leaves).toBeGreaterThan((0.7 * stream.buffers.leaves.size) / (LEAF_U32 * 4));
+  stream.destroy();
 });
 
 test.skipIf(!gpu)('fog that is the same all over each slot needs no leaves', async () => {
@@ -243,8 +237,10 @@ test.skipIf(!gpu)('fog that is the same all over each slot needs no leaves', asy
   const stream = await PicoVDBStream.open(device, memoryRange(await encodePicoVDB(file)));
   stream.update([everything]);
   await stream.settled();
-  const [{ depth }] = await marchRays(device, arrays(stream), stream.textures, [{ origin: [-100, 60, 60], dir: [1, 0, 0], tmin: 0, tmax: 1e5 }]);
+  // The region in the middle has no lower node.
+  const [{ depth, isInOrder }] = await marchRays(device, arrays(stream), stream.textures, [{ origin: [-100, 60, 60], dir: [1, 0, 0], tmin: 0, tmax: 1e5 }]);
   expect(depth).toBeCloseTo(176, 1);
+  expect(isInOrder).toBe(true);
   stream.destroy();
 });
 

@@ -1,10 +1,10 @@
 // The fog march of the renderer library: what a ray adds up in density grids,
 // against the integral of a ball of fog.
 import { expect, test } from 'bun:test';
-import { box, sphere } from './edit.ts';
-import { FORMATS, asFog, hasWebGPU, joinLevels, makeFile, marchRays, mulberry32, requestDevice, uploadFile, wasm, type Ray } from './gpu/test_util.ts';
+import { sphere } from './edit.ts';
+import { asFog, hasWebGPU, joinLevels, makeFile, marchRays, mulberry32, requestDevice, uploadFile, wasm, type Ray } from './gpu/test_util.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
-import { LOWER_U32, NONE, decodePicoVDB, encodePicoVDB, memoryRange, type Format, type PicoVDBFile } from './picovdb.ts';
+import { NONE, decodePicoVDB, encodePicoVDB, memoryRange, type Format, type PicoVDBFile } from './picovdb.ts';
 import { PicoVDBStream } from './stream.ts';
 
 const gpu = wasm && (await hasWebGPU());
@@ -95,11 +95,12 @@ test.skipIf(!gpu)('fog adds up to the integral of its density, in every format',
   const expected = rays.map((ray) => integral(ray, ray.tmin, ray.tmax));
   expect(expected.filter((v) => v > 10).length).toBeGreaterThan(200);
   expect(expected.filter((v) => v === 0).length).toBeGreaterThan(0);
-  for (const format of FORMATS) {
-    const file = await decodePicoVDB(await encodePicoVDB(asFog(await makeBall(1, format))));
+  // Fog can be in any unit, so its densities may be tiny or huge. A sample has 0.8 times a power of 2 exactly, as 204 / 255.
+  for (const [format, most] of [['u8', 1], ['u16', 0.8 * 2 ** -80], ['f16', 0.8 * 2 ** 66], ['f32', 1]] as const) {
+    const file = await decodePicoVDB(await encodePicoVDB(asFog(await makeBall(1, format), most)));
     const marches = await marchRays(device, ...upload(device, file), rays);
     marches.forEach(({ depth, isInOrder }, i) => {
-      if (!(Math.abs(depth - expected[i]) < TOLERANCE)) throw new Error(`${format}, ray ${i}: ${depth} is not ${expected[i]}`);
+      if (!(Math.abs(depth / most - expected[i]) < TOLERANCE)) throw new Error(`${format}, ray ${i}: ${depth} is not ${expected[i]}`);
       if (!isInOrder) throw new Error(`${format}, ray ${i}: the parts are not in order`);
     });
   }
@@ -127,15 +128,6 @@ test.skipIf(!gpu)('a pixel reads the fog of the coarsest level whose voxels fit 
     if (!(Math.abs(depth - expected) < TOLERANCE * SCALES[2])) throw new Error(`ray ${i}: ${depth} is not ${expected}, ${parts}`);
     if (!isInOrder) throw new Error(`ray ${i}: the parts are not in order`);
   });
-});
-
-test.skipIf(!gpu)('a region that is fog all over has no leaves, but counts', async () => {
-  const device = await requestDevice();
-  const file = asFog(await makeFile((model) => model.union(box([64, 64, 64], [80, 80, 80]))));
-  expect(file.lowers.length / LOWER_U32).toBe(26); // around the one in the middle
-  const [{ depth, isInOrder }] = await marchRays(device, ...upload(device, file), [{ origin: [-100, 60, 60], dir: [1, 0, 0], tmin: 0, tmax: 1e5 }]);
-  expect(depth).toBeCloseTo(160, 1);
-  expect(isInOrder).toBe(true);
 });
 
 test.skipIf(!gpu)('the depth stops at its limit', async () => {

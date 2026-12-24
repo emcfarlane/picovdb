@@ -34,14 +34,14 @@ export interface View {
   grids: [number, number];
 }
 
-/** How something is drawn. */
+/** How grids are drawn. Groups 0 and 1 have the layouts of the renderer. */
 export interface Drawing {
-  /** For a frame while something moves, and to add a sample to a still picture. Group 0 has the layout of the renderer. */
+  /** For a frame while something moves, and to add a sample to a still picture. */
   moving: GPUComputePipeline;
   still: GPUComputePipeline;
-  /** Group 1: what they read. */
-  group: GPUBindGroup;
-  /** Works out what a moving picture needs first. The still one after it uses the same. Group 0 is set. */
+  /** Group 2: what else they read. */
+  group?: GPUBindGroup;
+  /** Works out what a moving picture needs first. The still one after it uses the same. Groups 0 and 1 are set. */
   prepare?(pass: GPUComputePassEncoder): void;
   /** Frees what was made for it. */
   destroy?(): void;
@@ -49,11 +49,6 @@ export interface Drawing {
 
 /** How something is bound, but for its number and where. */
 export type Layout = Omit<GPUBindGroupLayoutEntry, 'binding' | 'visibility'>;
-const array = { buffer: { type: 'read-only-storage' } } as const;
-/** How shaders bind grids, in the order of their numbers: the arrays, the leaps, the bricks, and the sampler. */
-export const GRID_LAYOUT: Layout[] = [array, array, array, array, array, array, { texture: { sampleType: 'uint', viewDimension: '3d' } }, { texture: { viewDimension: '3d' } }, { sampler: {} }];
-/** What they bind there. */
-export const resourcesOf = (buffers: GPUBuffer[], { leaps, bricks, sampler }: PicoVDBTextures): GPUBindingResource[] => [...buffers.map((buffer) => ({ buffer })), leaps.createView(), bricks.createView(), sampler];
 
 /** Pixels in a workgroup, along each side. */
 const GROUP = 8;
@@ -63,51 +58,48 @@ export class Renderer {
   width = 0;
   height = 0;
   readonly device: GPUDevice;
-  /** Group 0 of all that draws: the view and the sums. */
-  readonly pictureLayout: GPUBindGroupLayout;
-  private readonly moving: GPUComputePipeline;
-  private readonly still: GPUComputePipeline;
+  /** Group 0 of all that draws, the view and the sums, and group 1, the grids. */
+  readonly layouts: GPUBindGroupLayout[];
+  private readonly scene: Drawing;
   private readonly shown: GPURenderPipeline;
   private readonly uniforms: GPUBuffer;
   private readonly data = new ArrayBuffer(112);
   private sums: GPUBuffer | null = null;
   private picture: GPUBindGroup | null = null;
-  private drawing: Drawing | null = null;
+  private grids: GPUBindGroup | null = null;
+  private drawing: Drawing;
 
   /** Makes the pipelines. The pictures are for textures with this format. */
   static async create(device: GPUDevice, format: GPUTextureFormat): Promise<Renderer> {
     const module = device.createShaderModule({ label: 'scene', code: picovdbWgsl + sceneWgsl });
     const { COMPUTE, FRAGMENT } = GPUShaderStage;
+    const read = { buffer: { type: 'read-only-storage' } } as const;
     const layoutOf = (visibility: number, entries: Layout[]) =>
       device.createBindGroupLayout({ entries: entries.map((entry, binding) => ({ ...entry, binding, visibility })) });
     const picture = layoutOf(COMPUTE | FRAGMENT, [{ buffer: {} }, { buffer: { type: 'storage' } }]);
-    const grids = layoutOf(COMPUTE, GRID_LAYOUT);
+    const layouts = [picture, layoutOf(COMPUTE, [read, read, read, read, read, read, { texture: { sampleType: 'uint', viewDimension: '3d' } }, { texture: { viewDimension: '3d' } }, { sampler: {} }])];
     const draw = (constants?: Record<string, number>) =>
-      device.createComputePipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: [picture, grids] }), compute: { module, entryPoint: 'draw', constants } });
-    return new Renderer(device, picture, ...(await Promise.all([
+      device.createComputePipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: layouts }), compute: { module, entryPoint: 'draw', constants } });
+    const [moving, still, shown] = await Promise.all([
       draw({ IS_MOVING: 1 }),
       draw(),
       device.createRenderPipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: [picture] }), vertex: { module }, fragment: { module, targets: [{ format }] } }),
-    ])));
+    ]);
+    return new Renderer(device, layouts, { moving, still }, shown);
   }
 
-  private constructor(device: GPUDevice, pictureLayout: GPUBindGroupLayout, moving: GPUComputePipeline, still: GPUComputePipeline, shown: GPURenderPipeline) {
+  private constructor(device: GPUDevice, layouts: GPUBindGroupLayout[], scene: Drawing, shown: GPURenderPipeline) {
     this.device = device;
-    this.pictureLayout = pictureLayout;
-    this.moving = moving;
-    this.still = still;
+    this.layouts = layouts;
+    this.scene = this.drawing = scene;
     this.shown = shown;
     this.uniforms = device.createBuffer({ label: 'view', size: this.data.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   }
 
-  /** Draws the grids of these arrays from now on. */
-  setGrids(buffers: GPUBuffer[], textures: PicoVDBTextures): void {
-    const group = this.device.createBindGroup({ layout: this.still.getBindGroupLayout(1), entries: resourcesOf(buffers, textures).map((resource, binding) => ({ binding, resource })) });
-    this.setDrawing({ moving: this.moving, still: this.still, group });
-  }
-
-  /** Draws something else from now on. */
-  setDrawing(drawing: Drawing): void {
+  /** Draws the grids of these arrays from now on, with scene.wgsl or in another way. */
+  setGrids(buffers: GPUBuffer[], { leaps, bricks, sampler }: PicoVDBTextures, drawing = this.scene): void {
+    const resources = [...buffers.map((buffer) => ({ buffer })), leaps.createView(), bricks.createView(), sampler];
+    this.grids = this.device.createBindGroup({ layout: this.layouts[1], entries: resources.map((resource, binding) => ({ binding, resource })) });
     this.drawing = drawing;
   }
 
@@ -121,7 +113,7 @@ export class Renderer {
     if (this.sums && this.sums.size >= size) return;
     this.sums?.destroy();
     this.sums = this.device.createBuffer({ label: 'sums', size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    this.picture = this.device.createBindGroup({ layout: this.pictureLayout, entries: [this.uniforms, this.sums].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+    this.picture = this.device.createBindGroup({ layout: this.layouts[0], entries: [this.uniforms, this.sums].map((buffer, binding) => ({ binding, resource: { buffer } })) });
   }
 
   /** Draws the whole picture without noise. One that stops after an earlier section is only good to measure the time. */
@@ -170,11 +162,12 @@ export class Renderer {
     this.device.queue.writeBuffer(this.uniforms, 0, this.data);
     const encoder = this.device.createCommandEncoder();
     const pass = encoder.beginComputePass();
-    const { moving, still, group, prepare } = this.drawing!;
+    const { moving, still, group, prepare } = this.drawing;
     pass.setBindGroup(0, this.picture);
+    pass.setBindGroup(1, this.grids);
     if (isMoving) prepare?.(pass);
     pass.setPipeline(isMoving ? moving : still);
-    pass.setBindGroup(1, group);
+    if (group) pass.setBindGroup(2, group);
     pass.dispatchWorkgroups(Math.ceil(this.width / GROUP), rows);
     pass.end();
     this.device.queue.submit([encoder.finish()]);

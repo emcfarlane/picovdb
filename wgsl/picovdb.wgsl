@@ -591,9 +591,9 @@ struct PicoVDBFound {
 // leaf on its way. With ray tracing hardware, an intersection shader calls it for the leaf of
 // its box, and the app calls picovdbSolve once the ray is done, for the nearest hit only.
 //
-// The brick has the index of the leaf, but not in a stream. first is the first voxel of the
-// leaf. The ray goes from where it enters the box to where it leaves it. is_start says that it
-// starts inside of the box, so maybe on a surface, which it then doesn't find again.
+// The brick has the index of the leaf. first is the first voxel of the leaf. The ray goes from
+// where it enters the box to where it leaves it. is_start says that it starts inside of the box,
+// so maybe on a surface, which it then doesn't find again.
 //
 // side is 1 for a ray that started outside of the solid, and -1 for one from inside. With 0, the
 // first sample tells. Hardware visits leaves in any order, so its rays can't know: give them 1.
@@ -993,18 +993,16 @@ fn picovdbFogNext(fog: ptr<function, PicoVDBFog>) -> bool {
     // The cube that the ray crosses.
     var size = 8;
     var low = voxel & vec3i(-8);
-    var density = 0.0;
-    var is_brick = false;
     if ((*fog).page != 0u) {
         let entry = textureLoad(picovdb_leaps, picovdbPageTexel((*fog).page, picovdbLowerCoordToOffset(voxel)), 0).r;
         if (entry >= PICOVDB_LEAP_LEAF) {
-            density = picovdbBrickDensity(entry);
-            is_brick = density > 0.0;
+            (*fog).density = picovdbBrickDensity(entry);
+            (*fog).is_brick = (*fog).density > 0.0;
             let texel = 1.0 / vec3f(textureDimensions(picovdb_bricks));
             (*fog).texture_start = (picovdbBrickCorner(entry & PICOVDB_FOG_BRICK) + (origin - vec3f(low))) * texel;
             (*fog).texture_way = direction * texel;
         } else if (entry >= PICOVDB_LEAP_CONSTANT) {
-            density = bitcast<f32>(entry << 2u);
+            (*fog).density = bitcast<f32>(entry << 2u);
         } else {
             size = picovdbLeapSize(entry, picovdbOctantShift(is_forward));
             low -= select(vec3i(size - 8), vec3i(0), is_forward);
@@ -1012,7 +1010,7 @@ fn picovdbFogNext(fog: ptr<function, PicoVDBFog>) -> bool {
     } else {
         size = select(128, 4096, (*fog).acc.upper == PICOVDB_INVALID_INDEX);
         low = voxel & vec3i(-size);
-        if (size == 128 && (*fog).acc.lower == PICOVDB_INVALID_INDEX) { density = picovdbUpperTile((*fog).acc.upper, voxel, level.grid); }
+        if (size == 128 && (*fog).acc.lower == PICOVDB_INVALID_INDEX) { (*fog).density = picovdbUpperTile((*fog).acc.upper, voxel, level.grid); }
     }
     let sides = (vec3f(select(low, low + size, is_forward)) - origin) / direction;
     let side = min(sides.x, min(sides.y, sides.z));
@@ -1024,11 +1022,9 @@ fn picovdbFogNext(fog: ptr<function, PicoVDBFog>) -> bool {
     let is_y = !is_x && sides.y == side;
     (*fog).next = select(along, select(low - 1, low + size, is_forward), vec3<bool>(is_x, is_y, !is_x && !is_y));
     (*fog).end = end;
-    (*fog).density = density;
-    (*fog).is_brick = is_brick;
-    if (density > 0.0 && end > start) {
+    if ((*fog).density > 0.0 && end > start) {
         // Rounding doesn't make it one more.
-        let count = select(1.0, max(1.0, ceil(((end - start) * length(direction)) - 0.01)), is_brick);
+        let count = select(1.0, max(1.0, ceil(((end - start) * length(direction)) - 0.01)), (*fog).is_brick);
         (*fog).count = u32(count);
         (*fog).step = (end - start) / count;
     }

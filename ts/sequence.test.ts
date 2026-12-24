@@ -1,18 +1,15 @@
 // Sequences: which grids are a frame, what shaders find of it, and when frames are loaded.
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { sphere } from './edit.ts';
 import { asFog, hasWebGPU, joinFiles, makeFile, marchRays, requestDevice, traceRays, voxelsOf, wasm, type Ray } from './gpu/test_util.ts';
-import { NONE, PicoVDBReader, encodePicoVDB, memoryRange, type PicoVDBFile, type ReadRange } from './picovdb.ts';
+import { NONE, PicoVDBReader, encodePicoVDB, memoryRange, type ReadRange } from './picovdb.ts';
 import { PicoVDBSequence, framesOf } from './sequence.ts';
 
 const gpu = wasm && (await hasWebGPU());
 
 /** Fog in a ball that is over the corner of 8 regions, or no fog at all. */
 type Ball = { r: number; x?: number; most?: number };
-const ball = async (name: string, { r, x = 0, most = 1 }: Ball) => {
-  const file = asFog(await makeFile((model) => r > 0 && model.union(sphere([x, 1, 2], r)), 'u16'));
-  return { ...file, names: [name], grids: file.grids.map((grid) => ({ ...grid, valueMin: grid.valueMin * most, valueScale: grid.valueScale * most, inside: most })) };
-};
+const ball = async (name: string, { r, x = 0, most }: Ball, scale = 1) => asFog(await makeFile((model) => r > 0 && model.union(sphere([x / scale, 1 / scale, 2 / scale], r / scale)), 'u16', name), most);
 
 /** The fog on a ray that passes the middle of a ball at a distance. In a coarser level, the edge is as many of its voxels wide. */
 function depthOf({ r, most = 1 }: Ball, away: number, scale: number): number {
@@ -21,18 +18,18 @@ function depthOf({ r, most = 1 }: Ball, away: number, scale: number): number {
   return sum * most;
 }
 
-/** Checks each grid of the frame that shows against a ball, or against nothing. Pixels are as wide as the voxels of the level that they should read. */
-async function expectFrame({ device, buffers, textures }: PicoVDBSequence, balls: (Ball | null)[], scale = 1): Promise<void> {
+/** Checks each grid of the frame that shows against a ball. Pixels are as wide as the voxels of the level that they should read. */
+async function expectFrame({ device, buffers, textures }: PicoVDBSequence, balls: Ball[], scale = 1): Promise<void> {
   const rays: Ray[] = [];
   const expected: number[] = [];
   balls.forEach((ball, grid) => {
     for (let axis = 0; axis < 3; axis++) {
-      for (const away of [0.3, 0.6 * (ball?.r ?? 1), 40]) {
-        const origin: Ray['origin'] = [ball?.x ?? 0, 1, 2];
+      for (const away of [0.3, 0.6 * ball.r, 40]) {
+        const origin: Ray['origin'] = [ball.x ?? 0, 1, 2];
         origin[(axis + 1) % 3] += away;
         origin[axis] -= 100;
         rays.push({ grid, origin, dir: [0, 1, 2].map((a) => (a === axis ? 1 : 0)) as Ray['dir'], tmin: 0, tmax: 1e5, width: scale });
-        expected.push(ball ? depthOf(ball, away, scale) : 0);
+        expected.push(depthOf(ball, away, scale));
       }
     }
   });
@@ -66,55 +63,35 @@ test.skipIf(!wasm)('some grids of a file are read as if they were alone', async 
   expect([grids[0].coarser, grids[1].upperCount]).toEqual([2, 0]);
 });
 
-test.skipIf(!gpu)('shaders find each frame in the same buffers and textures', async () => {
+test.skipIf(!gpu)('shaders find each frame and its coarser levels in the same buffers and textures', async () => {
   const device = await requestDevice();
-  // The first one has no fog, and the third no flame. The last is larger than all before.
-  const frames: Ball[][] = [[{ r: 0 }, { r: 0, most: 0.5 }], [{ r: 5 }, { r: 9, x: 20, most: 0.5 }], [{ r: 7, x: -3 }], [{ r: 22, x: 5 }, { r: 6, most: 0.25 }]];
-  const files = await Promise.all(frames.flatMap((balls) => balls.map((part, i) => ball(['density', 'flame'][i], part))));
-  const sequence = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB(files.reduce(joinFiles))), { ahead: 99 });
+  // The second one has no fog, and the third no flame. The last is larger than all before.
+  const frames: Ball[][] = [[{ r: 10 }, { r: 12, x: 20, most: 0.5 }], [{ r: 0 }, { r: 0, most: 0.5 }], [{ r: 12, x: -3 }], [{ r: 22, x: 5 }, { r: 11, most: 0.25 }]];
+  const files = await Promise.all([1, 2].flatMap((scale) => frames.flatMap((balls) => balls.map((part, i) => ball(['density', 'flame'][i], part, scale)))));
+  const file = files.reduce(joinFiles);
+  file.names.length /= 2; // the rest are the coarser levels
+  file.names.forEach((_, i) => (file.grids[i].coarser = file.names.length + i));
+  const sequence = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB(file)));
   expect(sequence.count).toBe(4);
   expect(sequence.names).toEqual(['density', 'flame']);
   sequence.largest.forEach((v, i) => expect(v).toBeCloseTo([1, 0.5][i], 5));
-  const { buffers, textures } = sequence;
-  await expectFrame(sequence, frames[0]);
-  while (!sequence.show(3)) await Bun.sleep(1);
-  await expectFrame(sequence, frames[3]);
-  for (const frame of [1, 2, 0]) {
-    expect(sequence.show(frame)).toBe(true);
-    await expectFrame(sequence, [frames[frame][0], frames[frame][1] ?? null]);
-  }
-  expect([sequence.buffers, sequence.textures]).toEqual([buffers, textures]);
-  sequence.destroy();
-});
-
-test.skipIf(!gpu)('frames keep their coarser levels, also when a grid is missing', async () => {
-  const device = await requestDevice();
-  const frames: Ball[][] = [[{ r: 12 }, { r: 10, x: 9 }], [{ r: 16, x: 6 }]];
-  const level = async ({ r, x = 0 }: Ball, scale: number) => asFog(await makeFile((model) => model.union(sphere([x / scale, 1 / scale, 2 / scale], r / scale)), 'u16'));
-  const all = await Promise.all([1, 2].flatMap((scale) => frames.flat().map((part) => level(part, scale))));
-  const file = all.reduce(joinFiles);
-  file.names = ['density', 'flame', 'density'];
-  file.names.forEach((_, i) => (file.grids[i].coarser = i + 3));
-  const sequence = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB(file)));
-  for (const [frame, balls] of frames.entries()) {
+  for (const frame of [0, 3, 1, 2, 0]) {
     while (!sequence.show(frame)) await Bun.sleep(1);
-    for (const scale of [1, 2]) await expectFrame(sequence, [balls[0], balls[1] ?? null], scale);
+    for (const scale of [1, 2]) await expectFrame(sequence, [frames[frame][0], frames[frame][1] ?? { r: 0 }], scale);
   }
   sequence.destroy();
 });
 
 test.skipIf(!gpu)('rays do not look for anything in a grid without voxels', async () => {
   const device = await requestDevice();
+  const file = joinFiles(await makeFile(() => {}), await makeFile((model) => model.union(sphere([0, 1, 2], 9))));
   // The converter writes such a box, as it adds nothing to the one around several grids.
   const [least, largest] = [-(2 ** 31), 2 ** 31 - 1];
-  for (const isFog of [true, false]) {
-    const files = await Promise.all([0, 9].map((r) => makeFile((model) => r > 0 && model.union(sphere([0, 1, 2], r)), 'u8', 'ball')));
-    const file = files.map((file) => (isFog ? asFog(file) : file)).reduce(joinFiles);
-    Object.assign(file.grids[0], { boundsMin: [largest, largest, largest], boundsMax: [least, least, least] });
-    const { buffers, textures } = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB(file)));
-    const rays: Ray[] = [[1, 0, 0], [0.6, -0.48, 0.64], [-0.6, -0.48, -0.64]].map((dir) => ({ origin: [5, 6, 7], dir: dir as Ray['dir'], tmin: 0, tmax: 1e5 }));
-    const found = isFog ? await marchRays(device, Object.values(buffers), textures, rays) : await traceRays(device, Object.values(buffers), textures, rays);
-    expect(found.map(({ steps }) => steps)).toEqual([0, 0, 0]);
+  Object.assign(file.grids[0], { boundsMin: [largest, largest, largest], boundsMax: [least, least, least] });
+  const { buffers, textures } = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB(file)));
+  const rays: Ray[] = [[1, 0, 0], [0.6, -0.48, 0.64], [-0.6, -0.48, -0.64]].map((dir) => ({ origin: [5, 6, 7], dir: dir as Ray['dir'], tmin: 0, tmax: 1e5 }));
+  for (const run of [marchRays, traceRays]) {
+    expect((await run(device, Object.values(buffers), textures, rays)).map(({ steps }) => steps)).toEqual([0, 0, 0]);
   }
 });
 
@@ -200,35 +177,17 @@ test.skipIf(!gpu)('a sequence without anything in it, or without memory for it, 
   const open = async (part: Ball) => PicoVDBSequence.open(device, memoryRange(await encodePicoVDB(await ball('a', part))));
   await expect(open({ r: 0 })).rejects.toThrow('empty');
   // How much is too much depends on the GPU, so this error is made up.
-  const pop = device.popErrorScope.bind(device);
-  device.popErrorScope = async () => {
-    device.popErrorScope = pop;
-    return (await pop()) ?? new GPUOutOfMemoryError('');
-  };
+  spyOn(device, 'popErrorScope').mockResolvedValueOnce(new GPUOutOfMemoryError(''));
   await expect(open({ r: 3 })).rejects.toThrow('no memory');
 
   // A frame that is too large leaves nothing behind.
-  const { maxStorageBufferBindingSize } = device.limits;
-  const made: GPUBuffer[] = [];
-  const destroyed: GPUBuffer[] = [];
-  const small = new Proxy(device, {
-    get(target, key) {
-      if (key === 'limits') return { maxStorageBufferBindingSize: Math.min(maxStorageBufferBindingSize, 20_000), maxTextureDimension3D: 2048 };
-      if (key === 'createBuffer') return (options: GPUBufferDescriptor) => {
-        const buffer = target.createBuffer(options);
-        const destroy = buffer.destroy.bind(buffer);
-        buffer.destroy = () => (destroyed.push(buffer), destroy());
-        made.push(buffer);
-        return buffer;
-      };
-      const value = Reflect.get(target, key, target);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
+  Object.defineProperty(device, 'limits', { value: { maxStorageBufferBindingSize: 20_000 } });
+  const created = spyOn(device, 'createBuffer');
+  using destroyed = spyOn(GPUBuffer.prototype, 'destroy');
   device.pushErrorScope('validation');
-  await expect(PicoVDBSequence.open(small, memoryRange(await encodePicoVDB(await ball('a', { r: 20 }))))).rejects.toThrow('over the 20000 byte');
-  expect(made.length).toBeGreaterThan(0);
-  expect(destroyed).toEqual(made);
+  await expect(open({ r: 20 })).rejects.toThrow('over the 20000 byte');
+  expect(created).toHaveBeenCalled();
+  expect(destroyed).toHaveBeenCalledTimes(created.mock.calls.length);
   // The scope on top is the one from above again.
   device.createBuffer({ size: 4, usage: 0 });
   expect(await device.popErrorScope()).toBeInstanceOf(GPUValidationError);

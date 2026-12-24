@@ -65,8 +65,6 @@ export interface TextureRegion {
   leafCount: number;
   /** The page for its leaps, or null when it isn't loaded. */
   page: number | null;
-  /** Its first brick. It has room for one for each leaf, in the same order. */
-  brickStart: number;
   /** For each leaf, whether it needs a brick and where it touches other regions, from sidesOf. */
   sides: Uint8Array;
 }
@@ -107,12 +105,12 @@ export class PicoVDBTextures {
    * fromFile. More may follow, such as those of a model's channels. The buffers are read again
    * on each update, so make new textures when one is replaced.
    *
-   * The capacity is how many pages and bricks there is room for. The default is a page for each
-   * lower node and a brick for each leaf that the buffers have room for. Throws when a texture
-   * would be larger than the device allows. The default limits have room for 3.7 million
-   * bricks and 2 million pages.
+   * There is a brick for each leaf that the buffers have room for, with the same index. The
+   * pages are how many regions can have leaps, by default all. Throws when a texture would be
+   * larger than the device allows. The default limits have room for 3.7 million bricks and
+   * 2 million pages.
    */
-  constructor(device: GPUDevice, buffers: GPUBuffer[], capacity?: { pages: number; bricks: number }) {
+  constructor(device: GPUDevice, buffers: GPUBuffer[], pages?: number) {
     this.device = device;
     this.buffers = buffers.slice(0, 6); // up to the values
     this.kernels = new Kernels(device, 'picovdb textures', picovdbWgsl.replaceAll('//@group', '@group') + texturesWgsl);
@@ -126,9 +124,9 @@ export class PicoVDBTextures {
       return device.createTexture({ label, format, dimension: '3d', size: [width, rows, slices].map((n) => Math.max(1, n) * size), usage: usage | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT });
     };
     const lowers = Math.floor(buffers[LOWERS].size / (LOWER_U32 * 4));
-    const { pages, bricks } = capacity ?? { pages: lowers, bricks: Math.floor(buffers[LEAVES].size / (LEAF_U32 * 4)) };
+    const bricks = Math.floor(buffers[LEAVES].size / (LEAF_U32 * 4));
     this.directoryPages = Math.max(1, Math.ceil(lowers / 4096));
-    this.leaps = texture('picovdb leaps', 'r32uint', this.directoryPages + pages, 16, GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_DST);
+    this.leaps = texture('picovdb leaps', 'r32uint', this.directoryPages + (pages ?? lowers), 16, GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_DST);
     this.bricks = texture('picovdb bricks', 'r8unorm', bricks, 9, GPUTextureUsage.COPY_DST);
     this.sampler = device.createSampler({ label: 'picovdb sampler', magFilter: 'linear', minFilter: 'linear' });
     const rows = Math.min(MAX_BRICK_ROWS, Math.ceil(bricks / SIDE));
@@ -148,10 +146,10 @@ export class PicoVDBTextures {
    * @internal
    */
   update(changed: TextureRegion[]): void {
-    if (changed.some(({ isFog, brickStart, leafCount }) => isFog && brickStart + leafCount > MOST_FOG_BRICKS)) throw new Error('the fog has too many nodes for the picovdb leaps');
+    if (changed.some(({ isFog, leafStart, leafCount }) => isFog && leafStart + leafCount > MOST_FOG_BRICKS)) throw new Error('the fog has too many nodes for the picovdb leaps');
     for (const region of changed) this.regions.set(regionKey(region.grid, region.origin), region);
     this.makeLeaps(changed);
-    this.makeBricks(changed);
+    for (const isFog of [false, true]) this.makeBricks(changed.filter((region) => region.isFog === isFog), isFog);
   }
 
   /** Makes the textures of another file, which is in the buffers now. */
@@ -188,16 +186,16 @@ export class PicoVDBTextures {
       if (isNew || last.lower !== region.lower) leaps.push(region);
     }
     this.makeLeaps(leaps);
-    this.makeBricks(bricks);
+    this.makeBricks(bricks, false);
   }
 
   /** Writes the page of each region to the directory, and makes its leaps if it has one. */
   private makeLeaps(regions: TextureRegion[]): void {
     const jobs: number[] = [];
-    for (const { grid, lower, page, brickStart, leafStart } of regions) {
+    for (const { grid, lower, page } of regions) {
       const texturePage = page === null ? 0 : this.directoryPages + page;
       this.device.queue.writeTexture({ texture: this.leaps, origin: atlasCoord(lower >> 12).map((v, axis) => v * 16 + ((lower >> (8 - axis * 4)) & 15)) }, Uint32Array.of(texturePage), {}, [1, 1, 1]);
-      if (page !== null) jobs.push(...[0, 1].flatMap((half) => [lower, texturePage, brickStart - leafStart, grid * 2 + half]));
+      if (page !== null) jobs.push(...[0, 1].flatMap((half) => [lower, texturePage, grid, half]));
     }
     const [grids, lowers, leaves, values] = [GRIDS, LOWERS, LEAVES, VALUES].map((i) => this.buffers[i]);
     this.run('makeLeaps', jobs, 4, { [GRIDS]: grids, [LOWERS]: lowers, [LEAVES]: leaves, [VALUES]: values, 10: this.leaps.createView() });
@@ -208,11 +206,7 @@ export class PicoVDBTextures {
    * y and z, also diagonally. The last samples of a region are the first voxels of the next. A
    * leaf without a surface or fog needs no brick, as no leap leads to it.
    */
-  private makeBricks(changed: TextureRegion[]): void {
-    for (const isFog of [false, true]) this.makeBricksOf(changed.filter((region) => region.isFog === isFog), isFog);
-  }
-
-  private makeBricksOf(changed: TextureRegion[], isFog: boolean): void {
+  private makeBricks(changed: TextureRegion[], isFog: boolean): void {
     // For each region, the bits that `sides` of a leaf needs, one of these or another.
     const regions = new Map<TextureRegion, number[]>();
     for (const { grid, origin, page } of changed) {
@@ -241,22 +235,22 @@ export class PicoVDBTextures {
       copies = [];
       rows = 0;
     };
-    for (const [{ grid, page, leafStart, leafCount, brickStart, sides }, needs] of regions) {
+    for (const [{ grid, page, leafStart, leafCount, sides }, needs] of regions) {
       const isNeeded = Array.from({ length: FULL * 2 }, (_, side) => needs.some((bits) => (side & bits) === bits));
       let textureRow = -1;
-      for (let group = brickStart - (brickStart % 4); group < brickStart + leafCount; group += 4) {
-        const first = Math.max(group, brickStart);
-        const end = Math.min(group + 4, brickStart + leafCount);
+      for (let group = leafStart - (leafStart % 4); group < leafStart + leafCount; group += 4) {
+        const first = Math.max(group, leafStart);
+        const end = Math.min(group + 4, leafStart + leafCount);
         let brick = first;
-        while (brick < end && !isNeeded[sides[brick - brickStart]]) brick++;
+        while (brick < end && !isNeeded[sides[brick - leafStart]]) brick++;
         if (brick === end) continue;
         if (textureRow !== Math.floor(group / SIDE)) {
           if (rows === maxRows) flush();
           textureRow = Math.floor(group / SIDE);
           rows++;
         }
-        jobs.push(group + leafStart - brickStart, rows - 1, (group % SIDE) / 4, grid);
-        if (isFog) jobs.push((15 >> (4 - end + first)) << (first - group), this.directoryPages + page!, brickStart - leafStart, 0);
+        jobs.push(group, rows - 1, (group % SIDE) / 4, grid);
+        if (isFog) jobs.push((15 >> (4 - end + first)) << (first - group), this.directoryPages + page!, 0, 0);
         const last = copies.at(-1);
         if (last && last.row === rows - 1 && last.brick + last.count === first) last.count += end - first;
         else copies.push({ row: rows - 1, brick: first, count: end - first });
@@ -311,7 +305,7 @@ export function sidesOf(leaves: Uint32Array, { leafStart, leafCount, isFog }: { 
 
 /**
  * All regions in some arrays, without their `sides`. Each gets the page with the index of its
- * lower node, and the bricks with the indices of its leaves.
+ * lower node.
  * @internal
  */
 export function regionsOf({ grids, roots, lowers }: { grids: { upperStart: number; upperCount: number; kind: number }[]; roots: Uint32Array; lowers: Uint32Array }): Omit<TextureRegion, 'sides'>[] {
@@ -324,6 +318,6 @@ export function regionsOf({ grids, roots, lowers }: { grids: { upperStart: numbe
     const root = rootOrigin(roots[upper * 2], roots[upper * 2 + 1]);
     const origin = [root[0] + (slot >> 10) * 128, root[1] + ((slot >> 5) & 31) * 128, root[2] + (slot & 31) * 128];
     const leafCount = (node[LOWER_U32 - 1] >>> 16) + popcount(node[LOWER_U32 - 2] & node[LOWER_U32 - 3]);
-    return { grid, isFog: Kind.cases[grids[grid].kind] === 'density', origin, lower, leafStart, leafCount, page: leafStart === NONE ? null : lower, brickStart: leafStart };
+    return { grid, isFog: Kind.cases[grids[grid].kind] === 'density', origin, lower, leafStart, leafCount, page: leafStart === NONE ? null : lower };
   });
 }

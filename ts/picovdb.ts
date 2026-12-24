@@ -288,11 +288,6 @@ export class PicoVDBReader {
     return this.channels[grid].color !== null;
   }
 
-  /** The key of every upper node. */
-  roots(): Uint32Array<ArrayBuffer> {
-    return new Uint32Array(this.uppers.flatMap(({ origin }) => rootKey(origin)));
-  }
-
   /** Writes an upper node, and the values of its constant slots. The place has its first lower node and value. */
   putUpper(index: number, { lower, value }: Pick<Place, 'lower' | 'value'>, node: Uint32Array, values: Uint8Array): void {
     const { grid, block, constants } = this.uppers[index];

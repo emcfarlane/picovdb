@@ -320,6 +320,7 @@ async function open(name: string, source: Source, mesh?: Mesh): Promise<void> {
   try {
     const range = typeof source === 'string' ? urlRange(addressOf(source)) : async (offset: number, size: number) => new Uint8Array(await source.slice(offset, offset + size).arrayBuffer());
     const { grids } = await readHead(range);
+    if (grids.every(({ levels }) => levels.every(({ uppers }) => uppers.length === 0))) throw new Error('it is empty');
     const isSequence = framesOf(grids.map(({ name }) => name)).length > 1;
     opened = await (isSequence ? openSequence : openStream)(range, {
       onload: () => {
@@ -339,10 +340,6 @@ async function open(name: string, source: Source, mesh?: Mesh): Promise<void> {
     return;
   }
   if (turn !== asked || isLost) return destroy(opened);
-  if (opened.grids.every(({ upperCount }) => upperCount === 0)) {
-    destroy(opened);
-    return fail(`${name} is empty.`);
-  }
   if (typeof source === 'string') query.set('model', source);
   else query.delete('model');
   history.replaceState(null, '', `?${query}`);
@@ -417,8 +414,7 @@ function setScene(next: Scene, place: 'new' | 'same' | 'scaled'): void {
   if (scene) destroy(scene);
   scene = next;
   const { playing } = next;
-  if (playing?.fire) gpu!.renderer.setDrawing(playing.fire);
-  else gpu!.renderer.setGrids(next.buffers, next.textures);
+  gpu!.renderer.setGrids(next.buffers, next.textures, playing?.fire);
   const { min, max } = boxOf(next.grids);
   if (place === 'new') {
     camera.fit(min, max, canvas.clientWidth / canvas.clientHeight);

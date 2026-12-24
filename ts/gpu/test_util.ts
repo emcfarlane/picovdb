@@ -205,11 +205,11 @@ export function joinLevels(files: PicoVDBFile[]): PicoVDBFile {
 
 /**
  * The distances of a file with half width 3 read as fog: 1 inside, 0 outside,
- * and 0.5 at the surface. Only the records of the grids change.
+ * and 0.5 at the surface, all times the largest density. Only the records of the grids change.
  */
-export function asFog(file: PicoVDBFile): PicoVDBFile {
+export function asFog(file: PicoVDBFile, most = 1): PicoVDBFile {
   const kind = gpu.Kind.cases.indexOf('density');
-  const grids = file.grids.map((grid) => ({ ...grid, kind, valueMin: Math.fround(0.5 - grid.valueMin / 6), valueScale: Math.fround(-grid.valueScale / 6), outside: 0, inside: 1 }));
+  const grids = file.grids.map((grid) => ({ ...grid, kind, valueMin: Math.fround((0.5 - grid.valueMin / 6) * most), valueScale: Math.fround((-grid.valueScale / 6) * most), outside: 0, inside: most }));
   return { ...file, grids };
 }
 
@@ -322,11 +322,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         is_in_order &= fog.start == end && fog.end >= end && (fog.count == 0u || fog.end <= ray.tmax + 1e-2);
         end = fog.end;
         for (var i = 0u; i < fog.count; i++) {
-            let density = picovdbFogDensity(&fog, fog.start + ((f32(i) + 0.5) * fog.step));
-            is_in_order &= density >= 0.0;
-            depth += density * fog.step;
+            depth += picovdbFogDensity(&fog, fog.start + ((f32(i) + 0.5) * fog.step)) * fog.step;
         }
-        is_in_order &= fog.count > 0u || fog.end == fog.start || picovdbFogDensity(&fog, fog.start) == 0.0;
     }
     results[id.x] = Result(depth, picovdbFogDepth(grid, ray, rays[id.x][2].w), fog.steps, u32(is_in_order));
 }

@@ -16,14 +16,14 @@ struct Light {
     position: vec3f, // from the corner of the box
 }
 
-@group(1) @binding(9) var<uniform> look: Look;
+@group(2) @binding(0) var<uniform> look: Look;
 // A texel for each 4³ voxels: the light that they give off, and how much of what passes gets lost.
-@group(1) @binding(10) var cells: texture_3d<f32>;
-@group(1) @binding(11) var<storage> lights: array<Light, LIGHTS + FEW_LIGHTS>;
-@group(1) @binding(12) var lit: texture_3d<f32>; // the light that comes to the same voxels
-@group(1) @binding(13) var new_cells: texture_storage_3d<rgba16float, write>;
-@group(1) @binding(14) var<storage, read_write> new_lights: array<Light, LIGHTS + FEW_LIGHTS>;
-@group(1) @binding(15) var new_lit: texture_storage_3d<rgba16float, write>;
+@group(2) @binding(1) var cells: texture_3d<f32>;
+@group(2) @binding(2) var<storage> lights: array<Light, LIGHTS + FEW_LIGHTS>;
+@group(2) @binding(3) var lit: texture_3d<f32>; // the light that comes to the same voxels
+@group(2) @binding(4) var new_cells: texture_storage_3d<rgba16float, write>;
+@group(2) @binding(5) var<storage, read_write> new_lights: array<Light, LIGHTS + FEW_LIGHTS>;
+@group(2) @binding(6) var new_lit: texture_storage_3d<rgba16float, write>;
 
 const CELL = 4.0;
 // How many lights there are along each side of the box. After them come the same with half as many
@@ -41,12 +41,6 @@ fn black_body(kelvin: f32) -> vec3f {
     return vec3f(1.66e5, 3.87e5, 7.58e5) / (exp(vec3f(22838.0, 27045.0, 30942.0) / kelvin) - 1.0);
 }
 
-// The light that a voxel gives off, and in alpha how much it takes from what passes.
-fn burning(smoke: f32, flame: f32) -> vec4f {
-    let heat = saturate((flame * look.flame - 0.03) / 0.97);
-    return vec4f(look.glow * pow(heat, 1.5) * black_body(mix(1300.0, 2100.0, heat)), smoke * view.extinction);
-}
-
 // A march through the smoke and the flames at once, like that of the library through one grid. The
 // first grid of a frame is smoke, and the second is flames. A part here is what one of each share.
 struct Fire {
@@ -54,41 +48,35 @@ struct Fire {
     end: f32,
     count: u32, // the samples to take
     step: f32,
-    ends: vec2f, // of the parts of the two
     smoke: PicoVDBFog,
     flame: PicoVDBFog,
 }
 
-// Where the next part ends after the last one.
+// Where a grid ends that has no more parts.
 const NEVER = 1e30;
 
 fn fire_start(ray: PicoVDBRay) -> Fire {
     var fire: Fire;
     fire.smoke = picovdbFogStart(0u, ray);
     fire.flame = picovdbFogStart(1u, ray);
-    fire.ends = vec2f(fire.smoke.end, fire.flame.end); // of the way to the bounds of each
-    fire.end = min(fire.ends.x, fire.ends.y);
+    fire.end = min(fire.smoke.end, fire.flame.end);
     return fire;
 }
 
 // Goes on to the next part of the ray. False at its end.
 fn fire_next(fire: ptr<function, Fire>) -> bool {
     let start = (*fire).end;
-    var ends = (*fire).ends;
-    if (ends.x <= start) {
+    if ((*fire).smoke.end <= start) {
         var fog = (*fire).smoke;
-        let is_more = picovdbFogNext(&fog);
-        ends.x = select(NEVER, fog.end, is_more);
+        if (!picovdbFogNext(&fog)) { fog.end = NEVER; }
         (*fire).smoke = fog;
     }
-    if (ends.y <= start) {
+    if ((*fire).flame.end <= start) {
         var fog = (*fire).flame;
-        let is_more = picovdbFogNext(&fog);
-        ends.y = select(NEVER, fog.end, is_more);
+        if (!picovdbFogNext(&fog)) { fog.end = NEVER; }
         (*fire).flame = fog;
     }
-    let end = min(ends.x, ends.y);
-    (*fire).ends = ends;
+    let end = min((*fire).smoke.end, (*fire).flame.end);
     (*fire).start = start;
     (*fire).end = end;
     (*fire).count = 0u;
@@ -103,11 +91,12 @@ fn fire_next(fire: ptr<function, Fire>) -> bool {
     return end < NEVER;
 }
 
-// What burns in the middle of a sample.
+// The light that the middle of a sample gives off, and in alpha how much it takes from what passes.
 fn fire_at(fire: ptr<function, Fire>, t: f32) -> vec4f {
     var smoke = (*fire).smoke;
     var flame = (*fire).flame;
-    return burning(picovdbFogDensity(&smoke, t), picovdbFogDensity(&flame, t));
+    let heat = saturate((picovdbFogDensity(&flame, t) * look.flame - 0.03) / 0.97);
+    return vec4f(look.glow * pow(heat, 1.5) * black_body(mix(1300.0, 2100.0, heat)), picovdbFogDensity(&smoke, t) * view.extinction);
 }
 
 @compute @workgroup_size(4, 4, 4)
