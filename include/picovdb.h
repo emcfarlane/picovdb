@@ -455,7 +455,10 @@ uint32_t picovdb_take_changes(picovdb_model *model, picovdb_range *out,
                               uint32_t capacity);
 
 /* The 128^3 regions whose shape changed since the last call, by their first
- * voxels. Returns how many, as above. */
+ * voxels. In any other region, each leaf with a surface has the same index and
+ * surface voxels as before. So a structure that finds surfaces, as for ray
+ * tracing, only has to follow these. The regions of a model that was just opened
+ * or copied aren't among them. Returns how many, as above. */
 uint32_t picovdb_take_changed_regions(picovdb_model *model, int32_t (*out)[3],
                                       uint32_t capacity);
 

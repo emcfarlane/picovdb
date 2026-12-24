@@ -8,7 +8,7 @@
 //
 // The coarsest level of every grid is always there. A ray that comes to a
 // region that isn't loaded crosses it in the next coarser level, so there is
-// something to draw at any time. picovdbTrace of the shader library does that,
+// something to draw at any time. picovdbTrace does that,
 // and it picks a level by the same rule as this file.
 
 import { Kind } from './gen/gpu.ts';
@@ -39,6 +39,12 @@ export interface StreamOptions {
    * more if it has room for over 16,384 regions.
    */
   budget?: number;
+  /**
+   * Whether to make the textures that picovdbTrace needs. The default is true. With false they
+   * stay empty and the whole budget is for leaves and values, for shaders that find surfaces
+   * in another way or only read values.
+   */
+  textures?: boolean;
   /** Options for the requests to a URL. */
   request?: RequestInit;
   /** Called when a region arrives, for apps that draw only when something changes. */
@@ -103,7 +109,7 @@ export class Pool {
 
 /**
  * What a region needs room for, and how many bytes one of each takes. Words are of values and
- * colors. Only distance grids have pages and bricks.
+ * colors. Pages and bricks are of the textures, which only distance grids have.
  */
 const ITEM_BYTES = { leaves: LEAF_U32 * 4, words: 4, pages: PAGE_BYTES, bricks: BRICK_BYTES };
 type PoolName = keyof typeof ITEM_BYTES;
@@ -153,7 +159,7 @@ export class PicoVDBStream {
   readonly grids: PicoVDBGrid[];
   /** The arrays that shaders bind, in the order of their bindings. They stay the same until destroy. */
   readonly buffers: { grids: GPUBuffer; roots: GPUBuffer; uppers: GPUBuffer; lowers: GPUBuffer; leaves: GPUBuffer; values: GPUBuffer };
-  /** The textures that shaders bind to trace surfaces. They stay the same too. */
+  /** The textures that shaders bind to trace surfaces. They stay the same too. With `textures: false` they are empty. */
   readonly textures: PicoVDBTextures;
   private readonly reader: PicoVDBReader;
   private readonly options: StreamOptions;
@@ -200,7 +206,7 @@ export class PicoVDBStream {
     });
     this.entries = reader.regions.map((region, index) => {
       const { grid, scale } = place[region.grid];
-      const isDistance = Kind.cases[this.grids[region.grid].kind] === 'distance';
+      const hasTextures = options.textures !== false && Kind.cases[this.grids[region.grid].kind] === 'distance';
       return {
         index,
         grid,
@@ -210,8 +216,8 @@ export class PicoVDBStream {
         needs: {
           leaves: region.leaves,
           words: Math.ceil((region.values * reader.valueSize(region.grid)) / 4) + (reader.isPainted(region.grid) ? region.surface : 0),
-          pages: isDistance ? 1 : 0,
-          bricks: isDistance ? region.leaves : 0,
+          pages: hasTextures ? 1 : 0,
+          bricks: hasTextures ? region.leaves : 0,
         },
         state: 'absent',
         room: null,

@@ -1,5 +1,8 @@
-// Two 3D textures that rays go through to find a surface. The GPU makes them from the
-// arrays of a file, for its grids of distances. Fog needs none.
+// Finds surfaces along rays: the WGSL, and the two 3D textures that it goes through. The
+// GPU makes them from the arrays of a file, for its grids of distances. Fog needs none.
+//
+// The rest of the library doesn't need this module, except for PicoVDBStream, which can keep
+// the textures up to date. A renderer with another way to find surfaces leaves it out.
 //
 // - Leaps say how far a ray can jump over empty space. Each region of 128³ voxels has a
 //   page of 16³ texels, one for each slot of 8³ voxels.
@@ -14,15 +17,24 @@
 // For a Model, whose edits they follow:
 //
 //   const textures = new PicoVDBTextures(device, buffers);
-//   textures.updateModel(model); // after each copy of its changes to the buffers
+//   // After each copy of its changes to the buffers:
+//   textures.updateModel(model, model.takeChangedRegions());
 
-import type { Model } from '../edit.ts';
+import type { Model, Vec3 } from '../edit.ts';
 import { LEAF_U32, LOWER_U32, NONE, popcount, rootOrigin, type PicoVDBFile } from '../picovdb.ts';
 import { Kind } from '../gen/gpu.ts';
 import { picovdbWgsl } from '../shaders.ts';
 import texturesWgsl from '../../wgsl/textures.wgsl' with { type: 'text' };
+import traceWgsl from '../../wgsl/trace.wgsl' with { type: 'text' };
 import { uploadBuffer } from './device.ts';
 import { Kernels, type Bindings } from './kernels.ts';
+
+/**
+ * picovdbTrace, which finds the first surface along a ray. It goes after picovdbWgsl of
+ * shaders.ts. A shader that includes it also declares the two textures and the sampler, as
+ * wgsl/trace.wgsl does at its start.
+ */
+export const picovdbTraceWgsl = traceWgsl;
 
 /** Indices in the list of buffers, which are also their bindings. */
 const ROOTS = 1;
@@ -109,7 +121,7 @@ export class PicoVDBTextures {
   constructor(device: GPUDevice, buffers: GPUBuffer[], capacity?: { pages: number; bricks: number }) {
     this.device = device;
     this.buffers = buffers;
-    this.kernels = new Kernels(device, 'picovdb textures', picovdbWgsl.replaceAll('//@group', '@group') + texturesWgsl);
+    this.kernels = new Kernels(device, 'picovdb textures', (picovdbWgsl + traceWgsl).replaceAll('//@group', '@group') + texturesWgsl);
     const texture = (label: string, format: GPUTextureFormat, count: number, size: number, usage: number) => {
       const slices = Math.ceil(count / (SIDE * SIDE));
       const rows = slices > 1 ? SIDE : Math.ceil(count / SIDE);
@@ -151,11 +163,12 @@ export class PicoVDBTextures {
    * Makes the textures again where a model changed. Call it after each `model.takeChanges()`,
    * once the changes are in the buffers, and before the next frame.
    *
-   * It uses up `model.takeChangedRegions()`. Don't call that for the same model, and don't
-   * give the model to two PicoVDBTextures, or each misses changes that the other took.
+   * The changed regions are all that `model.takeChangedRegions()` gave since the last call.
+   * It gives each of them once, so pass the same list to all that follow the model. New
+   * textures make every region, whatever the list has.
    */
-  updateModel(model: Model): void {
-    const changed = new Set(model.takeChangedRegions().map((origin) => regionKey(0, origin)));
+  updateModel(model: Model, changedRegions: Vec3[]): void {
+    const changed = new Set(changedRegions.map((origin) => regionKey(0, origin)));
     const words = (array: number) => new Uint32Array(model.array(array).slice().buffer);
     // A region that didn't change can still move in the arrays, when others grow.
     const leaps: TextureRegion[] = [];

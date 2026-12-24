@@ -15,7 +15,7 @@ Compact sparse volumetric data format optimized for WebGPU real-time rendering.
   `f32` distances, and 4.0 MB with `u8` distances
 - **WebGPU-native** data layout with WGSL shader library
 - **32-bit addressing** for better GPU compatibility
-- **Fast traversal** with hierarchical raymarching (HDDA)
+- **Fast rays.** They leap over empty space, and the texture filter finds the surface
 - **Loads what is in view.** Coarse levels come first, then the regions that the camera sees, within a memory budget
 - **Paint.** A surface can have a color per voxel, which edits carry along
 - **Fog.** Smoke and clouds are grids of density in the same tree, and a shader marches through them voxel by voxel
@@ -66,7 +66,9 @@ const buffers = arrays.map((array) => {
 });
 ```
 
-To find a surface, rays go through two 3D textures, which the GPU makes from the buffers:
+Shaders read the arrays with `picovdbWgsl`. It has values, levels, colors, fog, and
+where a ray meets the surface in one voxel. Finding that voxel is a module of its own. Its
+rays go through two 3D textures, which the GPU makes from the buffers:
 
 ```ts
 import { PicoVDBTextures } from '@emcfarlane/picovdb/textures';
@@ -82,7 +84,8 @@ const textures = PicoVDBTextures.fromFile(device, buffers, file);
 Trace rays in a shader:
 
 ```wgsl
-// Put `picovdbWgsl` from '@emcfarlane/picovdb/shaders' before your shader code.
+// Before this goes `picovdbWgsl` from '@emcfarlane/picovdb/shaders', and then
+// `picovdbTraceWgsl` from '@emcfarlane/picovdb/textures'.
 
 @group(0) @binding(2) var<storage> picovdb_grids: array<PicoVDBGrid>;
 @group(0) @binding(3) var<storage> picovdb_roots: array<PicoVDBRoot>;
@@ -121,9 +124,8 @@ const bindGroup = device.createBindGroup({
 If you write the bind group layout yourself, both textures have the `viewDimension`
 `'3d'`. The `sampleType` of `leaps` is `'uint'`.
 
-A shader that includes `picovdbWgsl` has to declare all nine, even if it only reads
-values or draws fog. With the layout `'auto'`, only those that an entry point uses have
-to be bound, and fog and values don't use the textures.
+A shader that only reads values or draws fog leaves out `picovdbTraceWgsl`, and with it
+the last three bindings.
 
 `picovdbHitNormal` gives a normal that is smooth from voxel to voxel, which
 shows once a voxel is wider than a few pixels. It fades in with the width of the
@@ -164,6 +166,19 @@ up to 7 MB for making them comes on top.
 - The buffer of the leaves gets to a limit before that. A device binds 128 MB of a buffer
   by default, which is 645,000 leaves. For more, request a device with a higher
   `maxStorageBufferBindingSize` and `maxBufferSize`.
+
+### Find surfaces in another way
+
+A renderer can have its own way to find surfaces, such as ray tracing hardware. Leave out
+the textures module then, and use these parts of `picovdbWgsl`:
+
+- `picovdbReadAccessorInitLeaf` starts to read at a leaf, without a lookup from the root.
+- `picovdbSampleStencil` reads the corners of a voxel's cell, and `picovdbVoxelIntersect`
+  finds where a ray meets the surface in it.
+- `picovdbHitNormal` and `picovdbHitColor` take any `PicoVDBHit` that you fill in.
+
+[Trace rays with Metal's ray tracing](swift/ray-tracing.md) shows all of it: how to find the boxes
+of the leaves, how to follow edits, and the intersection function.
 
 ### Fog
 
@@ -222,7 +237,8 @@ were in view longest ago make room.
 
 The budget covers the leaves, the values, and the textures, which the stream updates
 itself. It can take up to 21 MB more, as the textures are rounded up and need a buffer
-to make them. `stream.destroy()` frees all of it.
+to make them. `stream.destroy()` frees all of it. Without `picovdbTrace`, pass
+`textures: false`, and all of the budget is for the leaves and the values.
 
 A model that shows up several times on screen needs one view for each place,
 in the same `update`. Apps that draw only on a change can pass `onload`.
@@ -384,12 +400,13 @@ function updateModel() {
     textures = new PicoVDBTextures(device, buffers);
     // ... make a new bind group
   }
-  textures.updateModel(model);
+  textures.updateModel(model, model.takeChangedRegions());
 }
 ```
 
 The textures of a model have room for all the nodes that its buffers have room for.
-`updateModel` makes only the regions that changed.
+`updateModel` makes only the regions that changed. `takeChangedRegions` gives each change
+once, so if something else follows the model too, pass the same list to both.
 
 Call `makeRoom` between strokes. An array that is full would otherwise grow in
 the middle of one, and all of it has to be sent again.

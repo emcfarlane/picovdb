@@ -476,7 +476,11 @@ extension PicoVDB {
             }
         }
 
-        /// The 128³ regions whose shape changed since the last call, by their first voxels.
+        /// The 128³ regions whose shape changed since the last call, by their
+        /// first voxels. In any other region, each leaf with a surface has the
+        /// same index and surface voxels as before. So a structure that finds
+        /// surfaces, as for ray tracing, only has to follow these. The regions of
+        /// a model that was just opened or copied aren't among them.
         public func takeChangedRegions() -> [SIMD3<Int32>] {
             var regions: [SIMD3<Int32>] = []
             var part = [(Int32, Int32, Int32)](repeating: (0, 0, 0), count: 256)

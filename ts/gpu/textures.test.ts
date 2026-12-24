@@ -5,7 +5,7 @@ import { ARRAYS, Editor, box, sphere, type Model, type Vec3 } from '../edit.ts';
 import { LEAF_U32, LOWER_U32, type PicoVDBFile } from '../picovdb.ts';
 import { PicoVDBTextures, regionsOf } from './textures.ts';
 import { createStorage, uploadBuffer } from './device.ts';
-import { asFog, countStale, hasWebGPU, joinFiles, makeFile, mulberry32, pageTexel, readTexture, requestDevice, traceFile, traceRays, uploadFile, wasm, type Ray } from './test_util.ts';
+import { asFog, countStale, hasWebGPU, joinFiles, makeFile, mulberry32, pageTexel, readTexture, requestDevice, traceFile, traceLeaves, traceRays, uploadFile, wasm, type Ray } from './test_util.ts';
 
 const gpu = wasm && (await hasWebGPU());
 const LEAP_SIZES = [1, 2, 3, 4, 6, 8, 12, 16];
@@ -16,7 +16,7 @@ const hasSurface = (file: PicoVDBFile, leaf: number) => Array.from({ length: 16 
 async function draw(device: GPUDevice, model: Model, rays: Ray[]): Promise<number[]> {
   const buffers = ARRAYS.map((_, array) => uploadBuffer(device, model.array(array).slice()));
   const textures = new PicoVDBTextures(device, buffers);
-  textures.updateModel(model);
+  textures.updateModel(model, []);
   return (await traceRays(device, buffers, textures, rays)).map(({ distance }) => distance);
 }
 
@@ -127,6 +127,16 @@ test.skipIf(!gpu)('rays hit where Model.trace does', async () => {
   for (const hit of await traceFile(device, await makeFile(solids), lost)) expect(hit.steps).toBeLessThan(100);
 }, 60_000);
 
+test.skipIf(!gpu)('rays through single leaves hit where Model.trace does', async () => {
+  const device = await requestDevice();
+  using model = (await Editor.load()).create();
+  solids(model);
+  const rays = randomRays(2000, [40, 0, 0], 120);
+  const file = await makeFile(solids); // without the free room that a model has between its leaves
+  const distances = await traceLeaves(device, uploadFile(device, file), rays);
+  rays.forEach(({ origin, dir }, i) => expect(Math.abs(distances[i] - (model.trace(origin, dir)?.distance ?? -1))).toBeLessThan(0.05));
+});
+
 test.skipIf(!gpu)('rays hit what is thinner than a voxel', async () => {
   const file = await makeFile((model) => model.union(box([64, 100.3, 64], [40, 0.35, 40])));
   const rays = Array.from({ length: 10_000 }, (): Ray => ({ origin: [64 + (random() - 0.5) * 60, 160, 64 + (random() - 0.5) * 60], dir: unit([(random() - 0.5) * 0.2, -1, (random() - 0.5) * 0.2]), tmin: 0, tmax: 1e5 }));
@@ -161,7 +171,7 @@ test.skipIf(!gpu)('the textures follow the edits of a model', async () => {
   const editor = await Editor.load();
   using model = editor.create().union(sphere([0, 0, 0], 60));
   // With room for all that the edits add, so that nodes and leaves move in the same textures.
-  const buffers = ARRAYS.map((name, array) => createStorage(device, Math.max(model.array(array).length * 4, (LOWER_U32 * 4) << 6), name));
+  const buffers = ARRAYS.map((name, array) => createStorage(device, Math.max(model.array(array).length * 16, (LOWER_U32 * 4) << 6), name));
   const textures = new PicoVDBTextures(device, buffers);
   let moves = 0; // of lower nodes in their array
   const places = new Map<string, number>();
@@ -171,7 +181,7 @@ test.skipIf(!gpu)('the textures follow the edits of a model', async () => {
     if (step % 6 === 5) model.undo();
     else if (step > 0) model.stroke({ kind: (['add', 'carve', 'smooth', 'move', 'add'] as const)[step % 5] }, [{ from: point(200), to: point(step % 2 ? 200 : 700), radius: 6 + random() * 20 }]);
     for (const { array, offset, bytes } of model.takeChanges()) if (array < ARRAYS.length) device.queue.writeBuffer(buffers[array], offset, bytes);
-    textures.updateModel(model);
+    textures.updateModel(model, model.takeChangedRegions());
     const words = (array: number) => new Uint32Array(model.array(array).slice().buffer);
     const regions = regionsOf({ grids: [{ upperStart: 0, upperCount: 99 }], roots: words(1), lowers: words(3) });
     moves += regions.filter(({ origin, lower }) => (places.get(String(origin)) ?? lower) !== lower).length;

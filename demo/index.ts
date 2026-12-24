@@ -4,7 +4,7 @@ import ComputeShader from "./compute.wgsl" with { type: "text" };
 import { picovdbWgsl as PicoVDBShader } from "../ts/shaders.ts";
 import { ARRAYS, Editor, box, capsule, color, cylinder, shape, sphere, triplanar, type Model } from '../ts/edit.ts';
 import { Grid } from '../ts/gen/gpu.ts';
-import { PicoVDBTextures } from '../ts/gpu/textures.ts';
+import { PicoVDBTextures, picovdbTraceWgsl as PicoVDBTraceShader } from '../ts/gpu/textures.ts';
 import { FillKernels } from '../ts/gpu/fill.ts';
 import { Reader } from '../ts/laze.ts';
 import { PicoVDBStream, frustumPlanes } from '../ts/stream.ts';
@@ -294,7 +294,7 @@ function showModel(shown: Model) {
   shown.takeChanges(); // they are in the arrays
   const buffers = ARRAYS.map((name, array) => upload(`PicoVDB ${name}`, shown.array(array)));
   const textures = new PicoVDBTextures(device, buffers);
-  textures.updateModel(shown);
+  textures.updateModel(shown, shown.takeChangedRegions());
   setScene(buffers, textures, 1, () => {
     buffers.forEach((buffer) => buffer.destroy());
     textures.destroy();
@@ -319,7 +319,7 @@ function updateModel() {
   if (changes.length === 0) return;
   if (changes.some(({ array, size }) => modelBuffers[array]?.size !== size)) return showModel(model); // one grew
   for (const { array, offset, bytes } of changes) device.queue.writeBuffer(modelBuffers[array], offset, bytes);
-  modelTextures!.updateModel(model);
+  modelTextures!.updateModel(model, model.takeChangedRegions());
   showModelInfo(model);
 }
 
@@ -526,6 +526,7 @@ function updateStream() {
 // Combine PicoVDB shader library with compute shader
 const combinedShader = /* wgsl */ `// Hello GPU
 ${PicoVDBShader}
+${PicoVDBTraceShader}
 ${ComputeShader}`
 
 const computeShaderModule = device.createShaderModule({

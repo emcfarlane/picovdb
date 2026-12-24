@@ -80,7 +80,7 @@ test.skipIf(!gpu || !wasm)('shaders draw a model while it is edited', async () =
       else model.stroke({ kind, color: [0, 0.2, random(), 1] }, [0, 1, 2].map(() => ({ from: point(40), to: point(40), radius: 6 + random() * 8 })));
       const buffers = mirror.follow(model);
       const textures = new PicoVDBTextures(device, buffers);
-      textures.updateModel(model);
+      textures.updateModel(model, []);
       const drawn = await traceRays(device, buffers, textures, rays);
       textures.destroy();
       const saved = await traceFile(device, await decodePicoVDB(editor.save({ '': model }, { maxLevels: 0 })), rays);

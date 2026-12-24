@@ -1,5 +1,5 @@
 // Makes the textures that picovdbWalk goes through, region by region. PicoVDBTextures in
-// ts/gpu/textures.ts runs the two entry points. wgsl/picovdb.wgsl says what a texel means.
+// ts/gpu/textures.ts runs the two entry points. wgsl/trace.wgsl says what a texel means.
 
 @group(0) @binding(9) var<storage> jobs: array<vec4u>;
 @group(0) @binding(10) var leaps: texture_storage_3d<r32uint, write>;
@@ -87,19 +87,6 @@ fn makeLeaps(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_inde
 const ROW_WORDS = 320u;
 const BRICK_ROW_WORDS = ROW_WORDS * 81u;
 
-// The first voxel of a leaf.
-fn leafOrigin(leaf: u32) -> vec3i {
-    let lower = picovdb_leaves[leaf].lower;
-    let upper = picovdb_lowers[lower].upper;
-    let key = picovdb_roots[upper].key;
-    let place = vec3u(key.y >> 10u, (key.x >> 21u) | (key.y << 11u), key.x & 0x1FFFFFu);
-    let region = picovdb_lowers[lower].slot;
-    let slot = picovdb_leaves[leaf].slot;
-    return vec3i((place << vec3u(12u))
-        + (vec3u(region >> 10u, (region >> 5u) & 31u, region & 31u) << vec3u(7u))
-        + (vec3u(slot >> 8u, (slot >> 4u) & 15u, slot & 15u) << vec3u(3u)));
-}
-
 @compute @workgroup_size(81)
 fn makeBricks(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) local: u32) {
     // The first of the 4 leaves, the row of bricks and the place in it for their samples, and the grid.
@@ -115,10 +102,9 @@ fn makeBricks(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_ind
         // Leaves that aren't to be made get samples too, which aren't copied. An index before
         // the first leaf wraps around, so it is past the end as well.
         if (leaf >= arrayLength(&picovdb_leaves)) { continue; }
-        let origin = leafOrigin(leaf);
         var acc: PicoVDBReadAccessor;
-        picovdbReadAccessorInit(&acc, grid);
-        _ = picovdbReadAccessorGetLevelIndex(&acc, origin);
+        picovdbReadAccessorInitLeaf(&acc, grid, leaf);
+        let origin = acc.key;
         for (var x = 0u; x < 9u; x++) {
             let at = vec3i(vec3u(x, y, z));
             var value = picovdbGetValue(grid, picovdbReadAccessorPeek(&acc, origin + at));
