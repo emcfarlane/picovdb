@@ -351,6 +351,14 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a fire lights the smoke and the floo
   sequence.destroy();
 });
 
+test.skipIf(!wasm || !(await hasWebGPU()))('a fire with a box that is too large says so', async () => {
+  const device = await requestDevice();
+  const frames = await Promise.all([20, 9020].map((x) => makeFile((model) => model.union(sphere([x, 0, 0], 8)), 'u8', 'density')));
+  const sequence = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB(frames.map(asFog).reduce(joinFiles))));
+  await expect(drawFire(await Renderer.create(device, 'rgba8unorm'), sequence)).rejects.toThrow('too large');
+  sequence.destroy();
+});
+
 test('the camera looks at all of a model, whatever the shape of the picture', () => {
   const camera = new Camera();
   for (const [width, height] of [[960, 600], [300, 700]]) {

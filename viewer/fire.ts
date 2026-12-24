@@ -20,12 +20,18 @@ export async function drawFire({ device, pictureLayout }: Renderer, { buffers, t
   const some = grids.filter(({ upperCount }) => upperCount > 0);
   const min = [0, 1, 2].map((a) => Math.min(...some.map(({ boundsMin }) => boundsMin[a])) - 1);
   const size = min.map((v, a) => Math.ceil((Math.max(...some.map(({ boundsMax }) => boundsMax[a])) + 2 - v) / CELL) * CELL);
+  const cellsOf = size.map((v) => v / CELL);
+  if (Math.max(...cellsOf) > device.limits.maxTextureDimension3D) throw new Error(`the box around the frames is ${size.join(' × ')} voxels, which is too large`);
+  device.pushErrorScope('out-of-memory');
+  const [cells, lit] = ['cells', 'lit'].map((label) =>
+    device.createTexture({ label, format: 'rgba16float', dimension: '3d', size: cellsOf, usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING }));
+  if (await device.popErrorScope()) {
+    for (const texture of [cells, lit]) texture.destroy();
+    throw new Error('the GPU has no memory for the light');
+  }
   const look = device.createBuffer({ label: 'look', size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(look, 0, new Float32Array([...min.map((v) => v - 0.5), FLAME_LIGHT / Math.max(...size), ...size, largest.length > 1 ? 1 / largest[1] : 0]));
   const lights = device.createBuffer({ label: 'lights', size: LIGHTS * LIGHT_BYTES, usage: GPUBufferUsage.STORAGE });
-  const cellsOf = size.map((v) => v / CELL);
-  const [cells, lit] = ['cells', 'lit'].map((label) =>
-    device.createTexture({ label, format: 'rgba16float', dimension: '3d', size: cellsOf, usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING }));
 
   // By number, as in the shader. Each entry point has some of them.
   const read = { texture: { viewDimension: '3d' } } as const;

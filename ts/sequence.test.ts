@@ -206,4 +206,30 @@ test.skipIf(!gpu)('a sequence without anything in it, or without memory for it, 
     return (await pop()) ?? new GPUOutOfMemoryError('');
   };
   await expect(open({ r: 3 })).rejects.toThrow('no memory');
+
+  // A frame that is too large leaves nothing behind.
+  const { maxStorageBufferBindingSize } = device.limits;
+  const made: GPUBuffer[] = [];
+  const destroyed: GPUBuffer[] = [];
+  const small = new Proxy(device, {
+    get(target, key) {
+      if (key === 'limits') return { maxStorageBufferBindingSize: Math.min(maxStorageBufferBindingSize, 20_000), maxTextureDimension3D: 2048 };
+      if (key === 'createBuffer') return (options: GPUBufferDescriptor) => {
+        const buffer = target.createBuffer(options);
+        const destroy = buffer.destroy.bind(buffer);
+        buffer.destroy = () => (destroyed.push(buffer), destroy());
+        made.push(buffer);
+        return buffer;
+      };
+      const value = Reflect.get(target, key, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  device.pushErrorScope('validation');
+  await expect(PicoVDBSequence.open(small, memoryRange(await encodePicoVDB(await ball('a', { r: 20 }))))).rejects.toThrow('over the 20000 byte');
+  expect(made.length).toBeGreaterThan(0);
+  expect(destroyed).toEqual(made);
+  // The scope on top is the one from above again.
+  device.createBuffer({ size: 4, usage: 0 });
+  expect(await device.popErrorScope()).toBeInstanceOf(GPUValidationError);
 });

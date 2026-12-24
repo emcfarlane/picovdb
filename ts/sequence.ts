@@ -118,12 +118,22 @@ export class PicoVDBSequence {
     // The bytes of each array. A binding needs room for one node, also if no frame has any.
     const sizes = this.frames.map((frame) => reader.sizesOf(frame));
     const largest = [Grid, Root, Upper, Lower, Leaf, { size: 0 }].map(({ size }, array) => Math.max(size, ...sizes.map((frame) => frame[array])));
+    const made: GPUBuffer[] = [];
+    const storage = (label: string) => {
+      const buffer = createStorage(device, largest[made.length], `picovdb ${label}`);
+      made.push(buffer);
+      return buffer;
+    };
     device.pushErrorScope('out-of-memory');
-    // This throws if a frame is too large.
-    const storage = (array: number, label: string) => createStorage(device, largest[array], `picovdb ${label}`);
-    this.buffers = { grids: storage(0, 'grids'), roots: storage(1, 'roots'), uppers: storage(2, 'uppers'), lowers: storage(3, 'lowers'), leaves: storage(4, 'leaves'), values: storage(5, 'values') };
-    this.textures = new PicoVDBTextures(device, Object.values(this.buffers));
-    this.outOfMemory = device.popErrorScope();
+    try {
+      this.buffers = { grids: storage('grids'), roots: storage('roots'), uppers: storage('uppers'), lowers: storage('lowers'), leaves: storage('leaves'), values: storage('values') };
+      this.textures = new PicoVDBTextures(device, made);
+    } catch (error) {
+      for (const buffer of made) buffer.destroy(); // a frame is too large
+      throw error;
+    } finally {
+      this.outOfMemory = device.popErrorScope();
+    }
   }
 
   /**

@@ -366,7 +366,12 @@ async function openSequence(range: ReadRange, events: Events): Promise<Opened> {
     $<HTMLInputElement>('frame').value = String(player.frame);
     redraw();
   });
-  return { grids: sequence.grids, buffers: Object.values(sequence.buffers), textures: sequence.textures, fire: { sequence, drawing: await drawFire(gpu!.renderer, sequence), player } };
+  try {
+    return { grids: sequence.grids, buffers: Object.values(sequence.buffers), textures: sequence.textures, fire: { sequence, drawing: await drawFire(gpu!.renderer, sequence), player } };
+  } catch (error) {
+    sequence.destroy();
+    throw error;
+  }
 }
 
 /** Frees what a scene has. */

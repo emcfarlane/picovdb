@@ -95,11 +95,11 @@ fn fire_next(fire: ptr<function, Fire>) -> bool {
     (*fire).start = start;
     (*fire).end = end;
     (*fire).count = 0u;
-    // As many samples as the one that needs more.
+    // As many samples as the one that needs more, and at least one in each cell of the light.
     let has_fog = vec2<bool>((*fire).smoke.count > 0u, (*fire).flame.count > 0u);
     if (any(has_fog)) {
-        let steps = select(vec2f(NEVER), vec2f((*fire).smoke.step, (*fire).flame.step), has_fog);
-        let count = max(1.0, ceil((end - start) / min(steps.x, steps.y) - 0.01));
+        let steps = select(vec2f(CELL), vec2f((*fire).smoke.step, (*fire).flame.step), has_fog);
+        let count = max(1.0, ceil((end - start) / min(CELL, min(steps.x, steps.y)) - 0.01));
         (*fire).count = u32(count);
         (*fire).step = (end - start) / count;
     }
