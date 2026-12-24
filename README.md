@@ -15,8 +15,8 @@
 
 ## Overview
 
-A sparse volume has values only near a surface or in fog. The space around them takes almost
-no memory.
+A sparse volume has values only in its active voxels. The space around them takes almost no
+memory.
 
 - **Small files.** The [Stanford bunny](http://graphics.stanford.edu/data/3Dscanrep/) is 67 MB
   as NanoVDB. With `u8` values it is 5.5 MB as PicoVDB, and that includes its coarser levels.
@@ -25,7 +25,8 @@ no memory.
 - **Fast rays.** A ray crosses an empty node in one step. Far away it reads a coarser level.
 - **Loads what is in view.** The whole model shows first in its coarsest level. Finer regions
   follow where the camera looks, within a memory budget that you set.
-- **Solids and fog.** Both use the same tree, the same files, and the same shader library.
+- **Solids and fog.** The value of a voxel is its distance to the surface of a solid, or the
+  density of fog. Both use the same tree, files, and shader library.
 - **Modelling and sculpting.** You can join and cut models, change them with brushes, and undo
   each step.
 - **Your own data in each voxel.** A file can have more channels, such as roughness, and edits
@@ -379,7 +380,8 @@ threads of its own. Lend it those of your app with `picovdb_set_jobs` for a mode
 
 ## How it works
 
-A volume is a tree. Only the parts near a surface or in fog go down to voxels.
+A volume is a tree of values, and only active voxels have one. The bunny is in a box of 191
+million voxels, and 5.5 million of them are active.
 
 ```
 root    a list of upper nodes
@@ -388,22 +390,32 @@ lower   16³ slots, each 8³ voxels      also called a region, which a stream lo
 leaf    8³ voxels
 ```
 
+Only parts with active voxels go down to leaves. All other voxels are outside or inside, and
+a grid has one value for each of the two. What the values mean depends on the kind of grid:
+
+| Kind | Value | Active voxels | Outside | Inside |
+|---|---|---|---|---|
+| `distance` | voxels to the surface, negative inside | near the surface | 3 in the bunny | -3 in the bunny |
+| `density` | how dense the fog is | in the fog | 0 | not used |
+
 Two bits for each slot and voxel say what is there:
 
 | `state` | `value` | In a node | In a leaf |
 |:-:|:-:|---|---|
 | 0 | 0 | outside | outside |
 | 1 | 0 | inside | inside |
-| 0 | 1 | a constant value | a value |
-| 1 | 1 | a child node | a value, and the surface passes through the voxel's cell |
+| 0 | 1 | active, with one value for all its voxels | active |
+| 1 | 1 | a child node | active, and the surface passes through the voxel's cell |
 
 The same tree has two layouts:
 
 - **On the GPU**, the nodes are arrays of structs, and the values are packed into words. Next
   to each word of bits is a count of the values before it, so a shader finds a value with one
   bit count.
-- **In a file**, each region is compressed on its own. It holds bits, values, and
-  channels such as colors. A reader works out the counts and most indices when it loads them.
+- **In a file**, each region is compressed on its own. It holds the bits and one or more
+  channels. The first channel is the distances or densities. Others, such as colors, have
+  values for the same voxels or only for those on the surface. A reader works out the counts
+  and most indices when it loads them.
 
 Distances are in voxels. A file has no voxel size or place in the world, as those belong to
 the scene that shows it.
