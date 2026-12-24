@@ -8,8 +8,11 @@
 //!      time, until no voxel finds a nearer one. Now and then the nearest one
 //!      doesn't get to a voxel, which then has the distance of another. That
 //!      was off by less than 0.3 in all that was compared.
-//!   4. Count how often the line down from each voxel crosses the mesh. It is
-//!      inside if that is odd, so the mesh has to be closed.
+//!   4. Follow the lines from each voxel along the axes, in all six directions.
+//!      Count 1 where a line leaves the mesh, and -1 where it enters. A line that
+//!      starts inside ends at 1, or at more if parts overlap there, and all others
+//!      at 0. A hole spoils only some of the lines, so the mean of the six decides.
+//!      All triangles have to face the same way.
 //!
 //! Most of the work is done leaf by leaf, side by side. What a leaf gets is the
 //! same with any number of threads, as a pass reads nothing that it changes.
@@ -92,24 +95,24 @@ pub const Import = struct {
     /// All leaves that get values.
     area: Area = .{},
     close: Close,
-    columns: Columns,
+    sides: Sides,
 
     pub fn init(self: *Import, gpa: Allocator, jobs: Jobs, vertices: []const f32, triangles: []const u32, opts: Options) Error!void {
         std.debug.assert(opts.voxel_size > 0 and std.math.isFinite(opts.voxel_size));
         std.debug.assert(opts.half_width > 0 and opts.half_width <= MAX_HALF_WIDTH);
-        self.* = .{ .gpa = gpa, .jobs = jobs, .opts = opts, .mesh = try .init(vertices, triangles, opts.voxel_size), .close = undefined, .columns = undefined };
+        self.* = .{ .gpa = gpa, .jobs = jobs, .opts = opts, .mesh = try .init(vertices, triangles, opts.voxel_size), .close = undefined, .sides = undefined };
         errdefer self.area.deinit(gpa);
         self.close = try .init(gpa, jobs, &self.area, &self.mesh, opts.half_width);
         errdefer self.close.deinit(gpa);
-        self.columns = try .init(gpa, jobs, &self.mesh);
-        errdefer self.columns.deinit(gpa);
+        self.sides = try .init(gpa, jobs, &self.mesh);
+        errdefer self.sides.deinit(gpa);
         try self.reserve(&self.area.values);
     }
 
     pub fn deinit(self: *Import) void {
         self.area.deinit(self.gpa);
         self.close.deinit(self.gpa);
-        self.columns.deinit(self.gpa);
+        self.sides.deinit(self.gpa);
     }
 
     fn reserve(self: *Import, blocks: *std.ArrayList(Block)) Allocator.Error!void {
@@ -125,7 +128,7 @@ pub const Import = struct {
     /// Takes the squares of the distances of a leaf.
     pub fn take(self: *Import, leaf: [3]i32, squares: *const Block) void {
         const block = self.area.blockAt(leaf);
-        self.area.findAround(&self.area.leaves.items[block], &self.columns);
+        self.area.findAround(&self.area.leaves.items[block], &self.sides);
         self.area.values.items[block] = squares.*;
     }
 
@@ -133,7 +136,7 @@ pub const Import = struct {
         try self.reserve(&self.area.next);
         const marks = try self.gpa.alloc(Marks, self.area.leaves.items.len);
         defer self.gpa.free(marks);
-        self.jobs.each(marks.len, Area.PART, Measure{ .mesh = &self.mesh, .area = &self.area, .marks = marks, .close = &self.close, .columns = &self.columns, .near = self.near() });
+        self.jobs.each(marks.len, Area.PART, Measure{ .mesh = &self.mesh, .area = &self.area, .marks = marks, .close = &self.close, .sides = &self.sides, .near = self.near() });
         try nearest.passOn(self.gpa, self.jobs, &self.area, marks, @splat(0), Nearby{ .mesh = &self.mesh, .furthest = self.opts.half_width * self.opts.half_width });
     }
 
@@ -153,8 +156,8 @@ pub const Import = struct {
         switch (self.opts.format) {
             _ => unreachable,
             inline else => |f| {
-                jobs.each(planes.len, Area.PART, Pack(f){ .codec = .init(&builder.grid), .area = area, .columns = &self.columns, .planes = planes });
-                jobs.each(parts.len, 1, Fill(f){ .gpa = gpa, .area = area, .columns = &self.columns, .planes = planes, .parts = parts });
+                jobs.each(planes.len, Area.PART, Pack(f){ .codec = .init(&builder.grid), .area = area, .sides = &self.sides, .planes = planes });
+                jobs.each(parts.len, 1, Fill(f){ .gpa = gpa, .area = area, .sides = &self.sides, .planes = planes, .parts = parts });
             },
         }
         const box = try regions.boxOf(parts);
@@ -162,7 +165,7 @@ pub const Import = struct {
         builder.grid.bounds_min = box.min;
         builder.grid.bounds_max = box.max;
         area.clearAndFree(gpa); // the parts have copies
-        try regions.join(&builder, parts, &self.columns);
+        try regions.join(&builder, parts, &self.sides);
         try builder.finish(self.opts.name);
 
         var active: u64 = 0;
@@ -493,21 +496,91 @@ const LeafFinder = struct {
     }
 };
 
-/// Where the lines along z through the voxels cross the mesh.
+/// Which voxels are inside of the mesh.
+const Sides = struct {
+    /// The lines along x, y and z.
+    axes: [3]Columns = @splat(.{}),
+
+    fn init(gpa: Allocator, jobs: Jobs, mesh: *const Mesh) Error!Sides {
+        var self: Sides = .{};
+        errdefer self.deinit(gpa);
+        for (&self.axes, 0..) |*columns, axis| columns.* = try .init(gpa, jobs, mesh, axis);
+        return self;
+    }
+
+    fn deinit(self: *Sides, gpa: Allocator) void {
+        for (&self.axes) |*columns| columns.deinit(gpa);
+    }
+
+    /// What the sum of the six lines has to be more than. At a tie the voxel is
+    /// outside, which was right for 9 in 10 of them in a model with many holes. The
+    /// sum is negative if the triangles face in.
+    const HALF = 3;
+
+    pub fn isInside(self: *const Sides, ijk: [3]i32) bool {
+        var sum: i32 = 0;
+        for (&self.axes, 0..) |*columns, axis| {
+            const u, const v = .{ ijk[(axis + 1) % 3], ijk[(axis + 2) % 3] };
+            const square = columns.squares.getIndex(.{ u >> 7, v >> 7 }) orelse continue;
+            for (columns.of(square * Columns.PER_SQUARE + Columns.columnOf(u, v))) |crossing| {
+                sum += if (crossing.goes_in == (ijk[axis] >= crossing.next)) 1 else -1;
+            }
+        }
+        return @abs(sum) > HALF;
+    }
+
+    /// The voxels of a leaf that are inside: one word per x, with 8 bits per y.
+    fn insideOf(self: *const Sides, leaf: [3]i32) [8]u64 {
+        const Sums = @Vector(8, i32);
+        var sums: [512]i32 = @splat(0);
+        for (&self.axes, 0..) |*columns, axis| {
+            const u, const v = .{ (axis + 1) % 3, (axis + 2) % 3 };
+            const square = columns.squares.getIndex(.{ leaf[u] >> 7, leaf[v] >> 7 }) orelse continue;
+            const along = @as(Sums, @splat(leaf[axis])) + Sums{ 0, 1, 2, 3, 4, 5, 6, 7 };
+            for (0..64) |n| {
+                var sum: Sums = @splat(0);
+                for (columns.of(square * Columns.PER_SQUARE + Columns.columnOf(leaf[u], leaf[v]) + n / 8 * 128 + n % 8)) |crossing| {
+                    const after: Sums = @splat(if (crossing.goes_in) 1 else -1);
+                    sum += @select(i32, along >= @as(Sums, @splat(crossing.next)), after, -after);
+                }
+                const first = n / 8 * STRIDES[u] + n % 8 * STRIDES[v];
+                for (0..8, @as([8]i32, sum)) |i, own| sums[first + i * STRIDES[axis]] += own;
+            }
+        }
+        var inside: [8]u64 = @splat(0);
+        for (0..64) |row| {
+            const bits: u8 = @bitCast(@abs(@as(Sums, sums[row * 8 ..][0..8].*)) > @as(@Vector(8, u32), @splat(HALF)));
+            inside[row / 8] |= @as(u64, bits) << @intCast(row % 8 * 8);
+        }
+        return inside;
+    }
+
+    /// From a voxel of a leaf to the next one along each axis.
+    const STRIDES = [3]usize{ 64, 8, 1 };
+};
+
+/// Where a line crosses the mesh.
+const Crossing = packed struct(u32) {
+    /// The first voxel after it.
+    next: i31,
+    /// If the line enters the mesh there, and doesn't leave it.
+    goes_in: bool,
+};
+
+/// Where the lines along an axis through the voxels cross the mesh.
 const Columns = struct {
     /// Squares of 128 by 128 columns, as wide as a region.
     squares: std.AutoArrayHashMapUnmanaged([2]i32, void) = .empty,
     /// Where the crossings of each column start, and the end.
     starts: []u32 = &.{},
-    /// Of each column from the lowest to the highest.
-    crossings: []f64 = &.{},
+    crossings: []Crossing = &.{},
 
     const PER_SQUARE = 128 * 128;
 
-    fn init(gpa: Allocator, jobs: Jobs, mesh: *const Mesh) Error!Columns {
+    fn init(gpa: Allocator, jobs: Jobs, mesh: *const Mesh, axis: usize) Error!Columns {
         var self: Columns = .{};
         errdefer self.deinit(gpa);
-        const finders = try findIn(CrossingFinder, gpa, jobs, mesh, .{ .gpa = gpa });
+        const finders = try findIn(CrossingFinder, gpa, jobs, mesh, .{ .gpa = gpa, .axis = axis });
         defer freeAll(gpa, finders);
         for (finders) |*finder| for (finder.squares.keys()) |at| try self.squares.put(gpa, at, {});
         if (self.squares.count() > std.math.maxInt(u32) / PER_SQUARE) return error.GridTooLarge;
@@ -522,16 +595,13 @@ const Columns = struct {
             }
         }
         try startsOf(self.starts);
-        self.crossings = try gpa.alloc(f64, self.starts[self.starts.len - 1]);
+        self.crossings = try gpa.alloc(Crossing, self.starts[self.starts.len - 1]);
         const next = try gpa.dupe(u32, self.starts);
         defer gpa.free(next);
         for (finders) |*finder| for (finder.found.items) |own| {
-            self.crossings[next[own.column]] = own.z;
+            self.crossings[next[own.column]] = own.crossing;
             next[own.column] += 1;
         };
-        for (self.starts[0 .. self.starts.len - 1], self.starts[1..]) |start, end| {
-            if (end - start > 1) std.mem.sort(f64, self.crossings[start..end], {}, std.sort.asc(f64));
-        }
         return self;
     }
 
@@ -541,62 +611,38 @@ const Columns = struct {
         gpa.free(self.crossings);
     }
 
-    fn columnOf(x: i32, y: i32) u32 {
-        return @intCast((x & 127) << 7 | (y & 127));
+    fn columnOf(u: i32, v: i32) u32 {
+        return @intCast((u & 127) << 7 | (v & 127));
     }
 
-    /// If the line down from a voxel crosses the mesh an odd number of times.
-    pub fn isInside(self: *const Columns, ijk: [3]i32) bool {
-        const square = self.squares.getIndex(.{ ijk[0] >> 7, ijk[1] >> 7 }) orelse return false;
-        const column = square * PER_SQUARE + columnOf(ijk[0], ijk[1]);
-        const z: f64 = @floatFromInt(ijk[2]);
-        var is_inside = false;
-        for (self.crossings[self.starts[column]..self.starts[column + 1]]) |crossing| {
-            if (crossing >= z) break;
-            is_inside = !is_inside;
-        }
-        return is_inside;
-    }
-
-    /// The voxels of a leaf that are inside: one word per x, with 8 bits per y.
-    fn insideOf(self: *const Columns, leaf: [3]i32) [8]u64 {
-        var inside: [8]u64 = @splat(0);
-        const square = self.squares.getIndex(.{ leaf[0] >> 7, leaf[1] >> 7 }) orelse return inside;
-        for (0..64) |n| {
-            const column = square * PER_SQUARE + columnOf(leaf[0], leaf[1]) + n / 8 * 128 + n % 8;
-            for (self.crossings[self.starts[column]..self.starts[column + 1]]) |crossing| {
-                const above = @floor(crossing) + 1 - @as(f64, @floatFromInt(leaf[2]));
-                if (above > 7) break;
-                // All voxels above it change sides.
-                const row = @as(u8, 0xff) << @intFromFloat(@max(above, 0));
-                inside[n / 8] ^= @as(u64, row) << @intCast(n % 8 * 8);
-            }
-        }
-        return inside;
+    fn of(self: *const Columns, column: usize) []const Crossing {
+        return self.crossings[self.starts[column]..self.starts[column + 1]];
     }
 };
 
 const CrossingFinder = struct {
     gpa: Allocator,
+    axis: usize,
     failed: ?Error = null,
     /// The squares of these crossings.
     squares: std.AutoArrayHashMapUnmanaged([2]i32, void) = .empty,
     /// The column is the one in the square, until all squares are known.
-    found: std.ArrayList(struct { square: u32, column: u32, z: f64 }) = .empty,
+    found: std.ArrayList(struct { square: u32, column: u32, crossing: Crossing }) = .empty,
 
     fn deinit(self: *CrossingFinder) void {
         self.squares.deinit(self.gpa);
         self.found.deinit(self.gpa);
     }
 
-    /// Lists where a triangle is crossed. A line through an edge or a corner
-    /// counts as if it was a tiny bit further along x, and even less along y. So
-    /// it crosses only one of the triangles that meet there, and never one that
-    /// is upright.
+    /// Lists where a triangle is crossed. The axis is z here, and the next two are
+    /// x and y. A line through an edge or a corner counts as if it was a tiny bit
+    /// further along x, and even less along y. So it crosses only one of the
+    /// triangles that meet there, and never one that is upright.
     fn find(self: *CrossingFinder, _: u32, triangle: *const Triangle) Allocator.Error!void {
-        const a: [3]f64 = .{ triangle[0][0], triangle[0][1], triangle[0][2] };
-        const b: [3]f64 = .{ triangle[1][0], triangle[1][1], triangle[1][2] };
-        const c: [3]f64 = .{ triangle[2][0], triangle[2][1], triangle[2][2] };
+        const u, const v = .{ (self.axis + 1) % 3, (self.axis + 2) % 3 };
+        var corners: [3][3]f64 = undefined;
+        for (&corners, triangle) |*to, corner| to.* = .{ corner[u], corner[v], corner[self.axis] };
+        const a, const b, const c = corners;
         // Twice its area from above, which is negative if it faces down.
         const turned = sideOf(a, b, c[0], c[1]);
         if (turned == 0) return;
@@ -604,10 +650,10 @@ const CrossingFinder = struct {
         const first, const last = voxelsNear(&boundsOf(triangle), 0);
         var square_at: [2]i32 = undefined;
         var square: ?u32 = null;
-        var x = first[0];
-        while (x <= last[0]) : (x += 1) {
-            var y = first[1];
-            while (y <= last[1]) : (y += 1) {
+        var x = first[u];
+        while (x <= last[u]) : (x += 1) {
+            var y = first[v];
+            while (y <= last[v]) : (y += 1) {
                 const px: f64 = @floatFromInt(x);
                 const py: f64 = @floatFromInt(y);
                 const of_a = flip * sideOf(b, c, px, py);
@@ -619,8 +665,9 @@ const CrossingFinder = struct {
                     square = @intCast((try self.squares.getOrPut(self.gpa, at)).index);
                     square_at = at;
                 }
-                const z = (of_a * a[2] + of_b * b[2] + of_c * c[2]) / (flip * turned);
-                try self.found.append(self.gpa, .{ .square = square.?, .column = Columns.columnOf(x, y), .z = z });
+                // What was rounded off can be more than the area of a very narrow triangle.
+                const z = std.math.clamp((of_a * a[2] + of_b * b[2] + of_c * c[2]) / (flip * turned), @min(a[2], b[2], c[2]), @max(a[2], b[2], c[2]));
+                try self.found.append(self.gpa, .{ .square = square.?, .column = Columns.columnOf(x, y), .crossing = .{ .next = @intFromFloat(@floor(z) + 1), .goes_in = turned < 0 } });
             }
         }
     }
@@ -644,7 +691,7 @@ const Measure = struct {
     area: *Area,
     marks: []Marks,
     close: *const Close,
-    columns: *const Columns,
+    sides: *const Sides,
     near: f32,
 
     pub fn run(self: Measure, _: usize, first: usize, end: usize) void {
@@ -653,7 +700,7 @@ const Measure = struct {
 
     fn leaf(self: *const Measure, block: usize) void {
         const place = &self.area.leaves.items[block];
-        self.area.findAround(place, self.columns);
+        self.area.findAround(place, self.sides);
         const distances = &self.area.values.items[block];
         const which = nearest.thingsIn(self.area, block);
         distances.* = @splat(std.math.inf(f32));
@@ -719,13 +766,13 @@ fn Pack(comptime f: picovdb.Format) type {
     return struct {
         codec: Codec(f),
         area: *Area,
-        columns: *const Columns,
+        sides: *const Sides,
         planes: []Planes,
 
         pub fn run(self: @This(), _: usize, first: usize, end: usize) void {
             for (self.planes[first..end], first..) |*planes, block| {
                 const values = &self.area.values.items[block];
-                const inside = self.columns.insideOf(self.area.leaves.items[block].leaf);
+                const inside = self.sides.insideOf(self.area.leaves.items[block].leaf);
                 for (0..64) |row| {
                     const is_inside: @Vector(8, bool) = @bitCast(@as(u8, @truncate(inside[row / 8] >> @intCast(row % 8 * 8))));
                     const distance = @sqrt(@as(Eight, values[row * 8 ..][0..8].*));
@@ -741,12 +788,12 @@ fn Fill(comptime f: picovdb.Format) type {
     return struct {
         gpa: Allocator,
         area: *Area,
-        columns: *const Columns,
+        sides: *const Sides,
         planes: []const Planes,
         parts: []regions.Part,
 
         pub fn run(self: @This(), _: usize, first: usize, end: usize) void {
-            for (self.parts[first..end]) |*part| part.fill(f, self.gpa, self.area, self.planes, true, self.columns) catch {
+            for (self.parts[first..end]) |*part| part.fill(f, self.gpa, self.area, self.planes, true, self.sides) catch {
                 part.failed = true;
             };
         }
@@ -953,6 +1000,60 @@ test "a grid is the same with any number of threads" {
             try testing.expectApproxEqAbs(std.math.clamp(@sqrt(square) - 30, -3, 3), accessor.getValue(ijk), 0.3);
         }
     }
+}
+
+test "a crossing lies on its triangle, however narrow that is" {
+    const triangle: Triangle = .{ .{ 0, 0, 20 }, .{ 2.7881495e-16, 1.2686080e-14, 20 }, .{ 6, 273, 50 } };
+    var finder: CrossingFinder = .{ .gpa = testing.allocator, .axis = 2 };
+    defer finder.deinit();
+    try finder.find(0, &triangle);
+    try testing.expect(finder.found.items.len > 0);
+    for (finder.found.items) |own| try testing.expect(own.crossing.next > 20 and own.crossing.next <= 51);
+}
+
+test "a mesh can have holes, parts that overlap, and triangles that face in" {
+    const gpa = testing.allocator;
+    const ball = try makeUvSphere(gpa, @splat(0), 1, 120, 180);
+    defer ball.deinit();
+    // The second one overlaps the first, and the third is a room in it.
+    const middles = [3]f32{ 0, 16, -8 };
+    const radii = [3]f32{ 20, 20, 6 };
+    var vertices: std.ArrayList(f32) = .empty;
+    defer vertices.deinit(gpa);
+    var triangles: std.ArrayList(u32) = .empty;
+    defer triangles.deinit(gpa);
+    for (middles, radii, 0..) |middle, radius, i| {
+        const first: u32 = @intCast(vertices.items.len / 3);
+        for (ball.vertices) |v| try vertices.append(gpa, middle + radius * v);
+        for (0..ball.triangles.len / 3) |n| {
+            if (i == 0 and n % 1000 < 4) continue; // holes of up to two voxels
+            const a, const b, const c = ball.triangles[n * 3 ..][0..3].*;
+            try triangles.appendSlice(gpa, &if (i == 2) .{ first + a, first + c, first + b } else .{ first + a, first + b, first + c });
+        }
+    }
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    _ = try meshToGrid(gpa, .{}, &file, vertices.items, triangles.items, .{ .voxel_size = 1 });
+    var accessor: picovdb.Accessor = .init(&file, &file.grids.items[0]);
+    var voxels = picovdb.nodesOf(@splat(-32), @splat(48), 0);
+    while (voxels.next()) |ijk| {
+        var away: [3]f32 = undefined;
+        for (&away, middles, radii) |*to, middle, radius| {
+            const p: @Vector(3, f32) = .{ @floatFromInt(ijk[0]), @floatFromInt(ijk[1]), @floatFromInt(ijk[2]) };
+            const off = p - @as(@Vector(3, f32), @splat(middle));
+            to.* = @sqrt(@reduce(.Add, off * off)) - radius;
+        }
+        const distance = @max(@min(away[0], away[1]), -away[2]);
+        if (@abs(distance) > 0.5) try testing.expectEqual(distance < 0, accessor.getValue(ijk) < 0);
+    }
+
+    for (0..triangles.items.len / 3) |n| std.mem.swap(u32, &triangles.items[n * 3], &triangles.items[n * 3 + 1]);
+    var turned: picovdb.File = .{};
+    defer turned.deinit(gpa);
+    _ = try meshToGrid(gpa, .{}, &turned, vertices.items, triangles.items, .{ .voxel_size = 1 });
+    var other: picovdb.Accessor = .init(&turned, &turned.grids.items[0]);
+    voxels = picovdb.nodesOf(@splat(-32), @splat(48), 0);
+    while (voxels.next()) |ijk| try testing.expectEqual(accessor.getValue(ijk) < 0, other.getValue(ijk) < 0);
 }
 
 test "a large triangle takes only the leaves that are close to it" {

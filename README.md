@@ -129,7 +129,8 @@ TypeScript, and WGSL from them.
 ## Convert a model
 
 Open an STL mesh in the [live demo](https://emcfarlane.github.io/picovdb/viewer/) to convert it in
-the browser. The mesh has to be closed. It stays on your device.
+the browser. It stays on your device. The triangles of a mesh all have to face the same way. Small
+holes do no harm.
 
 For NanoVDB files, build the converter with Zig 0.17.1. It reads uncompressed files with `float`
 values, and STL meshes too:
@@ -538,17 +539,27 @@ All three can read the boxes straight from the list. Its stride is 32 bytes.
 
 1. Build an acceleration structure for each region that `picovdb_take_changed_regions` returns. At
    first it returns all regions. After an edit, it returns only the ones to build again.
-2. Write an intersection shader that finds the surface in a leaf. `picovdbReadAccessorInitLeaf`
-   starts to read at a leaf. Voxels at the end of a leaf also need values from the leaves next to
-   it.
-3. Show the new structures in the same frame as the changes from `picovdb_take_changes`. An edit
-   can move leaves in their array.
+2. Make the bricks of the same leaves with [`wgsl/store_bricks.wgsl`](wgsl/store_bricks.wgsl). A
+   brick is a small 3D texture with the distances in a leaf. The first voxels of a region are also
+   in the bricks of the regions before it. So make those again too, for the leaves that touch the
+   region.
+3. Write an intersection shader that calls `picovdbFind` for the brick of its leaf. It keeps the
+   leaf and the distance in the payload of the ray.
+4. Once the ray is done, call `picovdbSolve` for the nearest hit. It works out the exact distance
+   and the normal. Shadow and occlusion rays don't need it. Don't call it in the intersection
+   shader, where it runs for many leaves per ray: frames took 1.4 to 1.7 times as long in a trial on
+   an M2.
+5. Show the new structures and bricks in the same frame as the changes from `picovdb_take_changes`.
+   An edit can move leaves in their array.
 
-This is the first step in Swift with Metal:
+This is the first step in Swift with Metal, with the jobs for the second:
 
 ```swift
-for region in model.takeChangedRegions() { // all regions at first
+let changed = model.takeChangedRegions() // all regions at first
+var bricks: [SIMD4<UInt32>] = [] // storeBricks takes the leaf, its brick, and the grid
+for region in changed {
 	let leaves = model.surfaceLeaves(of: region)
+	bricks += leaves.map { SIMD4($0.index, $0.index, 0, 0) }
 	if leaves.isEmpty { structures[region] = nil; continue }
 	let boxes = MTLAccelerationStructureBoundingBoxGeometryDescriptor()
 	boxes.boundingBoxBuffer = device.makeBuffer(bytes: leaves, length: leaves.count * 32)
@@ -559,7 +570,58 @@ for region in model.takeChangedRegions() { // all regions at first
 	boxes.primitiveDataElementSize = 32
 	structures[region] = build(boxes)
 }
+// The leaves of the regions before these that touch them.
+let steps = (1..<8 as Range<Int32>).map { SIMD3($0 >> 2, $0 >> 1 & 1, $0 & 1) }
+for region in Set(changed.flatMap { region in steps.map { region &- $0 &* 128 } }).subtracting(changed) {
+	let touching = steps.filter { changed.contains(region &+ $0 &* 128) }
+	for leaf in model.surfaceLeaves(of: region) {
+		let slot = (SIMD3<Int32>(SIMD3(leaf.min.0, leaf.min.1, leaf.min.2)) &- region) &>> 3 // 0 to 15
+		if touching.contains(where: { all(slot .>= $0 &* 15) }) { bricks.append(SIMD4(leaf.index, leaf.index, 0, 0)) }
+	}
+}
 ```
+
+These are the third and fourth in Metal. naga translates the functions of
+[`wgsl/picovdb.wgsl`](wgsl/picovdb.wgsl), and adds the arrays and textures that each one reads as its
+last arguments. Here they come from `Arrays`, an argument buffer of your own. The structures of the
+regions go into one instance structure, so the function, the intersector and the function table all
+need the tag `instancing`: without it no ray hits, and Metal reports no error.
+
+```metal
+struct SurfaceLeaf { packed_float3 min, max; uint index, pad; }; // picovdb_surface_leaf
+struct Nearest { uint leaf; float distance; };
+struct BoxResult { bool accept [[accept_intersection]]; float distance [[distance]]; };
+
+[[intersection(bounding_box, instancing)]]
+BoxResult findInLeaf(float3 origin [[origin]], float3 direction [[direction]],
+		float tmin [[min_distance]], float tmax [[max_distance]], const device SurfaceLeaf* box [[primitive_data]],
+		ray_data Nearest& nearest [[payload]], constant Arrays& a [[buffer(0)]]) {
+	// The part of the ray in the box.
+	float3 inverse = 1 / select(direction, 1e-20, direction == 0);
+	float3 to_min = (box->min - origin) * inverse, to_max = (box->max - origin) * inverse;
+	float3 near = min(to_min, to_max), far = max(to_min, to_max);
+	float enter = max3(near.x, near.y, near.z), leave = min3(far.x, far.y, far.z);
+	PicoVDBRay ray = { origin, max(tmin, enter), direction, min(tmax, leave), 0, 0 };
+	if (ray.tmin > ray.tmax) return { false, 0 };
+
+	int3 first = int3(float3(box->min)) & -8; // voxel of the leaf
+	bool is_start = tmin > enter;
+	PicoVDBBrickScale scale = picovdbGetBrickScale(0, direction, a.grids, a.bricks, a.sizes);
+	PicoVDBFound found = picovdbFind(scale, box->index, first, ray, is_start, 1, a.bricks, a.linear);
+	if (found.hit) nearest = { box->index, found.distance };
+	return { found.hit, found.distance };
+}
+
+// The exact hit of a ray that found something. Its normal isn't normalized.
+PicoVDBHit solve(PicoVDBRay ray, Nearest nearest, constant Arrays& a) {
+	PicoVDBReadAccessor leaf;
+	picovdbReadAccessorInitLeaf(leaf, 0, nearest.leaf, a.roots, a.lowers, a.leaves, a.sizes);
+	return picovdbSolve(leaf, nearest.leaf, ray, nearest.distance,
+		a.grids, a.roots, a.uppers, a.lowers, a.leaves, a.values, a.bricks, a.linear, a.sizes);
+}
+```
+
+Give both the same ray, in voxels of the model. The direction can have any length.
 
 ## Development
 

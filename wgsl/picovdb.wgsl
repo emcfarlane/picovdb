@@ -2,8 +2,9 @@
 // Reads the arrays of a file: values, colors, fog, and surfaces along rays.
 //
 // A shader that includes this file has to declare these, with any group and binding numbers.
-// Only picovdbTrace reads the textures and the sampler. Other entry points don't have to bind
-// them. PicoVDBTextures in ts/gpu/textures.ts makes the textures.
+// Only picovdbTrace reads all of the textures and the sampler. picovdbFind and picovdbSolve do
+// without the leaps. Entry points don't have to bind what they don't read. PicoVDBTextures in
+// ts/gpu/textures.ts makes the textures.
 //
 //@group(0) @binding(0) var<storage> picovdb_grids: array<PicoVDBGrid>;
 //@group(0) @binding(1) var<storage> picovdb_roots: array<PicoVDBRoot>;
@@ -615,6 +616,116 @@ fn picovdbReadAccessorFindLower(acc: ptr<function, PicoVDBReadAccessor>, ijk: ve
     }
 }
 
+// The center of the first sample of a brick, in texels.
+fn picovdbBrickCorner(brick: u32) -> vec3f {
+    return (vec3f(picovdbAtlasCoord(brick)) * 9.0) + 0.5;
+}
+
+// What picovdbFind needs to read bricks, the same for all leaves on the way of a ray. Get it
+// once: if it is worked out again for each leaf, rays are 7% slower on an Apple GPU.
+struct PicoVDBBrickScale {
+    inside: f32, // the value of a sample at 0
+    range: f32, // from there to the value at 1
+    per_voxel: f32, // how far the distance along the ray goes in a voxel
+    texel: vec3f, // the size of one, as a share of the texture
+}
+
+fn picovdbGetBrickScale(grid: u32, direction: vec3f) -> PicoVDBBrickScale {
+    let inside = picovdb_grids[grid].inside;
+    return PicoVDBBrickScale(inside, picovdb_grids[grid].outside - inside, 1.0 / length(direction), 1.0 / vec3f(textureDimensions(picovdb_bricks)));
+}
+
+// Where a ray meets the surface in one leaf.
+struct PicoVDBFound {
+    hit: bool,
+    distance: f32, // along the ray, as the samples have it. picovdbSolve gives the exact one
+    side: f32, // of the surface that the ray started on, for the next leaf
+}
+
+// Steps a ray through the brick of one leaf, up to the surface. picovdbWalk calls it for each
+// leaf on its way. With ray tracing hardware, an intersection shader calls it for the leaf of
+// its box, and the app calls picovdbSolve once the ray is done, for the nearest hit only.
+//
+// The brick has the index of the leaf, but not in a stream. first is the first voxel of the
+// leaf. The ray goes from where it enters the box to where it leaves it. is_start says that it
+// starts inside of the box, so maybe on a surface, which it then doesn't find again.
+//
+// side is 1 for a ray that started outside of the solid, and -1 for one from inside. With 0, the
+// first sample tells. Hardware visits leaves in any order, so its rays can't know: give them 1.
+fn picovdbFind(scale: PicoVDBBrickScale, brick: u32, first: vec3i, ray: PicoVDBRay, is_start: bool, side: f32) -> PicoVDBFound {
+    let corner = picovdbBrickCorner(brick);
+    // Keep these as they are. One more variable for the first sample makes rays 5% slower on an
+    // Apple GPU, and writing to the result in the loop 2%.
+    var from_side = select(side, 0.0, is_start); // 0 before the first sample of the ray
+    var is_hit = false;
+    var t = ray.tmin;
+    var last_t = t; // of the last sample
+    var last_value = -1.0; // below 0 before the first one
+    var shortest = PICOVDB_BRICK_STEP; // for the next step
+    for (var k = 0; k < PICOVDB_BRICK_MAX_SAMPLES; k++) {
+        let local = clamp(ray.origin + (ray.direction * t) - vec3f(first), vec3f(0.0), vec3f(8.0));
+        var value = (textureSampleLevel(picovdb_bricks, picovdb_sampler, (corner + local) * scale.texel, 0.0).r * scale.range) + scale.inside;
+        if (from_side == 0.0) {
+            // If the ray starts in this leaf, it may start on a surface, so without a side it counts
+            // as outside unless it is well inside. A select is slower here on an Apple GPU.
+            from_side = select(1.0, -1.0, side < 0.0 || (side == 0.0 && value + (PICOVDB_BRICK_FIRST_STEP * f32(is_start)) < 0.0));
+            value = from_side * max(from_side * value, 0.01);
+            shortest = PICOVDB_BRICK_FIRST_STEP;
+        }
+        value *= from_side;
+        if (value <= 0.0) {
+            is_hit = true;
+            if (last_value > 0.0) { t = mix(last_t, t, last_value / (last_value - value)); }
+            break;
+        }
+        if (!(t < ray.tmax)) { break; }
+        last_t = t;
+        last_value = value;
+        t = min(t + (max(value, shortest) * scale.per_voxel), ray.tmax);
+        shortest = PICOVDB_BRICK_STEP;
+    }
+    return PicoVDBFound(is_hit, t, from_side);
+}
+
+// Works out the exact hit from the arrays, as samples have only 8 bits. The distance is from
+// picovdbFind, and the ray is the whole one, not only its part in the leaf. The accessor has to
+// be at the leaf, where picovdbReadAccessorInitLeaf starts it.
+fn picovdbSolve(acc: ptr<function, PicoVDBReadAccessor>, brick: u32, ray: PicoVDBRay, distance: f32) -> PicoVDBHit {
+    // Avoids a division by 0. The sides along such an axis are far away.
+    let direction = select(ray.direction, vec3f(1e-20), ray.direction == vec3f(0.0));
+    let direction_inv = 1.0 / direction;
+    let is_forward = direction > vec3f(0.0);
+    let first = (*acc).key & vec3i(-8);
+    let voxel = clamp(vec3i(floor(ray.origin + (direction * distance))), first, first + 7);
+    var result = PicoVDBHit(true, distance, vec3f(0.0), PicoVDBLevel((*acc).grid, 1.0), 0u, voxel);
+    // Use the ray's own direction, or one along a flat face ends up inside of it.
+    let near = (vec3f(select(voxel + 1, voxel, is_forward)) - ray.origin) * direction_inv;
+    let far = (vec3f(select(voxel, voxel + 1, is_forward)) - ray.origin) * direction_inv;
+    let start = max(ray.tmin, max(near.x, max(near.y, near.z)));
+    let end = min(ray.tmax, min(far.x, min(far.y, far.z)));
+    let local = clamp(ray.origin + (ray.direction * start) - vec3f(voxel), vec3f(0.0), vec3f(1.0));
+    let stencil = picovdbSampleStencil(acc, voxel);
+    let hit = picovdbVoxelIntersect(local, ray.direction, end - start, stencil);
+    if (hit.hit && !picovdbStencilIsUnknown(stencil)) {
+        result.distance = start + hit.t;
+        result.normal = hit.normal;
+        return result;
+    }
+    // The ray just misses the exact surface, or some corners are in a region that is
+    // not loaded. Use the place that the samples gave, and their slope for the normal.
+    let texel = 1.0 / vec3f(textureDimensions(picovdb_bricks));
+    let cell = picovdbBrickCorner(brick) + vec3f(voxel - first);
+    let fraction = clamp(ray.origin + (direction * distance) - vec3f(voxel), vec3f(0.0), vec3f(1.0));
+    for (var axis = 0; axis < 3; axis++) {
+        var face = fraction; // on the two sides of the cell along this axis
+        face[axis] = 1.0;
+        result.normal[axis] = textureSampleLevel(picovdb_bricks, picovdb_sampler, (cell + face) * texel, 0.0).r;
+        face[axis] = 0.0;
+        result.normal[axis] -= textureSampleLevel(picovdb_bricks, picovdb_sampler, (cell + face) * texel, 0.0).r;
+    }
+    return result;
+}
+
 // Walks a ray through one distance grid, up to a surface or a gap. The ray is in voxels
 // of this grid. It leaps from slot to slot with picovdb_leaps, and looks for the surface
 // with the samples of picovdb_bricks. The arrays then give the exact place of the hit.
@@ -627,10 +738,7 @@ fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> Pico
     let is_forward = direction > vec3f(0.0);
     // Where a leap has the 3 bits for this ray. The octant counts 4, 2 and 1 for x, y and z forward.
     let octant_shift = dot(select(vec3u(0u), vec3u(12u, 6u, 3u), is_forward), vec3u(1u));
-    let inside = (*grid).inside;
-    let range = (*grid).outside - inside;
-    let per_voxel = 1.0 / length(ray.direction); // how far t goes in a voxel
-    let texel = 1.0 / vec3f(textureDimensions(picovdb_bricks));
+    let scale = picovdbGetBrickScale((*acc).grid, ray.direction);
     var t = ray.tmin;
     var tmax = ray.tmax;
     var walk = PicoVDBWalk(PICOVDB_WALK_MISS, 0u, t, tmax, vec3f(0.0), vec3i(0));
@@ -641,7 +749,7 @@ fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> Pico
     var region = vec3i(0x7FFFFFFF);
     var page = 0u; // of the region, or 0
     var low = vec3i(0); // the first voxel of the empty cube, or of the leaf
-    var corner = vec3f(0.0); // the center of the first sample of its brick, in texels
+    var brick = 0u; // of the leaf
     var side = 0.0; // 1 if the ray starts outside, -1 if inside, 0 before the first sample
     for (var i = 0; i < PICOVDB_WALK_STEPS; i++) {
         walk.steps += 1u;
@@ -674,35 +782,12 @@ fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> Pico
             break;
         }
         if (entry >= PICOVDB_LEAP_LEAF) {
-            corner = (vec3f(picovdbAtlasCoord(entry & 0x7FFFFFFFu)) * 9.0) + 0.5;
-            var last_t = t; // of the last sample
-            var last_value = -1.0; // below 0 before the first one in this brick
-            var shortest = PICOVDB_BRICK_STEP; // for the next step
-            for (var k = 0; k < PICOVDB_BRICK_MAX_SAMPLES; k++) {
-                let local = clamp(origin + (direction * t) - vec3f(low), vec3f(0.0), vec3f(8.0));
-                var value = (textureSampleLevel(picovdb_bricks, picovdb_sampler, (corner + local) * texel, 0.0).r * range) + inside;
-                if (side == 0.0) {
-                    // The first sample of the ray. If the ray starts in this slot, it may start on
-                    // a surface, so it counts as outside unless it is well inside. A select is
-                    // slower here on an Apple GPU.
-                    side = select(1.0, -1.0, value + (PICOVDB_BRICK_FIRST_STEP * f32(i == 0)) < 0.0);
-                    value = side * max(side * value, 0.01);
-                    shortest = PICOVDB_BRICK_FIRST_STEP;
-                }
-                value *= side;
-                if (value <= 0.0) {
-                    if (last_value > 0.0) { t = mix(last_t, t, last_value / (last_value - value)); }
-                    walk.result = PICOVDB_WALK_HIT;
-                    break;
-                }
-                if (!(t < end)) { break; }
-                last_t = t;
-                last_value = value;
-                t = min(t + (max(value, shortest) * per_voxel), end);
-                shortest = PICOVDB_BRICK_STEP;
-            }
-            if (walk.result == PICOVDB_WALK_HIT) {
-                walk.voxel = clamp(vec3i(floor(origin + (direction * t))), low, low + 7);
+            brick = entry & 0x7FFFFFFFu;
+            let found = picovdbFind(scale, brick, low, PicoVDBRay(origin, t, direction, end, ray.width, ray.spread), i == 0, side);
+            side = found.side;
+            if (found.hit) {
+                walk.result = PICOVDB_WALK_HIT;
+                t = found.distance;
                 break;
             }
         }
@@ -723,44 +808,20 @@ fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> Pico
         let first = vec3i(floor(origin + (direction * ray.tmin)));
         if (picovdbReadAccessorGetLevelIndex(acc, first).isSurface) {
             walk.result = PICOVDB_WALK_HIT;
-            walk.voxel = first;
             t = ray.tmin;
             // The brick of this voxel, as the ray may have come to others.
             low = first & vec3i(-8);
             page = textureLoad(picovdb_leaps, picovdbPageTexel((*acc).lower >> 12u, (*acc).lower & 4095u), 0).r;
-            let brick = textureLoad(picovdb_leaps, picovdbPageTexel(page, picovdbLowerCoordToOffset(first)), 0).r;
-            corner = (vec3f(picovdbAtlasCoord(brick & 0x7FFFFFFFu)) * 9.0) + 0.5;
+            brick = textureLoad(picovdb_leaps, picovdbPageTexel(page, picovdbLowerCoordToOffset(first)), 0).r & 0x7FFFFFFFu;
         }
     }
     if (walk.result != PICOVDB_WALK_HIT) { return walk; }
 
-    // Samples have only 8 bits, so work out the exact place in the cell from the arrays.
-    // Use the ray's own direction, or one along a flat face ends up inside of it.
-    let near = (vec3f(select(walk.voxel + 1, walk.voxel, is_forward)) - origin) * direction_inv;
-    let far = (vec3f(select(walk.voxel, walk.voxel + 1, is_forward)) - origin) * direction_inv;
-    let start = max(ray.tmin, max(near.x, max(near.y, near.z)));
-    let end = min(tmax, min(far.x, min(far.y, far.z)));
-    let local = clamp(origin + (ray.direction * start) - vec3f(walk.voxel), vec3f(0.0), vec3f(1.0));
-    _ = picovdbReadAccessorGetLevelIndex(acc, walk.voxel); // moves the accessor to the voxel for picovdbSampleStencil
-    let stencil = picovdbSampleStencil(acc, walk.voxel);
-    let hit = picovdbVoxelIntersect(local, ray.direction, end - start, stencil);
-    if (hit.hit && !picovdbStencilIsUnknown(stencil)) {
-        walk.tmin = start + hit.t;
-        walk.normal = hit.normal;
-        return walk;
-    }
-    // The ray just misses the exact surface, or some corners are in a region that is
-    // not loaded. Use the place that the samples gave, and their slope for the normal.
-    let cell = corner + vec3f(walk.voxel - low);
-    let fraction = clamp(origin + (direction * t) - vec3f(walk.voxel), vec3f(0.0), vec3f(1.0));
-    walk.tmin = t;
-    for (var axis = 0; axis < 3; axis++) {
-        var face = fraction; // on the two sides of the cell along this axis
-        face[axis] = 1.0;
-        walk.normal[axis] = textureSampleLevel(picovdb_bricks, picovdb_sampler, (cell + face) * texel, 0.0).r;
-        face[axis] = 0.0;
-        walk.normal[axis] -= textureSampleLevel(picovdb_bricks, picovdb_sampler, (cell + face) * texel, 0.0).r;
-    }
+    _ = picovdbReadAccessorGetLevelIndex(acc, low); // moves the accessor to the leaf
+    let hit = picovdbSolve(acc, brick, ray, t);
+    walk.tmin = hit.distance;
+    walk.normal = hit.normal;
+    walk.voxel = hit.voxel;
     return walk;
 }
 
