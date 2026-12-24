@@ -21,7 +21,9 @@ jobs:
       - run: bun run check
       # GPU tests skip when no WebGPU adapter is available.
       - run: bun test
+  # Off for now, as it takes too long. Run scripts/test_swift.sh on a Mac instead.
   swift:
+    if: false
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
