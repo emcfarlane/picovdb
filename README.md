@@ -1,6 +1,8 @@
 <div align="center" markdown="1">
 
-<img src="bunny.png" alt="The Stanford bunny, drawn with PicoVDB" width="640">
+<img src="bunny.png" alt="The Stanford bunny in slices, drawn with PicoVDB. The first has light and shadows, the next three are colored by level of detail, and the last glows where rays take many steps." width="640">
+
+<sub>Left to right: light and shadows, three levels of detail, and the steps that each ray takes.</sub>
 
 # PicoVDB
 
