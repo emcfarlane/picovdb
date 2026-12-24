@@ -15,6 +15,8 @@ export interface Controls {
 	rotation: number;
 	resetCamera: () => void;
 	debugIterations: boolean;
+	/** Rays go through bricks, not the arrays. */
+	bricks: boolean;
 	model: string;
 }
 
@@ -37,6 +39,7 @@ export function initGUI(models: ModelConfig[], initialModelName?: string): GUICo
 		rotation: 0.0,
 		resetCamera: () => { },
 		debugIterations: false,
+		bricks: true,
 		model: initialModelName ?? models[0].name,
 	};
 
@@ -46,6 +49,7 @@ export function initGUI(models: ModelConfig[], initialModelName?: string): GUICo
 	const highDPIController = gui.add(controls, 'highDPI').name('High DPI');
 	const rotationController = gui.add(controls, 'rotation', 0, 360, 1).name('Rotation');
 	const debugController = gui.add(controls, 'debugIterations').name('Debug Iterations');
+	gui.add(controls, 'bricks').name('Bricks');
 
 	return { controls, modelController, pauseController, cameraController, highDPIController, rotationController, debugController };
 }

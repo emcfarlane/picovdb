@@ -172,6 +172,32 @@ This needs a file with coarser levels, which the converter adds, and a server
 that answers range requests. Any other server sends the whole file, and the
 stream takes its regions from that.
 
+### Faster rays
+
+Rays get about twice as fast with two textures that the GPU makes from the
+arrays. They take one to two times as much memory again: 729 bytes for each leaf
+and 16 KB for each region of 128³ voxels. Of a stream these are all regions of
+the file, loaded or not.
+
+```ts
+const stream = await PicoVDBStream.open(device, 'dragon.pvdb', { bricks: true });
+const { leaps, bricks, sampler } = stream.bricks!; // bind leaps.createView(), bricks.createView() and sampler
+```
+
+Put `picovdbBricksWgsl` before your shader code in place of `picovdbWgsl`, and
+declare three more bindings. The arrays stay bound, and the functions are the same.
+
+```wgsl
+@group(0) @binding(8) var picovdb_leaps: texture_3d<u32>;
+@group(0) @binding(9) var picovdb_bricks: texture_3d<f32>;
+@group(0) @binding(10) var picovdb_linear: sampler;
+```
+
+The stream keeps the textures up to date. For arrays of your own, such as those
+of a `Model`, make a `PicoVDBBricks` from `@emcfarlane/picovdb/bricks` and call
+`updateModel` after each change. The demo does that, and has a checkbox to compare
+both ways.
+
 ## Modelling
 
 An `Editor` makes models and changes them: as a whole, or under a brush many times
@@ -235,7 +261,8 @@ model.subtract(core).subtract(box([4000, 0, 0], [4000, 4000, 4000]));
 ```
 
 Assign another one to see it: `scene.model = (await scene.editor).create().union(sphere([0, 200, 0], 90))`.
-Add `?budget=16` to the address to see a file stream into 16 MB of GPU memory.
+Add `?budget=16` to the address to see a file stream into 16 MB of GPU memory,
+with the textures of its bricks on top.
 
 ### Paint
 

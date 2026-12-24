@@ -1,9 +1,10 @@
 import { vec3, mat4 } from 'wgpu-matrix';
 import DisplayShader from "./blit.wgsl" with { type: "text" };
 import ComputeShader from "./compute.wgsl" with { type: "text" };
-import { picovdbWgsl as PicoVDBShader } from "../ts/shaders.ts";
+import { picovdbBricksWgsl, picovdbWgsl } from "../ts/shaders.ts";
 import { ARRAYS, Editor, box, capsule, color, cylinder, shape, sphere, triplanar, type Model } from '../ts/edit.ts';
 import { Grid } from '../ts/gen/gpu.ts';
+import { PicoVDBBricks } from '../ts/gpu/bricks.ts';
 import { FillKernels } from '../ts/gpu/fill.ts';
 import { Reader } from '../ts/laze.ts';
 import { PicoVDBStream, frustumPlanes } from '../ts/stream.ts';
@@ -171,6 +172,7 @@ let freeScene = () => {};
 /** The model from the modelling console, while it is what is rendered, and its arrays. */
 let model: Model | null = null;
 let modelBuffers: GPUBuffer[] = [];
+let modelBricks: PicoVDBBricks | null = null;
 /** Where that is edited. Each loaded model gets another one, so the memory of the last goes. */
 let editor: Editor | null = null;
 /** Counts scene changes, so a slow one that has been superseded is dropped. */
@@ -262,14 +264,14 @@ function upload(label: string, bytes: Uint8Array<ArrayBuffer> | Uint32Array<Arra
 }
 
 // Renders the first grids of these arrays from now on, in place of the scene before.
-function setScene(arrays: GPUBuffer[], gridCount: number, free: () => void) {
+function setScene(arrays: GPUBuffer[], bricks: PicoVDBBricks, gridCount: number, free: () => void) {
   freeScene();
   freeScene = free;
   createObjects(gridCount);
   dataBindGroup = device.createBindGroup({
     label: 'Data bind group',
     layout: dataBindGroupLayout,
-    entries: arrays.map((buffer, binding) => ({ binding, resource: { buffer } })),
+    entries: [...arrays.map((buffer) => ({ buffer })), bricks.leaps.createView(), bricks.bricks.createView(), bricks.sampler].map((resource, binding) => ({ binding, resource })),
   });
 }
 
@@ -291,7 +293,14 @@ function showStream(name: string, { grids, status }: PicoVDBStream) {
 function showModel(shown: Model) {
   shown.takeChanges(); // they are in the arrays
   const buffers = ARRAYS.map((name, array) => upload(`PicoVDB ${name}`, shown.array(array)));
-  setScene(buffers, 1, () => buffers.forEach((buffer) => buffer.destroy()));
+  const [grids, roots, uppers, lowers, leaves, values] = buffers;
+  const bricks = new PicoVDBBricks(device, { grids, roots, uppers, lowers, leaves, values });
+  bricks.updateModel(shown);
+  setScene(buffers, bricks, 1, () => {
+    buffers.forEach((buffer) => buffer.destroy());
+    bricks.destroy();
+  });
+  modelBricks = bricks;
   stream = null;
   model = shown;
   modelBuffers = buffers;
@@ -299,7 +308,7 @@ function showModel(shown: Model) {
 }
 
 function showModelInfo(shown: Model) {
-  const bytes = modelBuffers.reduce((sum, { size }) => sum + size, 0);
+  const bytes = modelBuffers.reduce((sum, { size }) => sum + size, modelBricks!.size);
   showInfo('Edited', Grid.read(new Reader(shown.array(0)), 0), `Memory: ${megabytes(bytes)} MB`);
 }
 
@@ -311,6 +320,7 @@ function updateModel() {
   if (changes.length === 0) return;
   if (changes.some(({ array, size }) => modelBuffers[array]?.size !== size)) return showModel(model); // one grew
   for (const { array, offset, bytes } of changes) device.queue.writeBuffer(modelBuffers[array], offset, bytes);
+  modelBricks!.updateModel(model);
   showModelInfo(model);
 }
 
@@ -323,6 +333,7 @@ async function loadModel(config: ModelConfig) {
   try {
     opened = await PicoVDBStream.open(device, config.url, {
       budget,
+      bricks: true,
       onload: () => {
         if (stream === opened) showStream(config.name, opened);
       },
@@ -337,7 +348,7 @@ async function loadModel(config: ModelConfig) {
     return;
   }
   currentModelConfig = config;
-  setScene(Object.values(opened.buffers), opened.names.length, () => opened.destroy());
+  setScene(Object.values(opened.buffers), opened.bricks!, opened.names.length, () => opened.destroy());
   stream = opened;
   model = null;
   editor = null;
@@ -514,27 +525,22 @@ function updateStream() {
   stream.update(stream.names.map((_, grid) => ({ ...view, grid })));
 }
 
-// Combine PicoVDB shader library with compute shader
-const combinedShader = /* wgsl */ `// Hello GPU
-${PicoVDBShader}
-${ComputeShader}`
-
-const computeShaderModule = device.createShaderModule({
-  label: 'Raytracing Compute Shader',
-  code: combinedShader,
-});
-
-// Check for shader compilation errors
-const shaderInfo = await computeShaderModule.getCompilationInfo();
-if (shaderInfo.messages.length > 0) {
-  console.error('Shader compilation messages:', shaderInfo.messages);
-  for (const message of shaderInfo.messages) {
+// The same shader with both ways through a model
+async function createShader(label: string, library: string) {
+  const module = device.createShaderModule({ label, code: library + ComputeShader });
+  const { messages } = await module.getCompilationInfo();
+  for (const message of messages) {
     console.log(`${message.type} at line ${message.lineNum}: ${message.message}`);
     if (message.type === 'error') {
       alert(`Shader error at line ${message.lineNum}: ${message.message}`);
     }
   }
+  return module;
 }
+const shaders = {
+  arrays: await createShader('Rays through the arrays', picovdbWgsl),
+  bricks: await createShader('Rays through bricks', picovdbBricksWgsl),
+};
 
 // --- Bind group 0: per-frame ---
 const perFrameBindGroupLayout = device.createBindGroupLayout({
@@ -556,6 +562,9 @@ const dataBindGroupLayout = device.createBindGroupLayout({
     { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
     { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
     { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+    { binding: 6, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'uint', viewDimension: '3d' } },
+    { binding: 7, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float', viewDimension: '3d' } },
+    { binding: 8, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
   ]
 });
 
@@ -574,19 +583,20 @@ const shadeBindGroupLayout = device.createBindGroupLayout({
   ]
 });
 
-const createPipeline = (entryPoint: string, passLayout: GPUBindGroupLayout) => device.createComputePipelineAsync({
+const createPipeline = (module: GPUShaderModule, entryPoint: string, passLayout: GPUBindGroupLayout) => device.createComputePipelineAsync({
   label: entryPoint,
   layout: device.createPipelineLayout({ bindGroupLayouts: [perFrameBindGroupLayout, dataBindGroupLayout, passLayout] }),
-  compute: { module: computeShaderModule, entryPoint },
+  compute: { module, entryPoint },
 }).catch((error) => {
   console.error('Pipeline creation failed:', error);
   alert(`Pipeline error: ${error.message}`);
   throw error;
 });
-const [cameraPipeline, shadePipeline] = await Promise.all([
-  createPipeline('cameraMain', cameraBindGroupLayout),
-  createPipeline('shadeMain', shadeBindGroupLayout),
+const createPipelines = (module: GPUShaderModule) => Promise.all([
+  createPipeline(module, 'cameraMain', cameraBindGroupLayout),
+  createPipeline(module, 'shadeMain', shadeBindGroupLayout),
 ]);
+const pipelines = { arrays: await createPipelines(shaders.arrays), bricks: await createPipelines(shaders.bricks) };
 
 console.log('Pipeline created.');
 
@@ -684,6 +694,7 @@ function requestFrame() {
   const computePass = encoder.beginComputePass(computePassDescriptor);
   computePass.setBindGroup(0, perFrameBindGroup);
   computePass.setBindGroup(1, dataBindGroup);
+  const [cameraPipeline, shadePipeline] = controls.bricks ? pipelines.bricks : pipelines.arrays;
   for (const [pipeline, group] of [[cameraPipeline, cameraBindGroup], [shadePipeline, shadeBindGroup]] as const) {
     computePass.setPipeline(pipeline);
     computePass.setBindGroup(2, group);

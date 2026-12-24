@@ -11,6 +11,7 @@
 // something to draw at any time. picovdbTrace of the shader library does that,
 // and it picks a level by the same rule as this file.
 
+import type { PicoVDBBricks, Region } from './gpu/bricks.ts';
 import { createStorage, uploadBuffer } from './gpu/device.ts';
 import { LEAF_U32, LOWER_U32, NONE, PicoVDBReader, UPPER_U32, VALUES_START, gridBytes, unloadedLower, urlRange, type PicoVDBGrid, type ReadRange } from './picovdb.ts';
 
@@ -32,6 +33,11 @@ export interface View {
 export interface StreamOptions {
   /** Bytes of GPU memory for leaves and values, which are nearly all of a file. The default is 256 MB. */
   budget?: number;
+  /**
+   * Makes textures for faster rays, for picovdbBricksWgsl. They come on top of the budget:
+   * 729 bytes for each leaf that there is room for, and 16 KB for each region of the file.
+   */
+  bricks?: boolean;
   /** Options for the requests to a URL. */
   request?: RequestInit;
   /** Called when a region arrives, for apps that draw only when something changes. */
@@ -143,6 +149,8 @@ export class PicoVDBStream {
   readonly grids: PicoVDBGrid[];
   /** The arrays that shaders bind. They stay the same until destroy. */
   readonly buffers: { grids: GPUBuffer; roots: GPUBuffer; uppers: GPUBuffer; lowers: GPUBuffer; leaves: GPUBuffer; values: GPUBuffer };
+  /** The textures, if the options ask for them. They stay the same too. */
+  readonly bricks: PicoVDBBricks | null = null;
   private readonly reader: PicoVDBReader;
   private readonly options: StreamOptions;
   private readonly entries: Entry[];
@@ -161,7 +169,9 @@ export class PicoVDBStream {
   /** Opens a file, and loads the coarsest level of each grid. */
   static async open(device: GPUDevice, source: string | ReadRange, options: StreamOptions = {}): Promise<PicoVDBStream> {
     const reader = await PicoVDBReader.open(typeof source === 'string' ? urlRange(source, options.request) : source);
-    const stream = new PicoVDBStream(device, reader, options);
+    // Loaded only when it is asked for, as it brings the shaders.
+    const Bricks = options.bricks ? (await import('./gpu/bricks.ts')).PicoVDBBricks : null;
+    const stream = new PicoVDBStream(device, reader, options, Bricks);
     try {
       const coarsest = stream.entries.filter(({ score }) => score === Infinity);
       for (const entry of coarsest) {
@@ -175,7 +185,7 @@ export class PicoVDBStream {
     return stream;
   }
 
-  private constructor(device: GPUDevice, reader: PicoVDBReader, options: StreamOptions) {
+  private constructor(device: GPUDevice, reader: PicoVDBReader, options: StreamOptions, Bricks: typeof PicoVDBBricks | null) {
     this.device = device;
     this.reader = reader;
     this.options = options;
@@ -245,6 +255,10 @@ export class PicoVDBStream {
       values: createStorage(device, (words + poolWords) * 4, 'picovdb values'),
     };
     constants.forEach((bytes, i) => device.queue.writeBuffer(this.buffers.values, starts[i] * 4, bytes));
+    if (Bricks) {
+      this.bricks = new Bricks(device, this.buffers);
+      this.bricks.update(this.entries.map((entry) => this.regionOf(entry)));
+    }
   }
 
   /** How many regions are in view and not loaded yet. */
@@ -293,6 +307,7 @@ export class PicoVDBStream {
   destroy(): void {
     this.isDestroyed = true;
     for (const buffer of Object.values(this.buffers)) buffer.destroy();
+    this.bricks?.destroy();
   }
 
   private requestVisible(): void {
@@ -363,6 +378,12 @@ export class PicoVDBStream {
   private unload(entry: Entry): void {
     this.device.queue.writeBuffer(this.buffers.lowers, entry.index * LOWER_U32 * 4, unloadedLower(this.reader.regions[entry.index]));
     this.freeRoom(entry);
+    this.bricks?.update([this.regionOf(entry)]);
+  }
+
+  private regionOf({ index, room }: Entry): Region {
+    const { grid, origin } = this.reader.regions[index];
+    return { grid, origin, lower: index, leafStart: room?.leaves.start ?? 0, leafCount: room?.leaves.size ?? 0 };
   }
 
   /** Fetches regions into the room that they have. */
@@ -389,6 +410,7 @@ export class PicoVDBStream {
       queue.writeBuffer(this.buffers.lowers, entry.index * LOWER_U32 * 4, lower);
       entry.state = 'loaded';
       this.loaded.add(entry);
+      this.bricks?.update([this.regionOf(entry)]);
       entry.failures = 0;
     });
   }

@@ -3,7 +3,8 @@
 import { expect, test } from 'bun:test';
 import { mat4 } from 'wgpu-matrix';
 import { Editor, sphere } from './edit.ts';
-import { FORMATS, hasWebGPU, joinFiles, makeFile, mulberry32, readBackU32, requestDevice, srgb, traceRays, uploadFile, wasm, type Hit, type Ray } from './gpu/test_util.ts';
+import { regionsOf } from './gpu/bricks.ts';
+import { FORMATS, countStale, hasWebGPU, joinFiles, makeFile, mulberry32, readBackU32, requestDevice, srgb, traceRays, uploadFile, wasm, type Hit, type Ray } from './gpu/test_util.ts';
 import { LOWER_U32, NONE, VALUES_START, decodePicoVDB, encodePicoVDB, memoryRange, urlRange, type Format } from './picovdb.ts';
 import { PicoVDBStream, Pool, frustumPlanes, type StreamOptions, type View } from './stream.ts';
 
@@ -41,7 +42,7 @@ function randomRays(count: number, seed: number, from = 900): Ray[] {
 }
 
 /** Every ray that meets the ball has to hit it at its surface, as exactly as the level that it hit allows. */
-function checkHits(rays: Ray[], hits: Hit[]): void {
+function checkHits(rays: Ray[], hits: Hit[], degrees = 1): void {
   rays.forEach(({ origin, dir }, i) => {
     const o = origin.map((v, a) => v - C[a]);
     const b = o.reduce((n, v, a) => n + v * dir[a], 0);
@@ -58,7 +59,7 @@ function checkHits(rays: Ray[], hits: Hit[]): void {
     // The paint is a code of the normal, so it shows that the colors are those of this place.
     if (at.some((v, a) => Math.abs(hit.paint[a] - (0.5 + (0.5 * v) / out)) > 0.02 * scale)) fail('the paint of another place');
     // Also next to regions that are not loaded.
-    if (at.reduce((n, v, a) => n + (v / out) * hit.smooth[a], 0) < Math.cos(Math.PI / 180)) fail('a normal that is off by over 1 degree');
+    if (!(at.reduce((n, v, a) => n + (v / out) * hit.smooth[a], 0) >= Math.cos((degrees * Math.PI) / 180))) fail(`a normal that is off by over ${degrees} degrees`);
     if (hit.steps >= 400) fail('took too many steps');
   });
 }
@@ -157,6 +158,38 @@ test.skipIf(!gpu)('no ray slips through where levels meet', async () => {
   expect(grids).toEqual(new Set([0, 1, 2]));
   stream.destroy();
 });
+
+test.skipIf(!gpu)('bricks have what is loaded', async () => {
+  const stream = await open({ bricks: true, budget: 8 << 20 });
+  const random = mulberry32(9);
+  const grids = new Set<number>();
+  for (let k = 0; k < 8; k++) {
+    // From all sides, so regions come and go, and take the places of others.
+    const eye = C.map((v) => v + (random() - 0.5) * 3 * R);
+    stream.update([{ eye, spread: 0.003 }]);
+    await stream.settled();
+    const rays = randomRays(3000, 90 + k);
+    const hits = await traceRays(stream.device, arrays(stream), rays, stream.bricks!);
+    // Samples have 8 bits, and next to regions that are not loaded normals are from those.
+    checkHits(rays, hits, 2);
+    for (const h of hits) if (h.distance >= 0) grids.add(h.grid);
+  }
+  expect(grids).toEqual(new Set([0, 1, 2]));
+  stream.destroy();
+});
+
+test.skipIf(!gpu)('bricks have samples of regions that came after them', async () => {
+  const stream = await open({ bricks: true });
+  stream.update([{ eye: C, spread: 0 }]);
+  await stream.settled();
+  expect(stream.pending).toBe(0);
+  const lowers = await readBackU32(stream.device, stream.buffers.lowers, stream.buffers.lowers.size / 4);
+  const roots = await readBackU32(stream.device, stream.buffers.roots, stream.buffers.roots.size / 4);
+  const regions = regionsOf({ grids: stream.grids, roots, lowers }).filter(({ leafCount }) => leafCount > 0);
+  expect(regions.filter(({ grid }) => grid === 0).length).toBeGreaterThan(50);
+  expect(await countStale(stream.device, stream.bricks!, arrays(stream), regions)).toBe(0);
+  stream.destroy();
+}, 60_000);
 
 test.skipIf(!gpu)('a small budget holds what is most visible', async () => {
   let reads = 0;

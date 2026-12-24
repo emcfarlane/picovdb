@@ -3,8 +3,8 @@
 /** The most workgroups along x. More go in rows, of this many each. */
 const ROW = 65535;
 
-/** Buffers by binding number. An entry point takes exactly the bindings it uses. */
-export type Bindings = Record<number, GPUBuffer>;
+/** Buffers, textures and samplers by binding number. An entry point takes exactly the bindings it uses. */
+export type Bindings = Record<number, GPUBuffer | GPUTextureView | GPUSampler>;
 
 export class Kernels {
   readonly device: GPUDevice;
@@ -38,7 +38,7 @@ export class Kernels {
       this.device.createBindGroup({
         label: name,
         layout: pipeline.getBindGroupLayout(0),
-        entries: Object.entries(bindings).map(([binding, buffer]) => ({ binding: Number(binding), resource: { buffer } })),
+        entries: Object.entries(bindings).map(([binding, bound]) => ({ binding: Number(binding), resource: 'usage' in bound ? { buffer: bound } : bound })),
       })
     );
     pass.dispatchWorkgroups(Math.min(groups, ROW), Math.ceil(groups / ROW));
