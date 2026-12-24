@@ -92,7 +92,7 @@ pub const Fill = struct {
         self.* = .{ .gpa = gpa, .models = .{ model, null }, .what = .{ .offset = rounds } };
         self.hold(1);
         errdefer self.deinit();
-        _ = try self.startRound();
+        try self.startRound();
         return self;
     }
 
@@ -209,11 +209,12 @@ pub const Fill = struct {
     }
 
     /// Starts the next round of an offset, if there is one.
-    fn startRound(self: *Fill) Error!bool {
-        const round = try self.what.offset.next() orelse return false;
+    fn startRound(self: *Fill) Error!void {
+        const left = self.what.offset.left;
+        errdefer self.what.offset.left = left; // or it would count as done
+        const round = try self.what.offset.next() orelse return;
         self.grown = round.grown;
         try self.start(round.model, .{ .grown = &self.grown }, null);
-        return true;
     }
 
     /// Finds the leaves of all regions.
@@ -295,8 +296,8 @@ pub const Fill = struct {
             if (self.end == 0) try self.skip();
             if (self.end < self.parts.len) break;
             if (waiting > 0 or !self.hasRounds()) return null;
-            try self.join.?.finish();
-            _ = try self.startRound();
+            if (self.join) |*join| try join.finish();
+            try self.startRound();
         }
         const from = self.end;
         errdefer self.end = from;
@@ -522,6 +523,29 @@ test "distances from elsewhere make the same edit" {
         try fill.finish();
         try expectSame(&expected, &actual);
     };
+}
+
+test "an offset that runs out of memory between its rounds is not done" {
+    const gpa = testing.allocator;
+    var model: Model = try .create(gpa, .u16, 3);
+    defer model.deinit();
+    try model.combineShape(&.sphere(.{ 4, 4, -2 }, 5), .{ 200, 0, 0, 255 }, .@"union");
+    var failures: usize = 0;
+    while (true) : (failures += 1) {
+        var failing: testing.FailingAllocator = .init(gpa, .{});
+        var actual = try model.copy();
+        defer actual.deinit();
+        actual.gpa = failing.allocator();
+        const fill: *Fill = try .offset(failing.allocator(), &actual, 17);
+        defer fill.deinit();
+        failing.fail_index = failing.alloc_index + failures;
+        const result = fillAll(fill, 1 << 20);
+        failing.fail_index = std.math.maxInt(usize);
+        if (result) |_| break else |err| try testing.expectEqual(error.OutOfMemory, err);
+        try testing.expectError(error.BadOrder, fill.finish());
+        try expectSame(&model, &actual);
+    }
+    try testing.expect(failures > 20);
 }
 
 test "squares of distances from elsewhere make the same grid of a mesh" {
