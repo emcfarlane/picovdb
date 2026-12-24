@@ -1,0 +1,151 @@
+// Draws grids with scene.wgsl. The light of each pixel adds up in a buffer: one sample without
+// noise while something moves, or many samples when nothing does.
+
+import type { PicoVDBTextures } from '../ts/gpu/textures.ts';
+import { picovdbWgsl } from '../ts/shaders.ts';
+import sceneWgsl from './scene.wgsl' with { type: 'text' };
+
+/** What a picture can show, in the order of the constants of the shader. */
+const SHOWS = ['light', 'levels', 'steps'] as const;
+
+/** The sections of a frame, in the order of the constants of the shader: what the rays of the camera hit, the fog on their way, and the light there. */
+const SECTIONS = ['surface', 'fog', 'light'] as const;
+export type Section = (typeof SECTIONS)[number];
+
+/** What the camera sees, in voxels. */
+export interface View {
+  eye: number[];
+  /** How much wider a pixel gets per voxel of distance. */
+  spread: number;
+  /** To the right and to the top of the picture, at a distance of 1. */
+  right: number[];
+  up: number[];
+  forward: number[];
+  /** Of the ball around the model. */
+  radius: number;
+  /** The height of the floor. */
+  floor: number;
+  /** Of fog with density 1, per voxel. */
+  extinction: number;
+  /** The way to the key light. */
+  toKey: number[];
+  show: (typeof SHOWS)[number];
+}
+
+/** Pixels in a workgroup, along each side. */
+const GROUP = 8;
+
+export class Renderer {
+  /** Of the picture, in pixels. */
+  width = 0;
+  height = 0;
+  readonly device: GPUDevice;
+  private readonly moving: GPUComputePipeline;
+  private readonly still: GPUComputePipeline;
+  private readonly shown: GPURenderPipeline;
+  private readonly uniforms: GPUBuffer;
+  private readonly data = new ArrayBuffer(112);
+  private sums: GPUBuffer | null = null;
+  private picture: GPUBindGroup | null = null;
+  private grids: GPUBindGroup | null = null;
+
+  /** Makes the pipelines. The pictures are for textures with this format. */
+  static async create(device: GPUDevice, format: GPUTextureFormat): Promise<Renderer> {
+    const module = device.createShaderModule({ label: 'scene', code: picovdbWgsl + sceneWgsl });
+    const { COMPUTE, FRAGMENT } = GPUShaderStage;
+    const read = { buffer: { type: 'read-only-storage' } } as const;
+    const layoutOf = (visibility: number, entries: Omit<GPUBindGroupLayoutEntry, 'binding' | 'visibility'>[]) =>
+      device.createBindGroupLayout({ entries: entries.map((entry, binding) => ({ ...entry, binding, visibility })) });
+    const picture = layoutOf(COMPUTE | FRAGMENT, [{ buffer: {} }, { buffer: { type: 'storage' } }]);
+    const grids = layoutOf(COMPUTE, [read, read, read, read, read, read, { texture: { sampleType: 'uint', viewDimension: '3d' } }, { texture: { viewDimension: '3d' } }, { sampler: {} }]);
+    const draw = (constants?: Record<string, number>) =>
+      device.createComputePipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: [picture, grids] }), compute: { module, entryPoint: 'draw', constants } });
+    return new Renderer(device, ...(await Promise.all([
+      draw({ IS_MOVING: 1 }),
+      draw(),
+      device.createRenderPipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: [picture] }), vertex: { module }, fragment: { module, targets: [{ format }] } }),
+    ])));
+  }
+
+  private constructor(device: GPUDevice, moving: GPUComputePipeline, still: GPUComputePipeline, shown: GPURenderPipeline) {
+    this.device = device;
+    this.moving = moving;
+    this.still = still;
+    this.shown = shown;
+    this.uniforms = device.createBuffer({ label: 'view', size: this.data.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  }
+
+  /** Draws the first grids of these arrays from now on. */
+  setGrids(buffers: GPUBuffer[], { leaps, bricks, sampler }: PicoVDBTextures, count: number): void {
+    const resources = [...buffers.map((buffer) => ({ buffer })), leaps.createView(), bricks.createView(), sampler];
+    this.grids = this.device.createBindGroup({ layout: this.still.getBindGroupLayout(1), entries: resources.map((resource, binding) => ({ binding, resource })) });
+    new Uint32Array(this.data)[19] = count;
+  }
+
+  /** Sets the size of the next picture and what it is of. */
+  setView(width: number, height: number, view: View): void {
+    this.width = width;
+    this.height = height;
+    new Float32Array(this.data).set([...view.eye, view.spread, ...view.right, view.radius, ...view.up, view.floor, ...view.forward, view.extinction, ...view.toKey]);
+    new Uint32Array(this.data).set([width, height, 0, SHOWS.indexOf(view.show)], 20);
+    const size = width * height * 16;
+    if (this.sums && this.sums.size >= size) return;
+    this.sums?.destroy();
+    this.sums = this.device.createBuffer({ label: 'sums', size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.picture = this.device.createBindGroup({ layout: this.still.getBindGroupLayout(0), entries: [this.uniforms, this.sums].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+  }
+
+  /** Draws the whole picture without noise. One that stops after an earlier section is only good to measure the time. */
+  drawMoving(last: Section = 'light'): void {
+    this.draw(this.moving, 0, this.rows, last);
+  }
+
+  /** How many rows of workgroups the picture has. */
+  get rows(): number {
+    return Math.ceil(this.height / GROUP);
+  }
+
+  /** Starts a still picture. */
+  clear(): void {
+    const encoder = this.device.createCommandEncoder();
+    encoder.clearBuffer(this.sums!);
+    this.device.queue.submit([encoder.finish()]);
+  }
+
+  /** Adds a sample to some rows of the still picture. They go on from the last row at the first one. */
+  addSamples(row: number, count: number): void {
+    while (count > 0) {
+      const from = row % this.rows;
+      const rows = Math.min(count, this.rows - from);
+      this.draw(this.still, from, rows);
+      row += rows;
+      count -= rows;
+    }
+  }
+
+  /** Shows what was drawn. */
+  show(target: GPUTexture): void {
+    const encoder = this.device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: target.createView(), loadOp: 'clear', storeOp: 'store' }] });
+    pass.setPipeline(this.shown);
+    pass.setBindGroup(0, this.picture);
+    pass.draw(3);
+    pass.end();
+    this.device.queue.submit([encoder.finish()]);
+  }
+
+  private draw(pipeline: GPUComputePipeline, row: number, rows: number, last: Section = 'light'): void {
+    const numbers = new Uint32Array(this.data);
+    numbers[22] = row * GROUP;
+    numbers[24] = SECTIONS.indexOf(last);
+    this.device.queue.writeBuffer(this.uniforms, 0, this.data);
+    const encoder = this.device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, this.picture);
+    pass.setBindGroup(1, this.grids);
+    pass.dispatchWorkgroups(Math.ceil(this.width / GROUP), rows);
+    pass.end();
+    this.device.queue.submit([encoder.finish()]);
+  }
+}

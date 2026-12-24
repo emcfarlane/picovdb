@@ -1,10 +1,9 @@
 node_modules/
 docs/
 dist/
-demo/node_modules/
-demo/index.js
-demo/picovdb.wasm
-demo/models/
+viewer/main.js
+viewer/picovdb.wasm
+viewer/models/
 zig-pkg/
 *.pvdb
 *.pvdb.gz

@@ -1,0 +1,257 @@
+// Tests of viewer/: when it draws, and what.
+
+import { afterEach, expect, jest, test } from 'bun:test';
+import { Camera } from '../viewer/camera.ts';
+import { Loop, type Picture } from '../viewer/loop.ts';
+import { Renderer, type View } from '../viewer/renderer.ts';
+import { box, sphere } from './edit.ts';
+import { hasWebGPU, makeFile, readTexture, requestDevice, uploadFile, wasm } from './gpu/test_util.ts';
+import { PicoVDBTextures } from './gpu/textures.ts';
+
+// --- The loop, with a browser and a GPU that only count time ---
+
+const ROWS = 100;
+afterEach(() => void jest.useRealTimers());
+
+/** A loop whose GPU takes some milliseconds for a frame with a pixel for each of the page, and for a sample. */
+function fakeLoop(frameMs: number, sampleMs = frameMs * 3) {
+  jest.useFakeTimers();
+  globalThis.devicePixelRatio = 2;
+  globalThis.requestAnimationFrame = (run) => Number(setTimeout(run, 16 - (performance.now() % 16)));
+  const seen = { ratios: [] as number[], rows: 0, longest: 0, shows: 0, measures: [] as [string, number][][] };
+  let busyUntil = 0;
+  const work = (ms: number) => (busyUntil = Math.max(busyUntil, performance.now()) + ms);
+  const picture: Picture = {
+    sections: ['surface', 'fog', 'light'],
+    drawMoving(ratio, last = 'light') {
+      if (last === 'light') seen.ratios.push(ratio);
+      work(frameMs * ratio * ratio * { surface: 0.25, fog: 0.5, light: 1 }[last]);
+    },
+    startStill() {
+      seen.rows = 0;
+      return ROWS;
+    },
+    addSamples(_, count) {
+      seen.rows += count;
+      const ms = (sampleMs * count) / ROWS;
+      seen.longest = Math.max(seen.longest, ms);
+      work(ms);
+    },
+    showStill: () => seen.shows++,
+    done: () => new Promise((resolve) => setTimeout(resolve, busyUntil - performance.now())),
+  };
+  return { loop: new Loop(picture, (ends) => seen.measures.push([...ends])), seen };
+}
+const pass = (ms: number) => jest.advanceTimersByTimeAsync(ms);
+
+test('a still picture gets sharper, and then the GPU rests', async () => {
+  const { loop, seen } = fakeLoop(4);
+  loop.changed();
+  await pass(10_000);
+  expect(seen.ratios).toEqual([1]); // one frame for one change
+  expect(seen.rows).toBe(64 * ROWS);
+  expect(jest.getTimerCount()).toBe(0);
+
+  seen.rows = 0;
+  loop.changed();
+  await pass(100);
+  loop.changed(); // too soon for a still picture
+  await pass(100);
+  expect(seen.rows).toBe(0);
+  await pass(10_000);
+  expect(seen.rows).toBe(64 * ROWS);
+  expect(seen.ratios).toHaveLength(3);
+  expect(jest.getTimerCount()).toBe(0);
+});
+
+test('a slow GPU gets fewer pixels while something moves, and a still picture in short pieces', async () => {
+  const { loop, seen } = fakeLoop(100, 400);
+  for (let i = 0; i < 60; i++) {
+    loop.changed();
+    await pass(16);
+  }
+  // A frame at this size takes about 12 ms.
+  expect(seen.ratios.at(-1)).toBeCloseTo(Math.sqrt(12 / 100), 1);
+  loop.always = false; // the next scene may be quicker
+  await pass(1000);
+  expect(seen.ratios.at(-1)).toBe(1);
+  seen.longest = 0;
+  await pass(20_000);
+  expect(seen.longest).toBeLessThan(13);
+  expect(seen.rows).toBeGreaterThanOrEqual(8 * ROWS);
+  expect(seen.rows).toBeLessThan(20 * ROWS); // it stops after about 5 s
+  expect(seen.shows).toBeGreaterThan(0);
+  expect(jest.getTimerCount()).toBe(0);
+});
+
+test('a still picture goes on after its tab was hidden', async () => {
+  const { loop, seen } = fakeLoop(4);
+  loop.changed();
+  await pass(300);
+  expect(seen.rows).toBeGreaterThan(0);
+  const held: (() => void)[] = [];
+  const { requestAnimationFrame } = globalThis;
+  globalThis.requestAnimationFrame = (run) => held.push(() => run(0));
+  await pass(60_000);
+  expect(seen.rows).toBeLessThan(64 * ROWS);
+  globalThis.requestAnimationFrame = requestAnimationFrame;
+  held.forEach((run) => run());
+  await pass(10_000);
+  expect(seen.rows).toBe(64 * ROWS);
+});
+
+test('uploads do not count as slow frames', async () => {
+  const { loop, seen } = fakeLoop(100);
+  for (let i = 0; i < 20; i++) {
+    loop.changed(true);
+    await pass(16);
+  }
+  expect(new Set(seen.ratios)).toEqual(new Set([1]));
+});
+
+test('a fast GPU gets more pixels with each move', async () => {
+  const { loop, seen } = fakeLoop(1);
+  for (let move = 0; move < 6; move++) {
+    for (let i = 0; i < 5; i++) {
+      loop.changed();
+      await pass(16);
+    }
+    await pass(5000);
+  }
+  expect(seen.ratios[0]).toBe(1);
+  expect(seen.ratios.at(-1)).toBe(2);
+});
+
+test('it draws all the time to measure, until it is told not to', async () => {
+  const { loop, seen } = fakeLoop(4);
+  loop.always = true;
+  await pass(3000);
+  expect(seen.ratios.length).toBeGreaterThan(400); // of 428 that fit, as each comes with two that stop early
+  expect(new Set(seen.ratios)).toEqual(new Set([1]));
+  expect(seen.measures.length).toBeGreaterThanOrEqual(2);
+  for (const ends of seen.measures) {
+    expect(ends.map(([section]) => section)).toEqual(['surface', 'fog', 'light']);
+    ends.forEach(([, ms], i) => expect(ms).toBeCloseTo([1, 2, 4][i], 1));
+  }
+  loop.always = false;
+  await pass(10_000);
+  expect(jest.getTimerCount()).toBe(0);
+
+  loop.always = true;
+  loop.stop();
+  const { length } = seen.ratios;
+  await pass(1000);
+  expect(seen.ratios).toHaveLength(length);
+  expect(jest.getTimerCount()).toBe(0);
+});
+
+// --- The renderer ---
+
+const SIZE = 64;
+
+/** The colors of a picture, from 0 to 255 in rows from the top. */
+async function pixelsOf(device: GPUDevice, renderer: Renderer): Promise<(x: number, y: number) => number[]> {
+  const texture = device.createTexture({ size: [SIZE, SIZE], format: 'rgba8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+  renderer.show(texture);
+  const texels = await readTexture(device, texture, 4);
+  return (x, y) => [0, 8, 16].map((shift) => (texels.at(x, y, 0) >> shift) & 255);
+}
+
+test.skipIf(!wasm || !(await hasWebGPU()))('a painted ball on the floor, while it moves and when it is still', async () => {
+  const device = await requestDevice();
+  const file = await makeFile((model) => model.union(sphere([0.3, 0.3, 0.3], 20), { color: [0.1, 0.2, 0.9, 1] }).union(box([0.3, 26, 0.3], [4, 6, 4])));
+  const buffers = uploadFile(device, file);
+  const renderer = await Renderer.create(device, 'rgba8unorm');
+  renderer.setGrids(buffers, PicoVDBTextures.fromFile(device, buffers, file), 1);
+
+  const camera = new Camera();
+  camera.fit([-20, -20, -20], [20, 32, 20], 1);
+  const view: View = { ...camera.view(SIZE, SIZE), floor: -20, extinction: 1, toKey: [0.2, 0.8, 0.565], show: 'light' };
+  renderer.setView(SIZE, SIZE, view);
+  // Without the light, the backdrop is black, and then as bright as what gets through the fog.
+  for (const [last, red] of [['surface', 0], ['fog', 243], ['light', 0xc9]] as const) {
+    renderer.drawMoving(last);
+    expect(Math.abs((await pixelsOf(device, renderer))(2, 2)[0] - red)).toBeLessThanOrEqual(2);
+  }
+  const moving = await pixelsOf(device, renderer);
+  renderer.clear();
+  // The pieces don't show, whatever their size.
+  for (let row = 0; row < 32 * renderer.rows; row += 5) renderer.addSamples(row, Math.min(5, 32 * renderer.rows - row));
+  const still = await pixelsOf(device, renderer);
+
+  for (const at of [moving, still]) {
+    const [backdrop, blue, clay] = [at(2, 2), at(32, 36), at(32, 12)];
+    backdrop.forEach((v, i) => expect(Math.abs(v - [0xc9, 0xb8, 0xa8][i])).toBeLessThanOrEqual(2));
+    expect(blue[2]).toBeGreaterThan(2 * blue[0]);
+    expect(clay[0]).toBeGreaterThan(clay[2]);
+    expect(clay[2]).toBeGreaterThan(100);
+  }
+  // Less light gets under the ball, and only a still picture has the rays to find out.
+  expect(moving(32, 57)[0]).toBeGreaterThan(199);
+  expect(still(32, 57)[0]).toBeLessThan(185);
+
+  renderer.setView(SIZE, SIZE, { ...view, show: 'levels' });
+  renderer.drawMoving();
+  const levels = await pixelsOf(device, renderer);
+  expect(levels(32, 36)[0]).toBeGreaterThan(levels(32, 36)[2]); // without its paint
+
+  // The floor doesn't hide it from below.
+  renderer.setView(SIZE, SIZE, { ...view, eye: [0, -100, 0], right: [0.3, 0, 0], up: [0, 0, 0.3], forward: [0, 1, 0] });
+  renderer.drawMoving();
+  const below = (await pixelsOf(device, renderer))(32, 32);
+  expect(below[2]).toBeGreaterThan(1.5 * below[0]);
+});
+
+test('the camera looks at all of a model, whatever the shape of the picture', () => {
+  const camera = new Camera();
+  for (const [width, height] of [[960, 600], [300, 700]]) {
+    camera.fit([100, 0, -50], [140, 90, 30], width / height);
+    const { eye, right, up, forward, planes, spread } = camera.view(width, height);
+    const dot = (a: number[], b: number[]) => a.reduce((sum, v, i) => sum + v * b[i], 0);
+    expect(dot(forward, forward)).toBeCloseTo(1, 5);
+    expect(dot(right, up)).toBeCloseTo(0, 5);
+    expect(Math.hypot(...right) / Math.hypot(...up)).toBeCloseTo(width / height, 4);
+    expect(spread).toBeCloseTo((2 * Math.hypot(...up)) / height, 8);
+    for (let i = 0; i < 8; i++) {
+      const corner = [i & 1 ? 140 : 100, i & 2 ? 90 : 0, i & 4 ? 30 : -50];
+      for (const plane of planes) expect(dot(plane, [...corner, 1])).toBeGreaterThan(0);
+      const way = corner.map((v, a) => v - eye[a]);
+      expect(Math.abs(dot(way, right) / dot(right, right) / dot(way, forward))).toBeLessThan(1);
+      expect(Math.abs(dot(way, up) / dot(up, up) / dot(way, forward))).toBeLessThan(1);
+    }
+  }
+});
+
+test('a pinch that opens comes closer, on a trackpad and on a screen', () => {
+  const camera = new Camera();
+  camera.fit([-10, -10, -10], [10, 10, 10], 1);
+  const canvas = Object.assign(new EventTarget(), { clientWidth: 100, clientHeight: 100, setPointerCapture() {} });
+  let changes = 0;
+  camera.listen(canvas as unknown as HTMLCanvasElement, () => changes++);
+  const send = (type: string, values: object) => canvas.dispatchEvent(Object.assign(new Event(type), values));
+  const at = () => camera.view(100, 100).eye;
+  const start = at();
+  const far = Math.hypot(...start);
+
+  send('wheel', { deltaY: -10, deltaMode: 0, ctrlKey: true });
+  expect(Math.hypot(...at())).toBeLessThan(0.95 * far);
+  send('keydown', { key: 'Home' });
+  expect(at()).toEqual(start);
+  send('wheel', { deltaY: 100, deltaMode: 0 });
+  expect(Math.hypot(...at())).toBeGreaterThan(1.1 * far);
+  send('keydown', { key: 'Home' });
+
+  // One finger turns it at the same distance, and two that move apart come closer.
+  send('pointerdown', { pointerId: 1, clientX: 40, clientY: 50 });
+  send('pointermove', { pointerId: 1, clientX: 45, clientY: 50, buttons: 1 });
+  expect(Math.hypot(...at())).toBeCloseTo(far, 4);
+  expect(at()[0]).not.toBeCloseTo(start[0], 1);
+  send('pointerdown', { pointerId: 2, clientX: 55, clientY: 50 });
+  send('pointermove', { pointerId: 2, clientX: 65, clientY: 50, buttons: 1 });
+  send('pointermove', { pointerId: 1, clientX: 35, clientY: 50, buttons: 1 });
+  expect(Math.hypot(...at())).toBeLessThan(0.4 * far);
+  for (const pointerId of [1, 2]) send('pointerup', { pointerId });
+  const before = changes;
+  send('pointermove', { pointerId: 1, clientX: 90, clientY: 90 });
+  expect(changes).toBe(before);
+});

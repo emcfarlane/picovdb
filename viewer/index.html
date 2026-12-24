@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PicoVDB viewer</title>
+<link rel="icon" href="data:,">
+<meta name="description" content="Solids and fog as sparse volumes, drawn with WebGPU.">
+<style>
+:root {
+  color-scheme: light dark;
+  --page: light-dark(#ffffff, #0f1116);
+  --ink: light-dark(#14161c, #eceef4);
+  --quiet: light-dark(#5a6070, #a0a7b8);
+  --line: light-dark(#d9dce4, #2b303c);
+  --accent: light-dark(#a8401f, #f0987a);
+  --on-accent: light-dark(#ffffff, #0f1116);
+  --error: light-dark(#b3261e, #ff9b92);
+}
+* { box-sizing: border-box; min-width: 0 }
+body { margin: 0; padding: 16px; background: var(--page); color: var(--ink); font: 15px/1.45 system-ui, sans-serif; overflow-wrap: break-word }
+p, h1, h2, fieldset { margin: 0; padding: 0; border: 0 }
+a { color: var(--accent) }
+header, main { max-width: 1328px; margin: 0 auto }
+header { display: flex; flex-wrap: wrap; gap: 2px 12px; align-items: baseline; margin-bottom: 14px }
+header p { flex: 1; color: var(--quiet) }
+h1, h2 { font-size: 20px; line-height: 1.2 }
+main { display: grid; gap: 16px 28px }
+.left, .panel { display: grid; gap: 18px; align-content: start }
+/* The picture is light in both themes. */
+#stage { position: relative; aspect-ratio: 16 / 10; border-radius: 8px; overflow: hidden; background: #c9b8a8; --accent: #a8401f }
+#stage:fullscreen { aspect-ratio: auto; border-radius: 0 }
+canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab }
+canvas:active { cursor: grabbing }
+canvas:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px }
+#note { position: absolute; left: 12px; bottom: 12px; max-width: calc(100% - 24px); padding: 9px 13px; border-radius: 6px; background: var(--page); font-size: 14px; pointer-events: none }
+#note.error { box-shadow: inset 0 0 0 1px var(--error) }
+#full { position: absolute; top: 12px; right: 12px }
+legend, .quiet { padding: 0; font-size: 14px; color: var(--quiet) }
+legend { margin-bottom: 6px }
+/* The rest stays in place when these texts change. */
+#about { margin-top: 6px; min-height: 2lh }
+#name, #size, #memory { min-height: 1lh }
+.row { display: flex; flex-wrap: wrap; gap: 6px }
+#shows > * { flex: 1 }
+button { font: inherit; font-weight: 500; min-height: 44px; padding: 0 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--page); color: var(--ink); cursor: pointer }
+button:hover { border-color: var(--accent) }
+button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--on-accent) }
+button:focus-visible, input:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px }
+input { accent-color: var(--accent) }
+input[type=range] { display: block; width: 100%; height: 28px; margin: 0 }
+.check { display: flex; gap: 8px; align-items: center; min-height: 44px }
+.check input { width: 18px; height: 18px }
+#speed { margin-top: 12px }
+#sections { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; margin: 12px 0 0; font-variant-numeric: tabular-nums }
+#sections dd { margin: 0; text-align: right }
+#time { font-size: 30px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums }
+@media (min-width: 860px) {
+  main { grid-template-columns: minmax(0, 960px) 340px }
+}
+@media (max-width: 859px) {
+  html { scroll-padding-top: calc(min(92vw, 46svh) + 16px) }
+  /* The picture stays in view while the controls scroll under it. */
+  .left { display: contents }
+  #stage { position: sticky; top: 0; z-index: 1; aspect-ratio: auto; height: min(92vw, 46svh); box-shadow: 0 0 0 8px var(--page) }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>PicoVDB</h1>
+  <p>Sparse volumes on the web</p>
+  <a href="https://github.com/emcfarlane/picovdb">GitHub</a>
+</header>
+<main>
+  <div class="left">
+    <div id="stage">
+      <canvas id="canvas" tabindex="0" role="application" aria-label="The model. Drag to turn it, scroll or pinch to zoom, and drag with Shift to move it. The arrow keys, plus, minus, and Home do the same."></canvas>
+      <button id="full">Full screen</button>
+      <div id="note" role="status">Loading</div>
+    </div>
+    <fieldset>
+      <legend>Examples</legend>
+      <div class="row" id="examples"></div>
+    </fieldset>
+  </div>
+  <div class="panel">
+    <section>
+      <h2 id="name"></h2>
+      <p class="quiet" id="size"></p>
+      <p class="quiet" id="memory"></p>
+    </section>
+    <fieldset>
+      <legend>Show</legend>
+      <div class="row" id="shows">
+        <button data-show="light" title="Soft shadows and light from all around, once nothing moves." aria-pressed="true">Light</button>
+        <button data-show="levels" title="Each color is a level of detail. Lines on solids are the edges of regions." aria-pressed="false">Levels</button>
+        <button data-show="steps" title="The brighter a pixel, the more steps its ray took." aria-pressed="false">Steps</button>
+      </div>
+      <p class="quiet" id="about">Soft shadows and light from all around, once nothing moves.</p>
+    </fieldset>
+    <label class="quiet">Light from<input id="light" type="range" min="-180" max="180" value="-20" autocomplete="off"></label>
+    <section>
+      <label class="check"><input id="always" type="checkbox" autocomplete="off">Keep rendering</label>
+      <p class="quiet">The page draws only when something changes. Keep rendering to measure your GPU.</p>
+      <div id="speed" hidden>
+        <p id="time"></p>
+        <p class="quiet" id="rate"></p>
+        <dl id="sections"></dl>
+      </div>
+    </section>
+  </div>
+</main>
+<script type="module" src="main.js"></script>
+</body>
+</html>

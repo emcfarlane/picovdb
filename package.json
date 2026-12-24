@@ -16,16 +16,15 @@
   "scripts": {
     "check": "tsc",
     "build": "bun build --target browser --minify --outfile dist/picovdb.js ts/picovdb.ts",
-    "build:demo": "bun build --target browser --outdir demo --asset-naming [name].[ext] demo/index.ts",
-    "watch:demo": "bun run build:demo --watch",
+    "build:viewer": "bun build --target browser --minify --outdir viewer --asset-naming [name].[ext] viewer/main.ts",
+    "watch:viewer": "bun run build:viewer --watch",
     "gen": "scripts/gen.sh",
-    "serve": "bun scripts/serve.ts demo 8000",
-    "dev": "mkdir -p demo/models && cp data/*.pvdb demo/models/ && (bun run watch:demo & bun run serve)"
+    "serve": "bun scripts/serve.ts viewer 8000",
+    "dev": "mkdir -p viewer/models && cp data/*.pvdb viewer/models/ && (bun run watch:viewer & bun run serve)"
   },
   "devDependencies": {
     "@types/bun": "^1.5.0",
     "@webgpu/types": "^0.1.74",
-    "lil-gui": "^0.21.0",
     "typescript": "^7.1.2",
     "webgpu": "^0.6.2",
     "wgpu-matrix": "^3.4.3"

@@ -1,4 +1,4 @@
-// Static file server for the demo: bun scripts/serve.ts <dir> [port]
+// Static file server for the viewer: bun scripts/serve.ts <dir> [port]
 import { join, normalize } from 'node:path';
 
 const root = process.argv[2] ?? '.';

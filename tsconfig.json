@@ -13,6 +13,5 @@
     "noFallthroughCasesInSwitch": true,
     "types": ["@webgpu/types", "bun"]
   },
-  "include": ["ts", "demo"],
-  "exclude": ["demo/index.js"]
+  "include": ["ts", "viewer"]
 }
