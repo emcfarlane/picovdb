@@ -1,5 +1,5 @@
-// Finds surfaces along rays: the WGSL, and the two 3D textures that it goes through. The
-// GPU makes them from the arrays of a file, for its grids of distances. Fog needs none.
+// The two 3D textures that picovdbTrace goes through to find surfaces. The GPU makes them
+// from the arrays of a file, for its grids of distances. Fog needs none.
 //
 // - Leaps say how far a ray can jump over empty space. Each region of 128³ voxels has a
 //   page of 16³ texels, one for each slot of 8³ voxels.
@@ -22,16 +22,8 @@ import { LEAF_U32, LOWER_U32, NONE, popcount, rootOrigin, type PicoVDBFile } fro
 import { Kind } from '../gen/gpu.ts';
 import { picovdbWgsl } from '../shaders.ts';
 import texturesWgsl from '../../wgsl/textures.wgsl' with { type: 'text' };
-import traceWgsl from '../../wgsl/trace.wgsl' with { type: 'text' };
 import { uploadBuffer } from './device.ts';
 import { Kernels, type Bindings } from './kernels.ts';
-
-/**
- * picovdbTrace, which finds the first surface along a ray. It goes after picovdbWgsl of
- * shaders.ts. A shader that includes it also declares the two textures and the sampler, as
- * wgsl/trace.wgsl does at its start.
- */
-export const picovdbTraceWgsl = traceWgsl;
 
 /** Indices in the list of buffers, which are also their bindings. */
 const ROOTS = 1;
@@ -119,7 +111,7 @@ export class PicoVDBTextures {
   constructor(device: GPUDevice, buffers: GPUBuffer[], capacity?: { pages: number; bricks: number }) {
     this.device = device;
     this.buffers = buffers.slice(0, 6); // up to the values
-    this.kernels = new Kernels(device, 'picovdb textures', (picovdbWgsl + traceWgsl).replaceAll('//@group', '@group') + texturesWgsl);
+    this.kernels = new Kernels(device, 'picovdb textures', picovdbWgsl.replaceAll('//@group', '@group') + texturesWgsl);
     const texture = (label: string, format: GPUTextureFormat, count: number, size: number, usage: number) => {
       const slices = Math.ceil(count / (SIDE * SIDE));
       const rows = slices > 1 ? SIDE : Math.ceil(count / SIDE);

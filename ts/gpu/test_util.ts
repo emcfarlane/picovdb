@@ -7,7 +7,7 @@ import * as gpu from '../gen/gpu.ts';
 import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, gridBytes, decodePicoVDB, gridType, rootOrigin, type Format, type PicoVDBFile } from '../picovdb.ts';
 import { picovdbWgsl } from '../shaders.ts';
 import { uploadBuffer } from './device.ts';
-import { PicoVDBTextures, picovdbTraceWgsl, type TextureRegion } from './textures.ts';
+import { PicoVDBTextures, type TextureRegion } from './textures.ts';
 import { Kernels, type Bindings } from './kernels.ts';
 
 /** The sRGB value of an amount of light, as paint has it. */
@@ -224,12 +224,12 @@ const raysWgsl = /* wgsl */ `
 @group(0) @binding(4) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
 @group(0) @binding(5) var<storage> picovdb_buffer: array<u32>;
 @group(0) @binding(6) var<storage> rays: array<array<vec4f, 3>>; // origin tmin, direction tmax, grid width spread limit
-`;
-
-const traceWgsl = picovdbTraceWgsl + /* wgsl */ `
 @group(0) @binding(9) var picovdb_leaps: texture_3d<u32>;
 @group(0) @binding(10) var picovdb_bricks: texture_3d<f32>;
 @group(0) @binding(11) var picovdb_sampler: sampler;
+`;
+
+const traceWgsl = /* wgsl */ `
 @group(0) @binding(7) var<storage, read_write> results: array<Result>;
 
 struct Result {

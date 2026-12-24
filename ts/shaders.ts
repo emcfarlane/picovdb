@@ -5,7 +5,6 @@ import libraryWgsl from '../wgsl/picovdb.wgsl' with { type: 'text' };
 
 /**
  * The structs of the arrays, and the functions that read them. A shader that includes it
- * declares the arrays, as wgsl/picovdb.wgsl does at its start. To trace surfaces, add
- * picovdbTraceWgsl from gpu/textures.ts.
+ * declares the arrays, the textures and the sampler, as at the start of wgsl/picovdb.wgsl.
  */
 export const picovdbWgsl = structsWgsl + libraryWgsl;

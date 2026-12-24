@@ -4,7 +4,7 @@ import ComputeShader from "./compute.wgsl" with { type: "text" };
 import { picovdbWgsl as PicoVDBShader } from "../ts/shaders.ts";
 import { ARRAYS, Editor, box, capsule, color, cylinder, shape, sphere, triplanar, type Model } from '../ts/edit.ts';
 import { Grid } from '../ts/gen/gpu.ts';
-import { PicoVDBTextures, picovdbTraceWgsl as PicoVDBTraceShader } from '../ts/gpu/textures.ts';
+import { PicoVDBTextures } from '../ts/gpu/textures.ts';
 import { FillKernels } from '../ts/gpu/fill.ts';
 import { Reader } from '../ts/laze.ts';
 import { PicoVDBStream, frustumPlanes } from '../ts/stream.ts';
@@ -526,7 +526,6 @@ function updateStream() {
 // Combine PicoVDB shader library with compute shader
 const combinedShader = /* wgsl */ `// Hello GPU
 ${PicoVDBShader}
-${PicoVDBTraceShader}
 ${ComputeShader}`
 
 const computeShaderModule = device.createShaderModule({

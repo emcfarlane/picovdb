@@ -175,8 +175,8 @@ import { PicoVDBTextures } from '@emcfarlane/picovdb/textures';
 const { leaps, bricks, sampler } = PicoVDBTextures.fromFile(device, buffers, file);
 ```
 
-Then trace rays in a shader. Put `picovdbWgsl` from `@emcfarlane/picovdb/shaders` and
-`picovdbTraceWgsl` from `@emcfarlane/picovdb/textures` before your code:
+Then trace rays in a shader. Put `picovdbWgsl` from `@emcfarlane/picovdb/shaders` before
+your code:
 
 ```wgsl
 @group(0) @binding(2) var<storage> picovdb_grids: array<PicoVDBGrid>;
@@ -218,8 +218,8 @@ it gets per voxel. They pick the level. If both are 0, the ray reads the full re
 
 ### Draw fog
 
-Fog has no surface to hit. A ray adds up the densities on its way instead. It needs no
-textures.
+Fog has no surface to hit. A ray adds up the densities on its way instead. A shader
+that draws only fog also declares the textures and the sampler. It doesn't have to bind them.
 
 ```wgsl
 // Fog in front of a color. End the ray at the surface that has the color.

@@ -1,5 +1,5 @@
 // Makes the textures that picovdbWalk goes through, region by region. PicoVDBTextures in
-// ts/gpu/textures.ts runs the two entry points. wgsl/trace.wgsl says what a texel means.
+// ts/gpu/textures.ts runs the two entry points. wgsl/picovdb.wgsl says what a texel means.
 
 @group(0) @binding(9) var<storage> jobs: array<vec4u>;
 @group(0) @binding(10) var leaps: texture_storage_3d<r32uint, write>;
