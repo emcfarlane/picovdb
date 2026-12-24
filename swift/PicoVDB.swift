@@ -279,6 +279,10 @@ extension PicoVDB {
         public static let values = 5
     }
 
+    /// A leaf that the surface passes through. An array of them serves as the
+    /// bounding boxes of Metal as it is, and also as the data of each primitive.
+    public typealias SurfaceLeaf = picovdb_surface_leaf
+
     /// One grid of distances that can be edited. Use it from one thread at a
     /// time. A call that throws leaves it as it was.
     public final class Model {
@@ -477,10 +481,7 @@ extension PicoVDB {
         }
 
         /// The 128³ regions whose shape changed since the last call, by their
-        /// first voxels. In any other region, each leaf with a surface has the
-        /// same index and surface voxels as before. So a structure that finds
-        /// surfaces, as for ray tracing, only has to follow these. The regions of
-        /// a model that was just opened or copied aren't among them.
+        /// first voxels. At first that is all of them.
         public func takeChangedRegions() -> [SIMD3<Int32>] {
             var regions: [SIMD3<Int32>] = []
             var part = [(Int32, Int32, Int32)](repeating: (0, 0, 0), count: 256)
@@ -488,6 +489,14 @@ extension PicoVDB {
                 let count = Int(picovdb_take_changed_regions(model, &part, 256))
                 regions += part[..<count].map { SIMD3($0.0, $0.1, $0.2) }
                 if count < 256 { return regions }
+            }
+        }
+
+        /// The leaves that the surface passes through in a region, which is given
+        /// by its first voxel. They are right until the shape of the region changes.
+        public func surfaceLeaves(of region: SIMD3<Int32>) -> [SurfaceLeaf] {
+            [SurfaceLeaf](unsafeUninitializedCapacity: 4096) { leaves, count in
+                count = Int(picovdb_surface_leaves(model, [region.x, region.y, region.z], leaves.baseAddress!))
             }
         }
 

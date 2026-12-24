@@ -488,12 +488,7 @@ export class Model {
     });
   }
 
-  /**
-   * The 128³ regions whose shape changed since the last call, by their first voxels. In any
-   * other region, each leaf with a surface has the same index and surface voxels as before. So
-   * a structure that finds surfaces, as for ray tracing, only has to follow these. The regions
-   * of a model that was just opened or copied aren't in the list.
-   */
+  /** The 128³ regions whose shape changed since the last call, by their first voxels. At first that is all of them. */
   takeChangedRegions(): Vec3[] {
     return this.take(3, (out, capacity) => this.ex.picovdb_take_changed_regions(this.ptr, out, capacity)).map((v) => v.map((n) => n | 0) as Vec3);
   }

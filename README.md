@@ -496,6 +496,36 @@ For large edits on the GPU, translate the kernels [`wgsl/fill*.wgsl`](wgsl/) to 
 language with [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga). `picovdb_fill_next` returns
 the work for them.
 
+### Use hardware ray tracing
+
+A native app can trace rays with Metal, Vulkan, or Direct3D 12. `picovdb_surface_leaves` lists the
+leaves of a region that have a surface. Each entry has a bounding box and the index of the leaf.
+All three can read the boxes straight from the list. Its stride is 32 bytes.
+
+1. Build an acceleration structure for each region that `picovdb_take_changed_regions` returns. At
+   first it returns all regions. After an edit, it returns only the ones to build again.
+2. Write an intersection shader that finds the surface in a leaf. Voxels at the end of a leaf also
+   need values from the leaves next to it.
+3. Show the new structures in the same frame as the changes from `picovdb_take_changes`. An edit
+   can move leaves in their array.
+
+This is the first step in Swift with Metal:
+
+```swift
+for region in model.takeChangedRegions() { // all regions at first
+	let leaves = model.surfaceLeaves(of: region)
+	if leaves.isEmpty { structures[region] = nil; continue }
+	let boxes = MTLAccelerationStructureBoundingBoxGeometryDescriptor()
+	boxes.boundingBoxBuffer = device.makeBuffer(bytes: leaves, length: leaves.count * 32)
+	boxes.boundingBoxStride = 32
+	boxes.boundingBoxCount = leaves.count
+	boxes.primitiveDataBuffer = boxes.boundingBoxBuffer // gives your intersection function the leaf
+	boxes.primitiveDataStride = 32
+	boxes.primitiveDataElementSize = 32
+	structures[region] = build(boxes)
+}
+```
+
 ## Development
 
 The TypeScript library and the demo use [Bun](https://bun.sh).
