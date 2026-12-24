@@ -172,7 +172,7 @@ test.skipIf(!gpu)('the textures follow the edits of a model', async () => {
   using model = editor.create().union(sphere([0, 0, 0], 60));
   // With room for all that the edits add, so that nodes and leaves move in the same textures.
   const buffers = ARRAYS.map((name, array) => createStorage(device, Math.max(model.array(array).length * 16, (LOWER_U32 * 4) << 6), name));
-  const textures = new PicoVDBTextures(device, buffers);
+  const textures = new PicoVDBTextures(device, [...buffers, createStorage(device, 4, 'channel')]);
   let moves = 0; // of lower nodes in their array
   const places = new Map<string, number>();
   const point = (reach: number) => [0, 0, 0].map(() => (random() - 0.5) * reach) as Vec3;

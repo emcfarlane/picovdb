@@ -111,7 +111,8 @@ export class PicoVDBTextures {
 
   /**
    * Makes empty textures, for updateModel to fill. The buffers are in the same order as for
-   * fromFile. They are read again on each update, so make new textures when one is replaced.
+   * fromFile. More may follow, such as those of a model's channels. The buffers are read again
+   * on each update, so make new textures when one is replaced.
    *
    * The capacity is how many pages and bricks there is room for. The default is a page for each
    * lower node and a brick for each leaf that the buffers have room for. Throws when a texture
@@ -120,7 +121,7 @@ export class PicoVDBTextures {
    */
   constructor(device: GPUDevice, buffers: GPUBuffer[], capacity?: { pages: number; bricks: number }) {
     this.device = device;
-    this.buffers = buffers;
+    this.buffers = buffers.slice(0, 6); // up to the values
     this.kernels = new Kernels(device, 'picovdb textures', (picovdbWgsl + traceWgsl).replaceAll('//@group', '@group') + texturesWgsl);
     const texture = (label: string, format: GPUTextureFormat, count: number, size: number, usage: number) => {
       const slices = Math.ceil(count / (SIDE * SIDE));
