@@ -1,9 +1,6 @@
 // Finds surfaces along rays: the WGSL, and the two 3D textures that it goes through. The
 // GPU makes them from the arrays of a file, for its grids of distances. Fog needs none.
 //
-// The rest of the library doesn't need this module, except for PicoVDBStream, which can keep
-// the textures up to date. A renderer with another way to find surfaces leaves it out.
-//
 // - Leaps say how far a ray can jump over empty space. Each region of 128³ voxels has a
 //   page of 16³ texels, one for each slot of 8³ voxels.
 // - Bricks have the distances around a surface, where the texture filter reads between
@@ -164,21 +161,20 @@ export class PicoVDBTextures {
    * Makes the textures again where a model changed. Call it after each `model.takeChanges()`,
    * once the changes are in the buffers, and before the next frame.
    *
-   * The changed regions are all that `model.takeChangedRegions()` gave since the last call.
-   * It gives each of them once, so pass the same list to all that follow the model. New
-   * textures make every region, whatever the list has.
+   * The changed regions are those from `model.takeChangedRegions()`. New textures make every
+   * region, whatever the list has.
    */
   updateModel(model: Model, changedRegions: Vec3[]): void {
     const changed = new Set(changedRegions.map((origin) => regionKey(0, origin)));
     const words = (array: number) => new Uint32Array(model.array(array).slice().buffer);
-    // A region that didn't change can still move in the arrays, when others grow.
+    // The lower node of a region that didn't change can still move, when others are added.
     const leaps: TextureRegion[] = [];
     const bricks: TextureRegion[] = [];
     for (const region of regionsOf({ grids: [{ upperStart: 0, upperCount: Infinity }], roots: words(ROOTS), lowers: words(LOWERS) })) {
       const key = regionKey(0, region.origin);
       const last = this.regions.get(key);
       this.regions.set(key, region);
-      const isNew = !last || last.leafStart !== region.leafStart || changed.has(key);
+      const isNew = !last || changed.has(key);
       if (isNew) bricks.push(region);
       if (isNew || last.lower !== region.lower) leaps.push(region);
     }

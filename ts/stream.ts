@@ -8,8 +8,8 @@
 //
 // The coarsest level of every grid is always there. A ray that comes to a
 // region that isn't loaded crosses it in the next coarser level, so there is
-// something to draw at any time. picovdbTrace does that,
-// and it picks a level by the same rule as this file.
+// something to draw at any time. picovdbTrace does that, and it picks a level by the
+// same rule as this file.
 
 import { Kind } from './gen/gpu.ts';
 import { BRICK_BYTES, PAGE_BYTES, PicoVDBTextures } from './gpu/textures.ts';
@@ -39,12 +39,6 @@ export interface StreamOptions {
    * more if it has room for over 16,384 regions.
    */
   budget?: number;
-  /**
-   * Whether to make the textures that picovdbTrace needs. The default is true. With false they
-   * stay empty and the whole budget is for leaves and values, for shaders that find surfaces
-   * in another way or only read values.
-   */
-  textures?: boolean;
   /** Options for the requests to a URL. */
   request?: RequestInit;
   /** Called when a region arrives, for apps that draw only when something changes. */
@@ -159,7 +153,7 @@ export class PicoVDBStream {
   readonly grids: PicoVDBGrid[];
   /** The arrays that shaders bind, in the order of their bindings. They stay the same until destroy. */
   readonly buffers: { grids: GPUBuffer; roots: GPUBuffer; uppers: GPUBuffer; lowers: GPUBuffer; leaves: GPUBuffer; values: GPUBuffer };
-  /** The textures that shaders bind to trace surfaces. They stay the same too. With `textures: false` they are empty. */
+  /** The textures that shaders bind to trace surfaces. They stay the same too. */
   readonly textures: PicoVDBTextures;
   private readonly reader: PicoVDBReader;
   private readonly options: StreamOptions;
@@ -206,7 +200,7 @@ export class PicoVDBStream {
     });
     this.entries = reader.regions.map((region, index) => {
       const { grid, scale } = place[region.grid];
-      const hasTextures = options.textures !== false && Kind.cases[this.grids[region.grid].kind] === 'distance';
+      const hasTextures = Kind.cases[this.grids[region.grid].kind] === 'distance';
       return {
         index,
         grid,
@@ -255,6 +249,7 @@ export class PicoVDBStream {
     const limit = device.limits.maxStorageBufferBindingSize;
     capacity.leaves = Math.min(capacity.leaves, Math.floor(limit / ITEM_BYTES.leaves));
     capacity.words = Math.min(capacity.words, Math.floor(limit / 4) - words);
+    capacity.bricks = Math.min(capacity.bricks, capacity.leaves);
     this.pools = mapPools((name) => new Pool(name === 'words' ? words : 0, capacity[name]));
 
     this.buffers = {

@@ -1,6 +1,6 @@
 
 // Reads the arrays: values, levels, colors and fog, and where a ray meets the surface in one
-// voxel. trace.wgsl finds that voxel, or a renderer does it in its own way.
+// voxel. trace.wgsl finds that voxel.
 //
 // A shader that includes this file has to declare these, with any group and binding numbers:
 //
@@ -42,8 +42,7 @@ fn picovdbReadAccessorInit(acc: ptr<function, PicoVDBReadAccessor>, grid: u32) {
     (*acc)._pad = 0u;
 }
 
-// Starts at the first voxel of a leaf, which is then in the key. For rays that find a leaf
-// in another way than through the tree, such as with ray tracing hardware.
+// Starts at the first voxel of a leaf, which is then in the key.
 fn picovdbReadAccessorInitLeaf(acc: ptr<function, PicoVDBReadAccessor>, grid: u32, leaf: u32) {
     let lower = picovdb_leaves[leaf].lower;
     let upper = picovdb_lowers[lower].upper;

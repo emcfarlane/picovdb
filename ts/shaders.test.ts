@@ -159,6 +159,20 @@ test.skipIf(!gpu)('normals are right at the side of a region that is not loaded'
   for (const { at, smooth } of hits) expect(smooth.reduce((n, v, a) => n + (v * at[a]) / Math.hypot(...at), 0)).toBeGreaterThan(0.999);
 });
 
+test.skipIf(!gpu)('a ray that starts just inside of a surface hits at once', async () => {
+  // It starts in voxel 127 along x, the last one before a region that is not loaded.
+  const n = [0.92, 0.37, 0.1].map((v) => v / Math.hypot(0.92, 0.37, 0.1));
+  const origin = n.map((v, a) => [100, 60, 60][a] + v * 29.5) as Ray['origin'];
+  const file = joinLevels([await ballFile([100, 60, 60], 30), await ballFile([50, 30, 30], 15)]);
+  const rays = [X, [-1, 0, 0], [-0.6, -0.8, 0], [-0.6, 0, 0.8]].map((dir): Ray => ({ origin, dir: dir as Ray['dir'], tmin: 0, tmax: 1e5 }));
+  for (const shown of [file, unload(file, 1)]) {
+    for (const { distance, smooth } of await trace(await requestDevice(), shown, rays)) {
+      expect(distance).toBe(0);
+      expect(smooth.reduce((sum, v, a) => sum + v * n[a], 0)).toBeGreaterThan(0.99);
+    }
+  }
+});
+
 test.skipIf(!gpu)('rays nearly along the side of a region that is not loaded get past it', async () => {
   // The top of the box is at y = 100, on both sides of x = 128. The region from x = 128 is not loaded.
   const file = joinLevels([await makeFile((model) => model.union(box([128, 60, 60], [50, 40, 40]))), await makeFile((model) => model.union(box([64, 30, 30], [25, 20, 20])))]);

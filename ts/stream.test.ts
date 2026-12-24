@@ -212,19 +212,6 @@ test.skipIf(!gpu)('a small budget holds what is most visible', async () => {
   await expect(open({ budget: 1 << 16 })).rejects.toThrow('over the budget');
 });
 
-test.skipIf(!gpu)('a stream without textures has the whole budget for the arrays', async () => {
-  const loaded: number[] = [];
-  for (const textures of [true, false]) {
-    const stream = await open({ budget: 6 << 20, textures });
-    stream.update([{ eye: [C[0] + R + 30, C[1], C[2]], spread: 0.003 }]);
-    await stream.settled();
-    loaded.push(stream.status.loaded);
-    if (!textures) expect(stream.textures.size).toBeLessThan(20_000);
-    stream.destroy();
-  }
-  expect(loaded[1]).toBeGreaterThan(loaded[0] * 1.5);
-});
-
 test.skipIf(!gpu)('a view loads the levels that its rays read', async () => {
   const stream = await open();
   const spread = 0.0025;

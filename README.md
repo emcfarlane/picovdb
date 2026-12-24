@@ -166,8 +166,8 @@ const buffers = arrays.map((array) => {
 });
 ```
 
-To find surfaces, rays also need two textures, which the GPU makes from the buffers. They take
-729 bytes for each leaf and 16 KB for each region:
+To find surfaces, rays also need two textures. The GPU makes them from the buffers. They take at
+least 729 bytes for each leaf and 16 KB for each region:
 
 ```ts
 import { PicoVDBTextures } from '@emcfarlane/picovdb/textures';
@@ -205,7 +205,7 @@ fn surface_light(eye: vec3f, direction: vec3f, spread: f32, to_sun: vec3f) -> ve
 	let paint = picovdbHitColor(ray, hit);
 	let albedo = mix(vec3f(0.8), paint.rgb, paint.a);
 
-	// This ray keeps its width, so it stays in the level that was hit.
+	// This ray keeps its width. It stays in the level that was hit.
 	let width = hit.distance * spread;
 	let start = eye + direction * hit.distance + normal * max(0.01, width);
 	let shadow = picovdbTrace(0u, PicoVDBRay(start, 0.0, to_sun, 1e5, width, 0.0));
@@ -218,8 +218,8 @@ it gets per voxel. They pick the level. If both are 0, the ray reads the full re
 
 ### Draw fog
 
-Fog has no surface to hit. A ray adds up the densities on its way instead. This needs only
-`picovdbWgsl` and the buffers.
+Fog has no surface to hit. A ray adds up the densities on its way instead. It needs no
+textures.
 
 ```wgsl
 // Fog in front of a color. End the ray at the surface that has the color.
@@ -490,8 +490,6 @@ DispatchQueue.global(qos: .utility).async {
 threads of its own. To share its work between threads of your app, call `picovdb_set_jobs` for a
 model and `picovdb_saver_set_jobs` for a saver.
 
-To draw with Metal's ray tracing, see [`swift/ray-tracing.md`](swift/ray-tracing.md).
-
 For large edits on the GPU, translate the kernels [`wgsl/fill*.wgsl`](wgsl/) to your shader
 language with [naga](https://github.com/gfx-rs/wgpu/tree/trunk/naga). `picovdb_fill_next` returns
 the work for them.
@@ -504,8 +502,9 @@ All three can read the boxes straight from the list. Its stride is 32 bytes.
 
 1. Build an acceleration structure for each region that `picovdb_take_changed_regions` returns. At
    first it returns all regions. After an edit, it returns only the ones to build again.
-2. Write an intersection shader that finds the surface in a leaf. Voxels at the end of a leaf also
-   need values from the leaves next to it.
+2. Write an intersection shader that finds the surface in a leaf. `picovdbReadAccessorInitLeaf`
+   starts to read at a leaf. Voxels at the end of a leaf also need values from the leaves next to
+   it.
 3. Show the new structures in the same frame as the changes from `picovdb_take_changes`. An edit
    can move leaves in their array.
 

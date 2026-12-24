@@ -226,7 +226,6 @@ const raysWgsl = /* wgsl */ `
 @group(0) @binding(6) var<storage> rays: array<array<vec4f, 3>>; // origin tmin, direction tmax, grid width spread limit
 `;
 
-// The other shaders do without the tracer and its textures, which shows that the library does.
 const traceWgsl = picovdbTraceWgsl + /* wgsl */ `
 @group(0) @binding(9) var picovdb_leaps: texture_3d<u32>;
 @group(0) @binding(10) var picovdb_bricks: texture_3d<f32>;
@@ -404,31 +403,6 @@ export async function intersectCells(device: GPUDevice, cells: { origin: Vec3; d
   const rays = floats(cells.flatMap((c) => [...c.origin, 0, ...c.dir, c.tmax, 0, 0, 0, 0]));
   submitPass(device, (pass) => kernels.dispatch(pass, 'main', Math.ceil(cells.length / 64), { 6: rays, 7: results, 8: floats(cells.flatMap((c) => c.corners)) }));
   return new Float32Array((await readBackU32(device, results, cells.length)).buffer);
-}
-
-/**
- * Traces rays through every leaf of a grid with traceLeaf of swift/ray-tracing.md, as ray tracing
- * hardware does with the leaves whose boxes a ray meets. Returns the nearest distances, or -1.
- */
-export async function traceLeaves(device: GPUDevice, arrays: GPUBuffer[], rays: Ray[]): Promise<Float32Array> {
-  const page = await Bun.file(new URL('../../swift/ray-tracing.md', import.meta.url)).text();
-  const leafWgsl = page.slice(page.indexOf('fn traceLeaf('), page.indexOf('```', page.indexOf('fn traceLeaf('))) + /* wgsl */ `
-@group(0) @binding(7) var<storage, read_write> results: array<f32>;
-
-@compute @workgroup_size(1)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-    var ray = PicoVDBRay(rays[id.x][0].xyz, rays[id.x][0].w, rays[id.x][1].xyz, rays[id.x][1].w, 0.0, 0.0);
-    results[id.x] = -1.0;
-    for (var leaf = 0u; leaf < arrayLength(&picovdb_leaves); leaf++) {
-        let hit = traceLeaf(leaf, ray);
-        if (hit.hit) {
-            ray.tmax = hit.distance;
-            results[id.x] = hit.distance;
-        }
-    }
-}
-`;
-  return new Float32Array((await runRays(device, arrays, rays, leafWgsl, new WeakMap(), 1)).buffer);
 }
 
 /** One pipeline of each per device, since they take a while to compile. */

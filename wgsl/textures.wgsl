@@ -36,7 +36,9 @@ fn widenCubes(x: u32, y: u32, by: u32, octant: u32) -> u32 {
 @compute @workgroup_size(64)
 fn makeLeaps(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) local: u32) {
     // The lower node, its page, what to add to the index of a leaf for that of its brick, and the half.
-    let job = jobs[(group.y * 65535u) + group.x];
+    let index = (group.y * 65535u) + group.x;
+    if (index >= arrayLength(&jobs)) { return; } // the last row has more workgroups than jobs
+    let job = jobs[index];
     let first = job.w * 2048u; // slot
     let lower = &picovdb_lowers[job.x];
     for (var slot = local; slot < 4096u; slot += 64u) {
@@ -90,7 +92,7 @@ const BRICK_ROW_WORDS = ROW_WORDS * 81u;
 @compute @workgroup_size(81)
 fn makeBricks(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) local: u32) {
     // The first of the 4 leaves, the row of bricks and the place in it for their samples, and the grid.
-    let job = jobs[(group.y * 65535u) + group.x];
+    let job = jobs[group.x]; // at most 32 for each of MAX_BRICK_ROWS
     let y = local % 9u;
     let z = local / 9u;
     let grid = job.w;

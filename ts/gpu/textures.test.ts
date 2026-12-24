@@ -5,7 +5,7 @@ import { ARRAYS, Editor, box, sphere, type Model, type Vec3 } from '../edit.ts';
 import { LEAF_U32, LOWER_U32, type PicoVDBFile } from '../picovdb.ts';
 import { PicoVDBTextures, regionsOf } from './textures.ts';
 import { createStorage, uploadBuffer } from './device.ts';
-import { asFog, countStale, hasWebGPU, joinFiles, makeFile, mulberry32, pageTexel, readTexture, requestDevice, traceFile, traceLeaves, traceRays, uploadFile, wasm, type Ray } from './test_util.ts';
+import { asFog, countStale, hasWebGPU, joinFiles, makeFile, mulberry32, pageTexel, readTexture, requestDevice, traceFile, traceRays, uploadFile, wasm, type Ray } from './test_util.ts';
 
 const gpu = wasm && (await hasWebGPU());
 const LEAP_SIZES = [1, 2, 3, 4, 6, 8, 12, 16];
@@ -127,14 +127,15 @@ test.skipIf(!gpu)('rays hit where Model.trace does', async () => {
   for (const hit of await traceFile(device, await makeFile(solids), lost)) expect(hit.steps).toBeLessThan(100);
 }, 60_000);
 
-test.skipIf(!gpu)('rays through single leaves hit where Model.trace does', async () => {
-  const device = await requestDevice();
-  using model = (await Editor.load()).create();
-  solids(model);
-  const rays = randomRays(2000, [40, 0, 0], 120);
-  const file = await makeFile(solids); // without the free room that a model has between its leaves
-  const distances = await traceLeaves(device, uploadFile(device, file), rays);
-  rays.forEach(({ origin, dir }, i) => expect(Math.abs(distances[i] - (model.trace(origin, dir)?.distance ?? -1))).toBeLessThan(0.05));
+test.skipIf(!gpu)('rays from inside of a solid hit where they leave it', async () => {
+  // The faces are at 104.1, just after the side of a slot. The slots before it have no surface.
+  const file = await makeFile((model) => model.union(box([64.1, 64.1, 64.1], [40, 40, 40])));
+  const rays = randomRays(10_000, [64, 64, 64], 5);
+  const hits = await traceFile(await requestDevice(), file, rays);
+  hits.forEach(({ distance }, i) => {
+    const exact = Math.min(...rays[i].dir.map((d, a) => (64.1 + Math.sign(d) * 40 - rays[i].origin[a]) / d));
+    expect(Math.abs(distance - exact)).toBeLessThan(2); // it is enough to come to the cell of the face
+  });
 });
 
 test.skipIf(!gpu)('rays hit what is thinner than a voxel', async () => {

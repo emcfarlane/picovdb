@@ -1,4 +1,4 @@
-// Finds the first surface along a ray. It goes after picovdb.wgsl, which knows nothing of it.
+// Finds the first surface along a ray. It goes after picovdb.wgsl.
 //
 // A shader that includes this file has to declare these too. PicoVDBTextures in
 // ts/gpu/textures.ts makes the textures.
@@ -137,7 +137,7 @@ fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> Pico
             walk.result = PICOVDB_WALK_GAP;
             walk.tmin = t;
             walk.tmax = end;
-            return walk;
+            break;
         }
         if (entry >= PICOVDB_LEAP_LEAF) {
             corner = (vec3f(picovdbAtlasCoord(entry & 0x7FFFFFFFu)) * 9.0) + 0.5;
@@ -148,9 +148,10 @@ fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> Pico
                 let local = clamp(origin + (direction * t) - vec3f(low), vec3f(0.0), vec3f(8.0));
                 var value = (textureSampleLevel(picovdb_bricks, picovdb_sampler, (corner + local) * texel, 0.0).r * range) + inside;
                 if (side == 0.0) {
-                    // The first sample of the ray. If it starts on a surface, the sample
-                    // can't tell on which side, so it counts as outside unless it is well inside.
-                    side = select(1.0, -1.0, value < -PICOVDB_BRICK_FIRST_STEP);
+                    // The first sample of the ray. If the ray starts in this slot, it may start on
+                    // a surface, so it counts as outside unless it is well inside. A select is
+                    // slower here on an Apple GPU.
+                    side = select(1.0, -1.0, value + (PICOVDB_BRICK_FIRST_STEP * f32(i == 0)) < 0.0);
                     value = side * max(side * value, 0.01);
                     shortest = PICOVDB_BRICK_FIRST_STEP;
                 }
@@ -182,13 +183,19 @@ fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> Pico
         let is_y = !is_x && sides.y == exit;
         voxel = select(along, select(low - 1, low + size, is_forward), vec3<bool>(is_x, is_y, !is_x && !is_y));
     }
-    // A ray that starts just inside of the surface hits at once.
+    // A ray that starts just inside of the surface hits at once. In the loop, this check would
+    // take a tenth longer.
     if (side < 0.0) {
         let first = vec3i(floor(origin + (direction * ray.tmin)));
         if (picovdbReadAccessorGetLevelIndex(acc, first).isSurface) {
             walk.result = PICOVDB_WALK_HIT;
             walk.voxel = first;
             t = ray.tmin;
+            // The brick of this voxel, as the ray may have come to others.
+            low = first & vec3i(-8);
+            page = textureLoad(picovdb_leaps, picovdbPageTexel((*acc).lower >> 12u, (*acc).lower & 4095u), 0).r;
+            let brick = textureLoad(picovdb_leaps, picovdbPageTexel(page, picovdbLowerCoordToOffset(first)), 0).r;
+            corner = (vec3f(picovdbAtlasCoord(brick & 0x7FFFFFFFu)) * 9.0) + 0.5;
         }
     }
     if (walk.result != PICOVDB_WALK_HIT) { return walk; }
