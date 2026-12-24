@@ -223,7 +223,7 @@ const raysWgsl = /* wgsl */ `
 @group(0) @binding(3) var<storage> picovdb_lowers: array<PicoVDBLower>;
 @group(0) @binding(4) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
 @group(0) @binding(5) var<storage> picovdb_buffer: array<u32>;
-@group(0) @binding(6) var<storage> rays: array<array<vec4f, 3>>; // origin tmin, direction tmax, grid width spread limit
+@group(0) @binding(6) var<storage> rays: array<array<vec4f, 3>>; // origin tmin, direction tmax, grid width spread and a limit or side
 @group(0) @binding(9) var picovdb_leaps: texture_3d<u32>;
 @group(0) @binding(10) var picovdb_bricks: texture_3d<f32>;
 @group(0) @binding(11) var picovdb_sampler: sampler;
@@ -263,6 +263,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if (id.x >= arrayLength(&distances)) { return; }
     let ray = PicoVDBRay(rays[id.x][0].xyz, rays[id.x][0].w, rays[id.x][1].xyz, rays[id.x][1].w, 0.0, 0.0);
     let direction_inv = 1.0 / select(ray.direction, vec3f(1e-20), ray.direction == vec3f(0.0));
+    let side = rays[id.x][2].w;
     let scale = picovdbGetBrickScale(0u, ray.direction);
     var nearest = ray.tmax;
     var hit_leaf = PICOVDB_INVALID_INDEX;
@@ -280,7 +281,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         var surface = 0u;
         for (var i = 0u; i < 16u; i++) { surface |= picovdb_leaves[leaf].words[i].value & picovdb_leaves[leaf].words[i].state; }
         if (surface == 0u) { continue; }
-        let found = picovdbFind(scale, leaf, acc.key, PicoVDBRay(ray.origin, start, ray.direction, end, 0.0, 0.0), ray.tmin > enter, 1.0);
+        let found = picovdbFind(scale, leaf, acc.key, PicoVDBRay(ray.origin, start, ray.direction, end, 0.0, 0.0), ray.tmin > enter, side);
         if (found.hit && found.distance < nearest) {
             nearest = found.distance;
             hit_leaf = leaf;
@@ -396,13 +397,14 @@ export async function traceFile(device: GPUDevice, file: PicoVDBFile, rays: Ray[
 
 /**
  * The distances of the hits of rays through the leaves of a file with one grid, or -1, without
- * leaps. Not for the arrays of a Model, as those also have leaves that it no longer uses.
+ * leaps. Not for the arrays of a Model, as those also have leaves that it no longer uses. The
+ * side is 1 for rays that start outside of the solid, and -1 for those from inside.
  */
-export async function traceLeaves(device: GPUDevice, file: PicoVDBFile, rays: Ray[]): Promise<number[]> {
+export async function traceLeaves(device: GPUDevice, file: PicoVDBFile, rays: Ray[], side: 1 | -1 = 1): Promise<number[]> {
   const arrays = uploadFile(device, file);
   const { bricks, sampler } = PicoVDBTextures.fromFile(device, arrays, file);
   // The leaps aren't bound, so this fails if something reads them.
-  return [...new Float32Array((await runRays(device, arrays, rays, leavesWgsl, leafTracers, 1, { 10: bricks.createView(), 11: sampler }, 64)).buffer)];
+  return [...new Float32Array((await runRays(device, arrays, rays.map((ray) => ({ ...ray, limit: side })), leavesWgsl, leafTracers, 1, { 10: bricks.createView(), 11: sampler }, 64)).buffer)];
 }
 
 /** Adds up the fog along rays through the grids of a file. */

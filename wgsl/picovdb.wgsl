@@ -666,9 +666,9 @@ fn picovdbFind(scale: PicoVDBBrickScale, brick: u32, first: vec3i, ray: PicoVDBR
         let local = clamp(ray.origin + (ray.direction * t) - vec3f(first), vec3f(0.0), vec3f(8.0));
         var value = (textureSampleLevel(picovdb_bricks, picovdb_sampler, (corner + local) * scale.texel, 0.0).r * scale.range) + scale.inside;
         if (from_side == 0.0) {
-            // If the ray starts in this leaf, it may start on a surface, so it counts as outside
-            // unless it is well inside. A select is slower here on an Apple GPU.
-            from_side = select(1.0, -1.0, side == 0.0 && value + (PICOVDB_BRICK_FIRST_STEP * f32(is_start)) < 0.0);
+            // If the ray starts in this leaf, it may start on a surface, so without a side it counts
+            // as outside unless it is well inside. A select is slower here on an Apple GPU.
+            from_side = select(1.0, -1.0, side < 0.0 || (side == 0.0 && value + (PICOVDB_BRICK_FIRST_STEP * f32(is_start)) < 0.0));
             value = from_side * max(from_side * value, 0.01);
             shortest = PICOVDB_BRICK_FIRST_STEP;
         }

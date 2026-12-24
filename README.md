@@ -546,14 +546,16 @@ for region in Set(changed.flatMap { region in steps.map { region &- $0 &* 128 } 
 
 These are the third and fourth in Metal. naga translates the functions of
 [`wgsl/picovdb.wgsl`](wgsl/picovdb.wgsl), and adds the arrays and textures that each one reads as its
-last arguments. Here they come from `Arrays`, an argument buffer of your own:
+last arguments. Here they come from `Arrays`, an argument buffer of your own. The structures of the
+regions go into one instance structure, so the function, the intersector and the function table all
+need the tag `instancing`: without it no ray hits, and Metal reports no error.
 
 ```metal
 struct SurfaceLeaf { packed_float3 min, max; uint index, pad; }; // picovdb_surface_leaf
 struct Nearest { uint leaf; float distance; };
 struct BoxResult { bool accept [[accept_intersection]]; float distance [[distance]]; };
 
-[[intersection(bounding_box)]]
+[[intersection(bounding_box, instancing)]]
 BoxResult findInLeaf(float3 origin [[origin]], float3 direction [[direction]],
 		float tmin [[min_distance]], float tmax [[max_distance]], const device SurfaceLeaf* box [[primitive_data]],
 		ray_data Nearest& nearest [[payload]], constant Arrays& a [[buffer(0)]]) {

@@ -180,6 +180,21 @@ test.skipIf(!gpu)('rays hit what is thinner than a voxel', async () => {
   expect(hits.filter(({ distance }) => distance >= 0).length).toBeGreaterThan(rays.length * 0.999);
 });
 
+test.skipIf(!gpu)('rays that visit the leaves from inside of a solid hit where picovdbTrace does', async () => {
+  const device = await requestDevice();
+  const file = await makeFile((model) => model.union(sphere([0, 0, 0], 30)));
+  const rays = Array.from({ length: 20_000 }, (): Ray => {
+    const [from, dir] = [0, 1].map(() => unit([random() - 0.5, random() - 0.5, random() - 0.5]));
+    return { origin: from.map((v) => v * 28.5) as Vec3, dir, tmin: 0, tmax: 1e5 };
+  });
+  const traced = (await traceFile(device, file, rays)).map(({ distance }) => distance);
+  const found = await traceLeaves(device, file, rays, -1);
+  // Most rays go through the ball, and through many leaves.
+  expect(traced.filter((distance) => distance > 8).length).toBeGreaterThan(8000);
+  // A few start in a voxel with the surface, where picovdbTrace hits at once.
+  expect(found.filter((distance, i) => Math.abs(distance - traced[i]) > 0.01).length).toBeLessThan(rays.length * 0.005);
+});
+
 test.skipIf(!gpu)('rays that skim a ball from just above it do not hit it', async () => {
   const file = await makeFile((model) => model.union(sphere([0, 0, 0], 70)));
   const rays = Array.from({ length: 20_000 }, (): Ray => {
@@ -219,6 +234,23 @@ test.skipIf(!gpu)('a model with room for more nodes shows all of its regions', a
   expect(model.array(3).length / (LOWER_U32 * 4)).toBeGreaterThan(1);
   const [distance] = await draw(device, model, [{ origin: [-80, 20, 20], dir: [1, 0, 0], tmin: 0, tmax: 1e5 }]);
   expect(distance).toBeCloseTo(91.3, 1);
+});
+
+test.skipIf(!gpu)('the textures of an empty model follow its first dab', async () => {
+  const device = await requestDevice();
+  const editor = await Editor.load();
+  using model = editor.create();
+  // Room for what the dab adds.
+  const buffers = ARRAYS.map((name) => createStorage(device, 1 << 20, name));
+  const textures = new PicoVDBTextures(device, buffers);
+  const trace = async () => {
+    copyChanges(device, model, buffers);
+    textures.updateModel(model, model.takeChangedRegions());
+    return (await traceRays(device, buffers, textures, [{ origin: [-50, 0, 0], dir: [1, 0, 0], tmin: 0, tmax: 1e5 }]))[0].distance;
+  };
+  expect(await trace()).toBe(-1);
+  model.stroke({ kind: 'add' }, [{ from: [0, 0, 0], to: [0, 0, 0], radius: 10 }]);
+  expect(await trace()).toBeCloseTo(40, 1);
 });
 
 test.skipIf(!gpu)('the textures follow the edits of a model', async () => {

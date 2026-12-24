@@ -169,7 +169,8 @@ export class PicoVDBTextures {
     const places = regionsOf({ grids: [{ upperStart: 0, upperCount: Infinity }], roots: words(ROOTS), lowers: words(LOWERS) });
     // The leaves are too many to copy each time. This is the last call, as the next one may move them.
     const { buffer, byteOffset, byteLength } = model.array(LEAVES);
-    const leaves = new Uint32Array(buffer, byteOffset, byteLength / 4);
+    // An empty array may start at any byte, which a view of words can't.
+    const leaves = byteLength === 0 ? new Uint32Array() : new Uint32Array(buffer, byteOffset, byteLength / 4);
     // The lower node of a region that didn't change can still move, when others are added.
     const leaps: TextureRegion[] = [];
     const bricks: TextureRegion[] = [];
