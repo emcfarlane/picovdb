@@ -254,6 +254,45 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
+/** As an app with ray tracing hardware does it: every leaf with a surface is a box, and only the nearest find is solved. */
+const leavesWgsl = /* wgsl */ `
+@group(0) @binding(7) var<storage, read_write> distances: array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= arrayLength(&distances)) { return; }
+    let ray = PicoVDBRay(rays[id.x][0].xyz, rays[id.x][0].w, rays[id.x][1].xyz, rays[id.x][1].w, 0.0, 0.0);
+    let direction_inv = 1.0 / select(ray.direction, vec3f(1e-20), ray.direction == vec3f(0.0));
+    let scale = picovdbGetBrickScale(0u, ray.direction);
+    var nearest = ray.tmax;
+    var hit_leaf = PICOVDB_INVALID_INDEX;
+    var acc: PicoVDBReadAccessor;
+    for (var leaf = 0u; leaf < arrayLength(&picovdb_leaves); leaf++) {
+        picovdbReadAccessorInitLeaf(&acc, 0u, leaf);
+        let a = (vec3f(acc.key) - ray.origin) * direction_inv;
+        let b = (vec3f(acc.key + 8) - ray.origin) * direction_inv;
+        let near = min(a, b);
+        let far = max(a, b);
+        let enter = max(near.x, max(near.y, near.z));
+        let start = max(ray.tmin, enter);
+        let end = min(nearest, min(far.x, min(far.y, far.z)));
+        if (!(start <= end)) { continue; }
+        var surface = 0u;
+        for (var i = 0u; i < 16u; i++) { surface |= picovdb_leaves[leaf].words[i].value & picovdb_leaves[leaf].words[i].state; }
+        if (surface == 0u) { continue; }
+        let found = picovdbFind(scale, leaf, acc.key, PicoVDBRay(ray.origin, start, ray.direction, end, 0.0, 0.0), ray.tmin > enter, 1.0);
+        if (found.hit && found.distance < nearest) {
+            nearest = found.distance;
+            hit_leaf = leaf;
+        }
+    }
+    distances[id.x] = -1.0;
+    if (hit_leaf == PICOVDB_INVALID_INDEX) { return; }
+    picovdbReadAccessorInitLeaf(&acc, 0u, hit_leaf);
+    distances[id.x] = picovdbSolve(&acc, hit_leaf, ray, nearest).distance;
+}
+`;
+
 const fogWgsl = /* wgsl */ `
 @group(0) @binding(7) var<storage, read_write> results: array<Result>;
 
@@ -294,8 +333,10 @@ export function uploadFile(device: GPUDevice, file: PicoVDBFile): GPUBuffer[] {
 /** The texel of a slot, or of a lower node, in a page of the leaps. The same as picovdbPageTexel. */
 export const pageTexel = (page: number, slot: number) => [(page % 128) * 16 + (slot >> 8), (Math.floor(page / 128) % 128) * 16 + ((slot >> 4) & 15), Math.floor(page / 16384) * 16 + (slot & 15)] as const;
 
+export type Texels = { at(x: number, y: number, z: number): number };
+
 /** Reads back a texture whose texels have so many bytes. */
-export async function readTexture(device: GPUDevice, texture: GPUTexture, bytes: number): Promise<{ at(x: number, y: number, z: number): number }> {
+export async function readTexture(device: GPUDevice, texture: GPUTexture, bytes: number): Promise<Texels> {
   const { width, height, depthOrArrayLayers } = texture;
   const pitch = Math.ceil((width * bytes) / 256) * 256;
   const buffer = device.createBuffer({ size: pitch * height * depthOrArrayLayers, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
@@ -307,22 +348,30 @@ export async function readTexture(device: GPUDevice, texture: GPUTexture, bytes:
   return { at: (x, y, z) => data[((z * height + y) * pitch) / bytes + x] };
 }
 
-/** Counts the texels of these loaded regions that differ from those of new textures. */
+/** Counts the samples of a brick that differ between two textures. */
+export function countDifferent(a: Texels, b: Texels, brick: number): number {
+  const first = [brick % 128, Math.floor(brick / 128) % 128, Math.floor(brick / 16384)].map((v) => v * 9);
+  let different = 0;
+  for (let n = 0; n < 729; n++) {
+    const at = [first[0] + (n % 9), first[1] + (Math.floor(n / 9) % 9), first[2] + Math.floor(n / 81)] as const;
+    if (a.at(...at) !== b.at(...at)) different++;
+  }
+  return different;
+}
+
+/** Counts the texels of these loaded regions that differ from those of new textures. Of the bricks, it looks only at those that a leap leads to. */
 export async function countStale(device: GPUDevice, made: PicoVDBTextures, arrays: GPUBuffer[], regions: TextureRegion[]): Promise<number> {
   const fresh = new PicoVDBTextures(device, arrays);
   fresh.update(regions);
   const [leaps, freshLeaps, bricks, freshBricks] = await Promise.all([readTexture(device, made.leaps, 4), readTexture(device, fresh.leaps, 4), readTexture(device, made.bricks, 1), readTexture(device, fresh.bricks, 1)]);
   let stale = 0;
-  for (const { lower, brickStart, leafCount } of regions) {
+  for (const { lower } of regions) {
     const page = leaps.at(...pageTexel(lower >> 12, lower & 4095));
     if (page === 0 || page !== freshLeaps.at(...pageTexel(lower >> 12, lower & 4095))) stale++;
-    for (let slot = 0; slot < 4096; slot++) if (leaps.at(...pageTexel(page, slot)) !== freshLeaps.at(...pageTexel(page, slot))) stale++;
-    for (let brick = brickStart; brick < brickStart + leafCount; brick++) {
-      const first = [brick % 128, Math.floor(brick / 128) % 128, Math.floor(brick / 16384)].map((v) => v * 9);
-      for (let n = 0; n < 729; n++) {
-        const at = [first[0] + (n % 9), first[1] + (Math.floor(n / 9) % 9), first[2] + Math.floor(n / 81)] as const;
-        if (bricks.at(...at) !== freshBricks.at(...at)) stale++;
-      }
+    for (let slot = 0; slot < 4096; slot++) {
+      const entry = leaps.at(...pageTexel(page, slot));
+      if (entry !== freshLeaps.at(...pageTexel(page, slot))) stale++;
+      if (entry >= 0x80000000) stale += countDifferent(bricks, freshBricks, entry - 0x80000000);
     }
   }
   fresh.destroy();
@@ -343,6 +392,17 @@ export async function traceRays(device: GPUDevice, arrays: GPUBuffer[], textures
 export async function traceFile(device: GPUDevice, file: PicoVDBFile, rays: Ray[]): Promise<Hit[]> {
   const arrays = uploadFile(device, file);
   return traceRays(device, arrays, PicoVDBTextures.fromFile(device, arrays, file), rays);
+}
+
+/**
+ * The distances of the hits of rays through the leaves of a file with one grid, or -1, without
+ * leaps. Not for the arrays of a Model, as those also have leaves that it no longer uses.
+ */
+export async function traceLeaves(device: GPUDevice, file: PicoVDBFile, rays: Ray[]): Promise<number[]> {
+  const arrays = uploadFile(device, file);
+  const { bricks, sampler } = PicoVDBTextures.fromFile(device, arrays, file);
+  // The leaps aren't bound, so this fails if something reads them.
+  return [...new Float32Array((await runRays(device, arrays, rays, leavesWgsl, leafTracers, 1, { 10: bricks.createView(), 11: sampler }, 64)).buffer)];
 }
 
 /** Adds up the fog along rays through the grids of a file. */
@@ -407,16 +467,17 @@ export async function intersectCells(device: GPUDevice, cells: { origin: Vec3; d
 
 /** One pipeline of each per device, since they take a while to compile. */
 const tracers = new WeakMap<GPUDevice, Kernels>();
+const leafTracers = new WeakMap<GPUDevice, Kernels>();
 const marchers = new WeakMap<GPUDevice, Kernels>();
 const lookers = new WeakMap<GPUDevice, Kernels>();
 
-/** Runs a shader for each ray, and reads back so many words of each. */
-async function runRays(device: GPUDevice, arrays: GPUBuffer[], rays: (Ray & { limit?: number })[], wgsl: string, cache: WeakMap<GPUDevice, Kernels>, size: number, more: Bindings = {}): Promise<Uint32Array<ArrayBuffer>> {
+/** Runs a shader for each ray, or for as many as are in a workgroup, and reads back so many words of each. */
+async function runRays(device: GPUDevice, arrays: GPUBuffer[], rays: (Ray & { limit?: number })[], wgsl: string, cache: WeakMap<GPUDevice, Kernels>, size: number, more: Bindings = {}, group = 1): Promise<Uint32Array<ArrayBuffer>> {
   const rayData = new Float32Array(rays.flatMap((r) => [...r.origin, r.tmin, ...r.dir, r.tmax, r.grid ?? 0, r.width ?? 0, r.spread ?? 0, r.limit ?? 1e9]));
   const results = uploadBuffer(device, new Uint32Array(rays.length * size));
   let kernels = cache.get(device);
   if (!kernels) cache.set(device, (kernels = new Kernels(device, 'rays', raysWgsl + wgsl + picovdbWgsl)));
-  submitPass(device, (pass) => kernels.dispatch(pass, 'main', rays.length, { ...arrays, 6: uploadBuffer(device, rayData), 7: results, ...more }));
+  submitPass(device, (pass) => kernels.dispatch(pass, 'main', Math.ceil(rays.length / group), { ...arrays, 6: uploadBuffer(device, rayData), 7: results, ...more }));
   return readBackU32(device, results, rays.length * size);
 }
 

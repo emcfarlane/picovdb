@@ -59,9 +59,14 @@ export interface TextureRegion {
   leafCount: number;
   /** The page for its leaps, or null when it isn't loaded or its grid has no surface. */
   page: number | null;
-  /** Its first brick. It has one for each leaf, in the same order. */
+  /** Its first brick. It has room for one for each leaf, in the same order. */
   brickStart: number;
+  /** For each leaf, whether it has a surface and where it touches other regions, from sidesOf. */
+  sides: Uint8Array;
 }
+
+/** A bit of `sides`: the leaf has a surface. The lower bits are 4, 2 and 1 for the last leaves along x, y and z. */
+const SURFACE = 8;
 
 /** The textures that picovdbTrace needs, next to the buffers of the arrays. */
 export class PicoVDBTextures {
@@ -87,7 +92,9 @@ export class PicoVDBTextures {
    */
   static fromFile(device: GPUDevice, buffers: GPUBuffer[], file: PicoVDBFile): PicoVDBTextures {
     const capacity = { pages: 0, bricks: 0 };
-    const regions = regionsOf(file).filter(({ grid, page }) => page !== null && Kind.cases[file.grids[grid].kind] === 'distance');
+    const regions = regionsOf(file)
+      .filter(({ grid, page }) => page !== null && Kind.cases[file.grids[grid].kind] === 'distance')
+      .map((region) => ({ ...region, sides: sidesOf(file.leaves, region) }));
     for (const region of regions) {
       region.page = capacity.pages++;
       region.brickStart = capacity.bricks;
@@ -159,14 +166,19 @@ export class PicoVDBTextures {
   updateModel(model: Model, changedRegions: Vec3[]): void {
     const changed = new Set(changedRegions.map((origin) => regionKey(0, origin)));
     const words = (array: number) => new Uint32Array(model.array(array).slice().buffer);
+    const places = regionsOf({ grids: [{ upperStart: 0, upperCount: Infinity }], roots: words(ROOTS), lowers: words(LOWERS) });
+    // The leaves are too many to copy each time. This is the last call, as the next one may move them.
+    const { buffer, byteOffset, byteLength } = model.array(LEAVES);
+    const leaves = new Uint32Array(buffer, byteOffset, byteLength / 4);
     // The lower node of a region that didn't change can still move, when others are added.
     const leaps: TextureRegion[] = [];
     const bricks: TextureRegion[] = [];
-    for (const region of regionsOf({ grids: [{ upperStart: 0, upperCount: Infinity }], roots: words(ROOTS), lowers: words(LOWERS) })) {
-      const key = regionKey(0, region.origin);
+    for (const place of places) {
+      const key = regionKey(0, place.origin);
       const last = this.regions.get(key);
-      this.regions.set(key, region);
       const isNew = !last || changed.has(key);
+      const region = { ...place, sides: isNew ? sidesOf(leaves, place) : last.sides };
+      this.regions.set(key, region);
       if (isNew) bricks.push(region);
       if (isNew || last.lower !== region.lower) leaps.push(region);
     }
@@ -186,20 +198,23 @@ export class PicoVDBTextures {
   }
 
   /**
-   * Makes the bricks of these regions, and of those before them along x, y and z, also
-   * diagonally. The last samples of a region are the first voxels of the next.
+   * Makes the bricks of these regions, and those that touch them in the regions before along x,
+   * y and z, also diagonally. The last samples of a region are the first voxels of the next. A
+   * leaf without a surface needs no brick, as no leap leads to it.
    */
   private makeBricks(changed: TextureRegion[]): void {
-    const regions = new Map<string, TextureRegion>();
+    // For each region, the bits that `sides` of a leaf needs, one of these or another.
+    const regions = new Map<TextureRegion, number[]>();
     for (const { grid, origin, page } of changed) {
       if (page === null) continue;
       for (let n = 0; n < 8; n++) {
         const key = regionKey(grid, [origin[0] - (n >> 2) * 128, origin[1] - ((n >> 1) & 1) * 128, origin[2] - (n & 1) * 128]);
         const region = this.regions.get(key);
-        if (region && region.page !== null) regions.set(key, region);
+        if (region && region.page !== null) regions.set(region, [...(regions.get(region) ?? []), SURFACE | n]);
       }
     }
-    // A copy is a run of bricks in one row of the texture. A job makes the samples of 4 leaves.
+    // A copy is a run of bricks in one row of the texture. A job makes the samples of 4 leaves,
+    // and all of them are copied: many small copies take longer than a few more bricks.
     let jobs: number[] = [];
     let copies: { row: number; brick: number; count: number }[] = [];
     let rows = 0;
@@ -215,13 +230,24 @@ export class PicoVDBTextures {
       copies = [];
       rows = 0;
     };
-    for (const { grid, leafStart, leafCount, brickStart } of regions.values()) {
-      for (let brick = brickStart; brick < brickStart + leafCount; ) {
-        if (rows === maxRows) flush();
-        const end = Math.min(brickStart + leafCount, (Math.floor(brick / SIDE) + 1) * SIDE);
-        for (let group = brick - (brick % 4); group < end; group += 4) jobs.push(group + leafStart - brickStart, rows, (group % SIDE) / 4, grid);
-        copies.push({ row: rows++, brick, count: end - brick });
-        brick = end;
+    for (const [{ grid, leafStart, leafCount, brickStart, sides }, needs] of regions) {
+      const isNeeded = Array.from({ length: SURFACE * 2 }, (_, side) => needs.some((bits) => (side & bits) === bits));
+      let textureRow = -1;
+      for (let group = brickStart - (brickStart % 4); group < brickStart + leafCount; group += 4) {
+        const first = Math.max(group, brickStart);
+        const end = Math.min(group + 4, brickStart + leafCount);
+        let brick = first;
+        while (brick < end && !isNeeded[sides[brick - brickStart]]) brick++;
+        if (brick === end) continue;
+        if (textureRow !== Math.floor(group / SIDE)) {
+          if (rows === maxRows) flush();
+          textureRow = Math.floor(group / SIDE);
+          rows++;
+        }
+        jobs.push(group + leafStart - brickStart, rows - 1, (group % SIDE) / 4, grid);
+        const last = copies.at(-1);
+        if (last && last.row === rows - 1 && last.brick + last.count === first) last.count += end - first;
+        else copies.push({ row: rows - 1, brick: first, count: end - first });
       }
     }
     flush();
@@ -254,11 +280,29 @@ const atlasCoord = (index: number) => [index % SIDE, Math.floor(index / SIDE) % 
 const regionKey = (grid: number, origin: ArrayLike<number>) => `${grid} ${origin[0]} ${origin[1]} ${origin[2]}`;
 
 /**
- * All regions in some arrays. Each gets the page with the index of its lower node, and the
- * bricks with the indices of its leaves.
+ * The `sides` of a region, from the array with its leaves.
  * @internal
  */
-export function regionsOf({ grids, roots, lowers }: { grids: { upperStart: number; upperCount: number }[]; roots: Uint32Array; lowers: Uint32Array }): TextureRegion[] {
+export function sidesOf(leaves: Uint32Array, { leafStart, leafCount }: { leafStart: number; leafCount: number }): Uint8Array {
+  const sides = new Uint8Array(leafCount);
+  for (let i = 0; i < leafCount; i++) {
+    const at = (leafStart + i) * LEAF_U32;
+    for (let word = at + 4; word < at + LEAF_U32; word += 3) {
+      if ((leaves[word] & leaves[word + 1]) === 0) continue;
+      const slot = leaves[at + 3];
+      sides[i] = SURFACE | (slot >> 8 === 15 ? 4 : 0) | (((slot >> 4) & 15) === 15 ? 2 : 0) | ((slot & 15) === 15 ? 1 : 0);
+      break;
+    }
+  }
+  return sides;
+}
+
+/**
+ * All regions in some arrays, without their `sides`. Each gets the page with the index of its
+ * lower node, and the bricks with the indices of its leaves.
+ * @internal
+ */
+export function regionsOf({ grids, roots, lowers }: { grids: { upperStart: number; upperCount: number }[]; roots: Uint32Array; lowers: Uint32Array }): Omit<TextureRegion, 'sides'>[] {
   return Array.from({ length: lowers.length / LOWER_U32 }, (_, lower) => lower).flatMap((lower) => {
     const node = lowers.subarray(lower * LOWER_U32, (lower + 1) * LOWER_U32);
     const [leafStart, upper, , slot] = node;

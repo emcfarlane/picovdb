@@ -1,16 +1,33 @@
 // Compares the texels of the leaps and bricks with the arrays, and rays through them with
 // Model.trace, which reads the arrays.
 import { expect, test } from 'bun:test';
-import { ARRAYS, Editor, box, sphere, type Model, type Vec3 } from '../edit.ts';
-import { LEAF_U32, LOWER_U32, type PicoVDBFile } from '../picovdb.ts';
-import { PicoVDBTextures, regionsOf } from './textures.ts';
+import { ARRAYS, Editor, box, sphere, type Brush, type Model, type Shape, type Vec3 } from '../edit.ts';
+import { LEAF_U32, LOWER_U32, decodePicoVDB, type PicoVDBFile } from '../picovdb.ts';
+import { picovdbWgsl } from '../shaders.ts';
+import { PicoVDBTextures, regionsOf, sidesOf, type TextureRegion } from './textures.ts';
 import { createStorage, uploadBuffer } from './device.ts';
-import { asFog, countStale, hasWebGPU, joinFiles, makeFile, mulberry32, pageTexel, readTexture, requestDevice, traceFile, traceRays, uploadFile, wasm, type Ray } from './test_util.ts';
+import { Kernels } from './kernels.ts';
+import texturesWgsl from '../../wgsl/textures.wgsl' with { type: 'text' };
+import storeBricksWgsl from '../../wgsl/store_bricks.wgsl' with { type: 'text' };
+import { asFog, countDifferent, countStale, hasWebGPU, joinFiles, makeFile, mulberry32, pageTexel, readTexture, requestDevice, traceFile, traceLeaves, traceRays, uploadFile, wasm, type Ray } from './test_util.ts';
 
 const gpu = wasm && (await hasWebGPU());
+const TIER1 = 'texture-formats-tier1';
+const canStoreBricks = gpu && (await navigator.gpu.requestAdapter())!.features.has(TIER1);
 const LEAP_SIZES = [1, 2, 3, 4, 6, 8, 12, 16];
 
 const hasSurface = (file: PicoVDBFile, leaf: number) => Array.from({ length: 16 }, (_, i) => leaf * LEAF_U32 + 4 + i * 3).some((at) => file.leaves[at] & file.leaves[at + 1]);
+
+/** The regions that a model has now. */
+function regionsOfModel(model: Model): TextureRegion[] {
+  const [, roots, , lowers, leaves] = ARRAYS.map((_, array) => new Uint32Array(model.array(array).slice().buffer));
+  return regionsOf({ grids: [{ upperStart: 0, upperCount: Infinity }], roots, lowers }).map((region) => ({ ...region, sides: sidesOf(leaves, region) }));
+}
+
+/** Copies what changed in a model to its buffers. */
+function copyChanges(device: GPUDevice, model: Model, buffers: GPUBuffer[]): void {
+  for (const { array, offset, bytes } of model.takeChanges()) if (array < ARRAYS.length) device.queue.writeBuffer(buffers[array], offset, bytes);
+}
 
 /** Traces rays through a model on the GPU. Returns the distance of each hit, or -1. */
 async function draw(device: GPUDevice, model: Model, rays: Ray[]): Promise<number[]> {
@@ -24,8 +41,8 @@ async function draw(device: GPUDevice, model: Model, rays: Ray[]): Promise<numbe
  * Checks that rays hit where Model.trace does. A few only just touch something and may differ, so
  * each pair is a distance, and the share of the rays that may be off by more than that.
  */
-async function checkRays(device: GPUDevice, model: Model, rays: Ray[], shares: [number, number][] = [[0.1, 0.001], [0.01, 0.01]]): Promise<void> {
-  const drawn = await draw(device, model, rays);
+async function checkRays(device: GPUDevice, model: Model, rays: Ray[], shares: [number, number][] = [[0.1, 0.001], [0.01, 0.01]], trace = draw): Promise<void> {
+  const drawn = await trace(device, model, rays);
   const errors = drawn.map((distance, i) => {
     const { origin, dir } = rays[i];
     const hit = model.trace(origin, dir);
@@ -127,6 +144,24 @@ test.skipIf(!gpu)('rays hit where Model.trace does', async () => {
   for (const hit of await traceFile(device, await makeFile(solids), lost)) expect(hit.steps).toBeLessThan(100);
 }, 60_000);
 
+test.skipIf(!gpu)('rays that visit the leaves in any order hit where Model.trace does', async () => {
+  const device = await requestDevice();
+  const editor = await Editor.load();
+  using model = editor.create().union(sphere([0, 0, 0], 30)).union(box([50.4, 9, -12.6], [15, 5.3, 20]));
+  const file = await decodePicoVDB(editor.save({ '': model }, { maxLevels: 0 }));
+  const trace = (_: GPUDevice, __: Model, rays: Ray[]) => traceLeaves(device, file, rays);
+  const rays = randomRays(20_000, [20, 0, 0], 50);
+  await checkRays(device, model, rays, undefined, trace);
+  // From a little above the surface where the others hit, as shadow rays.
+  const leaving = rays.flatMap(({ origin, dir }): Ray[] => {
+    const hit = model.trace(origin, dir);
+    if (!hit) return [];
+    return [{ origin: origin.map((v, a) => v + dir[a] * hit.distance + hit.normal[a] * 0.005) as Vec3, dir: unit(hit.normal.map((v) => v + (random() - 0.5) * 3) as Vec3), tmin: 0, tmax: 1e5 }];
+  });
+  expect(leaving.length).toBeGreaterThan(4000);
+  await checkRays(device, model, leaving, [[0.3, 0.005]], trace);
+});
+
 test.skipIf(!gpu)('rays from inside of a solid hit where they leave it', async () => {
   // The faces are at 104.1, just after the side of a slot. The slots before it have no surface.
   const file = await makeFile((model) => model.union(box([64.1, 64.1, 64.1], [40, 40, 40])));
@@ -157,6 +192,25 @@ test.skipIf(!gpu)('rays that skim a ball from just above it do not hit it', asyn
   expect(hits.filter(({ distance }) => distance >= 0).length).toBeLessThan(rays.length * 0.01);
 });
 
+test.skipIf(!canStoreBricks)('storeBricks writes the bricks that makeBricks makes', async () => {
+  const device = await (await navigator.gpu.requestAdapter())!.requestDevice({ requiredFeatures: [TIER1] });
+  const file = await makeFile(solids);
+  const arrays = uploadFile(device, file);
+  const { bricks } = PicoVDBTextures.fromFile(device, arrays, file);
+  const stored = device.createTexture({ format: bricks.format, dimension: '3d', size: [bricks.width, bricks.height, bricks.depthOrArrayLayers], usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC });
+  const leaves = Array.from({ length: file.leaves.length / LEAF_U32 }, (_, leaf) => leaf).filter((leaf) => hasSurface(file, leaf));
+  const jobs = uploadBuffer(device, Uint32Array.from(leaves.flatMap((leaf) => [leaf, leaf, 0, 0])));
+  const kernels = new Kernels(device, 'store bricks', picovdbWgsl.replaceAll('//@group', '@group') + texturesWgsl + storeBricksWgsl);
+  const encoder = device.createCommandEncoder();
+  const pass = encoder.beginComputePass();
+  kernels.dispatch(pass, 'storeBricks', leaves.length, { ...arrays, 9: jobs, 12: stored.createView() });
+  pass.end();
+  device.queue.submit([encoder.finish()]);
+  const [made, direct] = await Promise.all([readTexture(device, bricks, 1), readTexture(device, stored, 1)]);
+  expect(leaves.length).toBeGreaterThan(1000);
+  expect(leaves.filter((leaf) => countDifferent(made, direct, leaf) > 0)).toEqual([]);
+});
+
 test.skipIf(!gpu)('a model with room for more nodes shows all of its regions', async () => {
   const device = await requestDevice();
   const editor = await Editor.load();
@@ -181,13 +235,49 @@ test.skipIf(!gpu)('the textures follow the edits of a model', async () => {
     model.endStroke();
     if (step % 6 === 5) model.undo();
     else if (step > 0) model.stroke({ kind: (['add', 'carve', 'smooth', 'move', 'add'] as const)[step % 5] }, [{ from: point(200), to: point(step % 2 ? 200 : 700), radius: 6 + random() * 20 }]);
-    for (const { array, offset, bytes } of model.takeChanges()) if (array < ARRAYS.length) device.queue.writeBuffer(buffers[array], offset, bytes);
+    copyChanges(device, model, buffers);
     textures.updateModel(model, model.takeChangedRegions());
-    const words = (array: number) => new Uint32Array(model.array(array).slice().buffer);
-    const regions = regionsOf({ grids: [{ upperStart: 0, upperCount: 99 }], roots: words(1), lowers: words(3) });
+    const regions = regionsOfModel(model);
     moves += regions.filter(({ origin, lower }) => (places.get(String(origin)) ?? lower) !== lower).length;
     regions.forEach(({ origin, lower }) => places.set(String(origin), lower));
     expect([step, await countStale(device, textures, buffers, regions)]).toEqual([step, 0]);
   }
   expect(moves).toBeGreaterThan(10);
 }, 60_000);
+
+test.skipIf(!gpu)('an edit also changes the bricks that touch it in regions before it', async () => {
+  const device = await requestDevice();
+  const editor = await Editor.load();
+  const ball = sphere([-30, -30, -30], 60);
+  const throughCorner = sphere([-20, -20, -20], 20 * Math.sqrt(3) + 0.5);
+  // Each changes voxels that a brick of the region before them also has, but nothing in that region.
+  const cases: [Shape, Brush['kind'], number, Vec3[], Vec3][] = [
+    // Just after the first voxel of a region along one axis.
+    [ball, 'add', 3, [[2.78, 2.87, 8.01]], [-128, 0, 0]],
+    [ball, 'add', 3, [[6.39, 2.82, 4.63]], [0, -128, 0]],
+    [ball, 'add', 3, [[6.46, 4.7, 2.66]], [0, 0, -128]],
+    // Just after an edge. The two regions next to it don't change either, so the one across it
+    // has to follow from (0, 0, 0) alone.
+    [throughCorner, 'carve', 2, [[0.3, 1.6, 1.8]], [0, -128, -128]],
+    [throughCorner, 'carve', 2, [[1.6, 0.3, 1.8]], [-128, 0, -128]],
+    [throughCorner, 'carve', 2, [[1.6, 1.8, 0.3]], [-128, -128, 0]],
+    // Two dabs, which touch two sides of the same region.
+    [ball, 'add', 3, [[19.4, -40, 2.6], [19.4, 2.6, -40]], [0, -128, -128]],
+  ];
+  for (const [shape, kind, radius, dabs, before] of cases) {
+    using model = editor.create().union(shape);
+    const buffers = ARRAYS.map((name, array) => createStorage(device, model.array(array).length * 4, name));
+    const textures = new PicoVDBTextures(device, buffers);
+    copyChanges(device, model, buffers);
+    textures.updateModel(model, model.takeChangedRegions());
+    for (const at of dabs) model.stroke({ kind }, [{ from: at, to: at, radius }]);
+    model.endStroke();
+    copyChanges(device, model, buffers);
+    const changed = model.takeChangedRegions();
+    expect(changed).not.toContainEqual(before);
+    const region = regionsOfModel(model).filter(({ origin }) => String(origin) === String(before));
+    expect([dabs, (await countStale(device, textures, buffers, region)) > 0]).toEqual([dabs, true]);
+    textures.updateModel(model, changed);
+    expect([dabs, await countStale(device, textures, buffers, regionsOfModel(model))]).toEqual([dabs, 0]);
+  }
+});
