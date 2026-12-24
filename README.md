@@ -6,7 +6,7 @@
 
 **A compact format for sparse volumes, optimized for real-time rendering on the web with WebGPU.**
 
-[Live demo](https://emcfarlane.github.io/picovdb/demo/) · [How it works](#how-it-works) · [Get started](#convert-a-model) · [Modelling](#modelling)
+[Live demo](https://emcfarlane.github.io/picovdb/viewer/) · [How it works](#how-it-works) · [Get started](#convert-a-model) · [Modelling](#modelling)
 
 </div>
 
@@ -244,7 +244,7 @@ fn sunlight(position: vec3f, to_sun: vec3f) -> f32 {
 }
 ```
 
-[`demo/compute.wgsl`](demo/compute.wgsl) draws solids in fog under a sun and a sky.
+[`viewer/scene.wgsl`](viewer/scene.wgsl) draws solids and fog with soft shadows.
 
 ### Load what is in view
 
@@ -271,7 +271,7 @@ function frame() {
 `open` returns once the coarsest level is loaded. Use a file with coarser levels and a server that
 answers range requests. From any other server, the stream downloads the whole file.
 
-Add `?budget=16` to the address of the [live demo](https://emcfarlane.github.io/picovdb/demo/) to
+Add `?budget=16` to the address of the [live demo](https://emcfarlane.github.io/picovdb/viewer/) to
 stream its models into 16 MB.
 
 ## Modelling
@@ -322,7 +322,7 @@ Place the original each time, not a copy that is already placed. Each placement 
 of a voxel or two. Only moves by whole voxels and turns by 90° are exact. After `offset`, edges can
 be off by half a voxel or more.
 
-To try it, open the browser console of the [live demo](https://emcfarlane.github.io/picovdb/demo/).
+To try it, open the browser console of the [live demo](https://emcfarlane.github.io/picovdb/viewer/).
 This cuts the model in half and leaves only a shell:
 
 ```js
@@ -527,21 +527,27 @@ for region in model.takeChangedRegions() { // all regions at first
 
 ## Development
 
-The TypeScript library and the demo use [Bun](https://bun.sh).
+The TypeScript library and the viewer use [Bun](https://bun.sh).
 
 ```bash
 bun install
-zig build wasm     # the editor, the demo, and most tests need it
+zig build wasm     # the editor, the viewer, and most tests need it
 zig build test
 bun run check      # type check
 bun test           # skips the GPU tests without a GPU
-bun run dev        # serve the demo at http://localhost:8000
+bun run dev        # serve the viewer at http://localhost:8000
 bun run build      # bundle the file reader to dist/
 bun run gen        # generate the structs from laze/ with the laze command
 ```
 
-Before `bun run dev`, convert the bunny to `data/bunny.pvdb`. [`demo/index.ts`](demo/index.ts) lists
-the other files that the demo can open.
+Before `bun run dev`, download the example models to `data/`:
+
+```bash
+gh release download 0.0.2 --pattern '*.pvdb' --dir data
+```
+
+The viewer can open any other file in `data/` too. Add its name to the address, such as
+`?model=sphere.pvdb`.
 
 ## Related projects
 

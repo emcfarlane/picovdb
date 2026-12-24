@@ -1,4 +1,4 @@
-name: Deploy Demo to GitHub Pages
+name: Deploy to GitHub Pages
 
 on:
   push:
@@ -25,18 +25,20 @@ jobs:
           version: 0.17.1
       - run: zig build wasm
       - run: bun install --frozen-lockfile
-      - run: bun run build:demo
+      - run: bun run build:viewer
       - name: Stage site
         run: |
-          mkdir -p _stage/demo
+          mkdir -p _stage/viewer _stage/demo
           cp README.md bunny.png _stage/
-          cp demo/index.html demo/index.js demo/picovdb.wasm _stage/demo/
+          cp viewer/index.html viewer/main.js viewer/picovdb.wasm _stage/viewer/
+          # The viewer was at /demo/ before.
+          echo '<!doctype html><title>PicoVDB viewer</title><script>location.replace("../viewer/" + location.search)</script><a href="../viewer/">PicoVDB viewer</a>' > _stage/demo/index.html
       - name: Download models
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p _stage/demo/models
-          gh release download 0.0.2 --pattern '*.pvdb' --dir _stage/demo/models
+          mkdir -p _stage/viewer/models
+          gh release download 0.0.2 --pattern '*.pvdb' --dir _stage/viewer/models
       - uses: actions/configure-pages@v6
       - uses: actions/jekyll-build-pages@v1
         with:

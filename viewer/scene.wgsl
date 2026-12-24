@@ -1,0 +1,281 @@
+// Draws solids, paint and fog. Each run adds one sample of light to each pixel.
+// All positions are in voxels of the file, so nothing here has a transform.
+
+struct View {
+    eye: vec3f,
+    spread: f32, // how much wider a pixel gets per voxel of distance
+    right: vec3f, // half the picture, at a distance of 1
+    radius: f32, // of the ball around the model
+    up: vec3f,
+    floor: f32, // its height
+    forward: vec3f,
+    extinction: f32, // of fog with density 1, per voxel
+    to_key: vec3f, // the way to the key light
+    grids: u32, // how many of the first grids to draw
+    size: vec2u, // of the picture, in pixels
+    row: u32, // the first one to draw
+    show: u32, // see SHOW_LIGHT
+}
+
+const SHOW_LIGHT = 0u;
+const SHOW_LEVELS = 1u; // a color for each level, and lines around its regions
+const SHOW_STEPS = 2u; // that the rays of the camera take
+
+@group(0) @binding(0) var<uniform> view: View;
+// The light of each pixel, and in the last number how many samples it is the sum of.
+@group(0) @binding(1) var<storage, read_write> sums: array<vec4f>;
+
+@group(1) @binding(0) var<storage> picovdb_grids: array<PicoVDBGrid>;
+@group(1) @binding(1) var<storage> picovdb_roots: array<PicoVDBRoot>;
+@group(1) @binding(2) var<storage> picovdb_uppers: array<PicoVDBUpper>;
+@group(1) @binding(3) var<storage> picovdb_lowers: array<PicoVDBLower>;
+@group(1) @binding(4) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
+@group(1) @binding(5) var<storage> picovdb_buffer: array<u32>;
+@group(1) @binding(6) var picovdb_leaps: texture_3d<u32>;
+@group(1) @binding(7) var picovdb_bricks: texture_3d<f32>;
+@group(1) @binding(8) var picovdb_sampler: sampler;
+
+// While something moves, a frame is one sample without noise: sharp shadows, and no light that
+// needs random rays. A still picture is the mean of many samples.
+override IS_MOVING = false;
+
+// The look. Colors are linear.
+const BACKGROUND = vec3f(0.584, 0.479, 0.392); // #c9b8a8
+const BASE = vec3f(0.791, 0.708, 0.610); // a surface without paint, #e6dbcd
+const KEY = vec3f(2.6, 2.3, 1.95);
+const KEY_RADIUS = 0.15; // at a distance of 1
+const SKY = vec3f(0.5, 0.55, 0.65);
+const FOG = 1.5; // Its albedo. Over 1, for the light of all further bounces.
+
+const FAR = 1e7; // also the depth behind a solid
+const PI = 3.14159265;
+
+var<private> pixel: vec2u;
+var<private> sample_index: u32;
+var<private> steps: u32; // of the ray from the camera
+
+// Two numbers from 0 to 1. The next samples fill the gaps between those before. Each use has a
+// salt of its own.
+fn random(salt: u32) -> vec2f {
+    var v = vec3u(pixel, salt) * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> vec3u(16u);
+    v.x += v.y * v.z; v.y += v.z * v.x;
+    // Each use takes the points in another order, or two of them would always go together.
+    return fract(vec2f(v.xy >> vec2u(8u)) / 16777216.0 + f32(sample_index ^ (v.z >> 26u)) * vec2f(0.7548776662, 0.5698402910));
+}
+
+fn on_ball(u: vec2f) -> vec3f {
+    let z = 1.0 - 2.0 * u.x;
+    let r = sqrt(max(0.0, 1.0 - z * z));
+    return vec3f(r * cos(2.0 * PI * u.y), r * sin(2.0 * PI * u.y), z);
+}
+
+// The light that comes from all around: the sky, and the floor below.
+fn light_around(position: vec3f, direction: vec3f) -> vec3f {
+    // Little light gets under something that stands on the floor.
+    let to_floor = max(position.y - view.floor, 0.0) / max(-direction.y, 1e-3);
+    let below = BACKGROUND * mix(0.15, 0.8, to_floor / (to_floor + 0.15 * view.radius));
+    return mix(below, SKY, smoothstep(-0.05, 0.05, direction.y));
+}
+
+// How much is in the way: exp(-depth) of the light passes.
+fn depth_along(position: vec3f, direction: vec3f, width: f32, limit: f32) -> f32 {
+    var depth = 0.0;
+    for (var grid = 0u; grid < view.grids && depth < limit; grid++) {
+        if (picovdb_grids[grid].kind == PICOVDB_KIND_DISTANCE) {
+            if (picovdbTrace(grid, PicoVDBRay(position, 0.0, direction, FAR, width, 0.0)).hit) { return FAR; }
+        } else {
+            // Shadows in fog are soft, so they can read a coarser level.
+            depth += view.extinction * picovdbFogDepth(grid, PicoVDBRay(position, 0.0, direction, FAR, max(width, 4.0), 0.0), (limit - depth) / view.extinction);
+        }
+    }
+    return depth;
+}
+
+// Henyey-Greenstein: how much light turns by an angle.
+fn phase(cos_angle: f32, g: f32) -> f32 {
+    return (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * cos_angle, 1.5));
+}
+
+// Light bounces many times in fog, and each bounce reaches deeper. Three terms stand for that.
+fn through_fog(depth: f32, cos_angle: f32) -> f32 {
+    var sum = 0.0;
+    var part = 1.0;
+    for (var i = 0; i < 3; i++) {
+        sum += part * exp(-depth * part) * phase(cos_angle, 0.6 * part);
+        part *= 0.5;
+    }
+    return sum;
+}
+
+struct Surface { distance: f32, normal: vec3f, color: vec3f }
+
+fn first_surface(ray: PicoVDBRay) -> Surface {
+    var found = Surface(FAR, vec3f(0.0), vec3f(0.0));
+    for (var grid = 0u; grid < view.grids; grid++) {
+        if (picovdb_grids[grid].kind != PICOVDB_KIND_DISTANCE) { continue; }
+        let hit = picovdbTrace(grid, ray);
+        steps += hit.steps;
+        if (!hit.hit || hit.distance >= found.distance) { continue; }
+        found.distance = hit.distance;
+        // Towards the camera, also when it is inside of the solid.
+        let normal = normalize(picovdbHitNormal(ray, hit));
+        found.normal = faceForward(normal, ray.direction, normal);
+        if (view.show == SHOW_LEVELS) {
+            found.color = level_color(ray, hit, found.normal);
+        } else {
+            let paint = picovdbHitColor(ray, hit);
+            found.color = mix(BASE, paint.rgb, paint.a);
+        }
+    }
+    return found;
+}
+
+const LEVEL_COLORS = array(vec3f(0.95, 0.35, 0.25), vec3f(0.98, 0.7, 0.25), vec3f(0.45, 0.78, 0.4), vec3f(0.25, 0.6, 0.9), vec3f(0.55, 0.4, 0.85), vec3f(0.8, 0.45, 0.7));
+
+fn color_of_scale(scale: f32) -> vec3f {
+    return LEVEL_COLORS[min(firstTrailingBit(u32(scale)), 5u)];
+}
+
+fn level_color(ray: PicoVDBRay, hit: PicoVDBHit, normal: vec3f) -> vec3f {
+    let size = 128.0 * hit.level.scale;
+    let place = (ray.origin + ray.direction * hit.distance) / size;
+    let from_side = abs(place - round(place)) * size; // in voxels
+    // No line where the surface runs along the side of the region.
+    let is_line = (from_side < vec3f(1.2 * hit.distance * ray.spread)) & (abs(normal) < vec3f(0.9));
+    return select(color_of_scale(hit.level.scale), vec3f(0.02), any(is_line));
+}
+
+struct Fog {
+    distance: f32, // where to look up its light
+    through: f32, // how much of what is behind it shows
+    scale: f32, // of its level there
+}
+
+// The fog up to a distance. In a still picture, each sample picks one place where the light turns,
+// so all or nothing gets through. While something moves, it is the mean of all places. To show the
+// steps, a ray always goes all the way.
+fn fog_before(ray: PicoVDBRay, distance: f32) -> Fog {
+    var found = Fog(distance, 1.0, 1.0);
+    var mean = 0.0;
+    for (var grid = 0u; grid < view.grids; grid++) {
+        if (picovdb_grids[grid].kind == PICOVDB_KIND_DISTANCE) { continue; }
+        // The loop stops at 0.01, so every place has to come before.
+        let turns_at = mix(0.01, 1.0, random(16u + grid).x);
+        var part = ray;
+        part.tmax = found.distance;
+        var fog = picovdbFogStart(grid, part);
+        var through = 1.0;
+        while (through > 0.01 && picovdbFogNext(&fog)) {
+            let after = through * exp(-fog.density * fog.length * view.extinction);
+            if (!IS_MOVING && view.show != SHOW_STEPS && after < turns_at) {
+                found = Fog(fog.distance + log(through / turns_at) / (fog.density * view.extinction), 0.0, fog.level.scale);
+                break;
+            }
+            if (IS_MOVING && after < through) { found.scale = fog.level.scale; }
+            mean += found.through * (through - after) * (fog.distance + 0.5 * fog.length);
+            through = after;
+        }
+        if (IS_MOVING) { found.through *= through; }
+        steps += fog.steps;
+    }
+    if (IS_MOVING && found.through < 1.0) { found.distance = mean / (1.0 - found.through); }
+    return found;
+}
+
+fn fog_light(ray: PicoVDBRay, distance: f32, to_key: vec3f) -> vec3f {
+    let depth = depth_along(ray.origin + ray.direction * distance, to_key, distance * ray.spread, 12.0);
+    let key = through_fog(depth, dot(ray.direction, to_key));
+    // The key light is high, so its depth stands for that of the sky too. Some comes in from the sides.
+    let sky = max(exp(-0.25 * min(depth, 12.0)), 0.25);
+    return FOG * (KEY * key + mix(BACKGROUND, SKY, 0.6) * sky);
+}
+
+fn surface_light(ray: PicoVDBRay, surface: Surface, to_floor: f32, to_key: vec3f) -> vec3f {
+    let is_floor = to_floor < surface.distance;
+    let distance = min(surface.distance, to_floor);
+    if (distance >= FAR) { return BACKGROUND; }
+
+    let width = distance * ray.spread;
+    let normal = select(surface.normal, vec3f(0.0, 1.0, 0.0), is_floor);
+    let start = ray.origin + ray.direction * distance + normal * max(0.01, width);
+    let any_way = on_ball(random(2u));
+    let to_sky = normalize(normal + any_way * 0.999); // more of them near the normal
+    var key = KEY / PI * max(dot(normal, to_key), 0.0);
+    if (any(key > vec3f(0.0))) { key *= exp(-depth_along(start, to_key, width, 5.0)); }
+    if (is_floor) {
+        // The floor only shows how much of its light is missing, so it has no end that shows.
+        var sky = 1.0;
+        if (!IS_MOVING) { sky = exp(-depth_along(start, to_sky, width, 5.0)); }
+        return BACKGROUND * (key + SKY * sky) / (KEY / PI * view.to_key.y + SKY);
+    }
+    let half_way = normalize(to_key - ray.direction);
+    let light = key * (surface.color + 0.5 * pow(max(dot(normal, half_way), 0.0), 90.0));
+    if (IS_MOVING) { return light + surface.color * mix(BACKGROUND * 0.4, SKY * 0.8, 0.5 + 0.5 * normal.y); }
+    // Some of the light is a reflection, more of it at a flat angle. A quarter of the samples look for it.
+    let shine = 0.04 + 0.6 * pow(1.0 - max(dot(normal, -ray.direction), 0.0), 5.0);
+    let is_reflection = random(3u).x < 0.25;
+    let way = select(to_sky, normalize(reflect(ray.direction, normal) + 0.15 * any_way), is_reflection);
+    let color = select(surface.color * (1.0 - shine) / 0.75, vec3f(shine / 0.25), is_reflection);
+    // Other parts of the model send back some light too.
+    return light + color * mix(surface.color * 0.15, light_around(start, way), exp(-depth_along(start, way, width, 5.0)));
+}
+
+fn light_of(ray: PicoVDBRay) -> vec3f {
+    let surface = first_surface(ray);
+    var to_floor = (view.floor - ray.origin.y) / ray.direction.y;
+    // From below it doesn't show, or it would hide the model.
+    if (!(ray.direction.y < 0.0 && to_floor > 0.0 && to_floor < FAR)) { to_floor = FAR; }
+    let fog = fog_before(ray, min(surface.distance, to_floor));
+    if (view.show == SHOW_STEPS) {
+        // Black, then red, yellow and white at 128 steps.
+        return clamp(f32(steps) / 128.0 * 3.0 - vec3f(0.0, 1.0, 2.0), vec3f(0.0), vec3f(1.0));
+    }
+    let to_key = normalize(view.to_key + select(KEY_RADIUS, 0.0, IS_MOVING) * on_ball(random(1u)));
+    var light = vec3f(0.0);
+    if (fog.through > 0.0) { light = fog.through * surface_light(ray, surface, to_floor, to_key); }
+    if (fog.through < 1.0) {
+        let color = select(vec3f(1.0), color_of_scale(fog.scale), view.show == SHOW_LEVELS);
+        light += (1.0 - fog.through) * color * fog_light(ray, fog.distance, to_key);
+    }
+    return light;
+}
+
+@compute @workgroup_size(8, 8)
+fn draw(@builtin(global_invocation_id) id: vec3u) {
+    pixel = id.xy + vec2u(0u, view.row);
+    if (any(pixel >= view.size)) { return; }
+    let index = pixel.y * view.size.x + pixel.x;
+    // The first sample is that of the first run that adds to the buffer after it was cleared.
+    let before = select(sums[index], vec4f(0.0), IS_MOVING);
+    sample_index = u32(before.a);
+    let at = (vec2f(pixel) + select(random(0u), vec2f(0.5), IS_MOVING)) / vec2f(view.size) * 2.0 - 1.0;
+    let ray = PicoVDBRay(view.eye, 0.0, normalize(view.forward + at.x * view.right - at.y * view.up), FAR, 0.0, view.spread);
+    sums[index] = before + vec4f(light_of(ray), 1.0);
+}
+
+@vertex
+fn corner(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    // One triangle that covers all of the picture.
+    return vec4f(f32(index & 1u) * 4.0 - 1.0, f32(index >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}
+
+// Colors stay as they are up to 0.8. What is brighter is bent to stay below 1, after Khronos PBR
+// Neutral.
+fn tone(color: vec3f) -> vec3f {
+    let peak = max(color.r, max(color.g, color.b));
+    if (peak < 0.8) { return color; }
+    let bent = 1.0 - 0.04 / (peak - 0.6);
+    return mix(vec3f(bent), color * bent / peak, 1.0 / (0.15 * (peak - bent) + 1.0));
+}
+
+@fragment
+fn show(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    pixel = vec2u(position.xy);
+    let sum = sums[pixel.y * view.size.x + pixel.x];
+    let color = tone(sum.rgb / sum.a);
+    let srgb = select(1.055 * pow(color, vec3f(1.0 / 2.4)) - 0.055, color * 12.92, color <= vec3f(0.0031308));
+    // Half a step of noise hides the bands of 8 bits.
+    return vec4f(srgb + (random(0u).x - 0.5) / 255.0, 1.0);
+}
