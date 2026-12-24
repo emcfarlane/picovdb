@@ -241,10 +241,18 @@ export class PicoVDBStream {
     const lowers = new Uint32Array(reader.regions.length * LOWER_U32);
     reader.regions.forEach((region, i) => lowers.set(unloadedLower(region), i * LOWER_U32));
 
-    // Split the budget as the file needs it, and don't take more than all of it.
-    const needs = mapPools((name) => this.entries.reduce((n, entry) => n + entry.needs[name], 0));
-    const share = Math.min(1, (options.budget ?? 256 << 20) / POOLS.reduce((n, name) => n + needs[name] * ITEM_BYTES[name], 0));
-    const capacity = mapPools((name) => Math.floor(needs[name] * share));
+    // Split the budget as the file needs it, and don't take more than all of it. The coarse levels
+    // load first, and take a page for few leaves. So they get what they need, and the first level
+    // that is too large for the rest gets a share of each.
+    let room = options.budget ?? 256 << 20;
+    const capacity = mapPools(() => 0);
+    for (const scale of [...new Set(this.entries.map((entry) => entry.scale))].sort((a, b) => b - a)) {
+      const needs = mapPools((name) => this.entries.reduce((n, entry) => n + (entry.scale === scale ? entry.needs[name] : 0), 0));
+      const bytes = POOLS.reduce((n, name) => n + needs[name] * ITEM_BYTES[name], 0);
+      const share = bytes > room ? room / bytes : 1;
+      for (const name of POOLS) capacity[name] += Math.floor(needs[name] * share);
+      room -= bytes * share;
+    }
     const limit = device.limits.maxStorageBufferBindingSize;
     capacity.leaves = Math.min(capacity.leaves, Math.floor(limit / ITEM_BYTES.leaves));
     capacity.words = Math.min(capacity.words, Math.floor(limit / 4) - words);
@@ -256,7 +264,7 @@ export class PicoVDBStream {
       roots: uploadBuffer(device, reader.roots(), 'picovdb roots'),
       uppers: uploadBuffer(device, uppers, 'picovdb uppers'),
       lowers: uploadBuffer(device, lowers, 'picovdb lowers'),
-      leaves: createStorage(device, capacity.leaves * ITEM_BYTES.leaves, 'picovdb leaves'),
+      leaves: createStorage(device, Math.max(capacity.leaves, 1) * ITEM_BYTES.leaves, 'picovdb leaves'), // a binding needs room for one
       values: createStorage(device, (words + capacity.words) * 4, 'picovdb values'),
     };
     constants.forEach((bytes, i) => device.queue.writeBuffer(this.buffers.values, starts[i] * 4, bytes));
