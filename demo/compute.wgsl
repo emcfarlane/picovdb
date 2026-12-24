@@ -43,6 +43,11 @@ struct Material { // 32
 
 // --- Bind group 2: pass ---
 @group(2) @binding(0) var output_texture: texture_storage_2d<rgba8unorm, write>;
+// The packed Intersection of each pixel. cameraMain writes it and shadeMain reads
+// it. It is a texture because the other bind groups use all 8 storage buffers of
+// the default limit.
+@group(2) @binding(1) var surface_output: texture_storage_2d<rgba32uint, write>;
+@group(2) @binding(2) var surface_texture: texture_2d<u32>;
 
 const MAX_DIST: f32 = 1e7;
 const SHADOW: f32 = 1e7;
@@ -56,7 +61,27 @@ struct Intersection {
 }
 
 fn no_intersection() -> Intersection {
-    return Intersection(MAX_DIST, -1, 0, vec3f(0), vec4f(0));
+    return Intersection(MAX_DIST, -1, 0, vec3f(0, 0, 1), vec4f(0));
+}
+
+fn pack_intersection(hit: Intersection) -> vec4u {
+    // Octahedral encoding: the lower half is folded over the upper half.
+    let n = hit.normal / dot(abs(hit.normal), vec3f(1.0));
+    let sides = select(vec2f(-1.0), vec2f(1.0), n.xy >= vec2f(0.0));
+    let normal = pack2x16snorm(select(n.xy, (1.0 - abs(n.yx)) * sides, n.z < 0.0));
+    // The square root keeps more precision for dark paint in 8 bits.
+    let paint = pack4x8unorm(vec4f(sqrt(hit.paint.rgb), hit.paint.a));
+    let object = u32(hit.object_index + 1) | (min(hit.iterations, 0xFFFFu) << 16u);
+    return vec4u(bitcast<u32>(hit.distance), normal, paint, object);
+}
+
+fn unpack_intersection(packed: vec4u) -> Intersection {
+    let p = unpack2x16snorm(packed.y);
+    var n = vec3f(p, 1.0 - abs(p.x) - abs(p.y));
+    let fold = max(-n.z, 0.0);
+    n = vec3f(n.xy - select(vec2f(-fold), vec2f(fold), n.xy >= vec2f(0.0)), n.z);
+    let paint = unpack4x8unorm(packed.z);
+    return Intersection(bitcast<f32>(packed.x), i32(packed.w & 0xFFFFu) - 1, packed.w >> 16u, normalize(n), vec4f(paint.rgb * paint.rgb, paint.a));
 }
 
 struct Ray {
@@ -111,7 +136,7 @@ fn intersect_sdf(
     }
 }
 
-fn intersect_scene(world_ray: Ray, iterations: ptr<function, u32>) -> Intersection {
+fn intersect_scene(world_ray: Ray) -> Intersection {
     var min_hit = no_intersection();
     for (var i = 0i; i < i32(arrayLength(&objects)); i++) {
         let obj = objects[i];
@@ -143,7 +168,7 @@ fn intersect_scene(world_ray: Ray, iterations: ptr<function, u32>) -> Intersecti
                 hit = false;
             }
         }
-        *iterations += hit_iterations;
+        min_hit.iterations += hit_iterations;
         if !hit {
             continue;
         }
@@ -159,7 +184,6 @@ fn intersect_scene(world_ray: Ray, iterations: ptr<function, u32>) -> Intersecti
         min_hit.paint = hit_paint;
         min_hit.normal = (obj.transform_inverse * vec4f(hit_normal, 0.0)).xyz;
     }
-    min_hit.normal = normalize(min_hit.normal);
     return min_hit;
 }
 
@@ -267,7 +291,7 @@ fn computeColor(ray: Ray, hit: Intersection) -> vec3f {
     let roughness = max(material.roughness, 0.04);  // Clamp to avoid division issues
     let ao = 1.0;  // Could come from material or SSAO later
 
-    let n = normalize(hit.normal);
+    let n = hit.normal;
     let v = normalize(-ray.direction);
     let l = skyState.sunDirection;
     let h = normalize(v + l);
@@ -344,14 +368,25 @@ fn toneMapping(color: vec3f) -> vec3f {
     return (exposed * (a * exposed + b)) / (exposed * (c * exposed + d) + e);
 }
 
+// Camera rays and shadow rays have separate passes. In one shader they slow each
+// other down.
 @compute @workgroup_size(8, 8)
-fn computeMain(@builtin(global_invocation_id) global_id: vec3u) {
+fn cameraMain(@builtin(global_invocation_id) global_id: vec3u) {
+    let dims = textureDimensions(surface_output);
+    if global_id.x >= dims.x || global_id.y >= dims.y { return; }
+
+    let ray = generate_camera_ray(vec2f(global_id.xy) + 0.5, vec2f(dims));
+    textureStore(surface_output, global_id.xy, pack_intersection(intersect_scene(ray)));
+}
+
+@compute @workgroup_size(8, 8)
+fn shadeMain(@builtin(global_invocation_id) global_id: vec3u) {
     let dims = textureDimensions(output_texture);
     if global_id.x >= dims.x || global_id.y >= dims.y { return; }
 
     let ray = generate_camera_ray(vec2f(global_id.xy) + 0.5, vec2f(dims));
-    var iterations: u32;
-    let hit = intersect_scene(ray, &iterations);
+    let hit = unpack_intersection(textureLoad(surface_texture, global_id.xy, 0));
+    var iterations = hit.iterations;
 
     var color = computeColor(ray, hit);
 

@@ -304,6 +304,52 @@ export async function marchRays(device: GPUDevice, arrays: GPUBuffer[], rays: (R
   return rays.map((_, i) => ({ depth: out[i * 4], limited: out[i * 4 + 1], steps: words[i * 4 + 2], isInOrder: words[i * 4 + 3] === 1 }));
 }
 
+const lookupWgsl = /* wgsl */ `
+@group(0) @binding(7) var<storage, read_write> results: array<vec4u>;
+
+// Looks up a voxel of the first grid from the root.
+fn look(voxel: vec3i) -> PicoVDBLevelIndex {
+    var acc: PicoVDBReadAccessor;
+    picovdbReadAccessorInit(&acc, 0u);
+    return picovdbReadAccessorGetLevelIndex(&acc, voxel);
+}
+
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    _ = &picovdb_buffer;
+    let first = vec3i(rays[id.x][0].xyz);
+    let second = vec3i(rays[id.x][1].xyz);
+    let third = vec3i(rays[id.x][2].xyz);
+    var acc: PicoVDBReadAccessor;
+    picovdbReadAccessorInit(&acc, 0u);
+    _ = picovdbReadAccessorGetLevelIndex(&acc, first);
+    _ = picovdbReadAccessorGetLevelIndex(&acc, second);
+    let peeked = picovdbReadAccessorPeek(&acc, third);
+    let cube = picovdbReadAccessorGetCube(&acc, third);
+    let voxel = look(third);
+    // Check up to 8 evenly spaced voxels of the cube along each axis.
+    let low = third & vec3i(-cube.size);
+    let most = u32(min(cube.size, 8));
+    var is_right = cube.isLoaded == (voxel.index != PICOVDB_INVALID_INDEX) && cube.isSurface == (cube.isLoaded && voxel.isSurface);
+    for (var i = 0u; i < most * most * most; i++) {
+        let other = look(low + (vec3i(vec3u(i / (most * most), (i / most) % most, i % most)) * (cube.size / i32(most))));
+        is_right &= cube.isSurface || other.isSurface == !cube.isLoaded;
+    }
+    results[id.x] = vec4u(peeked, voxel.index, u32(cube.size), u32(is_right));
+}
+`;
+
+/**
+ * Reads two voxels of the first grid with an accessor, then looks up a third one with it. Returns the
+ * index from picovdbReadAccessorPeek, the index from the root, the size of the cube around the voxel,
+ * and whether the cube is right.
+ */
+export async function lookUp(device: GPUDevice, arrays: GPUBuffer[], voxels: [Vec3, Vec3, Vec3][]): Promise<{ peeked: number; index: number; size: number; isRight: boolean }[]> {
+  // Pass the three voxels in the fields of a ray.
+  const words = await runRays(device, arrays, voxels.map(([origin, dir, [grid, width, spread]]) => ({ origin, dir, grid, width, spread, tmin: 0, tmax: 0 })), lookupWgsl, lookers, 4);
+  return voxels.map((_, i) => ({ peeked: words[i * 4], index: words[i * 4 + 1], size: words[i * 4 + 2], isRight: words[i * 4 + 3] === 1 }));
+}
+
 const cellWgsl = /* wgsl */ `
 @group(0) @binding(7) var<storage, read_write> results: array<f32>;
 @group(0) @binding(8) var<storage> corners: array<PicoVDBStencil>;
@@ -330,6 +376,7 @@ export async function intersectCells(device: GPUDevice, cells: { origin: Vec3; d
 /** One pipeline of each per device, since they take a while to compile. */
 const tracers = new WeakMap<GPUDevice, Kernels>();
 const marchers = new WeakMap<GPUDevice, Kernels>();
+const lookers = new WeakMap<GPUDevice, Kernels>();
 
 /** Runs a shader for each ray, and reads back so many words of each. */
 async function runRays(device: GPUDevice, arrays: GPUBuffer[], rays: (Ray & { limit?: number })[], wgsl: string, cache: WeakMap<GPUDevice, Kernels>, size: number): Promise<Uint32Array<ArrayBuffer>> {

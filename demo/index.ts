@@ -62,10 +62,12 @@ if (!adapter) {
 let width = canvas.width;
 let height = canvas.height;
 let raytracedTexture: GPUTexture;
+let surfaceTexture: GPUTexture;
 let displayBindGroup: GPUBindGroup;
 let perFrameBindGroup: GPUBindGroup;
 let dataBindGroup: GPUBindGroup | null = null; // null until a model loads
-let passBindGroup: GPUBindGroup;
+let cameraBindGroup: GPUBindGroup;
+let shadeBindGroup: GPUBindGroup;
 
 // Set canvas to fullscreen size and recreate GPU resources
 function resizeCanvas() {
@@ -186,6 +188,14 @@ function createGPUResources() {
       GPUTextureUsage.COPY_SRC
   });
 
+  surfaceTexture?.destroy();
+  surfaceTexture = device.createTexture({
+    label: 'Surfaces',
+    size: [width, height],
+    format: 'rgba32uint',
+    usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+  });
+
   displayBindGroup = device.createBindGroup({
     label: "Display bind group",
     layout: displayPipeline.getBindGroupLayout(0),
@@ -196,11 +206,19 @@ function createGPUResources() {
   });
 
   // Bind group 2: pass
-  passBindGroup = device.createBindGroup({
-    label: 'Pass bind group',
-    layout: passBindGroupLayout,
+  cameraBindGroup = device.createBindGroup({
+    label: 'Camera bind group',
+    layout: cameraBindGroupLayout,
+    entries: [
+      { binding: 1, resource: surfaceTexture.createView() },
+    ]
+  });
+  shadeBindGroup = device.createBindGroup({
+    label: 'Shade bind group',
+    layout: shadeBindGroupLayout,
     entries: [
       { binding: 0, resource: raytracedTexture.createView() },
+      { binding: 2, resource: surfaceTexture.createView() },
     ]
   });
 }
@@ -542,30 +560,33 @@ const dataBindGroupLayout = device.createBindGroupLayout({
 });
 
 // --- Bind group 2: pass ---
-const passBindGroupLayout = device.createBindGroupLayout({
-  label: 'Pass Bind Group Layout',
+const cameraBindGroupLayout = device.createBindGroupLayout({
+  label: 'Camera Bind Group Layout',
   entries: [
-    {
-      binding: 0, visibility: GPUShaderStage.COMPUTE,
-      storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' },
-    },
+    { binding: 1, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba32uint' } },
+  ]
+});
+const shadeBindGroupLayout = device.createBindGroupLayout({
+  label: 'Shade Bind Group Layout',
+  entries: [
+    { binding: 0, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba8unorm' } },
+    { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'uint' } },
   ]
 });
 
-const computePipelineLayout = device.createPipelineLayout({
-  label: 'Compute Pipeline Layout',
-  bindGroupLayouts: [perFrameBindGroupLayout, dataBindGroupLayout, passBindGroupLayout],
-});
-
-const computePipeline = await device.createComputePipelineAsync({
-  label: 'Compute Pipeline',
-  layout: computePipelineLayout,
-  compute: { module: computeShaderModule, entryPoint: 'computeMain' },
+const createPipeline = (entryPoint: string, passLayout: GPUBindGroupLayout) => device.createComputePipelineAsync({
+  label: entryPoint,
+  layout: device.createPipelineLayout({ bindGroupLayouts: [perFrameBindGroupLayout, dataBindGroupLayout, passLayout] }),
+  compute: { module: computeShaderModule, entryPoint },
 }).catch((error) => {
   console.error('Pipeline creation failed:', error);
   alert(`Pipeline error: ${error.message}`);
   throw error;
 });
+const [cameraPipeline, shadePipeline] = await Promise.all([
+  createPipeline('cameraMain', cameraBindGroupLayout),
+  createPipeline('shadeMain', shadeBindGroupLayout),
+]);
 
 console.log('Pipeline created.');
 
@@ -661,11 +682,13 @@ function requestFrame() {
   const encoder = device.createCommandEncoder({ label: "Command Encoder" });
 
   const computePass = encoder.beginComputePass(computePassDescriptor);
-  computePass.setPipeline(computePipeline);
   computePass.setBindGroup(0, perFrameBindGroup);
   computePass.setBindGroup(1, dataBindGroup);
-  computePass.setBindGroup(2, passBindGroup);
-  computePass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8), 1);
+  for (const [pipeline, group] of [[cameraPipeline, cameraBindGroup], [shadePipeline, shadeBindGroup]] as const) {
+    computePass.setPipeline(pipeline);
+    computePass.setBindGroup(2, group);
+    computePass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8), 1);
+  }
   computePass.end();
 
   // Start a display pass.
