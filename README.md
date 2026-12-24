@@ -128,8 +128,8 @@ TypeScript, and WGSL from them.
 
 ## Convert a model
 
-Build the converter with Zig 0.17.1. It reads closed STL meshes and uncompressed NanoVDB files with
-`float` values:
+Build the converter with Zig 0.17.1. It reads STL meshes and uncompressed NanoVDB files with
+`float` values. The triangles of a mesh all have to face the same way. Small holes do no harm.
 
 ```bash
 zig build
