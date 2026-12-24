@@ -5,9 +5,9 @@ import { existsSync } from 'node:fs';
 import { Editor, type Model, type Vec3 } from '../edit.ts';
 import * as gpu from '../gen/gpu.ts';
 import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, gridBytes, decodePicoVDB, gridType, rootOrigin, type Format, type PicoVDBFile } from '../picovdb.ts';
-import { picovdbBricksWgsl, picovdbWgsl } from '../shaders.ts';
+import { picovdbWgsl } from '../shaders.ts';
 import { uploadBuffer } from './device.ts';
-import { PicoVDBBricks, regionsOf, type Region } from './bricks.ts';
+import { PicoVDBTextures, type TextureRegion } from './textures.ts';
 import { Kernels, type Bindings } from './kernels.ts';
 
 /** The sRGB value of an amount of light, as paint has it. */
@@ -223,6 +223,9 @@ const raysWgsl = /* wgsl */ `
 @group(0) @binding(3) var<storage> picovdb_lowers: array<PicoVDBLower>;
 @group(0) @binding(4) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
 @group(0) @binding(5) var<storage> picovdb_buffer: array<u32>;
+@group(0) @binding(9) var picovdb_leaps: texture_3d<u32>;
+@group(0) @binding(10) var picovdb_bricks: texture_3d<f32>;
+@group(0) @binding(11) var picovdb_sampler: sampler;
 @group(0) @binding(6) var<storage> rays: array<array<vec4f, 3>>; // origin tmin, direction tmax, grid width spread limit
 `;
 
@@ -288,20 +291,10 @@ export function uploadFile(device: GPUDevice, file: PicoVDBFile): GPUBuffer[] {
   return [gridBytes(file.grids), file.roots, file.uppers, file.lowers, file.leaves, file.values].map((array) => uploadBuffer(device, array));
 }
 
-const bricksWgsl = /* wgsl */ `
-@group(0) @binding(9) var picovdb_leaps: texture_3d<u32>;
-@group(0) @binding(10) var picovdb_bricks: texture_3d<f32>;
-@group(0) @binding(11) var picovdb_linear: sampler;
-`;
+/** The texel of a slot, or of a lower node, in a page of the leaps. The same as picovdbPageTexel. */
+export const pageTexel = (page: number, slot: number) => [(page % 128) * 16 + (slot >> 8), (Math.floor(page / 128) % 128) * 16 + ((slot >> 4) & 15), Math.floor(page / 16384) * 16 + (slot & 15)] as const;
 
-/** The textures for all regions of these arrays. */
-export function makeBricks(device: GPUDevice, [grids, roots, uppers, lowers, leaves, values]: GPUBuffer[], file: PicoVDBFile): PicoVDBBricks {
-  const bricks = new PicoVDBBricks(device, { grids, roots, uppers, lowers, leaves, values });
-  bricks.update(regionsOf(file));
-  return bricks;
-}
-
-/** The texels of a texture, x first, with so many bytes each. */
+/** Reads back a texture whose texels have so many bytes. */
 export async function readTexture(device: GPUDevice, texture: GPUTexture, bytes: number): Promise<{ at(x: number, y: number, z: number): number }> {
   const { width, height, depthOrArrayLayers } = texture;
   const pitch = Math.ceil((width * bytes) / 256) * 256;
@@ -314,23 +307,21 @@ export async function readTexture(device: GPUDevice, texture: GPUTexture, bytes:
   return { at: (x, y, z) => data[((z * height + y) * pitch) / bytes + x] };
 }
 
-/** How many texels of these regions differ from textures that are made anew. */
-export async function countStale(device: GPUDevice, made: PicoVDBBricks, arrays: GPUBuffer[], regions: Region[]): Promise<number> {
-  const [grids, roots, uppers, lowers, leaves, values] = arrays;
-  const fresh = new PicoVDBBricks(device, { grids, roots, uppers, lowers, leaves, values });
+/** Counts the texels of these loaded regions that differ from those of new textures. */
+export async function countStale(device: GPUDevice, made: PicoVDBTextures, arrays: GPUBuffer[], regions: TextureRegion[]): Promise<number> {
+  const fresh = new PicoVDBTextures(device, arrays);
   fresh.update(regions);
-  const [a, b, c, d] = await Promise.all([readTexture(device, made.leaps, 4), readTexture(device, fresh.leaps, 4), readTexture(device, made.bricks, 1), readTexture(device, fresh.bricks, 1)]);
+  const [leaps, freshLeaps, bricks, freshBricks] = await Promise.all([readTexture(device, made.leaps, 4), readTexture(device, fresh.leaps, 4), readTexture(device, made.bricks, 1), readTexture(device, fresh.bricks, 1)]);
   let stale = 0;
-  for (const { lower, leafStart, leafCount } of regions) {
-    for (let slot = 0; slot < 4096; slot++) {
-      const at = [(lower % 128) * 16 + (slot >> 8), (Math.floor(lower / 128) % 128) * 16 + ((slot >> 4) & 15), Math.floor(lower / 16384) * 16 + (slot & 15)] as const;
-      if (a.at(...at) !== b.at(...at)) stale++;
-    }
-    for (let leaf = leafStart; leaf < leafStart + leafCount; leaf++) {
-      const place = [leaf % 128, Math.floor(leaf / 128) % 128, Math.floor(leaf / 16384)].map((v) => v * 9);
+  for (const { lower, brickStart, leafCount } of regions) {
+    const page = leaps.at(...pageTexel(lower >> 12, lower & 4095));
+    if (page === 0 || page !== freshLeaps.at(...pageTexel(lower >> 12, lower & 4095))) stale++;
+    for (let slot = 0; slot < 4096; slot++) if (leaps.at(...pageTexel(page, slot)) !== freshLeaps.at(...pageTexel(page, slot))) stale++;
+    for (let brick = brickStart; brick < brickStart + leafCount; brick++) {
+      const first = [brick % 128, Math.floor(brick / 128) % 128, Math.floor(brick / 16384)].map((v) => v * 9);
       for (let n = 0; n < 729; n++) {
-        const at = [place[0] + (n % 9), place[1] + (Math.floor(n / 9) % 9), place[2] + Math.floor(n / 81)] as const;
-        if (c.at(...at) !== d.at(...at)) stale++;
+        const at = [first[0] + (n % 9), first[1] + (Math.floor(n / 9) % 9), first[2] + Math.floor(n / 81)] as const;
+        if (bricks.at(...at) !== freshBricks.at(...at)) stale++;
       }
     }
   }
@@ -338,16 +329,20 @@ export async function countStale(device: GPUDevice, made: PicoVDBBricks, arrays:
   return stale;
 }
 
-/** Traces rays through the grids of a file, and looks up the value at each origin. With bricks they go through those. */
-export async function traceRays(device: GPUDevice, arrays: GPUBuffer[], rays: Ray[], bricks?: PicoVDBBricks): Promise<Hit[]> {
-  const words = bricks
-    ? await runRays(device, arrays, rays, bricksWgsl + traceWgsl, brickTracers, 16, { 9: bricks.leaps.createView(), 10: bricks.bricks.createView(), 11: bricks.sampler })
-    : await runRays(device, arrays, rays, traceWgsl, tracers, 16);
+/** Traces rays through the grids of a file, and looks up the value at each origin. */
+export async function traceRays(device: GPUDevice, arrays: GPUBuffer[], textures: PicoVDBTextures, rays: Ray[]): Promise<Hit[]> {
+  const words = await runRays(device, arrays, rays, traceWgsl, tracers, 16, { 9: textures.leaps.createView(), 10: textures.bricks.createView(), 11: textures.sampler });
   const out = new Float32Array(words.buffer);
   return rays.map((_, i) => {
     const at = i * 16;
     return { value: out[at], distance: out[at + 1], grid: words[at + 2], steps: words[at + 3], paint: [...out.subarray(at + 4, at + 8)], normal: [...out.subarray(at + 8, at + 11)], smooth: [...out.subarray(at + 12, at + 15)] };
   });
+}
+
+/** The same for a file that is not in buffers yet. */
+export async function traceFile(device: GPUDevice, file: PicoVDBFile, rays: Ray[]): Promise<Hit[]> {
+  const arrays = uploadFile(device, file);
+  return traceRays(device, arrays, PicoVDBTextures.fromFile(device, arrays, file), rays);
 }
 
 /** Adds up the fog along rays through the grids of a file. */
@@ -358,14 +353,7 @@ export async function marchRays(device: GPUDevice, arrays: GPUBuffer[], rays: (R
 }
 
 const lookupWgsl = /* wgsl */ `
-@group(0) @binding(7) var<storage, read_write> results: array<vec4u>;
-
-// Looks up a voxel of the first grid from the root.
-fn look(voxel: vec3i) -> PicoVDBLevelIndex {
-    var acc: PicoVDBReadAccessor;
-    picovdbReadAccessorInit(&acc, 0u);
-    return picovdbReadAccessorGetLevelIndex(&acc, voxel);
-}
+@group(0) @binding(7) var<storage, read_write> results: array<vec2u>;
 
 @compute @workgroup_size(1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
@@ -378,29 +366,20 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     _ = picovdbReadAccessorGetLevelIndex(&acc, first);
     _ = picovdbReadAccessorGetLevelIndex(&acc, second);
     let peeked = picovdbReadAccessorPeek(&acc, third);
-    let cube = picovdbReadAccessorGetCube(&acc, third);
-    let voxel = look(third);
-    // Check up to 8 evenly spaced voxels of the cube along each axis.
-    let low = third & vec3i(-cube.size);
-    let most = u32(min(cube.size, 8));
-    var is_right = cube.isLoaded == (voxel.index != PICOVDB_INVALID_INDEX) && cube.isSurface == (cube.isLoaded && voxel.isSurface);
-    for (var i = 0u; i < most * most * most; i++) {
-        let other = look(low + (vec3i(vec3u(i / (most * most), (i / most) % most, i % most)) * (cube.size / i32(most))));
-        is_right &= cube.isSurface || other.isSurface == !cube.isLoaded;
-    }
-    results[id.x] = vec4u(peeked, voxel.index, u32(cube.size), u32(is_right));
+    var fresh: PicoVDBReadAccessor;
+    picovdbReadAccessorInit(&fresh, 0u);
+    results[id.x] = vec2u(peeked, picovdbReadAccessorGetLevelIndex(&fresh, third).index);
 }
 `;
 
 /**
  * Reads two voxels of the first grid with an accessor, then looks up a third one with it. Returns the
- * index from picovdbReadAccessorPeek, the index from the root, the size of the cube around the voxel,
- * and whether the cube is right.
+ * index from picovdbReadAccessorPeek, and the index from the root.
  */
-export async function lookUp(device: GPUDevice, arrays: GPUBuffer[], voxels: [Vec3, Vec3, Vec3][]): Promise<{ peeked: number; index: number; size: number; isRight: boolean }[]> {
+export async function lookUp(device: GPUDevice, arrays: GPUBuffer[], voxels: [Vec3, Vec3, Vec3][]): Promise<{ peeked: number; index: number }[]> {
   // Pass the three voxels in the fields of a ray.
-  const words = await runRays(device, arrays, voxels.map(([origin, dir, [grid, width, spread]]) => ({ origin, dir, grid, width, spread, tmin: 0, tmax: 0 })), lookupWgsl, lookers, 4);
-  return voxels.map((_, i) => ({ peeked: words[i * 4], index: words[i * 4 + 1], size: words[i * 4 + 2], isRight: words[i * 4 + 3] === 1 }));
+  const words = await runRays(device, arrays, voxels.map(([origin, dir, [grid, width, spread]]) => ({ origin, dir, grid, width, spread, tmin: 0, tmax: 0 })), lookupWgsl, lookers, 2);
+  return voxels.map((_, i) => ({ peeked: words[i * 2], index: words[i * 2 + 1] }));
 }
 
 const cellWgsl = /* wgsl */ `
@@ -428,7 +407,6 @@ export async function intersectCells(device: GPUDevice, cells: { origin: Vec3; d
 
 /** One pipeline of each per device, since they take a while to compile. */
 const tracers = new WeakMap<GPUDevice, Kernels>();
-const brickTracers = new WeakMap<GPUDevice, Kernels>();
 const marchers = new WeakMap<GPUDevice, Kernels>();
 const lookers = new WeakMap<GPUDevice, Kernels>();
 
@@ -437,7 +415,7 @@ async function runRays(device: GPUDevice, arrays: GPUBuffer[], rays: (Ray & { li
   const rayData = new Float32Array(rays.flatMap((r) => [...r.origin, r.tmin, ...r.dir, r.tmax, r.grid ?? 0, r.width ?? 0, r.spread ?? 0, r.limit ?? 1e9]));
   const results = uploadBuffer(device, new Uint32Array(rays.length * size));
   let kernels = cache.get(device);
-  if (!kernels) cache.set(device, (kernels = new Kernels(device, 'rays', raysWgsl + wgsl + (cache === brickTracers ? picovdbBricksWgsl : picovdbWgsl))));
+  if (!kernels) cache.set(device, (kernels = new Kernels(device, 'rays', raysWgsl + wgsl + picovdbWgsl)));
   submitPass(device, (pass) => kernels.dispatch(pass, 'main', rays.length, { ...arrays, 6: uploadBuffer(device, rayData), 7: results, ...more }));
   return readBackU32(device, results, rays.length * size);
 }

@@ -11,7 +11,7 @@
     "./wasm": "./ts/wasm.ts",
     "./shaders": "./ts/shaders.ts",
     "./stream": "./ts/stream.ts",
-    "./bricks": "./ts/gpu/bricks.ts"
+    "./textures": "./ts/gpu/textures.ts"
   },
   "scripts": {
     "check": "tsc",

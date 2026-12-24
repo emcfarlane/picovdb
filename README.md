@@ -51,7 +51,8 @@ generated from them.
 
 ## Usage
 
-Load a file and make a buffer of each array:
+Load a file and make a buffer of each array. Keep them in this order, which is that of
+the bindings:
 
 ```ts
 import { fetchPicoVDB, gridBytes } from '@emcfarlane/picovdb';
@@ -65,7 +66,20 @@ const buffers = arrays.map((array) => {
 });
 ```
 
-Then trace rays in a shader:
+To find a surface, rays go through two 3D textures, which the GPU makes from the buffers:
+
+```ts
+import { PicoVDBTextures } from '@emcfarlane/picovdb/textures';
+
+const textures = PicoVDBTextures.fromFile(device, buffers, file);
+```
+
+- `leaps` says how far a ray can jump over empty space. Each region, a cube of 128³
+  voxels, has a page of 16³ texels: one for each of its cubes of 8³ voxels.
+- `bricks` has the distances near the surface as 9³ samples for each leaf, so that the
+  texture filter can read between voxels.
+
+Trace rays in a shader:
 
 ```wgsl
 // Put `picovdbWgsl` from '@emcfarlane/picovdb/shaders' before your shader code.
@@ -76,6 +90,9 @@ Then trace rays in a shader:
 @group(0) @binding(5) var<storage> picovdb_lowers: array<PicoVDBLower>;
 @group(0) @binding(6) var<storage> picovdb_leaves: array<PicoVDBLeaf>;
 @group(0) @binding(7) var<storage> picovdb_buffer: array<u32>;
+@group(0) @binding(8) var picovdb_leaps: texture_3d<u32>;
+@group(0) @binding(9) var picovdb_bricks: texture_3d<f32>;
+@group(0) @binding(10) var picovdb_sampler: sampler;
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) global_id: vec3u) {
@@ -90,6 +107,24 @@ fn main(@builtin(global_invocation_id) global_id: vec3u) {
 }
 ```
 
+Bind the buffers, the textures, and the sampler in the same order:
+
+```ts
+const { leaps, bricks, sampler } = textures;
+const resources = [...buffers.map((buffer) => ({ buffer })), leaps.createView(), bricks.createView(), sampler];
+const bindGroup = device.createBindGroup({
+  layout: pipeline.getBindGroupLayout(0),
+  entries: resources.map((resource, i) => ({ binding: 2 + i, resource })), // after your own bindings
+});
+```
+
+If you write the bind group layout yourself, both textures have the `viewDimension`
+`'3d'`. The `sampleType` of `leaps` is `'uint'`.
+
+A shader that includes `picovdbWgsl` has to declare all nine, even if it only reads
+values or draws fog. With the layout `'auto'`, only those that an entry point uses have
+to be bound, and fog and values don't use the textures.
+
 `picovdbHitNormal` gives a normal that is smooth from voxel to voxel, which
 shows once a voxel is wider than a few pixels. It fades in with the width of the
 pixel, so what is further away costs nothing extra. `hit.normal` is that of the
@@ -100,8 +135,8 @@ A grid can have coarser levels, each at half the resolution of the one
 before. The trace reads the coarsest level whose voxels still fit in the
 pixel, and moves on to the next level as the pixel gets wider. A width and a
 spread of zero always read the full resolution. For a shadow ray, pass the
-width of the pixel at the surface and no spread: a ray that spreads to half a
-voxel stops at the first surface voxel, which could be the one it leaves.
+width of the pixel at the surface and no spread, so that it starts in the level
+that was hit.
 
 On a painted grid, read the color at the hit. It is linear, and alpha is how
 much paint covers the material: 0 where the surface is bare.
@@ -111,11 +146,30 @@ let paint = picovdbHitColor(ray, hit);
 let albedo = mix(material.color, paint.rgb, paint.a);
 ```
 
+### Memory and limits of the textures
+
+The textures of a file stay as they are. Call `textures.destroy()` when you no longer
+draw it. It leaves the buffers alone.
+
+`textures.size` is the memory that they take, in bytes. That is 729 bytes for each leaf and
+16 KB for each region, rounded up to whole rows and slices of the texture. A buffer of
+up to 7 MB for making them comes on top.
+
+- A sample has 8 bits. In a grid with the usual band of 3 voxels, the steps are 0.024
+  voxels. They only decide which voxel a ray hits. The place in it is worked out from
+  the values in the buffers.
+- A ray can miss a part that is thinner than 1/16 of a voxel.
+- A 3D texture is at most 2048 texels wide by default. That is enough for 3.7 million
+  leaves and about 2 million regions. `PicoVDBTextures` throws an error for more.
+- The buffer of the leaves gets to a limit before that. A device binds 128 MB of a buffer
+  by default, which is 645,000 leaves. For more, request a device with a higher
+  `maxStorageBufferBindingSize` and `maxBufferSize`.
+
 ### Fog
 
-A grid of densities has no surface to hit. March through it instead. Each turn
-gives a stretch of the ray and its mean density, and how the fog looks is up to
-the shader:
+A grid of densities has no surface to hit, and needs no textures. March through it
+instead. Each turn gives a stretch of the ray and its mean density, and how the fog
+looks is up to the shader:
 
 ```wgsl
 var fog = picovdbFogStart(1u, ray); // grid index
@@ -143,14 +197,15 @@ and draws solids in it.
 
 ### Load what is in view
 
-`PicoVDBStream` loads a file by region, into buffers that never grow. Bind
-them once, and tell it before each frame what the camera sees:
+`PicoVDBStream` loads a file by region, into buffers and textures that never grow. Bind
+them once, as above, and tell it before each frame what the camera sees:
 
 ```ts
 import { PicoVDBStream, frustumPlanes } from '@emcfarlane/picovdb/stream';
 
 const stream = await PicoVDBStream.open(device, 'dragon.pvdb', { budget: 64 << 20 }); // bytes
-const { grids, roots, uppers, lowers, leaves, values } = stream.buffers;
+const buffers = Object.values(stream.buffers); // in the order of the bindings
+const { leaps, bricks, sampler } = stream.textures;
 
 function frame() {
   // Everything is in voxels. spread is the pixel_radius of the shader.
@@ -165,38 +220,16 @@ that would look coarsest first. A ray that comes to a region that isn't loaded
 crosses it in the next coarser level. When the budget is full, the regions that
 were in view longest ago make room.
 
+The budget covers the leaves, the values, and the textures, which the stream updates
+itself. It can take up to 21 MB more, as the textures are rounded up and need a buffer
+to make them. `stream.destroy()` frees all of it.
+
 A model that shows up several times on screen needs one view for each place,
 in the same `update`. Apps that draw only on a change can pass `onload`.
 
 This needs a file with coarser levels, which the converter adds, and a server
 that answers range requests. Any other server sends the whole file, and the
 stream takes its regions from that.
-
-### Faster rays
-
-Rays get about twice as fast with two textures that the GPU makes from the
-arrays. They take one to two times as much memory again: 729 bytes for each leaf
-and 16 KB for each region of 128³ voxels. Of a stream these are all regions of
-the file, loaded or not.
-
-```ts
-const stream = await PicoVDBStream.open(device, 'dragon.pvdb', { bricks: true });
-const { leaps, bricks, sampler } = stream.bricks!; // bind leaps.createView(), bricks.createView() and sampler
-```
-
-Put `picovdbBricksWgsl` before your shader code in place of `picovdbWgsl`, and
-declare three more bindings. The arrays stay bound, and the functions are the same.
-
-```wgsl
-@group(0) @binding(8) var picovdb_leaps: texture_3d<u32>;
-@group(0) @binding(9) var picovdb_bricks: texture_3d<f32>;
-@group(0) @binding(10) var picovdb_linear: sampler;
-```
-
-The stream keeps the textures up to date. For arrays of your own, such as those
-of a `Model`, make a `PicoVDBBricks` from `@emcfarlane/picovdb/bricks` and call
-`updateModel` after each change. The demo does that, and has a checkbox to compare
-both ways.
 
 ## Modelling
 
@@ -261,8 +294,7 @@ model.subtract(core).subtract(box([4000, 0, 0], [4000, 4000, 4000]));
 ```
 
 Assign another one to see it: `scene.model = (await scene.editor).create().union(sphere([0, 200, 0], 90))`.
-Add `?budget=16` to the address to see a file stream into 16 MB of GPU memory,
-with the textures of its bricks on top.
+Add `?budget=16` to the address to see a file stream into 16 MB of GPU memory.
 
 ### Paint
 
@@ -324,16 +356,40 @@ their voxels, and `channel` adds one.
 ### Draw a model while it changes
 
 A model is in the same arrays as a loaded file, with free room between the
-nodes, so the shaders draw it as it is. Copy what changed to the GPU before each
-frame:
+nodes, so the shaders draw it as it is. Before each frame, copy what changed to the GPU,
+and then update the textures:
 
 ```ts
-for (const { array, size, offset, bytes } of model.takeChanges()) {
-  // The arrays are in the order of the bindings above. One that grew needs a new buffer.
-  if (buffers[array]?.size !== size) buffers[array] = createBuffer(size);
-  device.queue.writeBuffer(buffers[array], offset, bytes);
+import { ARRAYS } from '@emcfarlane/picovdb/edit';
+import { PicoVDBTextures } from '@emcfarlane/picovdb/textures';
+
+const buffers: GPUBuffer[] = [];
+let textures: PicoVDBTextures | undefined;
+
+function updateModel() {
+  let isGrown = false;
+  for (const { array, size, offset, bytes } of model.takeChanges()) {
+    // The arrays are in the order of the bindings above. Those of further channels follow.
+    if (array >= ARRAYS.length) continue;
+    // One that grew needs a new buffer.
+    if (buffers[array]?.size !== size) {
+      buffers[array]?.destroy();
+      buffers[array] = device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      isGrown = true;
+    }
+    device.queue.writeBuffer(buffers[array], offset, bytes);
+  }
+  if (!textures || isGrown) {
+    textures?.destroy();
+    textures = new PicoVDBTextures(device, buffers);
+    // ... make a new bind group
+  }
+  textures.updateModel(model);
 }
 ```
+
+The textures of a model have room for all the nodes that its buffers have room for.
+`updateModel` makes only the regions that changed.
 
 Call `makeRoom` between strokes. An array that is full would otherwise grow in
 the middle of one, and all of it has to be sent again.

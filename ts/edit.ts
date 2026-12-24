@@ -19,6 +19,8 @@
 //     if (buffers[array].size < size) buffers[array] = createBuffer(size);
 //     device.queue.writeBuffer(buffers[array], offset, bytes);
 //   }
+//
+// Rays also need the textures that PicoVDBTextures in gpu/textures.ts makes from them.
 
 import type { Format } from './picovdb.ts';
 import { Staged, VALUE_KEEP, VALUE_TYPES, check, checkIdle, instantiate, runWith, type Exports } from './wasm.ts';
