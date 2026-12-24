@@ -42,6 +42,15 @@ export class Camera {
     this.reset();
   }
 
+  /** Keeps its view of a model that has more or fewer voxels now, and so another box. */
+  scale(min: number[], max: number[]): void {
+    const longest = (min: number[], max: number[]) => Math.max(...max.map((v, a) => v - min[a])); // the others can be 0
+    const by = longest(min, max) / longest(this.min, this.max);
+    this.target = this.target.map((v, a) => min[a] + (v - this.min[a]) * by);
+    this.distance *= by;
+    Object.assign(this, { min, max });
+  }
+
   /** Goes back to the start. */
   reset(): void {
     Object.assign(this, START);

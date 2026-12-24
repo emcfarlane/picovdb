@@ -1,6 +1,7 @@
 // Edits and imports with distances from the kernels: the same as without them.
 import { expect, test } from 'bun:test';
 import { Editor, box, capsule, sphere, type Color, type Placement } from '../edit.ts';
+import { decodePicoVDB } from '../picovdb.ts';
 import { importSTL } from '../stl.ts';
 import { FillKernels } from './fill.ts';
 import { hasWebGPU, readModel, requestDevice, voxelsOf, wasm, writeBinarySTL, type Voxel } from './test_util.ts';
@@ -117,7 +118,7 @@ test.skipIf(!gpu || !wasm)('kernels measure meshes as the library does', async (
     const actual = await importSTL(stl, { ...options, kernels });
     expect(expected.stats.activeVoxels).toBeGreaterThan(5000);
     expect(Math.abs(expected.stats.activeVoxels - actual.stats.activeVoxels)).toBeLessThan(0.001 * expected.stats.activeVoxels);
-    const [a, b] = [voxelsOf(expected.file), voxelsOf(actual.file)];
+    const [a, b] = [voxelsOf(await decodePicoVDB(expected.bytes)), voxelsOf(await decodePicoVDB(actual.bytes))];
     // Up to a voxel there are no ties.
     const near = (voxels: Map<string, Voxel>) => new Map([...voxels].filter(([place]) => Math.abs(a.get(place)?.value ?? halfWidth) < 1));
     expectSame(near(a), near(b), { band: halfWidth });

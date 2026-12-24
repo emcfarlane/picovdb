@@ -128,8 +128,12 @@ TypeScript, and WGSL from them.
 
 ## Convert a model
 
-Build the converter with Zig 0.17.1. It reads STL meshes and uncompressed NanoVDB files with
-`float` values. The triangles of a mesh all have to face the same way. Small holes do no harm.
+Open an STL mesh in the [live demo](https://emcfarlane.github.io/picovdb/viewer/) to convert it in
+the browser. It stays on your device. The triangles of a mesh all have to face the same way. Small
+holes do no harm.
+
+For NanoVDB files, build the converter with Zig 0.17.1. It reads uncompressed files with `float`
+values, and STL meshes too:
 
 ```bash
 zig build
@@ -454,7 +458,7 @@ GPU for mesh imports, `offset`, and edits with another model. The results differ
 import { FillKernels } from '@emcfarlane/picovdb/kernels';
 import { importSTL } from '@emcfarlane/picovdb/stl';
 
-const kernels = new FillKernels(device); // the default limits are enough
+const kernels = new FillKernels(device); // the default limits are enough for 3.7 million triangles
 await kernels.offset(model, 2); // wait for it before you change the model again
 await kernels.union(model, bolt, { scale: 0.5 }); // or subtract, or intersect
 const { bytes } = await importSTL(stl, { voxelsPerUnit: 8, kernels });
@@ -609,8 +613,8 @@ Before `bun run dev`, download the example models to `data/`:
 gh release download 0.0.2 --pattern '*.pvdb' --dir data
 ```
 
-The viewer can open any other file in `data/` too. Add its name to the address, such as
-`?model=sphere.pvdb`.
+The viewer opens other `.pvdb` and `.stl` files with **Open a file**. For a `.pvdb` file in `data/`,
+you can also add its name to the address, such as `?model=sphere.pvdb`.
 
 ## Related projects
 

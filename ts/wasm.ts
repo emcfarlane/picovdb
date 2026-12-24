@@ -123,7 +123,7 @@ export async function instantiate(): Promise<Exports> {
 export function stage(ex: Exports, bytes: Uint8Array | Uint8ClampedArray): number {
   const ptr = ex.picovdb_alloc(bytes.length) >>> 0;
   if (!ptr) throw new Error('wasm allocation failed');
-  new Uint8Array(ex.memory.buffer).set(bytes, ptr);
+  if (bytes.length > 0) new Uint8Array(ex.memory.buffer).set(bytes, ptr); // the pointer to nothing is out of the memory
   return ptr;
 }
 

@@ -16,7 +16,7 @@
   "scripts": {
     "check": "tsc",
     "build": "bun build --target browser --minify --outfile dist/picovdb.js ts/picovdb.ts",
-    "build:viewer": "bun build --target browser --minify --outdir viewer --asset-naming [name].[ext] viewer/main.ts",
+    "build:viewer": "bun build --target browser --minify --outdir viewer --asset-naming [name].[ext] viewer/main.ts viewer/convert.ts",
     "watch:viewer": "bun run build:viewer --watch",
     "gen": "scripts/gen.sh",
     "serve": "bun scripts/serve.ts viewer 8000",

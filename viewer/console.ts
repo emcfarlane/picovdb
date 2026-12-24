@@ -13,8 +13,8 @@ import wasmURL from '../zig-out/wasm/picovdb.wasm' with { type: 'file' };
 export interface Page {
   /** The model that is drawn, if it isn't a file. */
   readonly model: Model | undefined;
-  /** Reads all of the file that is drawn. */
-  read(): Promise<Uint8Array>;
+  /** Reads all of the file that is drawn, and the name of the grid that is picked. It throws if something else is asked for before this and `ready` are done. */
+  read(ready: Promise<unknown>): Promise<{ bytes: Uint8Array; name?: string }>;
   /** Draws a model. The camera stays where it is if the model is at the same place. */
   show(model: Model, isSamePlace: boolean): void;
 }
@@ -34,9 +34,9 @@ export function addConsole(device: GPUDevice, page: Page): void {
     get model(): Promise<Model> {
       return (async () => {
         if (page.model) return page.model;
-        const bytes = await page.read();
         editor = null; // the memory of the last model goes with it
-        const model = (await scene.editor).open(bytes, { format: 'u16' });
+        const { bytes, name } = await page.read(scene.editor);
+        const model = (await scene.editor).open(bytes, { name, format: 'u16' });
         page.show(model, true);
         return model;
       })();

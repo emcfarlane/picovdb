@@ -30,6 +30,8 @@ export interface View {
   /** The way to the key light. */
   toKey: number[];
   show: (typeof SHOWS)[number];
+  /** The first grid to draw, and the one after the last. */
+  grids: [number, number];
 }
 
 /** Pixels in a workgroup, along each side. */
@@ -75,11 +77,10 @@ export class Renderer {
     this.uniforms = device.createBuffer({ label: 'view', size: this.data.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   }
 
-  /** Draws the first grids of these arrays from now on. */
-  setGrids(buffers: GPUBuffer[], { leaps, bricks, sampler }: PicoVDBTextures, count: number): void {
+  /** Draws the grids of these arrays from now on. */
+  setGrids(buffers: GPUBuffer[], { leaps, bricks, sampler }: PicoVDBTextures): void {
     const resources = [...buffers.map((buffer) => ({ buffer })), leaps.createView(), bricks.createView(), sampler];
     this.grids = this.device.createBindGroup({ layout: this.still.getBindGroupLayout(1), entries: resources.map((resource, binding) => ({ binding, resource })) });
-    new Uint32Array(this.data)[19] = count;
   }
 
   /** Sets the size of the next picture and what it is of. */
@@ -87,7 +88,7 @@ export class Renderer {
     this.width = width;
     this.height = height;
     new Float32Array(this.data).set([...view.eye, view.spread, ...view.right, view.radius, ...view.up, view.floor, ...view.forward, view.extinction, ...view.toKey]);
-    new Uint32Array(this.data).set([width, height, 0, SHOWS.indexOf(view.show)], 20);
+    new Uint32Array(this.data).set([0, width, height, SHOWS.indexOf(view.show), 0, ...view.grids], 19);
     const size = width * height * 16;
     if (this.sums && this.sums.size >= size) return;
     this.sums?.destroy();
@@ -136,8 +137,8 @@ export class Renderer {
 
   private draw(pipeline: GPUComputePipeline, row: number, rows: number, last: Section = 'light'): void {
     const numbers = new Uint32Array(this.data);
-    numbers[22] = row * GROUP;
-    numbers[24] = SECTIONS.indexOf(last);
+    numbers[19] = row * GROUP;
+    numbers[23] = SECTIONS.indexOf(last);
     this.device.queue.writeBuffer(this.uniforms, 0, this.data);
     const encoder = this.device.createCommandEncoder();
     const pass = encoder.beginComputePass();
