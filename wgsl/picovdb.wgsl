@@ -788,7 +788,9 @@ fn picovdbTrace(grid: u32, ray: PicoVDBRay) -> PicoVDBHit {
     var tmax = ray.tmax;
     let bounds_min = vec3f(picovdb_grids[grid].boundsMin);
     let bounds_max = vec3f(picovdb_grids[grid].boundsMax + vec3i(1));
-    if (!picovdbClipRay(bounds_min, bounds_max, ray.origin, &t, 1 / ray.direction, &tmax)) {
+    // Avoids a division by 0. The sides along such an axis are far away.
+    let direction_inv = 1.0 / select(ray.direction, vec3f(1e-20), ray.direction == vec3f(0.0));
+    if (!picovdbClipRay(bounds_min, bounds_max, ray.origin, &t, direction_inv, &tmax)) {
         return hit;
     }
     var level = hit.level;
@@ -949,6 +951,8 @@ struct PicoVDBFog {
 fn picovdbFogStart(grid: u32, ray: PicoVDBRay) -> PicoVDBFog {
     var fog: PicoVDBFog;
     fog.ray = ray;
+    // Avoids a division by 0. The sides along such an axis are far away.
+    fog.ray.direction = select(ray.direction, vec3f(1e-20), ray.direction == vec3f(0.0));
     fog.grid = grid;
     picovdbFogEnter(&fog, ray.tmin);
     return fog;
@@ -1007,8 +1011,7 @@ fn picovdbFogNext(fog: ptr<function, PicoVDBFog>) -> bool {
     let voxel = (*fog).next;
     let level = (*fog).level;
     let origin = (*fog).ray.origin / level.scale;
-    // Avoids a division by 0. The sides along such an axis are far away.
-    let direction = select((*fog).ray.direction / level.scale, vec3f(1e-20), (*fog).ray.direction == vec3f(0.0));
+    let direction = (*fog).ray.direction / level.scale;
     let is_forward = direction > vec3f(0.0);
     if (any((voxel >> vec3u(7u)) != ((*fog).acc.key >> vec3u(7u)))) {
         var acc = (*fog).acc;

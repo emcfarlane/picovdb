@@ -168,7 +168,8 @@ fn make_incoming_light(@builtin(global_invocation_id) id: vec3u) {
     if (any(id >= textureDimensions(new_incoming_light))) { return; }
     let position = (vec3f(id) + 0.5) * CELL;
     // Where the way to the moon leaves the box.
-    let sides = max(-position / view.to_key, (volume.size - position) / view.to_key);
+    let to_key = select(view.to_key, vec3f(1e-20), view.to_key == vec3f(0.0)); // avoids a division by 0
+    let sides = max(-position / to_key, (volume.size - position) / to_key);
     let to_end = min(sides.x, min(sides.y, sides.z));
     // The 0.25 gets through any smoke, so that none is black.
     var light = MOON * (0.25 + exp(-smoke_between(position, position + view.to_key * to_end, i32(ceil(to_end / CELL)))));
