@@ -28,7 +28,7 @@ const HINT = `Ready. Drag to turn, ${matchMedia('(pointer: coarse)').matches ? '
 const MOST_PIXELS = 1 << 22;
 /** The depth of fog with density 1 along the longest side of the model. */
 const FOG_DEPTH = 150;
-/** The same for the thickest smoke of a fire. */
+/** The same for a fire, with the largest density of its smoke. */
 const SMOKE_DEPTH = 25;
 /** How high the key light is, in radians. */
 const LIGHT_HEIGHT = 0.73;
@@ -65,15 +65,16 @@ const budget = (parseFloat(query.get('budget') ?? '') || 256) * (1 << 20);
 /** What is drawn. */
 interface Scene {
   name: string;
-  /** At the full resolution, of all frames. */
+  /** The grids at the full resolution. A sequence has those of all frames. */
   grids: Grid[];
   /** The arrays of the grids, and their textures. */
   buffers: GPUBuffer[];
   textures: PicoVDBTextures;
-  /** A file is loaded by a stream, or played if it is a sequence. A model is edited in the console. */
+  /** Where it is from. A stream loads a file, or a player plays it if it has more than one frame. */
   file?: { source: Source; mesh?: Mesh };
   stream?: PicoVDBStream;
   playback?: { sequence: PicoVDBSequence; player: Player; fire?: Drawing };
+  /** What is edited in the console, instead of a file. */
   model?: Model;
 }
 /** The name of a file next to the examples, or a file of the device. */
@@ -324,7 +325,7 @@ async function open(name: string, source: Source, mesh?: Mesh): Promise<void> {
     const isSequence = framesOf(grids.map(({ name }) => name)).length > 1;
     opened = await (isSequence ? openSequence : openStream)(range, {
       onload: () => {
-        if (!scene) return; // a sequence loads its next frames before the first one is drawn
+        if (!scene) return; // the next frames of a sequence can arrive before there is a scene
         showFacts();
         if (scene.playback) scene.playback.player.loaded();
         else redraw(true);
@@ -357,6 +358,7 @@ async function openStream(range: ReadRange, events: Events): Promise<Opened> {
   return { buffers: Object.values(stream.buffers), textures: stream.textures, grids: stream.grids.slice(0, stream.names.length), stream };
 }
 
+/** Opens a sequence and its player. One with the grids density and flame is drawn as fire. */
 async function openSequence(range: ReadRange, events: Events): Promise<Opened> {
   const sequence = await PicoVDBSequence.open(gpu!.device, range, events);
   const player = new Player(sequence, () => {
@@ -372,11 +374,11 @@ async function openSequence(range: ReadRange, events: Events): Promise<Opened> {
   }
 }
 
-/** Frees what a scene has. */
+/** Stops the player, and frees the GPU memory. */
 function destroy({ stream, playback, buffers, textures }: Opened): void {
   playback?.player.pause();
   playback?.fire?.destroy?.();
-  // These free their buffers and textures too, but a second time does nothing.
+  // The stream and the sequence free their buffers and textures too, but a second time does nothing.
   stream?.destroy();
   playback?.sequence.destroy();
   buffers.forEach((buffer) => buffer.destroy());
@@ -454,11 +456,11 @@ function boxOf(grids: Grid[]): { min: number[]; max: number[] } {
   };
 }
 
-/** The controls of a sequence. */
+/** Shows the controls of a sequence, or hides them if there is none. */
 function showPlayer(): void {
   const { playback } = scene!;
   $('player').hidden = !playback;
-  // A fire has no picture of its levels.
+  // fire.wgsl can't show levels.
   const levels = document.querySelector<HTMLButtonElement>('#shows [data-show=levels]')!;
   levels.disabled = !!playback?.fire;
   if (levels.disabled && levels.ariaPressed === 'true') document.querySelector<HTMLButtonElement>('#shows [data-show=light]')!.click();

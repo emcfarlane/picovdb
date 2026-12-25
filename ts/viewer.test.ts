@@ -163,7 +163,7 @@ test('it draws all the time to measure, until it is told not to', async () => {
 
 // --- The player ---
 
-/** A player of 10 frames, on a screen with 60 a second. All frames are loaded but those in missing. */
+/** A player of 10 frames, on a screen that refreshes every 16 ms. All frames are loaded but those in missing. seen has those that showed. */
 function fakePlayer() {
   fakeLoop(1); // the browser
   globalThis.cancelAnimationFrame = clearTimeout;
@@ -311,7 +311,7 @@ test.skipIf(!wasm || !(await hasWebGPU()))('one grid of a file, or all of them',
 
 test.skipIf(!wasm || !(await hasWebGPU()))('a fire lights the smoke and the floor', async () => {
   const device = await requestDevice();
-  // A cloud of smoke over a flame. In the second frame there is only the smoke.
+  // A cloud of smoke over a flame. The second frame has no flame, so only the moon lights it.
   const smoke = { ...asFog(await makeFile((model) => model.union(sphere([0, 30, 0], 14)), 'u8')), names: ['density'] };
   const flame = { ...asFog(await makeFile((model) => model.union(sphere([0, 6, 0], 6)), 'u8')), names: ['flame'] };
   const sequence = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB([smoke, flame, smoke].reduce(joinFiles))));
@@ -320,7 +320,7 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a fire lights the smoke and the floo
   renderer.setGrids(Object.values(sequence.buffers), sequence.textures, drawing);
   const camera = new Camera();
   camera.fit([-18, 0, -18], [18, 46, 18], 1);
-  renderer.setView(SIZE, SIZE, { ...camera.view(SIZE, SIZE), floor: 0, extinction: 0.2, toKey: [0, 1, 0], show: 'light', grids: [0, 3] });
+  renderer.setView(SIZE, SIZE, { ...camera.view(SIZE, SIZE), floor: 0, extinction: 0.2, toKey: [0, 1, 0], show: 'light', grids: [0, 2] });
 
   renderer.drawMoving();
   const moving = await pixelsOf(device, renderer);
@@ -353,6 +353,7 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a fire lights the smoke and the floo
 
 test.skipIf(!wasm || !(await hasWebGPU()))('a fire with a box that is too large says so', async () => {
   const device = await requestDevice();
+  // The balls are 9000 voxels apart, so the box has over 2048 cells along x, the default limit of a 3D texture.
   const frames = await Promise.all([20, 9020].map((x) => makeFile((model) => model.union(sphere([x, 0, 0], 8)), 'u8', 'density')));
   const sequence = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB(asFog(frames.reduce(joinFiles)))));
   await expect(createFire(await Renderer.create(device, 'rgba8unorm'), sequence)).rejects.toThrow('too large');

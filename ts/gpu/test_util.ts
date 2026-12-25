@@ -205,7 +205,7 @@ export function joinLevels(files: PicoVDBFile[]): PicoVDBFile {
 
 /**
  * The distances of a file with half width 3 read as fog: 1 inside, 0 outside,
- * and 0.5 at the surface, all times the largest density. Only the records of the grids change.
+ * and 0.5 at the surface, all times maxDensity. Only the records of the grids change.
  */
 export function asFog(file: PicoVDBFile, maxDensity = 1): PicoVDBFile {
   const kind = gpu.Kind.cases.indexOf('density');
@@ -306,6 +306,7 @@ struct Result {
 
 @compute @workgroup_size(1)
 fn main(@builtin(global_invocation_id) id: vec3u) {
+    // The march reads neither, but runRays binds all arrays.
     _ = &picovdb_lowers;
     _ = &picovdb_leaves;
     let grid = u32(rays[id.x][2].x);
@@ -382,6 +383,7 @@ export async function countStale(device: GPUDevice, made: PicoVDBTextures, array
   return stale;
 }
 
+/** The textures by their binding numbers in raysWgsl. */
 const bindingsOf = ({ leaps, bricks, sampler }: PicoVDBTextures): Bindings => ({ 9: leaps.createView(), 10: bricks.createView(), 11: sampler });
 
 /** Traces rays through the grids of a file, and looks up the value at each origin. */
@@ -412,7 +414,7 @@ export async function traceLeaves(device: GPUDevice, file: PicoVDBFile, rays: Ra
   return [...new Float32Array((await runRays(device, arrays, rays.map((ray) => ({ ...ray, limit: side })), leavesWgsl, leafTracers, 1, { 10: bricks.createView(), 11: sampler }, 64)).buffer)];
 }
 
-/** Adds up the fog along rays through the grids of a file. */
+/** Adds up the fog along rays through the grids of a file, sample by sample and with picovdbFogDepth up to the limit. */
 export async function marchRays(device: GPUDevice, arrays: GPUBuffer[], textures: PicoVDBTextures, rays: (Ray & { limit?: number })[]): Promise<{ depth: number; limited: number; steps: number; isInOrder: boolean }[]> {
   const words = await runRays(device, arrays, rays, fogWgsl, marchers, 4, bindingsOf(textures));
   const out = new Float32Array(words.buffer);

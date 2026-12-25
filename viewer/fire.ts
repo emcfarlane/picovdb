@@ -1,4 +1,5 @@
-// Draws a sequence of fire with fire.wgsl: the first grid of a frame is smoke, and the second is flames.
+// Sets up fire.wgsl to draw a sequence of fire. The first grid of a frame is smoke, and the second is
+// flames. This is an example of how to draw a sequence with a shader of its own.
 
 import type { PicoVDBSequence } from '../ts/sequence.ts';
 import { picovdbWgsl } from '../ts/shaders.ts';
@@ -6,17 +7,23 @@ import fireWgsl from './fire.wgsl' with { type: 'text' };
 import type { Drawing, LayoutEntry, Renderer } from './renderer.ts';
 import sceneWgsl from './scene.wgsl' with { type: 'text' };
 
-/** The light that the hottest flame gives off, if it is as long as the longest side of the box. */
+/** The light of the hottest flame along the whole longest side of the box, before black_body gives it a color. So a fire is equally bright at any resolution. */
 const FLAME_LIGHT = 200;
 /** Voxels along each side of a cell, as in the shader. */
 const CELL = 4;
-/** How many lights there are, and the bytes of one, as in the shader. */
+/** LIGHTS + COARSE_LIGHTS of the shader, and the bytes of a Light. */
 const LIGHT_COUNT = 128 + 16;
 const LIGHT_BYTES = 32;
 
-/** Prepares to draw the frame that a sequence shows, whichever it is at the time. */
+/**
+ * Makes the drawing that Renderer.setGrids takes for a sequence of fire. It draws the frame that the
+ * sequence shows. The sequence needs two names, first the smoke and then the flames. Call destroy on
+ * the drawing when it is no longer drawn. Throws if the box around all frames is too large for a 3D
+ * texture, or if the GPU has no memory for the light.
+ */
 export async function createFire({ device, layouts }: Renderer, { grids, largestValues }: PicoVDBSequence): Promise<Drawing> {
-  // The box around all frames, and a voxel more on each side, where the fog ends. A frame without fog has no bounds.
+  // The box around all frames, with a voxel more on each side, where the fog fades to 0. The size is rounded
+  // up to whole cells. Grids without voxels are left out, as their bounds mean nothing.
   const some = grids.filter(({ upperCount }) => upperCount > 0);
   const min = [0, 1, 2].map((a) => Math.min(...some.map(({ boundsMin }) => boundsMin[a])) - 1);
   const size = min.map((v, a) => Math.ceil((Math.max(...some.map(({ boundsMax }) => boundsMax[a])) + 2 - v) / CELL) * CELL);
@@ -33,7 +40,8 @@ export async function createFire({ device, layouts }: Renderer, { grids, largest
   device.queue.writeBuffer(volume, 0, new Float32Array([...min.map((v) => v - 0.5), FLAME_LIGHT / Math.max(...size), ...size, 1 / largestValues[1]]));
   const lights = device.createBuffer({ label: 'lights', size: LIGHT_COUNT * LIGHT_BYTES, usage: GPUBufferUsage.STORAGE });
 
-  // By number, as in the shader. Each entry point has some of them.
+  // Group 2, in the order of the binding numbers in the shader. Each entry point gets only those that it uses, as
+  // WebGPU doesn't let a dispatch write a texture and also read it.
   const read = { texture: { viewDimension: '3d' } } as const;
   const write = { storageTexture: { format: 'rgba16float', viewDimension: '3d' } } as const;
   const bindings: [LayoutEntry, GPUBindingResource][] = [
@@ -54,6 +62,7 @@ export async function createFire({ device, layouts }: Renderer, { grids, largest
     return { group, pipeline };
   };
   const workgroups = textureSize.map((v) => Math.ceil(v / 4));
+  // They run in this order, as each one reads what those before it wrote.
   const kernels = await Promise.all([
     { name: 'make_cells', numbers: [0, 4], groups: workgroups },
     { name: 'make_lights', numbers: [1, 5], groups: [LIGHT_COUNT, 1, 1] },

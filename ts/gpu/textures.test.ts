@@ -102,7 +102,7 @@ test.skipIf(!gpu)('bricks of thin fog use the 8 bits of a sample too', async () 
   const device = await requestDevice();
   const file = asFog(await makeFile((model) => model.union(sphere([125, 3, 2], 21))));
   const bricks = await readTexture(device, PicoVDBTextures.fromFile(device, uploadFile(device, file), file).bricks, 1);
-  // A sample of 255 stands for the largest density of the brick, or up to half as much again.
+  // A sample of 255 stands for the largest density of the brick or up to half as much again, so the largest sample is at least 255 / 1.5.
   const tops = Array.from({ length: file.leaves.length / LEAF_U32 }, (_, brick) => {
     const [x, y] = [(brick % 128) * 9, Math.floor(brick / 128) * 9];
     return Math.max(...Array.from({ length: 729 }, (_, n) => bricks.at(x + (n % 9), y + (Math.floor(n / 9) % 9), Math.floor(n / 81))));

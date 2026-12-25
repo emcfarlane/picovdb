@@ -30,7 +30,7 @@ const REST = 150;
 const GOOD = 12;
 const SLOW = 20;
 const FAST = 8;
-/** Frames in a row with room for more pixels, until they get them. */
+/** How many frames in a row have to be fast before the next ones get more pixels. */
 const FAST_FRAMES = 60;
 /** The fewest pixels for each pixel of the page. */
 const LEAST_RATIO = 0.25;
@@ -142,14 +142,14 @@ export class Loop {
       if (isFirst || isUpload) return;
       this.took = ms;
       if (ms > SLOW) this.ratio = Math.max(LEAST_RATIO, ratio * Math.sqrt(GOOD / ms));
-      // While a sequence plays, there is no rest that could do it.
+      // A still picture adds pixels too, but there is none while a sequence plays.
       this.fastFrames = ms < FAST ? this.fastFrames + 1 : 0;
       if (this.fastFrames === FAST_FRAMES) this.addPixels();
     });
     this.request();
   }
 
-  /** Uses the time that is left for more pixels in the frames to come. */
+  /** Gives the next frames as many pixels as should take GOOD milliseconds, up to those of the screen. */
   private addPixels(): void {
     this.ratio = Math.min(this.ratio * Math.sqrt(GOOD / this.took), devicePixelRatio);
     this.fastFrames = 0;

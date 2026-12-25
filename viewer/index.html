@@ -35,7 +35,7 @@ canvas:active { cursor: grabbing }
 canvas:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px }
 #note { position: absolute; left: 12px; bottom: 12px; max-width: calc(100% - 24px); padding: 9px 13px; border-radius: 6px; background: var(--page); font-size: 14px; pointer-events: none }
 #note.error { box-shadow: inset 0 0 0 1px var(--error) }
-/* At the top, as a fire is brightest at the bottom. The model can be turned between the two. */
+/* At the top, as a fire is brightest at the bottom. Drags between the two controls turn the model. */
 #overlay { position: absolute; inset: 12px 12px auto; display: flex; gap: 12px; pointer-events: none }
 #overlay > * { pointer-events: auto }
 #full { flex: none; margin-left: auto }

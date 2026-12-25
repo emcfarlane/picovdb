@@ -95,7 +95,7 @@ test.skipIf(!gpu)('fog adds up to the integral of its density, in every format',
   const expected = rays.map((ray) => integral(ray, ray.tmin, ray.tmax));
   expect(expected.filter((v) => v > 10).length).toBeGreaterThan(200);
   expect(expected.filter((v) => v === 0).length).toBeGreaterThan(0);
-  // Fog can be in any unit, so its densities may be tiny or huge. A sample has 0.8 times a power of 2 exactly, as 204 / 255.
+  // Fog can be in any unit, so its densities may be tiny or huge. 0.8 times a power of 2 is exact in a sample, as 204 / 255.
   for (const [format, maxDensity] of [['u8', 1], ['u16', 0.8 * 2 ** -80], ['f16', 0.8 * 2 ** 66], ['f32', 1]] as const) {
     const file = await decodePicoVDB(await encodePicoVDB(asFog(await makeBall(1, format), maxDensity)));
     const marches = await marchRays(device, ...upload(device, file), rays);
@@ -135,7 +135,7 @@ test.skipIf(!gpu)('the depth stops at its limit', async () => {
   const through: Ray = { origin: [0, 90, 110], dir: [1, 0, 0], tmin: 0, tmax: 1e6 };
   const [all, some] = await marchRays(device, ...upload(device, asFog(balls[0])), [through, { ...through, limit: 30 }]);
   expect(all.limited).toBe(all.depth);
-  // One node over at most.
+  // It stops after the part that goes over the limit, which adds at most 8.
   expect(some.limited).toBeGreaterThanOrEqual(30);
   expect(some.limited).toBeLessThan(39);
 });

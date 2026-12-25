@@ -168,7 +168,8 @@ fn fog_before(ray: PicoVDBRay, distance: f32) -> Fog {
     var mean = 0.0;
     for (var grid = view.grids.x; grid < view.grids.y; grid++) {
         if (picovdb_grids[grid].kind == PICOVDB_KIND_DISTANCE) { continue; }
-        // The light turns where this much gets through. No ray goes on below 0.01.
+        // The ray ends where only this much gets through: at a random place, or once it is next to
+        // nothing.
         let turns = !IS_MOVING && view.show != SHOW_STEPS;
         let least = select(0.01, mix(0.01, 1.0, random(16u + grid).x), turns);
         var part = ray;
@@ -235,13 +236,14 @@ fn surface_light(ray: PicoVDBRay, surface: Surface, to_floor: f32, to_key: vec3f
     return light + color * mix(surface.color * 0.15, light_around(start, way), exp(-depth_along(start, way, width, 5.0)));
 }
 
-// FAR where the floor doesn't show. From below it never does, or it would hide the model.
+// How far the floor is along a ray, or FAR if it doesn't show. From below it never does, or it
+// would hide the model.
 fn floor_distance(ray: PicoVDBRay) -> f32 {
     let distance = (view.floor - ray.origin.y) / ray.direction.y;
     return select(FAR, distance, ray.direction.y < 0.0 && distance > 0.0 && distance < FAR);
 }
 
-// Black, then red, yellow and white at 128 steps.
+// The picture of SHOW_STEPS: black, then red, yellow and white at 128 steps.
 fn color_of_steps() -> vec3f {
     return clamp(f32(steps) / 128.0 * 3.0 - vec3f(0.0, 1.0, 2.0), vec3f(0.0), vec3f(1.0));
 }
@@ -271,6 +273,7 @@ fn next_ray() -> PicoVDBRay {
     return PicoVDBRay(view.eye, 0.0, normalize(view.forward + at.x * view.right - at.y * view.up), FAR, 0.0, view.spread);
 }
 
+// Adds light to the pixel. While something moves, it takes the place of what was there.
 fn add_sample(light: vec3f) {
     let index = pixel.y * view.size.x + pixel.x;
     sums[index] = select(sums[index], vec4f(0.0), IS_MOVING) + vec4f(light, 1.0);

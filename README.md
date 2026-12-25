@@ -141,8 +141,9 @@ zig build
 # A NanoVDB file of a surface or of fog. The type is u8, u16, f16, or f32, the default.
 ./zig-out/bin/picovdb convert --type u8 bunny.nvdb bunny.pvdb
 
-# A sequence, with a NanoVDB file for each frame. Coarser levels only help from far away.
-# --grids picks the grids to take from each file.
+# A sequence. Each NanoVDB file is a frame, in the order given. A shell sorts them by name, so number
+# them with leading zeros. --grids picks the grids to take from each file.
+# --levels 0 adds no coarser levels, as they only help from far away.
 ./zig-out/bin/picovdb convert --type u8 --levels 0 --grids density,flame fire.*.nvdb fire.pvdb
 
 # An STL mesh. A voxel is 0.05 units of the mesh wide. The rotation turns z-up into y-up.
@@ -228,10 +229,10 @@ it gets per voxel. They pick the level. If both are 0, the ray reads the full re
 
 ### Draw fog
 
-Fog has no surface to hit. A ray adds up the densities on its way instead. It goes from one node of
-8³ voxels to the next, and leaps over empty space. In a node it takes about one sample for each voxel.
-A shader that draws only fog doesn't read `picovdb_lowers` and `picovdb_leaves`. With the layout
-`auto`, leave them out of the bind group.
+Fog has no surface to hit. A ray adds up the densities on its way instead. It goes from leaf to leaf
+and leaps over empty space. In a leaf it takes about one sample for each voxel. A shader that draws
+only fog doesn't read `picovdb_lowers` and `picovdb_leaves`. If its pipeline has the layout `auto`,
+leave them out of the bind group.
 
 ```wgsl
 // Fog in front of a color. End the ray at the surface that has the color.
@@ -240,7 +241,7 @@ fn fog_over(color: vec3f, ray: PicoVDBRay) -> vec3f {
 	var light = vec3f(0.0);
 	var passed = 1.0; // how much of the color gets through
 	while (passed > 0.01 && picovdbFogNext(&fog)) {
-		// No samples in empty space, and only one in a node with the same density all over.
+		// No samples in empty space, and only one in a slot with the same density all over.
 		for (var i = 0u; i < fog.sample_count; i++) {
 			let density = picovdbFogDensity(&fog, fog.start + (f32(i) + 0.5) * fog.step_size);
 			let through = exp(-density * fog.step_size * EXTINCTION);
@@ -292,7 +293,7 @@ stream its models into 16 MB.
 ### Play a sequence
 
 A sequence is a `.pvdb` file with many frames. Each frame can hold any volumes: solids, with or
-without paint, and fog. `PicoVDBSequence` loads the frames ahead of time and shows one at a time:
+without paint, and fog. `PicoVDBSequence` shows one frame at a time and loads the next ones ahead:
 
 ```ts
 import { PicoVDBSequence } from '@emcfarlane/picovdb/sequence';
@@ -321,8 +322,8 @@ A new frame starts at each grid that has the name of the first grid. For example
 grids `density`, `flame`, `density`, and `flame` has two frames. To make a sequence, give
 [`picovdb convert`](#convert-a-model) one NanoVDB file for each frame.
 
-The viewer has an example of fire. [`viewer/fire.wgsl`](viewer/fire.wgsl) draws its smoke, and flames
-that light it.
+The viewer has an example of fire. [`viewer/fire.wgsl`](viewer/fire.wgsl) draws its smoke, and the
+flames that light it.
 
 ## Modelling
 

@@ -82,14 +82,14 @@ fn printUsage() void {
     std.debug.print("\nCommands:\n", .{});
     std.debug.print("  convert [--type <type>] [--levels <n>] [--grids <name>,...] <src>.nvdb... <dst>.pvdb\n", .{});
     std.debug.print("                                                   Convert NanoVDB files to one PicoVDB file\n", .{});
-    std.debug.print("                                                   (several files are the frames of a sequence)\n", .{});
+    std.debug.print("                                                   (several files make a sequence, with a frame for each in the order given)\n", .{});
     std.debug.print("  mesh --voxel <size> [--width <hw>] [--rotate-x|y|z <deg>]... [--type <type>] [--levels <n>] <src>.stl <dst>.pvdb\n", .{});
     std.debug.print("                                                   Voxelize an STL mesh to a PicoVDB level set\n", .{});
     std.debug.print("                                                   (rotations apply in command-line order)\n", .{});
     std.debug.print("  levels [--levels <n>] <src>.pvdb <dst>.pvdb      Add coarser levels to the grids that have none\n", .{});
     std.debug.print("\nThe type is how values are stored: " ++ FORMATS ++ ". The default is f32.\n", .{});
     std.debug.print("Levels is how many coarser versions of each grid to add at most, each at half the resolution\nof the one before. The default is to add them until one is at most 128 voxels across.\n", .{});
-    std.debug.print("Grids is which grids to take from each source, in this order. The default is all of them.\n", .{});
+    std.debug.print("Grids is which grids to take from each source, by name and in the order given. The default is all of them.\nThe first one starts a frame, so it must have the same name in each source.\n", .{});
 }
 
 /// The two positional <src> <dst> arguments, checked for their extensions.
@@ -167,7 +167,8 @@ fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []cons
         } else {
             for (grids) |grid| convertGrid(allocator, grid, &file, format) catch |err| failGrid(src_path, grid.name, err);
         }
-        // A frame starts at each grid with the name of the first one.
+        // A frame starts at each grid with the name of the first one in the file. framesOf in
+        // ts/sequence.ts has the same rule.
         if (!std.mem.eql(u8, file.names.items[first], file.names.items[0])) {
             fatal("'{s}' starts with grid '{s}', but the first source with '{s}'. All must start with the same one", .{ src_path, file.names.items[first], file.names.items[0] });
         }
@@ -176,9 +177,11 @@ fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []cons
     try writeFile(io, allocator, dst_path, &file);
 }
 
+/// Ends the program with an error that names the grid, and with a hint if there is one.
 fn failGrid(src_path: []const u8, name: []const u8, err: anyerror) noreturn {
     const hint = switch (err) {
         error.UnsupportedGridType => ". Only float grids can be converted, and --grids can leave this one out",
+        error.MissingValueRange => ". The source doesn't say how dense its fog gets, which u8 and u16 need. Use --type f16 or f32",
         error.GridTooLarge => ". A file has room for 2^32 values in all of its grids together",
         else => "",
     };
@@ -323,7 +326,7 @@ fn writeFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, file: *
     std.debug.print("Wrote '{s}', {} bytes\n", .{ path, bytes.len });
 }
 
-/// A grid of a NanoVDB file. Both slices point into the file.
+/// A grid of a NanoVDB file. Both slices point into the bytes of the file, so free those last.
 const NanoGrid = struct { name: []const u8, bytes: []const u8 };
 
 /// The one grid with a name. Null if there is none, or more than one.
@@ -337,7 +340,7 @@ fn findGrid(grids: []const NanoGrid, name: []const u8) ?NanoGrid {
     return found;
 }
 
-/// Lists every grid of a NanoVDB file.
+/// Lists every grid of a NanoVDB file. The caller frees the list. It is an error if there are none.
 fn listGrids(allocator: std.mem.Allocator, buffer: []const u8) ![]NanoGrid {
     var grids: std.ArrayList(NanoGrid) = .empty;
     defer grids.deinit(allocator);
@@ -370,7 +373,8 @@ fn listGrids(allocator: std.mem.Allocator, buffer: []const u8) ![]NanoGrid {
     return grids.toOwnedSlice(allocator);
 }
 
-/// Appends the grid at an offset, and returns its size in the file.
+/// Appends the grid at an offset, and returns its size in the file. Without a name, it gets the one
+/// that is in the grid itself.
 fn appendGrid(allocator: std.mem.Allocator, buffer: []const u8, offset: usize, name: ?[]const u8, grids: *std.ArrayList(NanoGrid)) !usize {
     const header = try readStruct(c.pnanovdb_grid_t, buffer, offset);
     if (header.magic != c.PNANOVDB_MAGIC_GRID) return error.InvalidGridMagic;
@@ -389,7 +393,7 @@ fn readStruct(comptime T: type, buffer: []const u8, offset: usize) !T {
     return std.mem.bytesToValue(T, buffer[offset..][0..@sizeOf(T)]);
 }
 
-/// Adds a grid of a NanoVDB file.
+/// Converts a grid of a NanoVDB file, and adds it to `file`. It has to be a grid of floats.
 fn convertGrid(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.File, format: picovdb.Format) !void {
     const header = try readStruct(c.pnanovdb_grid_t, source.bytes, 0);
     if (header.grid_type != c.PNANOVDB_GRID_TYPE_FLOAT) return error.UnsupportedGridType;
@@ -415,8 +419,8 @@ fn convertGrid(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.Fi
         // An integer format needs to know the densest voxel.
         if ((format == .u8 or format == .u16) and header.flags & c.PNANOVDB_GRID_FLAGS_HAS_MIN_MAX == 0) return error.MissingValueRange;
         const densest = c.pnanovdb_read_float(buf, c.pnanovdb_root_get_max_address(GRID_TYPE, buf, root));
-        // Fog of only zeros gets a tiny range, or it would seem to be the densest of a sequence.
-        // There is no fog outside, also if the background says so. It would go on forever.
+        // Fog of only zeros gets a tiny range. With a range up to 1, it could seem to be the densest
+        // frame of a sequence. The background is ignored, as fog outside of the tree has no end.
         break :fog .init(.density, format, 0, if (densest > 0) densest else 1e-6, 0, 1);
     } else .distance(format, c.pnanovdb_read_float(buf, c.pnanovdb_root_get_background_address(GRID_TYPE, buf, root)) / unit);
 

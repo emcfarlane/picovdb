@@ -7,11 +7,11 @@ import { PicoVDBSequence, framesOf } from './sequence.ts';
 
 const gpu = wasm && (await hasWebGPU());
 
-/** Fog in a ball that is over the corner of 8 regions, or no fog at all. */
+/** A ball of fog around [x, 1, 2], next to the corner of 8 regions. A radius of 0 is no fog at all. */
 type Ball = { r: number; x?: number; maxDensity?: number };
 const ball = async (name: string, { r, x = 0, maxDensity }: Ball, scale = 1) => asFog(await makeFile((model) => r > 0 && model.union(sphere([x / scale, 1 / scale, 2 / scale], r / scale)), 'u16', name), maxDensity);
 
-/** The fog on a ray that passes the middle of a ball at a distance. In a coarser level, the edge is as many of its voxels wide. */
+/** The fog on a ray that passes the middle of a ball at a distance. The edge of the ball is 6 voxels wide, in a coarser level 6 of its larger ones. */
 function depthOf({ r, maxDensity = 1 }: Ball, away: number, scale: number): number {
   let sum = 0;
   for (let t = -60; t < 60 && r > 0; t += 0.01) sum += Math.min(Math.max(0.5 - (Math.hypot(t, away) - r) / scale / 6, 0), 1) * 0.01;
@@ -65,7 +65,7 @@ test.skipIf(!wasm)('some grids of a file are read as if they were alone', async 
 
 test.skipIf(!gpu)('shaders find each frame and its coarser levels in the same buffers and textures', async () => {
   const device = await requestDevice();
-  // The second one has no fog, and the third no flame. The last is larger than all before.
+  // The second frame has only empty grids, and the third has no grid named flame. The last is larger than all before.
   const frames: Ball[][] = [[{ r: 10 }, { r: 12, x: 20, maxDensity: 0.5 }], [{ r: 0 }, { r: 0, maxDensity: 0.5 }], [{ r: 12, x: -3 }], [{ r: 22, x: 5 }, { r: 11, maxDensity: 0.25 }]];
   const files = await Promise.all([1, 2].flatMap((scale) => frames.flatMap((balls) => balls.map((part, i) => ball(['density', 'flame'][i], part, scale)))));
   const file = files.reduce(joinFiles);
@@ -85,7 +85,7 @@ test.skipIf(!gpu)('shaders find each frame and its coarser levels in the same bu
 test.skipIf(!gpu)('rays do not look for anything in a grid without voxels', async () => {
   const device = await requestDevice();
   const file = joinFiles(await makeFile(() => {}), await makeFile((model) => model.union(sphere([0, 1, 2], 9))));
-  // The converter writes such a box, as it adds nothing to the one around several grids.
+  // The converter gives such a grid a box that is inside out, as that adds nothing to the box around several grids.
   const [least, largest] = [-(2 ** 31), 2 ** 31 - 1];
   Object.assign(file.grids[0], { boundsMin: [largest, largest, largest], boundsMax: [least, least, least] });
   const { buffers, textures } = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB(file)));
@@ -146,7 +146,7 @@ test.skipIf(!gpu)('frames are loaded ahead, and again after an error', async () 
   expect(sequence.show(5)).toBe(false); // it was not among the next ones
   expect(takeAsked()).toEqual([5]);
   await until(() => sequence.show(5));
-  expect(takeAsked()).toEqual([]); // the next ones are 0 and 1, which stay in memory
+  expect(takeAsked()).toEqual([]); // the next ones are 0 and 1, and their part of the file is still in memory
   await expectFrame(sequence, [balls[5]]);
 
   isBroken = true;
@@ -168,7 +168,7 @@ test.skipIf(!gpu)('frames are loaded ahead, and again after an error', async () 
     await expectFrame(sequence, [balls[i % 6]]);
   }
   expect(takeAsked()).toEqual([]);
-  expect(sequence.show(3)).toBe(false); // it is no longer next, so it left the memory
+  expect(sequence.show(3)).toBe(false); // it isn't among the next ones, so it has to be decoded again
   sequence.destroy();
 });
 
@@ -188,7 +188,7 @@ test.skipIf(!gpu)('a sequence without anything in it, or without memory for it, 
   await expect(open({ r: 20 })).rejects.toThrow('over the 20000 byte');
   expect(created).toHaveBeenCalled();
   expect(destroyed).toHaveBeenCalledTimes(created.mock.calls.length);
-  // The scope on top is the one from above again.
+  // It closed its error scopes, so the one from above is on top again.
   device.createBuffer({ size: 4, usage: 0 });
   expect(await device.popErrorScope()).toBeInstanceOf(GPUValidationError);
 });
