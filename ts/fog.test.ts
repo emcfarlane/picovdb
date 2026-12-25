@@ -18,7 +18,7 @@ const SCALES = [1, 2, 4];
 const balls: PicoVDBFile[] = [];
 const makeBall = (scale: number, format?: Format) => makeFile((model) => model.union(sphere(C.map((v) => v / scale) as P, R / scale)), format, 'ball');
 if (gpu) for (const scale of SCALES) balls.push(await makeBall(scale));
-/** How far the fog on a ray through all of the ball may be off, in voxels with density 1. Samples have 8 bits, and are up to a voxel apart. */
+/** How far the fog along a ray may be off, in voxels with density 1. Samples have 8 bits and are up to a voxel apart. */
 const TOLERANCE = 0.03;
 const fogFile = () => asFog(joinLevels(balls));
 
@@ -95,7 +95,7 @@ test.skipIf(!gpu)('fog adds up to the integral of its density, in every format',
   const expected = rays.map((ray) => integral(ray, ray.tmin, ray.tmax));
   expect(expected.filter((v) => v > 10).length).toBeGreaterThan(200);
   expect(expected.filter((v) => v === 0).length).toBeGreaterThan(0);
-  // Fog can be in any unit, so its densities may be tiny or huge. 0.8 times a power of 2 is exact in a sample, as 204 / 255.
+  // Fog can be in any unit, so densities may be tiny or huge. A sample holds 0.8 times a power of 2 exactly, as 204 / 255.
   for (const [format, maxDensity] of [['u8', 1], ['u16', 0.8 * 2 ** -80], ['f16', 0.8 * 2 ** 66], ['f32', 1]] as const) {
     const file = await decodePicoVDB(await encodePicoVDB(asFog(await makeBall(1, format), maxDensity)));
     const marches = await marchRays(device, ...upload(device, file), rays);

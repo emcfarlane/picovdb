@@ -163,9 +163,9 @@ test('it draws all the time to measure, until it is told not to', async () => {
 
 // --- The player ---
 
-/** A player of 10 frames, on a screen that refreshes every 16 ms. All frames are loaded but those in missing. seen has those that showed. */
+/** A player of 10 frames, on a screen that refreshes every 16 ms. The frames in `missing` aren't loaded. `seen` lists the frames that showed. */
 function fakePlayer() {
-  fakeLoop(1); // the browser
+  fakeLoop(1); // fakes the browser
   globalThis.cancelAnimationFrame = clearTimeout;
   const missing = new Set<number>();
   const seen: number[] = [];
@@ -176,7 +176,7 @@ function fakePlayer() {
 test('a sequence plays 30 frames a second, again and again', async () => {
   const { player, seen } = fakePlayer();
   player.play();
-  player.play(); // once is enough
+  player.play(); // does nothing
   await pass(1000);
   expect(Math.abs(seen.length - 30)).toBeLessThanOrEqual(1);
   seen.forEach((frame, i) => expect(frame).toBe((i + 1) % 10));
@@ -197,7 +197,7 @@ test('it waits for a frame that is not loaded, and leaves none out', async () =>
   missing.clear();
   await pass(100);
   expect(seen.slice(0, 5)).toEqual([1, 2, 3, 4, 5]);
-  expect(seen.length).toBeLessThan(8); // it doesn't hurry to catch up
+  expect(seen.length).toBeLessThan(8); // it doesn't catch up
 });
 
 test('a frame that was asked for shows as soon as it is loaded', async () => {
@@ -207,7 +207,7 @@ test('a frame that was asked for shows as soon as it is loaded', async () => {
   player.seek(7);
   expect(player.isPlaying).toBe(false);
   expect(player.frame).toBe(7);
-  player.loaded(); // another one
+  player.loaded(); // another frame
   expect(seen).toEqual([]);
   missing.delete(7);
   player.loaded();
@@ -215,7 +215,7 @@ test('a frame that was asked for shows as soon as it is loaded', async () => {
   player.loaded();
   expect(seen).toEqual([7]); // once
 
-  // It goes on from a frame that isn't there yet.
+  // It plays on from a frame that isn't loaded yet.
   player.seek(8);
   player.play();
   await pass(100);
@@ -345,7 +345,7 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a fire lights the smoke and the floo
     expect(at(...sky)).toEqual(dark(...sky));
   }
   expect(dark(...flames)[0]).toBeLessThan(60);
-  // The same picture, but for what the noise changes.
+  // Both pictures are the same, except for noise.
   for (const [x, y] of [flames, under, above, floor]) still(x, y).forEach((v, i) => expect(Math.abs(v - moving(x, y)[i])).toBeLessThan(16));
   drawing.destroy!();
   sequence.destroy();

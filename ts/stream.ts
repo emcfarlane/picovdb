@@ -34,10 +34,9 @@ export interface View {
 export interface StreamOptions {
   /**
    * Bytes of GPU memory for the leaves, their values, and the textures, which are nearly all
-   * that a file takes. The default is 256 MB. The coarsest level of every grid has to fit, or
-   * `open` throws. The textures are rounded up to whole rows and slices, and need a buffer to
-   * make them with. That is up to 21 MB on top of the budget, and more if it has room for over
-   * 16,384 regions.
+   * that a file takes. The default is 256 MB. `open` throws if the coarsest level of every grid
+   * doesn't fit. The total can be up to 21 MB over the budget, as textures have whole rows and
+   * slices, and need a buffer to make them with. With room for over 16,384 regions it can be more.
    */
   budget?: number;
   /** Options for the requests to a URL. */
@@ -103,9 +102,8 @@ export class Pool {
 }
 
 /**
- * What a region needs room for, and how many bytes one of each takes. A leaf counts with its brick.
- * Words hold values and colors. A page holds the leaps of a region. gpu/textures.ts explains leaps
- * and bricks.
+ * What a region needs room for, and the bytes of each. A leaf includes its brick, words hold values
+ * and colors, and a page holds the leaps of a region. See gpu/textures.ts for leaps and bricks.
  */
 const ITEM_BYTES = { leaves: LEAF_U32 * 4 + BRICK_BYTES, words: 4, pages: PAGE_BYTES };
 type PoolName = keyof typeof ITEM_BYTES;
@@ -242,9 +240,9 @@ export class PicoVDBStream {
     const lowers = new Uint32Array(reader.regions.length * LOWER_U32);
     reader.regions.forEach((region, i) => lowers.set(unloadedLower(region), i * LOWER_U32));
 
-    // Split the budget as the file needs it, and take no more than that. Coarse levels load first,
-    // and each of their regions takes a page, even for a few leaves. So they get all that they need.
-    // The first level that is too large for the rest gets the same share of leaves, words, and pages.
+    // Split the budget level by level, the coarsest first, as it loads first. One split for the
+    // whole file would run out of pages, as a region takes one even for a few leaves. The first
+    // level that doesn't fit gets the same share of its leaves, words, and pages.
     let room = options.budget ?? 256 << 20;
     const capacity = mapPools(() => 0);
     for (const scale of [...new Set(this.entries.map((entry) => entry.scale))].sort((a, b) => b - a)) {

@@ -1,9 +1,8 @@
-// Makes the textures that picovdbWalk and picovdbFogNext go through, region by region. It goes
+// Makes the textures that picovdbWalk and picovdbFogNext read, region by region. This file goes
 // after wgsl/picovdb.wgsl, which says above PICOVDB_LEAP_LEAF what a texel means.
 //
-// PicoVDBTextures in ts/gpu/textures.ts runs the entry points: makeLeaps first, then makeBricks for
-// distances and makeFogBricks for fog. wgsl/store_bricks.wgsl has another way to make the bricks of
-// distances, for native apps.
+// PicoVDBTextures in ts/gpu/textures.ts runs makeLeaps first, then makeBricks for distances and
+// makeFogBricks for fog. Native apps can make the bricks of distances with wgsl/store_bricks.wgsl.
 
 @group(0) @binding(9) var<storage> jobs: array<vec4u>;
 @group(0) @binding(10) var leaps: texture_storage_3d<r32uint, write>;
@@ -14,10 +13,10 @@
 // How many slots a leap can cross, as in picovdbLeapSize.
 const LEAP_SIZES = array(1u, 2u, 3u, 4u, 6u, 8u, 12u, 16u);
 
-// A ray can leap over a cube of slots without a surface or fog. The ray's own slot is at one
-// corner of it, and which one depends on the octant of its direction. For each octant,
-// the cubes start one slot wide and get wider size by size. In the first three arrays,
-// a word is a row: a bit for each of the 16 slots along z at one x and y.
+// A ray can leap over a cube of slots without a surface or fog. The octant of its direction
+// decides at which corner of the cube its own slot is. For each octant, the cubes start one slot
+// wide and grow size by size. In the first three arrays, the word at [x][y] has a bit for each of
+// the 16 slots along z.
 var<workgroup> full: array<array<atomic<u32>, 16>, 16>; // slots with a surface or fog
 var<workgroup> free: array<array<u32, 16>, 16>; // slots whose cube has neither
 var<workgroup> wider: array<array<u32, 16>, 16>; // the same for the next size
@@ -39,7 +38,7 @@ fn widenCubes(x: u32, y: u32, by: u32, octant: u32) -> u32 {
 
 @compute @workgroup_size(64)
 fn makeLeaps(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) local: u32) {
-    // The lower node, its page, the grid, and the half.
+    // A job is the lower node, its page, the grid, and the half.
     let index = (group.y * 65535u) + group.x;
     if (index >= arrayLength(&jobs)) { return; } // the last row has more workgroups than jobs
     let job = jobs[index];
@@ -133,7 +132,7 @@ fn makeBricks(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_ind
     var words: array<u32, 9>;
     for (var i = 0u; i < 4u; i++) {
         let leaf = job.x + i;
-        // Leaves of other regions get samples too, which aren't copied.
+        // The 4 leaves can reach into other regions, whose samples aren't copied, or past the end.
         if (leaf >= arrayLength(&picovdb_leaves)) { continue; }
         var acc: PicoVDBReadAccessor;
         picovdbReadAccessorInitLeaf(&acc, job.w, leaf);
@@ -145,8 +144,8 @@ fn makeBricks(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_ind
     storeSamples(job.y, job.z, y, z, words);
 }
 
-// Writes a row of 9 samples for each of 4 bricks. row and place are those of the job, and y and z
-// say which row of the bricks it is.
+// Writes a row of 9 samples for each of 4 bricks. row and place come from the job, and y and z are
+// the row of samples in each brick.
 fn storeSamples(row: u32, place: u32, y: u32, z: u32, words: array<u32, 9>) {
     let start = (row * BRICK_ROW_WORDS) + (((z * 9u) + y) * ROW_WORDS) + (place * 9u);
     for (var i = 0u; i < 9u; i++) { samples[start + i] = words[i]; }
@@ -159,7 +158,7 @@ var<workgroup> tops: array<atomic<u32>, 4>; // the bits of the largest density o
 @compute @workgroup_size(81)
 fn makeFogBricks(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) local: u32) {
     // A job is two entries. The first is as for makeBricks. The second has a bit for each of the 4
-    // leaves that is in the region of the job, and the page of that region.
+    // leaves, set if it is in the region of the job, and the page of that region.
     let job = jobs[group.x * 2u];
     let region = jobs[(group.x * 2u) + 1u];
     let grid = job.w;
@@ -175,7 +174,7 @@ fn makeFogBricks(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_
         for (var x = 0u; x < 9u; x++) {
             let at = vec3i(vec3u(x, y, z));
             var value = picovdbGetValue(grid, picovdbReadAccessorPeek(&acc, origin + at));
-            // The next region isn't loaded. The fog goes on as in the last voxel.
+            // The next region isn't loaded. Repeat the last voxel of this one.
             if (value == PICOVDB_UNKNOWN) { value = picovdbGetValue(grid, picovdbReadAccessorPeek(&acc, origin + min(at, vec3i(7)))); }
             value = max(value, 0.0);
             densities[(i * 9u) + x] = value;

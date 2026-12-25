@@ -1,14 +1,14 @@
-// Draws fire and smoke at night, as an example of a march through two fog grids at once. The first
-// grid of a frame is smoke, and the second is flames. This file goes after scene.wgsl, and uses its
-// bindings, constants and functions.
+// Draws fire and smoke at night, as an example of a march through two fog grids at once. Grid 0 is
+// the smoke, and grid 1 the flames. This file goes after scene.wgsl, and uses its bindings,
+// constants and functions.
 //
 // Flames light the smoke and the floor. Three kernels work out that light first, in cells of 4^3
 // voxels:
 //
-// - make_cells finds the light that the flames in each cell give off, and how thick its smoke is.
-// - make_lights divides the box around the fire into blocks of cells, and makes a light of each.
-// - make_incoming_light adds up what comes to each cell from these lights and from the moon,
-//   through the smoke on the way.
+// - make_cells finds the light that each cell gives off, and how thick its smoke is.
+// - make_lights makes one light of the flames in each block of cells.
+// - make_incoming_light adds up what comes to each cell from these lights and the moon, through the
+//   smoke on the way.
 //
 // The rays of the camera then march through smoke and flames, and look up the light in the cells.
 
@@ -16,7 +16,7 @@ struct Volume {
     origin: vec3f, // the corner of the box around all frames, half a voxel before its first voxel
     glow: f32, // the light of the hottest flame per voxel, before black_body gives it a color
     size: vec3f, // of the box, in voxels
-    flame_scale: f32, // 1 divided by the largest value of a flame in any frame
+    flame_scale: f32, // 1 divided by largestValues[1] of the sequence, which is 1 for f16 and f32
 }
 
 // The flames of a block as one light.
@@ -39,8 +39,8 @@ struct Light {
 @group(2) @binding(6) var new_incoming_light: texture_storage_3d<rgba16float, write>;
 
 const CELL = 4.0; // voxels along each side
-// How many blocks there are along each side of the box. After their lights come those of blocks
-// that are twice as wide, which are enough for the floor.
+// How many blocks there are along each side of the box. After the lights of these blocks come
+// COARSE_LIGHTS for blocks twice as wide, which are enough for the floor.
 const LIGHT_GRID = vec3u(4u, 8u, 4u);
 const LIGHTS = 128u;
 const COARSE_LIGHTS = 16u;
@@ -54,8 +54,8 @@ fn black_body(kelvin: f32) -> vec3f {
     return vec3f(1.66e5, 3.87e5, 7.58e5) / (exp(vec3f(22838.0, 27045.0, 30942.0) / kelvin) - 1.0);
 }
 
-// A march through smoke and flames at once. It works like PicoVDBFog in the library, which goes
-// through one grid part by part. Here a part ends where that of either grid ends.
+// A march through smoke and flames at once. It works like PicoVDBFog in the library, but a part
+// ends where that of either grid ends.
 struct Fire {
     start: f32,
     end: f32,
@@ -76,7 +76,7 @@ fn fire_start(ray: PicoVDBRay) -> Fire {
     return fire;
 }
 
-// Goes on to the next part of the ray. False at its end, once neither grid has more.
+// Goes on to the next part of the ray. Returns false once neither grid has more.
 fn fire_next(fire: ptr<function, Fire>) -> bool {
     let start = (*fire).end;
     if ((*fire).smoke.end <= start) {
@@ -104,7 +104,7 @@ fn fire_next(fire: ptr<function, Fire>) -> bool {
     return end < NEVER;
 }
 
-// The light that the fire gives off at t, and in alpha what its smoke stops. Both are per voxel.
+// The light that the fire gives off at t, and in alpha how much its smoke stops, both per voxel.
 fn fire_at(fire: ptr<function, Fire>, t: f32) -> vec4f {
     var smoke = (*fire).smoke;
     var flame = (*fire).flame;
@@ -153,8 +153,8 @@ fn make_lights(@builtin(workgroup_id) group: vec3u) {
     new_lights[group.x] = Light(color * CELL * CELL * CELL, max(place.w - dot(place.xyz, place.xyz), 0.0) + CELL * CELL, place.xyz);
 }
 
-// How much smoke is between two points, from a few samples: exp(-smoke) of the light gets through.
-// Both points are in voxels from the corner of the box.
+// How much smoke is between two points, from count samples. exp(-smoke) of the light gets through.
+// The points are in voxels from the corner of the box.
 fn smoke_between(start: vec3f, end: vec3f, count: i32) -> f32 {
     var sum = 0.0;
     for (var i = 0; i < count; i++) {
@@ -183,7 +183,7 @@ fn make_incoming_light(@builtin(global_invocation_id) id: vec3u) {
     textureStore(new_incoming_light, id, vec4f(light, 1.0));
 }
 
-// The light along a ray up to a distance, and in alpha how much of what is behind gets through.
+// The light along a ray up to a distance, and in alpha how much light from behind gets through.
 fn fire_before(ray: PicoVDBRay, distance: f32) -> vec4f {
     var fire = fire_start(PicoVDBRay(ray.origin, ray.tmin, ray.direction, distance, ray.width, ray.spread));
     var light = vec3f(0.0);
@@ -196,8 +196,8 @@ fn fire_before(ray: PicoVDBRay, distance: f32) -> vec4f {
             let place = ray.origin + ray.direction * t - volume.origin;
             let added = voxel.rgb + voxel.a * SMOKE * textureSampleLevel(incoming_light, picovdb_sampler, place / volume.size, 0.0).rgb;
             let after = exp(-voxel.a * fire.step_size);
-            // The exact sum over a step with the same smoke all along. With hardly any, it is the
-            // length of the step, as the division would lose its digits or be by 0.
+            // The exact sum over a step of even smoke. With hardly any smoke it is the length of
+            // the step, as the division would lose its digits or be by 0.
             light += through * added * select((1.0 - after) / voxel.a, fire.step_size, voxel.a * fire.step_size < 1e-3);
             through *= after;
         }
@@ -206,8 +206,8 @@ fn fire_before(ray: PicoVDBRay, distance: f32) -> vec4f {
     return vec4f(light, through);
 }
 
-// The floor in the light of the fire. The position is in voxels from the corner of the box. Smoke
-// doesn't shade the floor.
+// The floor in the light of the fire, without shadows of the smoke. The position is in voxels from
+// the corner of the box.
 fn floor_light(position: vec3f) -> vec3f {
     var light = vec3f(0.0);
     for (var i = LIGHTS; i < LIGHTS + COARSE_LIGHTS; i++) {

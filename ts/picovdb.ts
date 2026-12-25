@@ -28,7 +28,7 @@ export const NONE = 0xffffffff;
 export const VALUES_START = 8;
 
 const FORMAT_SIZE: Record<gpu.Format, number> = { u8: 1, u16: 2, f16: 2, f32: 4 };
-/** The stored value that stands for the max of a channel: the largest one of an integer format, and 1 for floats. */
+/** The stored value that stands for the max of a channel: the largest integer of the format, or 1 for floats. */
 export const FORMAT_MAX: Record<gpu.Format, number> = { u8: 255, u16: 65535, f16: 1, f32: 1 };
 
 export type { Format, Kind } from './gen/gpu.ts';
@@ -132,9 +132,9 @@ function readSpans(read: ReadRange, spans: Span[]): Promise<Uint8Array<ArrayBuff
 }
 
 /**
- * Reads only the head of a file, to see what is in it before you open it. The head has the name
- * and the levels of each grid, and says where everything else is. Throws when the file isn't a
- * PicoVDB file, has another version, or ends before the head does.
+ * Reads the head of a file: the name and the levels of each grid, and where everything else is. Use
+ * it to see what is in a file before you open it. Throws if the file isn't a PicoVDB file, has
+ * another version, or ends before the head does.
  */
 export async function readHead(read: ReadRange): Promise<pvdb.Head> {
   let bytes = await read(0, FIRST_READ);
@@ -185,9 +185,9 @@ export interface Region {
 }
 
 /**
- * Where a region is in the arrays, as indices: its upper and lower node, and its first leaf, value,
- * and surface voxel. A value index counts values of the grid's format from the start of `values`.
- * A surface voxel index counts from the `colors` of the grid.
+ * Where a region is in the arrays: the indices of its upper and lower node, and of its first leaf,
+ * value, and surface voxel. `value` counts values of the grid's format from the start of `values`.
+ * `surface` counts from the `colors` of the grid.
  */
 export interface Place {
   upper: number;
@@ -296,7 +296,7 @@ export class PicoVDBReader {
     return this.channels[grid].color !== null;
   }
 
-  /** Writes an upper node, and the values of its constant slots. The place is that of its first lower node and value. */
+  /** Writes an upper node, and the values of its constant slots. `lower` and `value` are the indices of its first lower node and value. */
   putUpper(index: number, { lower, value }: Pick<Place, 'lower' | 'value'>, node: Uint32Array, values: Uint8Array): void {
     const { grid, block, constants } = this.uppers[index];
     putNode(node, 0, [lower, 0, value, 0], block.masks, 0, UPPER_WORDS);
@@ -341,9 +341,9 @@ export class PicoVDBReader {
   }
 
   /**
-   * The size in bytes of each array that readGrids makes of the same grids. It fetches nothing, so
-   * you can make the buffers first. The order is that of the bindings: grids, roots, uppers,
-   * lowers, leaves, and values.
+   * Returns the bytes of each array that `readGrids` makes of these grids, in the order of the
+   * bindings: grids, roots, uppers, lowers, leaves, and values. It fetches nothing, so you can make
+   * the buffers first.
    */
   arraySizes(indices: number[]): number[] {
     const { grids, uppers, lowers, leaves, values } = this.place(indices);
@@ -351,11 +351,11 @@ export class PicoVDBReader {
   }
 
   /**
-   * Gives everything in some grids its place in the arrays, in depth first order: the constants of
-   * a node, then its children. Also says how many leaves there are, and bytes of values.
+   * Works out where everything in some grids goes in the arrays. The order is depth first: the
+   * constants of a node, then its children. Also counts the leaves, and the bytes of values.
    */
   private place(indices: number[]) {
-    // Without its coarser level among them, a grid is the last of its levels: -1 becomes NONE.
+    // A grid whose coarser level isn't in the list has none: -1 becomes NONE.
     const grids = indices.map((index) => (index < 0 ? { ...this.grids[0], ...EMPTY } : { ...this.grids[index], coarser: indices.indexOf(this.grids[index].coarser) >>> 0 }));
     const uppers: { index: number; lower: number; value: number }[] = [];
     const lowers: (Place & { index: number })[] = [];
@@ -392,9 +392,9 @@ export class PicoVDBReader {
 
   /**
    * Reads some of the grids, such as those of one frame. The indices are those of `grids`, and the
-   * result has the grids in the same order. Give those at full resolution first, and then the
-   * coarser levels that you want. An index of -1 makes a grid without voxels and without a name.
-   * Its kind and its outside value are those of the first grid of the file.
+   * result keeps their order. List the grids at full resolution first, then the coarser levels that
+   * you want. An index of -1 makes a grid without voxels or a name, with the kind and outside value
+   * of the first grid of the file.
    */
   async readGrids(indices: number[]): Promise<PicoVDBFile> {
     const { grids, uppers, lowers, leaves, values } = this.place(indices);

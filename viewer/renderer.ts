@@ -1,6 +1,6 @@
-// Draws grids with scene.wgsl, or with another Drawing, such as that of fire.ts. The light of each
-// pixel adds up in a buffer: one sample without noise while something moves, or many samples when
-// nothing does.
+// Draws grids with scene.wgsl, or with another Drawing such as that of fire.ts. The light of each
+// pixel adds up in a buffer: one sample without noise while something moves, or many when nothing
+// does.
 
 import type { PicoVDBTextures } from '../ts/gpu/textures.ts';
 import { picovdbWgsl } from '../ts/shaders.ts';
@@ -35,23 +35,23 @@ export interface View {
   grids: [number, number];
 }
 
-/** How grids are drawn: compute pipelines that add light to the sums of the pixels, as draw in scene.wgsl does. Their workgroups have 8 × 8 pixels. */
+/** How grids are drawn: compute pipelines that add light to each pixel, as `draw` in scene.wgsl does. Their workgroups have 8 × 8 pixels. */
 export interface Drawing {
-  /** For a frame while something moves, and to add a sample to a still picture. Groups 0 and 1 have Renderer.layouts. */
+  /** For a frame while something moves, and for a sample of a still picture. Groups 0 and 1 have Renderer.layouts. */
   moving: GPUComputePipeline;
   still: GPUComputePipeline;
   /** Group 2, for what else they read. */
   group?: GPUBindGroup;
   /**
-   * Runs kernels in the same pass before the moving pipeline, with groups 0 and 1 set. The still one
-   * uses their results from the last moving frame. Their time counts as part of the first section.
+   * Runs kernels in the same pass before `moving`, with groups 0 and 1 set. `still` uses their
+   * results from the last moving frame. Their time counts as part of the first section.
    */
   prepare?(pass: GPUComputePassEncoder): void;
   /** Frees its buffers and textures. The renderer never calls it. */
   destroy?(): void;
 }
 
-/** An entry of a bind group layout, without its number and the shader stages. */
+/** An entry of a bind group layout, without its number and shader stages. */
 export type LayoutEntry = Omit<GPUBindGroupLayoutEntry, 'binding' | 'visibility'>;
 
 /** Pixels in a workgroup, along each side. */
@@ -100,7 +100,7 @@ export class Renderer {
     this.uniforms = device.createBuffer({ label: 'view', size: this.data.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   }
 
-  /** Draws these grids from now on. The buffers are in the order of their bindings. The default drawing is scene.wgsl. */
+  /** Draws these grids from now on, with scene.wgsl by default. The buffers are in the order of their bindings. */
   setGrids(buffers: GPUBuffer[], { leaps, bricks, sampler }: PicoVDBTextures, drawing = this.scene): void {
     const resources = [...buffers.map((buffer) => ({ buffer })), leaps.createView(), bricks.createView(), sampler];
     this.grids = this.device.createBindGroup({ layout: this.layouts[1], entries: resources.map((resource, binding) => ({ binding, resource })) });

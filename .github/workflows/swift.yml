@@ -1,6 +1,6 @@
 name: Swift
-# macOS machines are slow to get, so this runs only for pull requests with the label macos: when it
-# is added, and then on every push until it is removed.
+# macOS machines are slow to get, so this runs only for pull requests with the label macos: when the
+# label is added, and on every push while it is there.
 on:
   pull_request:
     branches: [main]

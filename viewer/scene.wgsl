@@ -168,8 +168,7 @@ fn fog_before(ray: PicoVDBRay, distance: f32) -> Fog {
     var mean = 0.0;
     for (var grid = view.grids.x; grid < view.grids.y; grid++) {
         if (picovdb_grids[grid].kind == PICOVDB_KIND_DISTANCE) { continue; }
-        // The ray ends where only this much gets through: at a random place, or once it is next to
-        // nothing.
+        // The ray ends once only this much light is left: 1%, or a random share if it turns.
         let turns = !IS_MOVING && view.show != SHOW_STEPS;
         let least = select(0.01, mix(0.01, 1.0, random(16u + grid).x), turns);
         var part = ray;
@@ -243,7 +242,7 @@ fn floor_distance(ray: PicoVDBRay) -> f32 {
     return select(FAR, distance, ray.direction.y < 0.0 && distance > 0.0 && distance < FAR);
 }
 
-// The picture of SHOW_STEPS: black, then red, yellow and white at 128 steps.
+// The color for SHOW_STEPS: black, then red, yellow and white at 128 steps.
 fn color_of_steps() -> vec3f {
     return clamp(f32(steps) / 128.0 * 3.0 - vec3f(0.0, 1.0, 2.0), vec3f(0.0), vec3f(1.0));
 }
@@ -265,15 +264,16 @@ fn light_of(ray: PicoVDBRay) -> vec3f {
     return light;
 }
 
-// The ray from the camera for the next sample of the pixel.
+// Makes the ray from the camera for the next sample of the pixel. Set pixel first. This also sets
+// sample_index, which random reads.
 fn next_ray() -> PicoVDBRay {
-    // The first sample is that of the first run that adds to the buffer after it was cleared.
+    // How many samples the pixel has already.
     sample_index = select(u32(sums[pixel.y * view.size.x + pixel.x].a), 0u, IS_MOVING);
     let at = (vec2f(pixel) + select(random(0u), vec2f(0.5), IS_MOVING)) / vec2f(view.size) * 2.0 - 1.0;
     return PicoVDBRay(view.eye, 0.0, normalize(view.forward + at.x * view.right - at.y * view.up), FAR, 0.0, view.spread);
 }
 
-// Adds light to the pixel. While something moves, it takes the place of what was there.
+// Adds light to the pixel. While something moves, it replaces what was there.
 fn add_sample(light: vec3f) {
     let index = pixel.y * view.size.x + pixel.x;
     sums[index] = select(sums[index], vec4f(0.0), IS_MOVING) + vec4f(light, 1.0);

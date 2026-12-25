@@ -142,7 +142,7 @@ export class Loop {
       if (isFirst || isUpload) return;
       this.took = ms;
       if (ms > SLOW) this.ratio = Math.max(LEAST_RATIO, ratio * Math.sqrt(GOOD / ms));
-      // A still picture adds pixels too, but there is none while a sequence plays.
+      // sharpen adds pixels too, but it waits for a rest, and a sequence that plays rarely has one.
       this.fastFrames = ms < FAST ? this.fastFrames + 1 : 0;
       if (this.fastFrames === FAST_FRAMES) this.addPixels();
     });

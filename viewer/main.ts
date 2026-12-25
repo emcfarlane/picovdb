@@ -28,7 +28,7 @@ const HINT = `Ready. Drag to turn, ${matchMedia('(pointer: coarse)').matches ? '
 const MOST_PIXELS = 1 << 22;
 /** The depth of fog with density 1 along the longest side of the model. */
 const FOG_DEPTH = 150;
-/** The same for a fire, with the largest density of its smoke. */
+/** The same for the densest smoke of a fire. */
 const SMOKE_DEPTH = 25;
 /** How high the key light is, in radians. */
 const LIGHT_HEIGHT = 0.73;
@@ -65,12 +65,12 @@ const budget = (parseFloat(query.get('budget') ?? '') || 256) * (1 << 20);
 /** What is drawn. */
 interface Scene {
   name: string;
-  /** The grids at the full resolution. A sequence has those of all frames. */
+  /** The grids at full resolution, of all frames. */
   grids: Grid[];
-  /** The arrays of the grids, and their textures. */
+  /** The arrays and textures of the grids. */
   buffers: GPUBuffer[];
   textures: PicoVDBTextures;
-  /** Where it is from. A stream loads a file, or a player plays it if it has more than one frame. */
+  /** Where it is from. A file with one frame has a stream, and one with more has a playback. */
   file?: { source: Source; mesh?: Mesh };
   stream?: PicoVDBStream;
   playback?: { sequence: PicoVDBSequence; player: Player; fire?: Drawing };
@@ -378,7 +378,7 @@ async function openSequence(range: ReadRange, events: Events): Promise<Opened> {
 function destroy({ stream, playback, buffers, textures }: Opened): void {
   playback?.player.pause();
   playback?.fire?.destroy?.();
-  // The stream and the sequence free their buffers and textures too, but a second time does nothing.
+  // The stream and the sequence free the same buffers and textures. A second time does nothing.
   stream?.destroy();
   playback?.sequence.destroy();
   buffers.forEach((buffer) => buffer.destroy());

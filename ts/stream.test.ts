@@ -213,7 +213,7 @@ test.skipIf(!gpu)('a small budget holds what is most visible', async () => {
 });
 
 test.skipIf(!gpu)('coarse regions with few leaves do not waste a small budget', async () => {
-  // Two balls in 5 levels. One is over the corner of 8 regions in all of them, so each of its coarse regions takes a page for hardly any leaves.
+  // Two balls in 5 levels. One is on the corner of 8 regions in every level, so its coarse regions each take a page for very few leaves.
   const levels = await Promise.all([1, 2, 4, 8, 16].map((scale) => makeFile((model) => model.union(sphere([0, 0, 0], 120 / scale)).union(sphere([1000 / scale, 0, 0], 120 / scale)))));
   const stream = await PicoVDBStream.open(await requestDevice(), memoryRange(await encodePicoVDB(joinLevels(levels))), { budget: 3 << 20 });
   stream.update([{ eye: [500, 0, 0], spread: 0, width: 1 }]);
@@ -227,7 +227,7 @@ test.skipIf(!gpu)('coarse regions with few leaves do not waste a small budget', 
 test.skipIf(!gpu)('fog that is the same all over each slot needs no leaves', async () => {
   const device = await requestDevice();
   const file = asFog(await makeFile((model) => model.union(box([64, 64, 64], [80, 80, 80]))));
-  // Each slot with a leaf becomes all inside instead. The new bounds are those of these slots, 176 voxels wide.
+  // Each slot with a leaf becomes all inside. The new bounds are those of these slots, 176 voxels wide.
   file.lowers.forEach((_, i) => {
     const word = (i % LOWER_U32) - 4;
     if (word >= 0 && word % 3 > 0) file.lowers[i] = 0; // no value and no child
@@ -237,7 +237,7 @@ test.skipIf(!gpu)('fog that is the same all over each slot needs no leaves', asy
   const stream = await PicoVDBStream.open(device, memoryRange(await encodePicoVDB(file)));
   stream.update([everything]);
   await stream.settled();
-  // The ray crosses three regions. The one in the middle is a constant slot of the upper node, and has no lower node.
+  // The ray crosses three regions. The middle one is a constant slot of the upper node, without a lower node.
   const [{ depth, isInOrder }] = await marchRays(device, arrays(stream), stream.textures, [{ origin: [-100, 60, 60], dir: [1, 0, 0], tmin: 0, tmax: 1e5 }]);
   expect(depth).toBeCloseTo(176, 1);
   expect(isInOrder).toBe(true);

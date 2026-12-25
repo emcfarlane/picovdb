@@ -1,5 +1,5 @@
-// Plays a sequence: a file with many frames. A frame can hold any solids and fog. All frames use
-// the same GPU buffers and textures, which have room for the largest one.
+// Plays a sequence: a file with many frames of solids, fog, or both. All frames use the same GPU
+// buffers and textures, which have room for the largest frame.
 //
 //   const sequence = await PicoVDBSequence.open(device, 'sequence.pvdb');
 //   // Bind sequence.buffers and sequence.textures once. They stay the same.
@@ -7,8 +7,8 @@
 //   if (sequence.show(next)) next = (next + 1) % sequence.frameCount;
 //
 // A frame starts at each grid that has the name of the first grid. So a file with the grids
-// density, flame, density, flame has two frames. For shaders, density is grid 0 and flame is
-// grid 1. `picovdb convert` makes such a file from one NanoVDB file for each frame.
+// density, flame, density, flame has two frames. In shaders, density is grid 0 and flame is
+// grid 1. `picovdb convert` makes such a file from NanoVDB files, one for each frame.
 
 import { Grid, Leaf, Lower, Root, Upper } from './gen/gpu.ts';
 import { createStorage } from './gpu/device.ts';
@@ -16,24 +16,24 @@ import { PicoVDBTextures } from './gpu/textures.ts';
 import { FORMAT_MAX, NONE, PicoVDBReader, gridBytes, gridType, urlRange, type PicoVDBFile, type PicoVDBGrid, type ReadRange } from './picovdb.ts';
 
 export interface SequenceOptions {
-  /** How many of the next frames to keep loaded. They wait in the memory of the page, not on the GPU. The default is 16. */
+  /** How many frames to load ahead. They wait in main memory, not on the GPU. The default is 16. */
   framesAhead?: number;
   /** Options for the requests to a URL. */
   request?: RequestInit;
-  /** Called when a frame is loaded, also one of those ahead. If show returned false before, call show again. */
+  /** Called when a frame is loaded, including those ahead. If `show` returned false, call it again. */
   onload?: () => void;
-  /** Called when a frame could not be loaded. It is tried again after a second if it is still needed. The default logs the error. */
+  /** Called when a frame fails to load. If it is still needed, it is tried again after a second. The default logs the error. */
   onerror?: (error: unknown) => void;
 }
 
 /** Milliseconds until a frame that failed is tried again. */
 const RETRY = 1000;
-/** Bytes of the file that stay in memory. Most sequences are short and play again and again, and not all browsers cache parts of a file. */
+/** The most bytes of the file to keep in memory. Most sequences are short loops, and not all browsers cache parts of a file. */
 const MAX_KEPT = 64 << 20;
 
 /**
- * Splits the grids of a file into frames by their names. A frame starts at each grid that has the
- * name of the first one. Each frame is a list of indices of `names`. A sequence has more than one.
+ * Splits the grids of a file into frames. A frame starts at each grid that has the name of the
+ * first grid, and is a list of indices into `names`. A sequence has more than one frame.
  */
 export function framesOf(names: string[]): number[][] {
   const frames: number[][] = [];
@@ -44,7 +44,7 @@ export function framesOf(names: string[]): number[][] {
   return frames;
 }
 
-/** Remembers the ranges that were read, up to MAX_KEPT bytes in all. */
+/** Keeps the ranges that were read, up to MAX_KEPT bytes in all. */
 function keep(read: ReadRange): ReadRange {
   const parts = new Map<string, Uint8Array<ArrayBuffer>>();
   let room = MAX_KEPT;
@@ -60,42 +60,41 @@ function keep(read: ReadRange): ReadRange {
 }
 
 /**
- * Shows the frames of a file one at a time. It doesn't keep time: call `show` whenever the next
- * frame is due. Each frame is loaded in full. For a single large model, use PicoVDBStream, which
- * loads only what is in view.
+ * Shows the frames of a file one at a time. Call `show` when the next frame is due. Each frame is
+ * loaded in full. For a single large model, use `PicoVDBStream`, which loads only what is in view.
  */
 export class PicoVDBSequence {
   readonly device: GPUDevice;
   /**
-   * The grids of all frames at full resolution, in the order of the file. Their indices are not
-   * those of `names` or of the grids in shaders, which are the grids of one frame.
+   * The grids of all frames at full resolution, in the order of the file. `names` and shaders count
+   * only the grids of one frame.
    */
   readonly grids: PicoVDBGrid[];
-  /** How many frames there are. */
+  /** The number of frames. */
   readonly frameCount: number;
   /**
-   * The names of the grids in one frame. Shaders find the grid `names[i]` at index i, whichever
-   * frame shows. If a frame doesn't have that grid, it is empty. If a frame has several grids of
-   * that name, only the first is used.
+   * The names of the grids in one frame. In shaders, grid i has the name `names[i]`, whichever
+   * frame shows. If a frame has no grid with that name, grid i is empty. If it has several, the
+   * first is used.
    */
   readonly names: string[];
   /**
-   * The highest density that each grid in `names` can have, in any frame. Use it to choose how
-   * thick to draw the fog. It is 1 for `f16` and `f32` values, as the file doesn't say how high
-   * they go. It is of no use for distances.
+   * The highest density that each grid in `names` can have in any frame, to choose how thick to
+   * draw the fog. It is 1 for `f16` and `f32` values, as the file doesn't say how high they go. It
+   * means nothing for distances.
    */
   readonly largestValues: number[];
-  /** The arrays that shaders bind, in the order of their bindings. They stay the same until destroy. */
+  /** The arrays that shaders bind, in the order of their bindings. They stay the same until `destroy`. */
   readonly buffers: { grids: GPUBuffer; roots: GPUBuffer; uppers: GPUBuffer; lowers: GPUBuffer; leaves: GPUBuffer; values: GPUBuffer };
   /** The textures that shaders bind. They stay the same too. */
   readonly textures: PicoVDBTextures;
   private readonly reader: PicoVDBReader;
   private readonly options: SequenceOptions;
-  /** What readGrids takes for each frame: the grid with each name, or -1 without one, and then their coarser levels. */
+  /** What `readGrids` takes for each frame: a grid for each name, or -1 if there is none, then their coarser levels. */
   private readonly frames: number[][];
   /** The error if the GPU had no memory for the buffers and textures. WebGPU doesn't throw it. */
   private readonly outOfMemory: Promise<GPUError | null>;
-  /** The frame that was asked for last, and the ones after it. Null while they are on their way. */
+  /** The frame that was asked for last, and those after it. Null while they load. */
   private readonly loaded = new Map<number, PicoVDBFile | null>();
   /** The frame that shows, and the one that was asked for last. */
   private shown = -1;
@@ -103,12 +102,12 @@ export class PicoVDBSequence {
   private isDestroyed = false;
 
   /**
-   * Opens a file at a URL, or with a function that reads parts of it, and shows its first frame.
-   * Up to 64 MB of the file stay in memory, so a short sequence is fetched only once. A server that
-   * doesn't answer range requests sends the whole file first, and then all of it stays in memory.
+   * Opens a file and shows its first frame. The source is a URL, or a function that reads parts of
+   * the file. Up to 64 MB of the file stay in memory, so a short sequence is fetched only once. If
+   * the server doesn't support range requests, the whole file is fetched first and stays in memory.
    *
-   * Throws when the file or its first frame can't be read, when no frame has any voxels, or when
-   * the frames are too large for the GPU.
+   * Throws if the file or its first frame can't be read, no frame has any voxels, or the frames are
+   * too large for the GPU.
    */
   static async open(device: GPUDevice, source: string | ReadRange, options: SequenceOptions = {}): Promise<PicoVDBSequence> {
     const reader = await PicoVDBReader.open(keep(typeof source === 'string' ? urlRange(source, options.request) : source));
@@ -135,7 +134,7 @@ export class PicoVDBSequence {
     this.largestValues = this.names.map((name) => Math.max(...this.grids.filter((_, i) => reader.names[i] === name).map(largestOf)));
     this.frames = framesOf(reader.names).map((frame) => {
       const indices = this.names.map((name) => frame.find((grid) => reader.names[grid] === name) ?? -1);
-      // The loop also gets to the levels that it adds.
+      // The loop also visits the levels that it adds.
       for (const grid of indices) if (grid >= 0 && reader.grids[grid].coarser !== NONE) indices.push(reader.grids[grid].coarser);
       return indices;
     });
@@ -167,15 +166,15 @@ export class PicoVDBSequence {
    * `frameCount - 1`, and the first follows the last. Commands that you submit after this call
    * draw the new frame.
    *
-   * Returns false if the frame isn't loaded yet. The one before still shows then. Ask for the same
-   * frame until it shows. If you ask for another one, this one may be dropped when it arrives.
+   * Returns false if the frame isn't loaded yet. The previous one still shows then. Ask for the
+   * same frame until it shows, as it may be dropped if you ask for another.
    */
   show(frame: number): boolean {
     this.asked = frame;
     const next = Array.from({ length: Math.min((this.options.framesAhead ?? 16) + 1, this.frameCount) }, (_, i) => (frame + i) % this.frameCount);
     for (const other of this.loaded.keys()) if (!next.includes(other)) this.loaded.delete(other);
     const file = this.loaded.get(frame);
-    // Request no others until this one is loaded, so that a jump to any frame is quick.
+    // Load this frame before any others, so that a jump to any frame is quick.
     for (const other of file ? next : [frame]) if (!this.loaded.has(other)) void this.load(other);
     if (!file) return false;
     if (frame !== this.shown) this.put(file);
@@ -195,7 +194,7 @@ export class PicoVDBSequence {
     this.loaded.set(frame, null);
     try {
       const file = await this.reader.readGrids(this.frames[frame]);
-      if (this.isDestroyed || !this.loaded.has(frame)) return; // nobody needs it any more
+      if (this.isDestroyed || !this.loaded.has(frame)) return; // no longer needed
       this.loaded.set(frame, file);
     } catch (error) {
       if (this.isDestroyed) return;

@@ -329,7 +329,7 @@ fn writeFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, file: *
 /// A grid of a NanoVDB file. Both slices point into the bytes of the file, so free those last.
 const NanoGrid = struct { name: []const u8, bytes: []const u8 };
 
-/// The one grid with a name. Null if there is none, or more than one.
+/// Finds the grid with this name. Returns null if there is none, or more than one.
 fn findGrid(grids: []const NanoGrid, name: []const u8) ?NanoGrid {
     var found: ?NanoGrid = null;
     for (grids) |grid| {
@@ -373,8 +373,8 @@ fn listGrids(allocator: std.mem.Allocator, buffer: []const u8) ![]NanoGrid {
     return grids.toOwnedSlice(allocator);
 }
 
-/// Appends the grid at an offset, and returns its size in the file. Without a name, it gets the one
-/// that is in the grid itself.
+/// Appends the grid at an offset, and returns its size in the file. If `name` is null, it is read
+/// from the grid.
 fn appendGrid(allocator: std.mem.Allocator, buffer: []const u8, offset: usize, name: ?[]const u8, grids: *std.ArrayList(NanoGrid)) !usize {
     const header = try readStruct(c.pnanovdb_grid_t, buffer, offset);
     if (header.magic != c.PNANOVDB_MAGIC_GRID) return error.InvalidGridMagic;
@@ -393,7 +393,7 @@ fn readStruct(comptime T: type, buffer: []const u8, offset: usize) !T {
     return std.mem.bytesToValue(T, buffer[offset..][0..@sizeOf(T)]);
 }
 
-/// Converts a grid of a NanoVDB file, and adds it to `file`. It has to be a grid of floats.
+/// Converts a grid of floats from a NanoVDB file, and adds it to `file`.
 fn convertGrid(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.File, format: picovdb.Format) !void {
     const header = try readStruct(c.pnanovdb_grid_t, source.bytes, 0);
     if (header.grid_type != c.PNANOVDB_GRID_TYPE_FLOAT) return error.UnsupportedGridType;
@@ -419,8 +419,8 @@ fn convertGrid(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.Fi
         // An integer format needs to know the densest voxel.
         if ((format == .u8 or format == .u16) and header.flags & c.PNANOVDB_GRID_FLAGS_HAS_MIN_MAX == 0) return error.MissingValueRange;
         const densest = c.pnanovdb_read_float(buf, c.pnanovdb_root_get_max_address(GRID_TYPE, buf, root));
-        // Fog of only zeros gets a tiny range. With a range up to 1, it could seem to be the densest
-        // frame of a sequence. The background is ignored, as fog outside of the tree has no end.
+        // Fog of only zeros gets a tiny range. With a range of 1, it could seem to be the densest
+        // frame of a sequence. The background is ignored, or the fog would have no end.
         break :fog .init(.density, format, 0, if (densest > 0) densest else 1e-6, 0, 1);
     } else .distance(format, c.pnanovdb_read_float(buf, c.pnanovdb_root_get_background_address(GRID_TYPE, buf, root)) / unit);
 
@@ -542,7 +542,7 @@ fn readTestFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     };
 }
 
-/// Adds every grid of a NanoVDB file.
+/// Adds every grid of a NanoVDB file to `file`.
 fn convertNanoVDB(allocator: std.mem.Allocator, buffer: []const u8, file: *picovdb.File, format: picovdb.Format) !void {
     const grids = try listGrids(allocator, buffer);
     defer allocator.free(grids);
@@ -765,7 +765,7 @@ test "files with several segments, and segments with several grids" {
         try expectSameVoxels(allocator, source, &file, last, null, halfStep(.u8, last.outside - last.inside));
     }
 
-    // Only the grids that are picked have to be floats, and to have a name of their own.
+    // Only the grids that are picked have to be floats and have a unique name.
     const grids = try listGrids(allocator, buffer.items);
     defer allocator.free(grids);
     const second: TestGrid = .{ .offset = grids[1].bytes.ptr - buffer.items.ptr };
@@ -787,7 +787,8 @@ test "files with several segments, and segments with several grids" {
 test "a grid without voxels converts in every format" {
     const allocator = std.testing.allocator;
     const jobs = jobsOf(&std.testing.io);
-    // NanoVDB writes a root without tiles. The range is 0. So is fog outside, whatever the background.
+    // NanoVDB writes a root without tiles. Its largest value is 0, and so is fog outside, whatever
+    // the background.
     const Empty = extern struct { grid: c.pnanovdb_grid_t, tree: c.pnanovdb_tree_t, root: c.pnanovdb_root_t, values: [8]u32 };
     var empty = std.mem.zeroes(Empty);
     empty.grid.magic = c.PNANOVDB_MAGIC_GRID;
@@ -795,7 +796,7 @@ test "a grid without voxels converts in every format" {
     empty.grid.flags = c.PNANOVDB_GRID_FLAGS_HAS_MIN_MAX;
     empty.grid.grid_class = c.PNANOVDB_GRID_CLASS_FOG_VOLUME;
     empty.grid.grid_type = c.PNANOVDB_GRID_TYPE_FLOAT;
-    // The name fills its field. A raw file has no other.
+    // The longest name that a grid has room for. In a raw file, a grid has no other name.
     const name = "flame" ++ @as([250]u8, @splat('-'));
     @memcpy(std.mem.asBytes(&empty.grid.grid_name)[0..name.len], name);
     empty.tree.node_offset_root = @sizeOf(c.pnanovdb_tree_t);
