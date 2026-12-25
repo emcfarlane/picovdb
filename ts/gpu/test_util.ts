@@ -421,6 +421,58 @@ export async function marchRays(device: GPUDevice, arrays: GPUBuffer[], textures
   return rays.map((_, i) => ({ depth: out[i * 4], limited: out[i * 4 + 1], steps: words[i * 4 + 2], isInOrder: words[i * 4 + 3] === 1 }));
 }
 
+const colorWgsl = /* wgsl */ `
+@group(0) @binding(7) var<storage, read_write> results: array<array<vec4f, 2>>;
+
+// As in the README.
+fn fog_at(fog: ptr<function, PicoVDBFog>, t: f32) -> f32 {
+    while ((*fog).end <= t && picovdbFogNext(fog)) {}
+    return picovdbFogDensity(fog, t);
+}
+
+fn fresh_fog_at(grid: u32, ray: PicoVDBRay, t: f32) -> f32 {
+    var part = ray;
+    part.tmin = t;
+    var fog = picovdbFogStart(grid, part);
+    if (fog.end > t) { return 0.0; } // the grid starts further away
+    picovdbFogNext(&fog);
+    return picovdbFogDensity(&fog, t);
+}
+
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    // The march reads neither, but runRays binds all arrays.
+    _ = &picovdb_lowers;
+    _ = &picovdb_leaves;
+    let ray = PicoVDBRay(rays[id.x][0].xyz, rays[id.x][0].w, rays[id.x][1].xyz, rays[id.x][1].w, rays[id.x][2].y, rays[id.x][2].z);
+    var fog = picovdbFogStart(0u, ray);
+    var red = picovdbFogStart(1u, ray);
+    var green = picovdbFogStart(2u, ray);
+    var blue = picovdbFogStart(3u, ray);
+    var light = vec3f(0.0);
+    var fresh = vec3f(0.0);
+    while (picovdbFogNext(&fog)) {
+        for (var i = 0u; i < fog.sample_count; i++) {
+            let t = fog.start + ((f32(i) + 0.5) * fog.step_size);
+            let depth = picovdbFogDensity(&fog, t) * fog.step_size;
+            light += depth * vec3f(fog_at(&red, t), fog_at(&green, t), fog_at(&blue, t));
+            fresh += depth * vec3f(fresh_fog_at(1u, ray, t), fresh_fog_at(2u, ray, t), fresh_fog_at(3u, ray, t));
+        }
+    }
+    results[id.x] = array(vec4f(light, 1.0), vec4f(fresh, 1.0));
+}
+`;
+
+/**
+ * Marches through the fog of the first grid, and adds up its density times the numbers of the next
+ * three. `light` reads those with marches that follow the first one, and `fresh` with a new march
+ * for each number.
+ */
+export async function marchColors(device: GPUDevice, arrays: GPUBuffer[], textures: PicoVDBTextures, rays: Ray[]): Promise<{ light: number[]; fresh: number[]; isDone: boolean }[]> {
+  const out = new Float32Array((await runRays(device, arrays, rays, colorWgsl, colorMarchers, 8, bindingsOf(textures))).buffer);
+  return rays.map((_, i) => ({ light: [...out.subarray(i * 8, i * 8 + 3)], fresh: [...out.subarray(i * 8 + 4, i * 8 + 7)], isDone: out[i * 8 + 3] === 1 }));
+}
+
 const lookupWgsl = /* wgsl */ `
 @group(0) @binding(7) var<storage, read_write> results: array<vec2u>;
 
@@ -478,6 +530,7 @@ export async function intersectCells(device: GPUDevice, cells: { origin: Vec3; d
 const tracers = new WeakMap<GPUDevice, Kernels>();
 const leafTracers = new WeakMap<GPUDevice, Kernels>();
 const marchers = new WeakMap<GPUDevice, Kernels>();
+const colorMarchers = new WeakMap<GPUDevice, Kernels>();
 const lookers = new WeakMap<GPUDevice, Kernels>();
 
 /** Runs a shader for each ray, or for as many as are in a workgroup, and reads back so many words of each. */

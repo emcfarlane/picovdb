@@ -33,6 +33,8 @@ export interface View {
   show: (typeof SHOWS)[number];
   /** The first grid to draw, and the one after the last. */
   grids: [number, number];
+  /** The grid with the red of the fog, before those with its green and blue. Without it, fog is white. */
+  colors?: number;
 }
 
 /** The picture that Drawing.prepare adds passes for. */
@@ -131,7 +133,7 @@ export class Renderer {
     this.height = height;
     this.view = view;
     new Float32Array(this.data).set([...view.eye, view.spread, ...view.right, view.radius, ...view.up, view.floor, ...view.forward, view.extinction, ...view.toKey]);
-    new Uint32Array(this.data).set([0, width, height, SHOWS.indexOf(view.show), 0, ...view.grids], 19);
+    new Uint32Array(this.data).set([0, width, height, SHOWS.indexOf(view.show), 0, ...view.grids, view.colors ?? 0], 19);
     const size = width * height * 16;
     if (this.sums && this.sums.size >= size) return;
     this.sums?.destroy();

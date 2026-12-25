@@ -16,6 +16,7 @@ struct View {
     show: u32, // see SHOW_LIGHT
     section: u32, // the last one to draw, see SECTION_SURFACE
     grids: vec2u, // the first one to draw, and the one after the last
+    colors: u32, // the grid with the red of the fog, before those with its green and blue, or 0 if it has no colors
 }
 
 const SHOW_LIGHT = 0u;
@@ -156,16 +157,19 @@ fn level_color(ray: PicoVDBRay, hit: PicoVDBHit, normal: vec3f) -> vec3f {
 
 struct Fog {
     distance: f32, // where to look up its light
+    color_distance: f32, // where to look up its color
     through: f32, // how much of what is behind it shows
     scale: f32, // of its level there
 }
 
 // The fog up to a distance. In a still picture, each sample picks one place where the light turns,
-// so all or nothing gets through. While something moves, it is the mean of all places. To show the
-// steps, a ray always goes all the way.
+// so all or nothing gets through. While something moves, it is the mean of all places. That can be
+// between two clouds, so the color is from the place that shows most. To show the steps, a ray
+// always goes all the way.
 fn fog_before(ray: PicoVDBRay, distance: f32) -> Fog {
-    var found = Fog(distance, 1.0, 1.0);
+    var found = Fog(distance, distance, 1.0, 1.0);
     var mean = 0.0;
+    var most = 0.0;
     for (var grid = view.grids.x; grid < view.grids.y; grid++) {
         if (picovdb_grids[grid].kind == PICOVDB_KIND_DISTANCE) { continue; }
         // The ray ends once only this much light is left: 1%, or a random share if it turns.
@@ -181,12 +185,19 @@ fn fog_before(ray: PicoVDBRay, distance: f32) -> Fog {
                 let density = picovdbFogDensity(&fog, start + 0.5 * fog.step_size) * view.extinction;
                 let after = through * exp(-density * fog.step_size);
                 if (turns && after <= least) {
-                    found = Fog(start + log(through / least) / density, 0.0, fog.level.scale);
+                    let place = start + log(through / least) / density;
+                    found = Fog(place, place, 0.0, fog.level.scale);
                     through = 0.0;
                     break;
                 }
                 if (IS_MOVING && after < through) { found.scale = fog.level.scale; }
                 mean += found.through * (through - after) * (start + 0.5 * fog.step_size);
+                // A slot with the same density all over is one long step, and shows most where it starts.
+                let shown = found.through * through * density;
+                if (IS_MOVING && shown > most) {
+                    most = shown;
+                    found.color_distance = start + 0.5 * min(fog.step_size, fog.level.scale);
+                }
                 through = after;
             }
         }
@@ -195,6 +206,20 @@ fn fog_before(ray: PicoVDBRay, distance: f32) -> Fog {
     }
     if (IS_MOVING && found.through < 1.0) { found.distance = mean / (1.0 - found.through); }
     return found;
+}
+
+// The color of the fog at a distance, or white if it has no colors.
+fn fog_color(ray: PicoVDBRay, distance: f32) -> vec3f {
+    if (view.colors == 0u) { return vec3f(1.0); }
+    var color: vec3f;
+    var part = ray;
+    part.tmin = distance;
+    for (var i = 0u; i < 3u; i++) {
+        var fog = picovdbFogStart(view.colors + i, part);
+        while (fog.end <= distance && picovdbFogNext(&fog)) {}
+        color[i] = picovdbFogDensity(&fog, distance);
+    }
+    return color;
 }
 
 fn fog_light(ray: PicoVDBRay, distance: f32, to_key: vec3f) -> vec3f {
@@ -258,7 +283,8 @@ fn light_of(ray: PicoVDBRay) -> vec3f {
     var light = vec3f(0.0);
     if (fog.through > 0.0) { light = fog.through * surface_light(ray, surface, to_floor, to_key); }
     if (fog.through < 1.0) {
-        let color = select(vec3f(1.0), color_of_scale(fog.scale), view.show == SHOW_LEVELS);
+        var color = color_of_scale(fog.scale);
+        if (view.show != SHOW_LEVELS) { color = fog_color(ray, fog.color_distance); }
         light += (1.0 - fog.through) * color * fog_light(ray, fog.distance, to_key);
     }
     return light;

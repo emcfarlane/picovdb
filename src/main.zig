@@ -89,7 +89,7 @@ fn printUsage() void {
     std.debug.print("  levels [--levels <n>] <src>.pvdb <dst>.pvdb      Add coarser levels to the grids that have none\n", .{});
     std.debug.print("\nThe type is how values are stored: " ++ FORMATS ++ ". The default is f32.\n", .{});
     std.debug.print("Levels is how many coarser versions of each grid to add at most, each at half the resolution\nof the one before. The default is to add them until one is at most 128 voxels across.\n", .{});
-    std.debug.print("Grids is which grids to take from each source, by name and in the order given. The default is all of them.\nThe first one starts a frame, so it must have the same name in each source.\n", .{});
+    std.debug.print("Grids is which grids to take from each source, by name and in the order given. The default is all of them.\nThe first one starts a frame, so it must have the same name in each source.\nA grid of colors, with three floats for each voxel, has to be named here. It becomes three grids: its name with .r, .g and .b.\n", .{});
 }
 
 /// The two positional <src> <dst> arguments, checked for their extensions.
@@ -162,7 +162,7 @@ fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []cons
                     for (grids) |grid| std.debug.print("  {s}\n", .{grid.name});
                     fatal("'{s}' must have exactly one grid named '{s}'", .{ src_path, name });
                 };
-                convertGrid(allocator, grid, &file, format) catch |err| failGrid(src_path, grid.name, err);
+                convertNamed(allocator, grid, &file, format) catch |err| failGrid(src_path, grid.name, err);
             }
         } else {
             for (grids) |grid| convertGrid(allocator, grid, &file, format) catch |err| failGrid(src_path, grid.name, err);
@@ -180,7 +180,7 @@ fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []cons
 /// Ends the program with an error that names the grid, and with a hint if there is one.
 fn failGrid(src_path: []const u8, name: []const u8, err: anyerror) noreturn {
     const hint = switch (err) {
-        error.UnsupportedGridType => ". Only float grids can be converted, and --grids can leave this one out",
+        error.UnsupportedGridType => ". Only grids of floats can be converted, and grids of colors if --grids names them. --grids can also leave this one out",
         error.MissingValueRange => ". The source doesn't say how dense its fog gets, which u8 and u16 need. Use --type f16 or f32",
         error.GridTooLarge => ". A file has room for 2^32 values in all of its grids together",
         else => "",
@@ -393,10 +393,29 @@ fn readStruct(comptime T: type, buffer: []const u8, offset: usize) !T {
     return std.mem.bytesToValue(T, buffer[offset..][0..@sizeOf(T)]);
 }
 
+/// Converts a grid that --grids names. One of colors becomes three grids of fog, for red, green and
+/// blue. Others with three floats for each voxel, such as velocities, look the same, so a name has to
+/// ask for it.
+fn convertNamed(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.File, format: picovdb.Format) !void {
+    const header = try readStruct(c.pnanovdb_grid_t, source.bytes, 0);
+    if (header.grid_type != c.PNANOVDB_GRID_TYPE_VEC3F) return convertGrid(allocator, source, file, format);
+    for ("rgb", 0..) |letter, i| {
+        const name = try std.fmt.allocPrint(allocator, "{s}.{c}", .{ source.name, letter });
+        defer allocator.free(name);
+        try convertNumbers(allocator, .{ .name = name, .bytes = source.bytes }, @intCast(i), file, format);
+    }
+}
+
 /// Converts a grid of floats from a NanoVDB file, and adds it to `file`.
 fn convertGrid(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.File, format: picovdb.Format) !void {
     const header = try readStruct(c.pnanovdb_grid_t, source.bytes, 0);
     if (header.grid_type != c.PNANOVDB_GRID_TYPE_FLOAT) return error.UnsupportedGridType;
+    return convertNumbers(allocator, source, 0, file, format);
+}
+
+/// Converts one of the numbers that each voxel of a grid has. `source` has the name for it.
+fn convertNumbers(allocator: std.mem.Allocator, source: NanoGrid, index: u32, file: *picovdb.File, format: picovdb.Format) !void {
+    const header = try readStruct(c.pnanovdb_grid_t, source.bytes, 0);
 
     // The C accessors read the grid as aligned words.
     const words = try allocator.alloc(u32, source.bytes.len / 4 + 1);
@@ -413,19 +432,27 @@ fn convertGrid(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.Fi
     const max = c.pnanovdb_root_get_bbox_max(buf, root);
 
     // Distances count in voxels. Densities stay as they are.
-    const is_fog = header.grid_class == c.PNANOVDB_GRID_CLASS_FOG_VOLUME;
+    const is_color = header.grid_type == c.PNANOVDB_GRID_TYPE_VEC3F;
+    const is_fog = is_color or header.grid_class == c.PNANOVDB_GRID_CLASS_FOG_VOLUME;
     const unit: f32 = if (is_fog) 1 else @floatCast(c.pnanovdb_grid_get_voxel_size(buf, grid, 0));
     const values: picovdb.Values = if (is_fog) fog: {
         // An integer format needs to know the densest voxel.
         if ((format == .u8 or format == .u16) and header.flags & c.PNANOVDB_GRID_FLAGS_HAS_MIN_MAX == 0) return error.MissingValueRange;
-        const densest = c.pnanovdb_read_float(buf, c.pnanovdb_root_get_max_address(GRID_TYPE, buf, root));
+        const address = c.pnanovdb_root_get_max_address(header.grid_type, buf, root);
+        // Of colors, NanoVDB knows the longest one. No number is larger than its length. All three
+        // grids get this range, so that gray stays gray.
+        const densest = if (is_color) length(c.pnanovdb_read_vec3(buf, address)) else c.pnanovdb_read_float(buf, address);
         // Fog of only zeros gets a tiny range. With a range of 1, it could seem to be the densest
         // frame of a sequence. The background is ignored, or the fog would have no end.
-        break :fog .init(.density, format, 0, if (densest > 0) densest else 1e-6, 0, 1);
-    } else .distance(format, c.pnanovdb_read_float(buf, c.pnanovdb_root_get_background_address(GRID_TYPE, buf, root)) / unit);
+        // Without active voxels, the largest value can be the least number, whose length is infinite.
+        // Numbers below 0 that aren't active count as inside, which is nothing in colors.
+        break :fog .init(.density, format, 0, if (densest > 0 and std.math.isFinite(densest)) densest else 1e-6, 0, if (is_color) 0 else 1);
+    } else .distance(format, c.pnanovdb_read_float(buf, c.pnanovdb_root_get_background_address(header.grid_type, buf, root)) / unit);
 
     var converter: Converter = .{
         .buf = buf,
+        .grid_type = header.grid_type,
+        .offset = index * @sizeOf(f32),
         .root = root,
         .nano = std.mem.zeroes(c.pnanovdb_readaccessor_t),
         .builder = try .init(allocator, file, values, .{ min.x, min.y, min.z }, .{ max.x, max.y, max.z }),
@@ -436,11 +463,16 @@ fn convertGrid(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.Fi
     try converter.builder.finish(source.name);
 }
 
-const GRID_TYPE = c.PNANOVDB_GRID_TYPE_FLOAT; // convertGrid rejects every other type
+fn length(v: c.pnanovdb_vec3_t) f32 {
+    return @sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+}
 
 /// Copies the tree of one grid.
 const Converter = struct {
     buf: c.pnanovdb_buf_t,
+    grid_type: c.pnanovdb_grid_type_t,
+    /// Where the number is in a value of the source, in bytes.
+    offset: u32,
     root: c.pnanovdb_root_handle_t,
     nano: c.pnanovdb_readaccessor_t,
     builder: picovdb.Builder,
@@ -448,12 +480,12 @@ const Converter = struct {
     unit: f32,
 
     fn read(self: *const Converter, address: c.pnanovdb_address_t) f32 {
-        return c.pnanovdb_read_float(self.buf, address) / self.unit;
+        return c.pnanovdb_read_float(self.buf, c.pnanovdb_address_offset(address, self.offset)) / self.unit;
     }
 
     pub fn valueAt(self: *Converter, ijk: [3]i32) f32 {
         const coord: c.pnanovdb_coord_t = .{ .x = ijk[0], .y = ijk[1], .z = ijk[2] };
-        return self.read(c.pnanovdb_readaccessor_get_value_address(GRID_TYPE, self.buf, &self.nano, &coord));
+        return self.read(c.pnanovdb_readaccessor_get_value_address(self.grid_type, self.buf, &self.nano, &coord));
     }
 
     fn mask(self: *const Converter, comptime Mask: type, node: c.pnanovdb_address_t, offset: u32) Mask {
@@ -464,11 +496,11 @@ const Converter = struct {
 
     fn convertRoot(self: *Converter) !void {
         for (0..c.pnanovdb_root_get_tile_count(self.buf, self.root)) |i| {
-            const tile = c.pnanovdb_root_get_tile(GRID_TYPE, self.root, @intCast(i));
+            const tile = c.pnanovdb_root_get_tile(self.grid_type, self.root, @intCast(i));
             const key = c.pnanovdb_root_tile_get_key(self.buf, tile);
             const origin = picovdb.keyToCoord(.{ @truncate(key), @truncate(key >> 32) });
             if (c.pnanovdb_root_tile_get_child(self.buf, tile) != 0) {
-                try self.convertUpper(c.pnanovdb_root_get_child(GRID_TYPE, self.buf, self.root, tile), origin);
+                try self.convertUpper(c.pnanovdb_root_get_child(self.grid_type, self.buf, self.root, tile), origin);
                 continue;
             }
             // A tile without a child is one constant value over 4096^3 voxels.
@@ -476,7 +508,7 @@ const Converter = struct {
             // that is inside throughout. An outside tile reads as outside when
             // it is absent.
             if (c.pnanovdb_root_tile_get_state(self.buf, tile) != 0) return error.UnsupportedActiveRootTile;
-            if (self.read(c.pnanovdb_root_tile_get_value_address(GRID_TYPE, self.buf, tile)) >= 0) continue;
+            if (self.read(c.pnanovdb_root_tile_get_value_address(self.grid_type, self.buf, tile)) >= 0) continue;
             try self.builder.upper(origin, &picovdb.UpperMask.full.masks, &picovdb.UpperMask.empty.masks);
         }
     }
@@ -487,15 +519,15 @@ const Converter = struct {
         const stored = children.unionWith(active);
         var state = children;
         for (0..picovdb.UpperMask.bit_length) |slot| {
-            if (!stored.isSet(slot) and self.read(c.pnanovdb_upper_get_table_address(GRID_TYPE, self.buf, upper, @intCast(slot))) < 0) state.set(slot);
+            if (!stored.isSet(slot) and self.read(c.pnanovdb_upper_get_table_address(self.grid_type, self.buf, upper, @intCast(slot))) < 0) state.set(slot);
         }
         try self.builder.upper(origin, &state.masks, &stored.masks);
         const tiles = stored.differenceWith(children);
         var tile_slots = tiles.iterator(.{});
-        while (tile_slots.next()) |slot| try self.builder.append(self.read(c.pnanovdb_upper_get_table_address(GRID_TYPE, self.buf, upper, @intCast(slot))));
+        while (tile_slots.next()) |slot| try self.builder.append(self.read(c.pnanovdb_upper_get_table_address(self.grid_type, self.buf, upper, @intCast(slot))));
         var slots = children.iterator(.{});
         while (slots.next()) |slot| {
-            const lower = c.pnanovdb_upper_get_child(GRID_TYPE, self.buf, upper, @intCast(slot));
+            const lower = c.pnanovdb_upper_get_child(self.grid_type, self.buf, upper, @intCast(slot));
             try self.convertLower(lower, @intCast(slot), picovdb.slotOrigin(origin, @intCast(slot), 7, 5));
         }
     }
@@ -506,15 +538,15 @@ const Converter = struct {
         const stored = children.unionWith(active);
         var state = children;
         for (0..picovdb.LowerMask.bit_length) |slot| {
-            if (!stored.isSet(slot) and self.read(c.pnanovdb_lower_get_table_address(GRID_TYPE, self.buf, lower, @intCast(slot))) < 0) state.set(slot);
+            if (!stored.isSet(slot) and self.read(c.pnanovdb_lower_get_table_address(self.grid_type, self.buf, lower, @intCast(slot))) < 0) state.set(slot);
         }
         try self.builder.lower(lower_slot, &state.masks, &stored.masks);
         const tiles = stored.differenceWith(children);
         var tile_slots = tiles.iterator(.{});
-        while (tile_slots.next()) |slot| try self.builder.append(self.read(c.pnanovdb_lower_get_table_address(GRID_TYPE, self.buf, lower, @intCast(slot))));
+        while (tile_slots.next()) |slot| try self.builder.append(self.read(c.pnanovdb_lower_get_table_address(self.grid_type, self.buf, lower, @intCast(slot))));
         var slots = children.iterator(.{});
         while (slots.next()) |slot| {
-            const leaf = c.pnanovdb_lower_get_child(GRID_TYPE, self.buf, lower, @intCast(slot));
+            const leaf = c.pnanovdb_lower_get_child(self.grid_type, self.buf, lower, @intCast(slot));
             try self.convertLeaf(leaf, @intCast(slot), picovdb.slotOrigin(origin, @intCast(slot), 3, 4));
         }
     }
@@ -522,7 +554,7 @@ const Converter = struct {
     fn convertLeaf(self: *Converter, leaf: c.pnanovdb_leaf_handle_t, slot: u32, origin: [3]i32) !void {
         const active = self.mask(picovdb.LeafMask, leaf.address, c.PNANOVDB_LEAF_OFF_VALUE_MASK);
         var values: [512]f32 = undefined;
-        for (&values, 0..) |*value, n| value.* = self.read(c.pnanovdb_leaf_get_table_address(GRID_TYPE, self.buf, leaf, @intCast(n)));
+        for (&values, 0..) |*value, n| value.* = self.read(c.pnanovdb_leaf_get_table_address(self.grid_type, self.buf, leaf, @intCast(n)));
         // Densities have no surface.
         var state: picovdb.LeafMask = if (self.builder.values.kind == .distance) picovdb.surfaceVoxels(&values, &active, origin, self) else .empty;
         for (values, 0..) |value, n| {
@@ -533,6 +565,8 @@ const Converter = struct {
         while (it.next()) |n| try self.builder.append(values[n]);
     }
 };
+
+const GRID_TYPE = c.PNANOVDB_GRID_TYPE_FLOAT; // of the grids that most tests read
 
 /// Sample data is not in the repository, so tests skip without it.
 fn readTestFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -765,19 +799,19 @@ test "files with several segments, and segments with several grids" {
         try expectSameVoxels(allocator, source, &file, last, null, halfStep(.u8, last.outside - last.inside));
     }
 
-    // Only the grids that are picked have to be floats and have a unique name.
+    // Only the grids that are picked have to be of a type that can be converted, and have a unique name.
     const grids = try listGrids(allocator, buffer.items);
     defer allocator.free(grids);
     const second: TestGrid = .{ .offset = grids[1].bytes.ptr - buffer.items.ptr };
-    second.field(buffer.items, "grid_type").* = c.PNANOVDB_GRID_TYPE_VEC3F;
+    second.field(buffer.items, "grid_type").* = c.PNANOVDB_GRID_TYPE_DOUBLE;
     var file: picovdb.File = .{};
     defer file.deinit(allocator);
     for ([_][]const u8{ "third", "ab" }, 1..) |name, count| {
-        try convertGrid(allocator, findGrid(grids, name).?, &file, .u8);
+        try convertNamed(allocator, findGrid(grids, name).?, &file, .u8);
         try std.testing.expectEqual(count, file.names.items.len);
         try std.testing.expectEqualStrings(name, file.names.items[count - 1]);
     }
-    try std.testing.expectError(error.UnsupportedGridType, convertGrid(allocator, findGrid(grids, "second").?, &file, .u8));
+    try std.testing.expectError(error.UnsupportedGridType, convertNamed(allocator, findGrid(grids, "second").?, &file, .u8));
     try std.testing.expectEqual(null, findGrid(grids, "fourth"));
     const same = try listGrids(allocator, raw);
     defer allocator.free(same);
@@ -827,6 +861,103 @@ test "a grid without voxels converts in every format" {
             try std.testing.expectEqual(0, accessor.getValue(.{ 1, 2, 3 }));
         }
     }
+}
+
+/// A NanoVDB grid of colors, with one upper node, one lower node and one leaf at the start of each.
+/// Slot 1 of both nodes has the same color all over. The last voxel of the leaf, slot 2 of the lower
+/// node and slot 3 of the upper one aren't active, but still have a color.
+fn makeColors(allocator: std.mem.Allocator, tiles: [2][3]f32, leaf: *const [512][3]f32, longest: [3]f32) ![]align(4) u8 {
+    const TYPE = c.PNANOVDB_GRID_TYPE_VEC3F;
+    const sizes = &c.pnanovdb_grid_type_constants[TYPE];
+    const root = @sizeOf(c.pnanovdb_grid_t) + @sizeOf(c.pnanovdb_tree_t);
+    const upper = root + sizes.root_size + sizes.root_tile_size;
+    const lower = upper + sizes.upper_size;
+    const leaf_at = lower + sizes.lower_size;
+    const bytes = try allocator.alignedAlloc(u8, .@"4", leaf_at + sizes.leaf_size);
+    @memset(bytes, 0);
+    const Put = struct {
+        fn put(to: []u8, at: usize, value: anytype) void {
+            @memcpy(to[at..][0..@sizeOf(@TypeOf(value))], std.mem.asBytes(&value));
+        }
+    };
+    var grid = std.mem.zeroes(c.pnanovdb_grid_t);
+    grid.magic = c.PNANOVDB_MAGIC_GRID;
+    grid.grid_size = bytes.len;
+    grid.flags = c.PNANOVDB_GRID_FLAGS_HAS_MIN_MAX;
+    grid.grid_type = TYPE;
+    @memcpy(std.mem.asBytes(&grid.grid_name)[0..2], "Cd");
+    Put.put(bytes, 0, grid);
+    var tree = std.mem.zeroes(c.pnanovdb_tree_t);
+    tree.node_offset_root = @sizeOf(c.pnanovdb_tree_t);
+    Put.put(bytes, @sizeOf(c.pnanovdb_grid_t), tree);
+
+    Put.put(bytes, root + c.PNANOVDB_ROOT_OFF_BBOX_MAX, [3]i32{ 7, 7, 255 });
+    Put.put(bytes, root + c.PNANOVDB_ROOT_OFF_TABLE_SIZE, @as(u32, 1));
+    Put.put(bytes, root + sizes.root_off_max, longest);
+    Put.put(bytes, root + sizes.root_size + c.PNANOVDB_ROOT_TILE_OFF_CHILD, @as(i64, upper - root));
+    // The tables of the nodes start with how far away the child is, and then have a color.
+    Put.put(bytes, upper + c.PNANOVDB_UPPER_OFF_CHILD_MASK, @as(u32, 1));
+    Put.put(bytes, upper + c.PNANOVDB_UPPER_OFF_VALUE_MASK, @as(u32, 2));
+    Put.put(bytes, upper + sizes.upper_off_table, @as(i64, lower - upper));
+    Put.put(bytes, upper + sizes.upper_off_table + sizes.table_stride, tiles[0]);
+    Put.put(bytes, lower + c.PNANOVDB_LOWER_OFF_CHILD_MASK, @as(u32, 1));
+    Put.put(bytes, lower + c.PNANOVDB_LOWER_OFF_VALUE_MASK, @as(u32, 2));
+    Put.put(bytes, lower + sizes.lower_off_table, @as(i64, leaf_at - lower));
+    Put.put(bytes, lower + sizes.lower_off_table + sizes.table_stride, tiles[1]);
+    Put.put(bytes, upper + sizes.upper_off_table + 3 * sizes.table_stride, leaf[511]);
+    Put.put(bytes, lower + sizes.lower_off_table + 2 * sizes.table_stride, leaf[511]);
+    @memset(bytes[leaf_at + c.PNANOVDB_LEAF_OFF_VALUE_MASK ..][0..64], 0xff);
+    bytes[leaf_at + c.PNANOVDB_LEAF_OFF_VALUE_MASK + 63] = 0x7f;
+    Put.put(bytes, leaf_at + sizes.leaf_off_table, leaf.*);
+    return bytes;
+}
+
+test "a grid of colors becomes one of fog for each of red, green and blue" {
+    const allocator = std.testing.allocator;
+    // Colors can be over 1, as in light that fog gives off.
+    var leaf: [512][3]f32 = undefined;
+    for (&leaf, 0..) |*color, n| {
+        const v = @as(f32, @floatFromInt(n)) / 510;
+        color.* = .{ 3 * v, 2 * (1 - v), 6 * v };
+    }
+    leaf[511] = .{ -0.5, 0.5, -0.5 };
+    // The longest color is the one of voxel 510. A shorter one has the largest number.
+    const tiles: [2][3]f32 = .{ .{ 0.5, 1, 6.5 }, .{ 0, 4, 0.25 } };
+    const bytes = try makeColors(allocator, tiles, &leaf, leaf[510]);
+    defer allocator.free(bytes);
+    const grids = try listGrids(allocator, bytes);
+    defer allocator.free(grids);
+
+    for ([_]picovdb.Format{ .u8, .u16, .f16, .f32 }) |format| {
+        var file: picovdb.File = .{};
+        defer file.deinit(allocator);
+        try convertNamed(allocator, grids[0], &file, format);
+        try std.testing.expectEqual(3, file.grids.items.len);
+        for (file.grids.items, file.names.items, [_][]const u8{ "Cd.r", "Cd.g", "Cd.b" }, 0..) |*grid, name, expected, i| {
+            try std.testing.expectEqualStrings(expected, name);
+            try std.testing.expectEqual(@backingInt(picovdb.Kind.density), grid.kind);
+            try std.testing.expectEqual(file.grids.items[0].value_scale, grid.value_scale);
+            var accessor: picovdb.Accessor = .init(&file, grid);
+            const tolerance = halfStep(format, 8); // the length of the longest color, as f16 rounds it
+            for (leaf[0..511], 0..) |color, n| try std.testing.expectApproxEqAbs(color[i], accessor.getValue(picovdb.slotOrigin(.{ 0, 0, 0 }, @intCast(n), 0, 3)), tolerance);
+            try std.testing.expectApproxEqAbs(tiles[1][i], accessor.getValue(.{ 7, 0, 15 }), tolerance);
+            try std.testing.expectApproxEqAbs(tiles[0][i], accessor.getValue(.{ 0, 127, 128 }), tolerance);
+            for ([_][3]i32{ .{ 7, 7, 7 }, .{ 0, 0, 16 }, .{ 0, 0, 24 }, .{ 0, 0, 256 }, .{ 0, 0, 384 }, .{ -1, 0, 0 } }) |outside| {
+                try std.testing.expectEqual(0, accessor.getValue(outside));
+            }
+        }
+    }
+    try expectConvertError(error.UnsupportedGridType, bytes, .f32); // only by name
+
+    // This is what NanoVDB takes for the longest color if no voxel is active.
+    const none = try makeColors(allocator, tiles, &leaf, @splat(-std.math.floatMax(f32)));
+    defer allocator.free(none);
+    const empty = try listGrids(allocator, none);
+    defer allocator.free(empty);
+    var file: picovdb.File = .{};
+    defer file.deinit(allocator);
+    try convertNamed(allocator, empty[0], &file, .u8);
+    try std.testing.expect(file.grids.items[0].value_scale * 255 < 1e-5);
 }
 
 test "root tiles without a child keep roots and uppers 1:1" {
