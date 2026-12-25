@@ -290,7 +290,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     distances[id.x] = -1.0;
     if (hit_leaf == PICOVDB_INVALID_INDEX) { return; }
     picovdbReadAccessorInitLeaf(&acc, 0u, hit_leaf);
-    distances[id.x] = picovdbSolve(&acc, hit_leaf, ray, nearest).distance;
+    let own = PicoVDBRay(ray.origin + rays[id.x][2].y, ray.tmin, ray.direction, ray.tmax, 0.0, 0.0);
+    distances[id.x] = picovdbSolve(&acc, hit_leaf, own, nearest).distance;
 }
 `;
 
@@ -405,13 +406,15 @@ export async function traceFile(device: GPUDevice, file: PicoVDBFile, rays: Ray[
 /**
  * The distances of the hits of rays through the leaves of a file with one grid, or -1, without
  * leaps. Not for the arrays of a Model, as those also have leaves that it no longer uses. The
- * side is 1 for rays that start outside of the solid, and -1 for those from inside.
+ * side is 1 for rays that start outside of the solid, and -1 for those from inside. The exact
+ * hits are of rays that start `off` further along each axis, as ray hardware rounds a ray in its
+ * own way.
  */
-export async function traceLeaves(device: GPUDevice, file: PicoVDBFile, rays: Ray[], side: 1 | -1 = 1): Promise<number[]> {
+export async function traceLeaves(device: GPUDevice, file: PicoVDBFile, rays: Ray[], side: 1 | -1 = 1, off = 0): Promise<number[]> {
   const arrays = uploadFile(device, file);
   const { bricks, sampler } = PicoVDBTextures.fromFile(device, arrays, file);
   // The leaps aren't bound, so this fails if something reads them.
-  return [...new Float32Array((await runRays(device, arrays, rays.map((ray) => ({ ...ray, limit: side })), leavesWgsl, leafTracers, 1, { 10: bricks.createView(), 11: sampler }, 64)).buffer)];
+  return [...new Float32Array((await runRays(device, arrays, rays.map((ray) => ({ ...ray, width: off, limit: side })), leavesWgsl, leafTracers, 1, { 10: bricks.createView(), 11: sampler }, 64)).buffer)];
 }
 
 /** Adds up the fog along rays: `depth` sample by sample, and `limited` with picovdbFogDepth up to the limit. */

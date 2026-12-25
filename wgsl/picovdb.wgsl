@@ -650,13 +650,14 @@ fn picovdbSolve(acc: ptr<function, PicoVDBReadAccessor>, brick: u32, ray: PicoVD
     let local = clamp(ray.origin + (ray.direction * start) - vec3f(voxel), vec3f(0.0), vec3f(1.0));
     let stencil = picovdbSampleStencil(acc, voxel);
     let hit = picovdbVoxelIntersect(local, ray.direction, end - start, stencil);
-    if (hit.hit && !picovdbStencilIsUnknown(stencil)) {
+    // By rounding, a ray along the side of the leaf can be just beside it, and then not in the voxel.
+    if (start <= end && hit.hit && !picovdbStencilIsUnknown(stencil)) {
         result.distance = start + hit.t;
         result.normal = hit.normal;
         return result;
     }
-    // The ray just misses the exact surface, or some corners are in a region that is
-    // not loaded. Use the place that the samples gave, and their slope for the normal.
+    // The ray just misses the voxel or the exact surface, or some corners are in a region
+    // that is not loaded. Use the place that the samples gave, and their slope for the normal.
     let texel = 1.0 / vec3f(textureDimensions(picovdb_bricks));
     let cell = picovdbBrickCorner(brick) + vec3f(voxel - first);
     let fraction = clamp(ray.origin + (direction * distance) - vec3f(voxel), vec3f(0.0), vec3f(1.0));
