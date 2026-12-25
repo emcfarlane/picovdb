@@ -3,19 +3,23 @@
 //
 // Its rays can't step from leaf to leaf as those of scene.wgsl do, since the leaves are not where
 // the tree says. So the rasterizer finds the leaf for each pixel. It also draws the figure as seen
-// from the light, once for each way that light comes from. These pictures are the maps, and say
-// which places are in the shadow.
+// from the light, once for each direction that light comes from. These pictures are shadow maps,
+// called maps here. They say which parts are in the shadow.
+//
+// - leaf_corner and find_surface draw the leaves, and write the piece and the distance of each pixel.
+// - leaf_corner and find_shadow draw a map.
+// - draw_figure works out the exact hit of each pixel, and its light.
 
-@group(2) @binding(0) var<uniform> picovdb_cage: PicoVDBCageBox;
+@group(2) @binding(0) var<uniform> picovdb_cage: PicoVDBCage;
 @group(2) @binding(1) var picovdb_cage_points: texture_3d<f32>;
 
-// Where rays start, and how places become pixels.
+// What the leaves are drawn from: the camera, or a light.
 struct Lens {
-    matrix: mat4x4f,
-    eye: vec4f, // for picovdbCageVertex
+    matrix: mat4x4f, // from voxels to clip space
+    eye: vec4f, // where the rays start, for picovdbCageVertex
 }
 
-@group(2) @binding(2) var<uniform> lens: Lens;
+@group(2) @binding(6) var<uniform> lens: Lens;
 
 struct Corner {
     @builtin(position) position: vec4f,
@@ -28,34 +32,34 @@ struct Corner {
 @vertex
 fn leaf_corner(@location(0) first: vec4i, @location(1) leaf: u32, @builtin(vertex_index) index: u32) -> Corner {
     let vertex = picovdbCageVertex(first, leaf, index, lens.eye);
-    return Corner(lens.matrix * vec4f(vertex.place, 1.0), vertex.start, vertex.end, vertex.place - lens.eye.xyz, vertex.piece);
+    return Corner(lens.matrix * vec4f(vertex.position, 1.0), vertex.start, vertex.end, vertex.position - lens.eye.xyz, vertex.piece);
 }
 
 struct Found {
-    @location(0) found: vec2u, // the piece, and how far the surface is
+    @location(0) found: vec2u, // the piece, and the distance as the bits of an f32
     @builtin(frag_depth) depth: f32,
 }
 
-const NOTHING = 0xFFFFFFFFu;
+const NOTHING = 0xFFFFFFFFu; // the piece of a pixel without a surface
 
 @fragment
 fn find_surface(in: Corner) -> Found {
-    let distance = picovdbCageFind(in.piece, in.start, in.end);
-    if (distance < 0.0) { discard; }
-    // The depth of a place is NEAR in figure.ts divided by how far it is ahead. Closer than that, clamp it.
-    return Found(vec2u(in.piece, bitcast<u32>(distance * length(in.way))), min(in.position.z / distance, 1.0));
+    let share = picovdbCageFind(in.piece, in.start, in.end);
+    if (share < 0.0) { discard; }
+    // Depth is NEAR in figure.ts divided by how far ahead a point is. Any closer than NEAR gets 1.
+    return Found(vec2u(in.piece, bitcast<u32>(share * length(in.way))), min(in.position.z / share, 1.0));
 }
 
-// The same for a map. Depth goes up by 1 along a ray, towards the light.
+// The same for a map. The depth at the start of a ray, nearest to the light, is 1 more than at its end.
 @fragment
 fn find_shadow(in: Corner) -> @builtin(frag_depth) f32 {
-    let distance = picovdbCageFind(in.piece, in.start, in.end);
-    if (distance < 0.0) { discard; }
-    return in.position.z + 1.0 - distance;
+    let share = picovdbCageFind(in.piece, in.start, in.end);
+    if (share < 0.0) { discard; }
+    return in.position.z + 1.0 - share;
 }
 
 struct Map {
-    matrix: mat4x4f, // from a place to where it is in the texture, and its depth
+    matrix: mat4x4f, // of its lens, from voxels to clip space
     to_light: vec3f,
     texel: f32, // its size, in voxels
 }
@@ -63,28 +67,23 @@ struct Map {
 const SKY_MAPS = 4u;
 
 struct Maps {
-    maps: array<Map, 1 + SKY_MAPS>, // of the key light, and then of ways to the sky
-    center: vec3f, // of the ball around the figure, which fills each map
-    radius: f32,
+    maps: array<Map, 1 + SKY_MAPS>, // the one of the key light, then those of the sky
     shift: vec2f, // where the rays go through their pixels, from 0 to 1
 }
 
-@group(2) @binding(3) var<uniform> light_from: Maps;
-@group(2) @binding(4) var all_maps: texture_depth_2d_array;
-@group(2) @binding(5) var nearer: sampler_comparison;
-@group(2) @binding(6) var picture: texture_2d<u32>;
+@group(2) @binding(2) var<uniform> light_from: Maps;
+@group(2) @binding(3) var all_maps: texture_depth_2d_array;
+@group(2) @binding(4) var nearer: sampler_comparison;
+@group(2) @binding(5) var picture: texture_2d<u32>;
 
-// How much light comes from the way of a map, from 0 to 1.
+// How much of the light of a map gets to a point, from 0 to 1.
 fn lit_from(map: u32, position: vec3f, normal: vec3f) -> f32 {
     let light = light_from.maps[map];
-    // Light that doesn't go through the ball meets nothing.
-    let from_center = position - light_from.center;
-    let along = dot(from_center, light.to_light);
-    if (dot(from_center, from_center) - (along * along) > light_from.radius * light_from.radius) { return 1.0; }
     // The 4 texels that are read are up to 1.5 away. Without this distance a surface shades itself.
     let at = light.matrix * vec4f(position + normal * 1.5 * light.texel, 1.0);
-    // The depth is 0 where the map is empty, and less than that behind the ball.
-    return textureSampleCompareLevel(all_maps, nearer, at.xy, map, max(at.z, 0.0));
+    // The depth is 0 where the map is empty, as at its edges, which stand for all that is further
+    // out. It is less than that behind the ball.
+    return textureSampleCompareLevel(all_maps, nearer, at.xy * vec2f(0.5, -0.5) + 0.5, map, max(at.z, 0.0));
 }
 
 fn figure_light(ray: PicoVDBRay, surface: Surface) -> vec3f {
@@ -100,7 +99,7 @@ fn figure_light(ray: PicoVDBRay, surface: Surface) -> vec3f {
     var lit = 0.0;
     if (facing > 0.0) { lit = lit_from(0u, position, normal); }
 
-    // The ways to the sky are spread evenly over all of the ball, so each counts by its angle.
+    // The directions to the sky are spread evenly all around, so each counts by its angle.
     var sky = vec3f(0.0); // the light from all around
     var dark = 0.0; // how much of it the figure hides
     for (var i = 1u; i <= SKY_MAPS && !IS_MOVING; i++) {

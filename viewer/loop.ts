@@ -8,7 +8,7 @@ import type { Section } from './renderer.ts';
 export interface Picture {
   /** The sections of a frame that take time, in order. */
   readonly sections: Section[];
-  /** The fewest pixels for each pixel of the page that a frame gets on a slow GPU. */
+  /** The least ratio that a frame gets on a slow GPU: pixels for each pixel of the page, along each side. */
   readonly leastRatio: number;
   /** Draws a frame while something changes, with some pixels for each pixel of the page. It isn't shown if it stops before the last section. */
   drawMoving(ratio: number, last?: Section): void;
@@ -32,7 +32,7 @@ const REST = 150;
 const GOOD = 12;
 const SLOW = 20;
 const FAST = 8;
-/** The middle one of so many frames has to be too slow before the next ones get fewer pixels, or fast before they get more. A few can be late because the computer is busy. */
+/** The next frames get fewer pixels if the median of the last SLOW_FRAMES is too slow, and more if that of the last FAST_FRAMES is fast. So a single late frame changes nothing, as the computer may just be busy. */
 const SLOW_FRAMES = 3;
 const FAST_FRAMES = 60;
 /** Milliseconds of work that wait for the GPU when it draws all the time, so that it never rests. */
@@ -40,7 +40,7 @@ const QUEUE = 40;
 /** Milliseconds of the GPU that a measurement is the mean of. */
 const MEASURE = 1000;
 
-const middle = (all: number[]) => [...all].sort((a, b) => a - b)[all.length >> 1];
+const median = (all: number[]) => [...all].sort((a, b) => a - b)[all.length >> 1];
 
 export class Loop {
   private readonly picture: Picture;
@@ -57,7 +57,7 @@ export class Loop {
   /** Submissions that the GPU hasn't finished, and when it finished the last one. */
   private waiting = 0;
   private finishedAt = -Infinity;
-  /** Pixels for each pixel of the page while something changes, the milliseconds of the last frames with as many, and what such a frame takes. */
+  /** Pixels for each pixel of the page while something changes, the milliseconds of the last frames with this ratio, and about what a frame takes now. */
   private ratio = 1;
   private times: number[] = [];
   private took = GOOD;
@@ -146,11 +146,11 @@ export class Loop {
       if (isFirst || isUpload || ratio !== this.ratio) return;
       const { times } = this;
       times.push(ms);
-      this.took = middle(times.slice(-SLOW_FRAMES));
+      this.took = median(times.slice(-SLOW_FRAMES));
       if (times.length >= SLOW_FRAMES && this.took > SLOW) this.fitPixels(this.took);
       else if (times.length === FAST_FRAMES) {
         // sharpen adds pixels too, but it waits for a rest, and a sequence that plays rarely has one.
-        const most = Math.max(middle(times), this.took); // the last ones count too, as the picture may take longer now
+        const most = Math.max(median(times), this.took); // the last ones count too, as the picture may take longer now
         if (most < FAST) this.fitPixels(most);
         else times.shift();
       }
@@ -158,7 +158,7 @@ export class Loop {
     this.request();
   }
 
-  /** Gives the next frames as many pixels as should take GOOD milliseconds, up to those of the screen, if a frame takes `ms` now. */
+  /** Gives the next frames as many pixels as should take GOOD milliseconds, if a frame takes `ms` now. That is at most those of the screen, and at least `leastRatio`. */
   private fitPixels(ms: number): void {
     this.ratio = Math.max(Math.min(this.ratio * Math.sqrt(GOOD / ms), devicePixelRatio), this.picture.leastRatio);
     this.times = [];

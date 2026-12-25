@@ -1,19 +1,24 @@
-// Moves a cage with bones, as a skin in glTF moves a mesh.
+// Moves a cage with bones, as a skin in glTF moves a mesh. See cage.ts for cages.
 //
 //   const skin = new PicoVDBSkin(cage, { positions, joints, weights });
-//   skin.move(encoder, matrices); // for each frame, before it draws the cage
+//   skin.move(encoder, matrices); // in each frame, before the pass that draws the cage
 
 import skinWgsl from '../../wgsl/skin.wgsl' with { type: 'text' };
 import type { PicoVDBCage } from './cage.ts';
 import { createStorage, uploadBuffer } from './device.ts';
 import { Kernels, type Bindings } from './kernels.ts';
 
-/** The vertices of a mesh with the shape of the model at rest. A few thousand are enough, as only their weights count. */
+/**
+ * The vertices of a mesh with the shape of the model at rest, as glTF has them. The mesh is never
+ * drawn. It only tells which bones each part of the model follows, so a few thousand vertices are
+ * enough.
+ */
 export interface SkinVertices {
-  /** Three numbers for each vertex, in voxels. */
+  /** The x, y, and z of each vertex at rest, in voxels of the model. glTF: `POSITION`. */
   positions: ArrayLike<number>;
-  /** Four bones for each vertex, and how much it follows each. The numbers of bones are below 256. */
+  /** Four indices of bones for each vertex, from 0 to 255. glTF: `JOINTS_0`. */
   joints: ArrayLike<number>;
+  /** How much the vertex follows each of the four, from 0 to 1. Unused ones are 0. glTF: `WEIGHTS_0`. */
   weights: ArrayLike<number>;
 }
 
@@ -22,17 +27,18 @@ const GROUP = 64;
 /** The most pairs of a point and a vertex in one submission. More could hold up the page on a slow GPU. */
 const MOST_PAIRS = 1 << 26;
 
+/** Moves the points of a `PicoVDBCage` with bones. */
 export class PicoVDBSkin {
   private readonly cage: PicoVDBCage;
   private readonly kernels: Kernels;
-  private readonly grid: GPUBuffer;
+  /** The bones that each point follows, and how much. */
   private readonly follows: GPUBuffer;
   private bones: GPUBuffer | null = null;
 
-  /** Ties each point of the cage to the bones that the vertices around it follow. */
+  /** Ties each point of the cage to the bones of the vertices near it. The nearest ones count most. */
   constructor(cage: PicoVDBCage, { positions, joints, weights }: SkinVertices) {
     this.cage = cage;
-    const { device, first, step, size } = cage;
+    const { device, origin, spacing, size } = cage;
     this.kernels = new Kernels(device, 'picovdb skin', skinWgsl);
     const count = positions.length / 3;
     const floats = new Float32Array(count * 8);
@@ -45,35 +51,40 @@ export class PicoVDBSkin {
       }
     }
     const vertices = uploadBuffer(device, floats, 'picovdb skin vertices');
-    this.follows = createStorage(device, size[0] * size[1] * size[2] * 12, 'picovdb skin');
-    this.grid = device.createBuffer({ label: 'picovdb skin grid', size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    device.queue.writeBuffer(this.grid, 0, new Int32Array([...first, step, ...size]));
+    this.follows = createStorage(device, size[0] * size[1] * size[2] * 32, 'picovdb skin');
+    const uniforms = device.createBuffer({ label: 'picovdb skin uniforms', size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(uniforms, 0, new Int32Array([...origin, spacing, ...size]));
     const most = Math.ceil(MOST_PAIRS / (count * GROUP));
     for (let start = 0; start < this.groups; start += most) {
-      device.queue.writeBuffer(this.grid, 28, Uint32Array.of(start));
+      device.queue.writeBuffer(uniforms, 28, Uint32Array.of(start * GROUP));
       const encoder = device.createCommandEncoder({ label: 'picovdb skin' });
-      this.run(encoder, 'bind', Math.min(most, this.groups - start), { 0: this.grid, 1: vertices, 2: this.follows });
+      this.run(encoder, 'bind', Math.min(most, this.groups - start), { 0: uniforms, 1: vertices, 2: this.follows });
       device.queue.submit([encoder.finish()]);
     }
-    device.queue.writeBuffer(this.grid, 28, Uint32Array.of(0));
     vertices.destroy();
+    uniforms.destroy();
   }
 
   /**
-   * Moves the points of the cage. `bones` has a matrix for each bone, with 16 numbers column by
-   * column, that takes a place at rest to where the bone puts it. In glTF, that is the matrix of the
-   * joint times its inverse bind matrix. three.js has them in `skeleton.boneMatrices`.
+   * Moves the points of the cage. This adds a compute pass to the encoder, so call it before you
+   * begin the render pass. Call it once for each submission, always with the same number of bones.
+   *
+   * `matrices` has 16 numbers for each bone: a 4 × 4 matrix, column by column. It takes a position at
+   * rest, in voxels, to where the bone puts it. In glTF, that is the global transform of the joint
+   * times its inverse bind matrix. three.js has these in `skeleton.boneMatrices`. If they are for a
+   * mesh in meters, make each one go from voxels to meters first. The points are then in meters too.
    */
-  move(encoder: GPUCommandEncoder, bones: Float32Array<ArrayBuffer>): void {
+  move(encoder: GPUCommandEncoder, matrices: Float32Array<ArrayBuffer>): void {
     const { device, points } = this.cage;
-    this.bones ??= createStorage(device, bones.byteLength, 'picovdb skin bones');
-    device.queue.writeBuffer(this.bones, 0, bones);
-    this.run(encoder, 'skin', this.groups, { 0: this.grid, 3: this.follows, 4: this.bones, 5: points.createView() });
+    this.bones ??= createStorage(device, matrices.byteLength, 'picovdb skin bones');
+    device.queue.writeBuffer(this.bones, 0, matrices);
+    this.run(encoder, 'skin', this.groups, { 2: this.follows, 3: this.bones, 4: points.createView() });
   }
 
-  /** Frees the buffers. The cage stays. */
+  /** Frees the buffers. The cage stays, with its points where they are. */
   destroy(): void {
-    for (const buffer of [this.grid, this.follows, this.bones]) buffer?.destroy();
+    this.follows.destroy();
+    this.bones?.destroy();
   }
 
   private get groups(): number {

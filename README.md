@@ -338,39 +338,37 @@ import { PicoVDBCage } from '@emcfarlane/picovdb/cage';
 import { PicoVDBSkin } from '@emcfarlane/picovdb/skin';
 
 const cage = new PicoVDBCage(device, file); // needs the whole file, not a stream
-// A mesh of the same shape, in voxels, with 4 bones and weights for each vertex.
+// A mesh of the same shape, in voxels. Each vertex has 4 bones and a weight for each.
 const skin = new PicoVDBSkin(cage, { positions, joints, weights });
 
 function frame(encoder: GPUCommandEncoder) {
 	skin.move(encoder, boneMatrices);
 	// Or without bones: cage.move((x, y, z) => [x + 9 * Math.sin(y / 40), y, z]);
 	const pass = encoder.beginRenderPass(descriptor);
-	pass.setPipeline(pipeline); // has PicoVDBCage.vertexBuffers, and culls the front
-	pass.setBindGroup(0, group); // has the grids, the bricks, the sampler, cage.box and cage.points
+	pass.setPipeline(pipeline); // has PicoVDBCage.vertexBuffers, a depth test, and cullMode 'front'
+	pass.setBindGroup(0, group); // the bindings of the model, cage.uniforms, and cage.points
 	cage.draw(pass, 1); // where the model is nearest, a pixel is 1 voxel wide
 	pass.end();
 }
 ```
 
-The rasterizer finds the leaves, since `picovdbTrace` knows only where they are at rest. Put
-`picovdbCageWgsl` from `@emcfarlane/picovdb/shaders` after `picovdbWgsl`, and declare two more
-bindings:
+`picovdbTrace` can't find a model that bends, as it looks for the leaves where they were before.
+The rasterizer draws them instead. Put `picovdbCageWgsl` from `@emcfarlane/picovdb/shaders` after
+`picovdbWgsl`, and declare two more bindings:
 
 ```wgsl
-@group(0) @binding(11) var<uniform> picovdb_cage: PicoVDBCageBox;
+@group(0) @binding(11) var<uniform> picovdb_cage: PicoVDBCage;
 @group(0) @binding(12) var picovdb_cage_points: texture_3d<f32>;
 ```
 
-- `picovdbCageVertex` moves the corners of the leaves, in a vertex shader.
-- `picovdbCageFind` looks for the surface in a fragment. Write its depth to `frag_depth`.
-- `picovdbCageSolve` works out the exact hit, once for each pixel.
+- `picovdbCageVertex` moves the corners of the leaves. Call it in the vertex shader.
+- `picovdbCageFind` looks for the surface. Call it in the fragment shader.
+- `picovdbCageSolve` works out the exact hit, with the normal for the light.
 
-Neighboring leaves share their corners, so no gap opens between them. Where a model folds into
-itself, a ray that starts inside of the solid stops there.
+[`wgsl/cage.wgsl`](wgsl/cage.wgsl) starts with both shaders. They don't read `picovdb_leaps`.
 
-The viewer has an example of a figure that walks and runs. In
-[`viewer/figure.wgsl`](viewer/figure.wgsl), `leaf_corner` and `find_surface` are the two shaders of
-the pipeline, and `draw_figure` works out the hits and the light.
+The viewer has two examples: an armadillo with bones that walks and runs, and a bunny that wobbles
+without any. [`viewer/figure.wgsl`](viewer/figure.wgsl) draws them, and their shadows.
 
 ## Modelling
 

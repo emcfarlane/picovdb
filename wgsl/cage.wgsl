@@ -1,94 +1,136 @@
 // Draws a model that bends. PicoVDBCage in ts/gpu/cage.ts makes what this reads.
 //
 // A cage is a grid of points around a model. To bend the model, an app moves the points, with
-// bones or in any other way. The voxels stay as they are: the GPU draws the leaves where the points
-// put them, and turns each ray back to look for the surface in the bricks.
+// bones or in any other way. The voxels don't change. The rasterizer draws the leaves, which are
+// blocks of 8^3 voxels, where the points put them. The vertex shader also takes the rays back to
+// where the leaf was before, and the fragment shader looks for the surface there.
 //
-// A shader that includes this file needs picovdb.wgsl before it, and also declares these:
+// "At rest" means before any point has moved: where the voxels are in the grid. "Now" means after.
+// Positions at rest are in voxels. Positions now are in the units that the app gave the points.
 //
-//@group(0) @binding(9) var<uniform> picovdb_cage: PicoVDBCageBox;
+// A shader that includes this file needs picovdb.wgsl before it. It also has to declare these, with
+// any group and binding numbers:
+//
+//@group(0) @binding(9) var<uniform> picovdb_cage: PicoVDBCage;
 //@group(0) @binding(10) var picovdb_cage_points: texture_3d<f32>;
+//
+// These two shaders draw a white model. The app declares eye, to_sun and clip_from_world, in the
+// units of the points. PicoVDBCage.vertexBuffers in ts/gpu/cage.ts says what the pipeline needs.
+//
+//   struct Corner {
+//       @builtin(position) clip: vec4f,
+//       @location(0) start: vec3f,
+//       @location(1) end: vec3f,
+//       @location(2) from_eye: vec3f,
+//       @location(3) @interpolate(flat, either) piece: u32,
+//   }
+//
+//   @vertex
+//   fn leaf_corner(@location(0) first: vec4i, @location(1) leaf: u32, @builtin(vertex_index) index: u32) -> Corner {
+//       let vertex = picovdbCageVertex(first, leaf, index, vec4f(eye, 1.0));
+//       return Corner(clip_from_world * vec4f(vertex.position, 1.0), vertex.start, vertex.end, vertex.position - eye, vertex.piece);
+//   }
+//
+//   struct Pixel { @location(0) color: vec4f, @builtin(frag_depth) depth: f32 }
+//
+//   @fragment
+//   fn find_surface(in: Corner) -> Pixel {
+//       let share = picovdbCageFind(in.piece, in.start, in.end);
+//       if (share < 0.0) { discard; }
+//       let ray = PicoVDBRay(eye, 0.0, normalize(in.from_eye), 1e5, 0.0, 0.0);
+//       let hit = picovdbCageSolve(in.piece, ray, share * length(in.from_eye));
+//       let light = max(dot(normalize(hit.normal), to_sun), 0.0);
+//       let clip = clip_from_world * vec4f(eye + share * in.from_eye, 1.0);
+//       return Pixel(vec4f(vec3f(light), 1.0), clip.z / clip.w);
+//   }
+//
+// Several leaves can cover the same pixel. To call picovdbCageSolve only once for each, write the
+// piece and the distance to a texture first, and solve in a second pass. viewer/figure.wgsl does it.
+//
+// picovdbCageFind reads picovdb_grids, picovdb_bricks and picovdb_sampler. picovdbCageSolve reads
+// these and all other arrays. Nothing here reads picovdb_leaps.
 //
 // Each leaf is cut into 6 tetrahedra, called pieces here. The 4 corners of a piece say exactly how
 // it moves, so two pieces with a common side always move that side in the same way. No gap can open
 // between them, however far the model bends.
-//
-// "At rest" means the place in the grid, where nothing has moved.
 
-struct PicoVDBCageBox {
-    first: vec3i, // the first point at rest, in voxels
-    step: i32, // from one point to the next
+struct PicoVDBCage {
+    origin: vec3i, // the first point at rest, in voxels
+    spacing: i32, // from one point to the next, in voxels
 }
 
-// A piece is named by one number: the level in bits 28 to 31, and 6 times the leaf plus 0 to 5 below.
+// One number names a piece. Bits 28 to 31 are its level. The bits below are 6 times the index of its
+// leaf, plus 0 to 5 for the piece.
 const PICOVDB_CAGE_LEVEL_SHIFT = 28u;
 
-// The axes along which the edges of a piece go, from the first corner of its leaf to the last. A
-// place in the leaf is in the piece in which its coordinates along these axes don't grow.
+// The axes that three edges of a piece follow in turn, from the first corner of its leaf to the last.
+// n is the piece, from 0 to 5. A point of the leaf is in this piece if its coordinates along these
+// axes, in this order, never go up.
 fn picovdbCageAxes(n: u32) -> vec3u {
     let first = n >> 1u;
     let second = (first + 1u + (n & 1u)) % 3u;
     return vec3u(first, second, 3u - first - second);
 }
 
-// Where a place at rest is now: a blend of the 8 points around it.
-fn picovdbCagePlace(rest: vec3f) -> vec3f {
-    let at = (rest - vec3f(picovdb_cage.first)) / f32(picovdb_cage.step);
+// Where a position at rest is now: a blend of the 8 points around it. rest has to be in the cage.
+fn picovdbCagePosition(rest: vec3f) -> vec3f {
+    let at = (rest - vec3f(picovdb_cage.origin)) / f32(picovdb_cage.spacing);
     let point = floor(at);
     let f = at - point;
-    var place = vec3f(0.0);
+    var position = vec3f(0.0);
     for (var i = 0u; i < 8u; i++) {
         let side = (vec3u(i) >> vec3u(2u, 1u, 0u)) & vec3u(1u);
         let along = select(1.0 - f, f, side == vec3u(1u));
         let weight = along.x * along.y * along.z;
-        if (weight > 0.0) { place += weight * textureLoad(picovdb_cage_points, vec3i(point) + vec3i(side), 0).xyz; }
+        if (weight > 0.0) { position += weight * textureLoad(picovdb_cage_points, vec3i(point) + vec3i(side), 0).xyz; }
     }
-    return place;
+    return position;
 }
 
-// The sides of a voxel that bends, from where its edges go. Times a normal at rest, they give the
-// normal now.
+// The areas of the sides of a voxel that bends, as vectors, from its three edges. This matrix times
+// a normal at rest gives the normal now. In math, it is the cofactor matrix of the edges.
 fn picovdbCageSides(edges: mat3x3f) -> mat3x3f {
     return mat3x3f(cross(edges[1], edges[2]), cross(edges[2], edges[0]), cross(edges[0], edges[1]));
 }
 
-// Turns the normal of a surface at rest into the one that it has now. The bend is the mean of the
-// cell around the place, so it changes smoothly, and the pieces don't show in the light.
+// Takes the normal of a surface at rest to the one that it has now, which isn't normalized. rest is
+// a point on the surface, at rest. The bend is the mean along each axis through it, over the spacing
+// of the points. So it changes smoothly, and the pieces don't show in the light.
 fn picovdbCageNormal(rest: vec3f, normal: vec3f) -> vec3f {
-    let step = f32(picovdb_cage.step);
+    let spacing = f32(picovdb_cage.spacing);
     var edges: mat3x3f; // where a voxel along each axis goes
     for (var i = 0u; i < 3u; i++) {
         var half = vec3f(0.0);
-        half[i] = 0.5 * step;
-        edges[i] = (picovdbCagePlace(rest + half) - picovdbCagePlace(rest - half)) / step;
+        half[i] = 0.5 * spacing;
+        edges[i] = (picovdbCagePosition(rest + half) - picovdbCagePosition(rest - half)) / spacing;
     }
     let sides = picovdbCageSides(edges);
     let turned = sides * normal;
-    return select(turned, -turned, dot(edges[0], sides[0]) < 0.0); // in a mirror
+    return select(turned, -turned, dot(edges[0], sides[0]) < 0.0); // the points mirror the model here
 }
 
 // The corners of a piece, and how it moves with them.
 struct PicoVDBCageCorners {
     now: array<vec3f, 4>, // where they are
-    to_rest: mat3x3f, // turns a way now into one at rest, in voxels of the level
+    to_rest: mat3x3f, // takes a direction now to the one at rest, in voxels of the level
     is_inside_out: bool,
 }
 
-// first is the first voxel of the leaf in its level.
+// first is the first voxel of the leaf in its level, and n is the piece, from 0 to 5.
 fn picovdbCageCorners(first: vec3i, level: u32, n: u32) -> PicoVDBCageCorners {
     let axes = picovdbCageAxes(n);
     var out: PicoVDBCageCorners;
     var rest = vec3f(first << vec3u(level));
-    out.now[0] = picovdbCagePlace(rest);
+    out.now[0] = picovdbCagePosition(rest);
     var edges: mat3x3f; // where a voxel along each axis goes
     for (var i = 0u; i < 3u; i++) {
         rest[axes[i]] += f32(8i << level);
-        out.now[i + 1u] = picovdbCagePlace(rest);
+        out.now[i + 1u] = picovdbCagePosition(rest);
         edges[axes[i]] = (out.now[i + 1u] - out.now[i]) / 8.0;
     }
     let sides = picovdbCageSides(edges);
     let volume = dot(edges[0], sides[0]);
-    // A flat piece has no way back. It counts as a little thicker, for its size.
+    // A flat piece has no way back to rest, so it counts as a little thicker.
     let area = max(length(sides[0]), max(length(sides[1]), length(sides[2])));
     let least = max(1e-6 * area * sqrt(area), 1e-30);
     out.to_rest = transpose(sides) * (1.0 / select(volume, least, abs(volume) < least));
@@ -96,44 +138,49 @@ fn picovdbCageCorners(first: vec3i, level: u32, n: u32) -> PicoVDBCageCorners {
     return out;
 }
 
+// What picovdbCageVertex returns. Pass start, end and piece on to the fragment shader.
 struct PicoVDBCageVertex {
-    place: vec3f, // where it is now
-    // The ray to it at rest, in voxels of the level from the first one of the leaf.
+    position: vec3f, // where the vertex is now
+    // Where the ray to the vertex starts and ends at rest. Both are in voxels of the level, counted
+    // from the first voxel of the leaf.
     start: vec3f,
     end: vec3f,
-    piece: u32, // pass it on with @interpolate(flat, either)
+    piece: u32, // needs @interpolate(flat, either)
 }
 
-// For a vertex shader. first and leaf are the attributes of PicoVDBCage.vertexBuffers, and vertex is
-// the vertex_index.
+// Moves a corner of a leaf. Call it in the vertex shader. first and leaf are the attributes at
+// locations 0 and 1: the first voxel of the leaf with its level in w, and the index of the leaf.
+// vertex is the vertex_index.
 //
-// eye is where the rays start, with 1 in w. For the parallel rays of a light far away, it is a way
-// towards the light with 0 in w. Each ray then starts so far before its vertex, which has to be
-// further than a leaf is wide.
+// eye is where the rays start, with 1 in w. For parallel rays, as in a shadow map of the sun, it is
+// a vector towards the light, with 0 in w. The ray of each vertex then starts at the vertex plus
+// this vector, so it has to be longer than the diagonal of any leaf.
 fn picovdbCageVertex(first: vec4i, leaf: u32, vertex: u32, eye: vec4f) -> PicoVDBCageVertex {
     let n = vertex >> 2u;
     let level = u32(first.w);
     let axes = picovdbCageAxes(n);
     let corners = picovdbCageCorners(first.xyz, level, n);
-    // Swapping two corners turns all sides of a piece around that is inside out.
+    // A piece can be inside out. Swapping two of its corners turns its sides around again.
     let corner = (vertex & 3u) ^ u32(corners.is_inside_out && (vertex & 2u) != 0u);
     var out: PicoVDBCageVertex;
     for (var i = 0u; i < corner; i++) { out.end[axes[i]] = 8.0; }
-    out.place = corners.now[corner];
-    out.start = corners.to_rest * ((out.place * (1.0 - eye.w)) + eye.xyz - corners.now[0]);
+    out.position = corners.now[corner];
+    out.start = corners.to_rest * ((out.position * (1.0 - eye.w)) + eye.xyz - corners.now[0]);
     out.piece = (level << PICOVDB_CAGE_LEVEL_SHIFT) | ((leaf * 6u) + n);
     return out;
 }
 
-// For a fragment shader, with what picovdbCageVertex returned. Gives how far the surface is along
-// the ray, from 0 at its start to 1 at this fragment, or -1 if the ray misses it.
+// Looks for the surface in a piece. Call it in the fragment shader, with what picovdbCageVertex
+// returned. Gives how far the surface is along the ray, from 0 at its start to 1 at this fragment,
+// or -1 if the ray misses it.
 //
-// A ray that enters a piece inside of the solid stops there. It has passed the surface, so it must
-// not go on to the other side of the model. That happens where a model folds into itself. It also
-// happens next to a side that is too thin on the screen for the rasterizer, as the piece before it
-// isn't drawn there.
+// Discard the fragment after a miss. After a hit, write the depth of the surface to frag_depth, as
+// the rasterizer has only the depth of the back of the piece.
 //
-// Write the depth of the surface to frag_depth. The rasterizer has that of the back of the piece.
+// A ray that is already inside of the solid where it enters a piece stops there. It has passed the
+// surface, so it must not go on to the other side of the model. That happens where a model folds
+// into itself. It also happens next to a side that is too thin on the screen for the rasterizer, as
+// the piece before it isn't drawn there.
 fn picovdbCageFind(piece: u32, start: vec3f, end: vec3f) -> f32 {
     let id = piece & ((1u << PICOVDB_CAGE_LEVEL_SHIFT) - 1u);
     let axes = picovdbCageAxes(id % 6u);
@@ -154,17 +201,21 @@ fn picovdbCageFind(piece: u32, start: vec3f, end: vec3f) -> f32 {
     return select(-1.0, max(1.0 + (found.distance / size), 0.0), found.hit);
 }
 
+// Where a ray meets the surface of a model that bends.
 struct PicoVDBCageHit {
-    // The ray and its hit at rest, in voxels of the level, for picovdbHitColor and data of your
-    // own. The distance is the same along both rays.
+    // The ray and its hit at rest, in voxels of the level. Pass both to picovdbHitColor for the
+    // paint. hit.voxel finds your own data. hit.distance is the same along the ray now.
     ray: PicoVDBRay,
     hit: PicoVDBHit,
-    normal: vec3f, // of the surface now, to shade it with. Not normalized
+    // Of the surface now, to shade it with. Not normalized. A ray that stops deep inside of the solid
+    // meets no surface, and gets a normal that faces it.
+    normal: vec3f,
 }
 
-// Works out the exact hit of a pixel, once its nearest piece is known. ray is the one through the
-// pixel, and distance is how far along it the surface is. picovdbCageFind gives that as a share of
-// the way to its fragment.
+// Works out the exact hit in a piece where picovdbCageFind found the surface. ray is the one through
+// the pixel, where the model is now. distance is how far along it the surface is. If its direction
+// is normalized, that is the result of picovdbCageFind times the distance from the eye to the
+// fragment. The width and the spread of the ray are in voxels, whatever unit the points are in.
 fn picovdbCageSolve(piece: u32, ray: PicoVDBRay, distance: f32) -> PicoVDBCageHit {
     let id = piece & ((1u << PICOVDB_CAGE_LEVEL_SHIFT) - 1u);
     let level = piece >> PICOVDB_CAGE_LEVEL_SHIFT;
@@ -183,5 +234,8 @@ fn picovdbCageSolve(piece: u32, ray: PicoVDBRay, distance: f32) -> PicoVDBCageHi
     out.ray.origin += clamp(place, vec3f(first) + 1e-3, vec3f(first) + 7.999) - place;
     out.hit = picovdbSolve(&acc, leaf, out.ray, distance);
     out.normal = picovdbCageNormal((out.ray.origin + (out.ray.direction * out.hit.distance)) * scale, picovdbHitNormal(out.ray, out.hit));
+    // Deep inside of the solid all values are the same, so no side is the outside. Test the normal of
+    // the hit, as rounding can leave a little of the other one.
+    if (all(out.hit.normal == vec3f(0.0))) { out.normal = -ray.direction; }
     return out;
 }

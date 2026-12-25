@@ -244,7 +244,7 @@ test('a clip keeps its speed on a page with fewer frames', async () => {
     globalThis.requestAnimationFrame = (run) => Number(setTimeout(() => run(performance.now()), 1000 / hz));
     globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
     const seen: number[] = [];
-    const player = new Player({ frameCount: 1000, show: () => true }, () => seen.push(player.frame), { rate: 60, skips: true });
+    const player = new Player({ frameCount: 1000, show: () => true }, () => seen.push(player.frame), { rate: 60, isSkipping: true });
     player.play();
     await pass(1000);
     player.pause();
@@ -499,20 +499,20 @@ test('a pinch that opens comes closer, on a trackpad and on a screen', () => {
 
 // --- A figure with bones ---
 
-/** A .glb file of a post with a vertex every 2 voxels. Its upper half follows a bone that bends to the left by a quarter turn in a second. */
+/** A .glb file of a post with a vertex every 2 voxels. Its upper half follows a bone that turns to the left by 90 degrees in a second. */
 function postGlb(): ArrayBuffer {
   const views: Uint8Array[] = [];
   const accessors: object[] = [];
-  const add = (data: Float32Array | Uint8Array, type: string, count: number, normalized = false) => {
+  const add = (data: Float32Array | Uint8Array, type: string, count: number) => {
     views.push(new Uint8Array(data.buffer as ArrayBuffer));
-    return accessors.push({ bufferView: views.length - 1, componentType: data instanceof Float32Array ? 5126 : 5121, count, type, normalized }) - 1;
+    return accessors.push({ bufferView: views.length - 1, componentType: data instanceof Float32Array ? 5126 : 5121, count, type }) - 1;
   };
   const heights = Array.from({ length: 21 }, (_, i) => i * 2);
   const half = Math.SQRT1_2;
   const attributes = {
     POSITION: add(new Float32Array(heights.flatMap((y) => [0, y, 0])), 'VEC3', 21),
     JOINTS_0: add(new Uint8Array(heights.flatMap(() => [0, 1, 0, 0])), 'VEC4', 21),
-    WEIGHTS_0: add(new Uint8Array(heights.flatMap((y) => (y < 20 ? [255, 0, 0, 0] : [0, 255, 0, 0]))), 'VEC4', 21, true),
+    WEIGHTS_0: add(new Float32Array(heights.flatMap((y) => (y < 20 ? [1, 0, 0, 0] : [0, 1, 0, 0]))), 'VEC4', 21),
   };
   // The second joint is 20 above the first, which its parent moves down by 5.
   const inverseBindMatrices = add(new Float32Array([[0, 0, 0], [0, -20, 0]].flatMap((v) => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ...v, 1])), 'MAT4', 2);
@@ -558,26 +558,20 @@ test('the bones of a .glb file', () => {
   near(move(1, 1, [0, 30, 5]), [0, 30, 5]); // it starts again
 });
 
-test('a wobble repeats, keeps its foot on the floor, and stays in its box', () => {
-  const rest = { min: [-10, 5, 3], max: [20, 45, 30] };
-  const { clips: [clip], box } = wobble(rest);
-  const far = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
+test('a wobble repeats, keeps its bottom on the floor, and stays in its box', () => {
+  const { clips: [{ duration, placeAt }], box } = wobble({ min: [-10, 5, 3], max: [20, 45, 30] });
+  const places: number[][] = []; // of the bottom, and of the top, which moves furthest
   for (let i = 0; i < 48; i++) {
-    const time = (i / 48) * clip.duration;
-    const placeAt = clip.placeAt(time);
-    for (const x of [-10, 20]) for (const z of [3, 30]) {
-      expect(placeAt(x, 5, z)).toEqual([x, 5, z]);
-      for (const y of [5, 15, 25, 35, 45]) {
-        const place = placeAt(x, y, z);
-        clip.placeAt(time + clip.duration)(x, y, z).forEach((v, a) => expect(v).toBeCloseTo(place[a], 6));
-        place.forEach((v, a) => {
-          far.min[a] = Math.min(far.min[a], v);
-          far.max[a] = Math.max(far.max[a], v);
-        });
-      }
+    const time = (i / 48) * duration;
+    for (const [x, z] of [[-10, 3], [20, 30]]) {
+      expect(placeAt(time)(x, 5, z)).toEqual([x, 5, z]);
+      const top = placeAt(time)(x, 45, z);
+      placeAt(time + duration)(x, 45, z).forEach((v, a) => expect(v).toBeCloseTo(top[a], 6));
+      places.push([x, 5, z], top);
     }
   }
-  for (const side of ['min', 'max'] as const) far[side].forEach((v, a) => expect(v).toBeCloseTo(box[side][a], 1));
+  box.min.forEach((v, a) => expect(Math.min(...places.map((place) => place[a]))).toBeCloseTo(v, 1));
+  box.max.forEach((v, a) => expect(Math.max(...places.map((place) => place[a]))).toBeCloseTo(v, 1));
 });
 
 test.skipIf(!wasm || !(await hasWebGPU()))('a figure looks like any other model at rest, and bends', async () => {
@@ -590,12 +584,12 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a figure looks like any other model 
   const { min, max } = boxOfClips(figure, rest);
   expect(min[0]).toBeLessThan(-18);
   expect([min[1], max[1]]).toEqual([0, 40]);
-  let drawing = await createFigure(renderer, file, { ...figure, box: { min, max } });
+  const textures = PicoVDBTextures.fromFile(device, buffers, file);
+  let drawing = await createFigure(renderer, file, buffers, textures, { ...figure, box: { min, max } });
   const camera = new Camera();
   camera.fit([-25, 0, -25], [25, 40, 25], 1);
   const draw = async (isFigure: boolean, isStill: boolean) => {
-    if (isFigure) renderer.setGrids(drawing.buffers, drawing.textures, drawing);
-    else renderer.setGrids(buffers, PicoVDBTextures.fromFile(device, buffers, file));
+    renderer.setGrids(buffers, textures, isFigure ? drawing : undefined);
     renderer.setView(SIZE, SIZE, { ...camera.view(SIZE, SIZE), floor: 0, extinction: 1, toKey: [-0.6, 0.64, 0.48], show: 'light', grids: [0, 1] });
     if (isStill) {
       renderer.clear();
@@ -624,7 +618,7 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a figure looks like any other model 
 
   // The same without bones.
   const clip = { name: 'Lean', duration: 1, placeAt: (time: number) => (x: number, y: number, z: number): [number, number, number] => [x - 14 * time, y, z] };
-  drawing = await createFigure(renderer, file, { clips: [clip], step: 32, box: { min, max } });
+  drawing = await createFigure(renderer, file, buffers, textures, { clips: [clip], box: { min, max } });
   for (const [time, isMoved] of [[0, false], [1, true]] as const) {
     drawing.pose(clip, time);
     const picture = await draw(true, false);

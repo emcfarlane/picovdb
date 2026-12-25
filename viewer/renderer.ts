@@ -35,7 +35,7 @@ export interface View {
   grids: [number, number];
 }
 
-/** The picture that a Drawing prepares. */
+/** The picture that Drawing.prepare adds passes for. */
 export interface Preparation {
   encoder: GPUCommandEncoder;
   /** Groups 0 and 1, with Renderer.layouts. */
@@ -43,9 +43,9 @@ export interface Preparation {
   view: View;
   width: number;
   height: number;
-  /** The last section that it needs. */
+  /** The last section that is drawn. */
   last: Section;
-  /** The number of the sample, if the picture is still. */
+  /** Which sample of a still picture this is, from 0. Undefined while something moves. */
   sample?: number;
 }
 
@@ -56,11 +56,12 @@ export interface Drawing {
   readonly still: GPUComputePipeline;
   /** Group 2, for what else they read. */
   readonly group?: GPUBindGroup;
-  /** Whether a sample of a still picture has to be drawn for all pixels at once. The others are drawn a few rows at a time. */
+  /** Whether each sample of a still picture is drawn for all pixels at once. Otherwise it is drawn a few rows at a time. */
   readonly isWhole?: boolean;
   /**
-   * Adds passes that go before the pipelines. `group` is read after it. The time counts as part of
-   * the first section, except for what it leaves out if `last` doesn't need it.
+   * Adds passes that run before the pipelines. `group` is read after this call. The time counts as
+   * part of the first section. Leave out what `last` doesn't need, and it counts as part of a later
+   * one.
    */
   prepare?(picture: Preparation): void;
   /** Frees its buffers and textures. The renderer never calls it. */
@@ -177,7 +178,7 @@ export class Renderer {
     this.device.queue.submit([encoder.finish()]);
   }
 
-  /** Draws a sample of the still picture, or the whole picture without noise if there is no `sample`. */
+  /** Draws some rows of a sample of the still picture. Without a `sample`, it draws a frame while something moves. */
   private draw(row: number, rows: number, last: Section, sample?: number): void {
     const numbers = new Uint32Array(this.data);
     numbers[19] = row * GROUP;

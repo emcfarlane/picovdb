@@ -10,5 +10,9 @@ import libraryWgsl from '../wgsl/picovdb.wgsl' with { type: 'text' };
  */
 export const picovdbWgsl = structsWgsl + libraryWgsl;
 
-/** The functions that draw a model which bends, for a PicoVDBCage. It goes after `picovdbWgsl`, and needs two more declarations. */
+/**
+ * The functions that draw a model that bends, with a `PicoVDBCage`. Put it after `picovdbWgsl`. The
+ * shader that includes it also declares `picovdb_cage` and `picovdb_cage_points`, as at the start of
+ * wgsl/cage.wgsl.
+ */
 export const picovdbCageWgsl = cageWgsl;

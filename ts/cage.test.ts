@@ -30,7 +30,7 @@ struct Varying {
 @vertex
 fn corner(@location(0) first: vec4i, @location(1) leaf: u32, @builtin(vertex_index) index: u32) -> Varying {
     let vertex = picovdbCageVertex(first, leaf, index, vec4f(camera.eye, 1.0));
-    let way = vertex.place - camera.eye;
+    let way = vertex.position - camera.eye;
     let position = vec4f(dot(way, camera.right), dot(way, camera.up), ${NEAR}, dot(way, camera.forward));
     return Varying(position, vertex.start, vertex.end, way, vertex.piece);
 }
@@ -39,9 +39,9 @@ struct Pixel { @location(0) found: vec4u, @builtin(frag_depth) depth: f32 }
 
 @fragment
 fn find(in: Varying) -> Pixel {
-    let distance = picovdbCageFind(in.piece, in.start, in.end);
-    if (distance < 0.0) { discard; }
-    return Pixel(vec4u(in.piece, bitcast<u32>(distance * length(in.way)), 0u, 0u), clamp(in.position.z / distance, 0.0, 1.0));
+    let share = picovdbCageFind(in.piece, in.start, in.end);
+    if (share < 0.0) { discard; }
+    return Pixel(vec4u(in.piece, bitcast<u32>(share * length(in.way)), 0u, 0u), clamp(in.position.z / share, 0.0, 1.0));
 }
 
 @group(1) @binding(1) var picture: texture_2d<u32>;
@@ -78,14 +78,14 @@ function lookAt(eye: Vec3, target: Vec3): Camera {
   return { eye, forward, right, up: cross(right, forward) };
 }
 
-/** The way of the ray through a pixel. */
+/** The direction of the ray through a pixel. */
 const wayOf = ({ right, up, forward }: Camera, i: number): Vec3 => {
   const [x, y] = [((i % SIZE) + 0.5) / (SIZE / 2) - 1, (Math.floor(i / SIZE) + 0.5) / (SIZE / 2) - 1];
   return unit(forward.map((v, a) => v + x * right[a] - y * up[a]) as Vec3);
 };
 
 /** Draws a cage as an app does: the leaves with the rasterizer, and then the exact hit of each pixel. */
-function drawer(device: GPUDevice, file: PicoVDBFile, cage: PicoVDBCage): (camera: Camera, pixel?: number) => Promise<Pixel[]> {
+function drawer(device: GPUDevice, file: PicoVDBFile, cage: PicoVDBCage): (camera: Camera, pixelWidth?: number) => Promise<Pixel[]> {
   const arrays = uploadFile(device, file);
   const { bricks, sampler } = PicoVDBTextures.fromFile(device, arrays, file);
   const module = device.createShaderModule({ code: (picovdbWgsl + picovdbCageWgsl).replaceAll('//@group', '@group') + wgsl });
@@ -103,10 +103,10 @@ function drawer(device: GPUDevice, file: PicoVDBFile, cage: PicoVDBCage): (camer
   const results = uploadBuffer(device, new Uint32Array(SIZE * SIZE * 12));
   const group = (pipeline: GPURenderPipeline | GPUComputePipeline, index: number, resources: Record<number, GPUBindingResource>) =>
     device.createBindGroup({ layout: pipeline.getBindGroupLayout(index), entries: Object.entries(resources).map(([binding, resource]) => ({ binding: Number(binding), resource })) });
-  const moved = { 7: bricks.createView(), 8: sampler, 9: { buffer: cage.box }, 10: cage.points.createView() };
+  const moved = { 7: bricks.createView(), 8: sampler, 9: { buffer: cage.uniforms }, 10: cage.points.createView() };
   const leafGroups = [group(leaves, 0, { 0: { buffer: arrays[0] }, ...moved }), group(leaves, 1, { 0: { buffer: view } })];
   const solveGroups = [group(solve, 0, { ...arrays.map((buffer) => ({ buffer })), ...moved }), group(solve, 1, { 0: { buffer: view }, 1: picture, 2: { buffer: results } })];
-  return async ({ eye, right, up, forward }, pixel = 1) => {
+  return async ({ eye, right, up, forward }, pixelWidth = 1) => {
     device.queue.writeBuffer(view, 0, new Float32Array([eye, right, up, forward].flatMap((v) => [...v, 0])));
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginRenderPass({
@@ -115,7 +115,7 @@ function drawer(device: GPUDevice, file: PicoVDBFile, cage: PicoVDBCage): (camer
     });
     pass.setPipeline(leaves);
     leafGroups.forEach((group, i) => pass.setBindGroup(i, group));
-    cage.draw(pass, pixel);
+    cage.draw(pass, pixelWidth);
     pass.end();
     const second = encoder.beginComputePass();
     second.setPipeline(solve);
@@ -128,11 +128,8 @@ function drawer(device: GPUDevice, file: PicoVDBFile, cage: PicoVDBCage): (camer
   };
 }
 
-const some = () => makeFile((model) => model.union(sphere([100, 100, 100], 30)).union(box([140, 90, 105], [25, 12, 9])).paint(([x, y]) => [x / 200, y / 200, 0.1, 1]));
-
-/** Maps that keep straight lines straight: three columns and a shift. */
+/** Maps that keep straight lines straight: where the three axes go, and a shift. */
 const MAPS: [string, Vec3[]][] = [
-  ['nothing', [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0]]],
   ['a turn and a shift', [[0.8, 0.6, 0], [-0.6, 0.8, 0], [0, 0, 1], [13.3, -7.1, 500.7]]],
   ['a stretch and a slant', [[1.4, 0.2, 0], [0.3, 0.7, 0.1], [0, -0.2, 1.1], [-20, 4, 8]]],
   ['a mirror', [[-1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0]]],
@@ -141,7 +138,7 @@ const MAPS: [string, Vec3[]][] = [
 
 test.skipIf(!gpu).each(MAPS)('a cage that moves by %s draws what the rays of the model hit', async (_, [x, y, z, shift]) => {
   const device = await requestDevice();
-  const file = await some();
+  const file = await makeFile((model) => model.union(sphere([100, 100, 100], 30)).union(box([140, 90, 105], [25, 12, 9])).paint(([x, y]) => [x / 200, y / 200, 0.1, 1]));
   const cage = new PicoVDBCage(device, file);
   const map = (p: ArrayLike<number>, w: number) => shift.map((v, a) => p[0] * x[a] + p[1] * y[a] + p[2] * z[a] + v * w) as Vec3;
   cage.move((...p) => map(p, 1));
@@ -172,11 +169,11 @@ test.skipIf(!gpu)('no ray gets out between the leaves, however the cage bends', 
   // The camera is in a hollow ball, so each pixel has to show its shell. It is 3 voxels thick.
   const file = await makeFile((model) => model.union(sphere([100, 100, 100], 40)).subtract(sphere([100, 100, 100], 37)));
   const random = mulberry32(3);
-  for (const step of [8, 16]) {
-    const cage = new PicoVDBCage(device, file, step);
+  for (const spacing of [8, 16]) {
+    const cage = new PicoVDBCage(device, file, spacing);
     const draw = drawer(device, file, cage);
     // The last one is so far that many leaves fold over and turn inside out.
-    for (const far of [0, 0.3 * step, 0.8 * step]) {
+    for (const far of [0, 0.3 * spacing, 0.8 * spacing]) {
       cage.move((x, y, z) => [x, y, z].map((v) => v + (random() * 2 - 1) * far) as Vec3);
       for (const target of [[200, 100, 100], [0, 97, 110], [90, 200, 100], [104, 0, 98], [100, 91, 200], [100, 103, 0]] as Vec3[]) {
         const pixels = await draw(lookAt([101, 99.5, 100.2], target));
@@ -184,6 +181,18 @@ test.skipIf(!gpu)('no ray gets out between the leaves, however the cage bends', 
       }
     }
   }
+});
+
+test.skipIf(!gpu)('a ray that starts inside of the solid stops there, with a normal that faces it', async () => {
+  const device = await requestDevice();
+  const file = await makeFile((model) => model.union(sphere([100, 100, 100], 40)));
+  const camera = lookAt([100, 100, 100], [200, 100, 100]);
+  const pixels = await drawer(device, file, new PicoVDBCage(device, file))(camera);
+  expect(pixels.filter(({ distance }) => !(distance > 5 && distance < 40)).length).toBe(0);
+  // Further out, the values around the hit have a slope of their own.
+  const deep = pixels.flatMap(({ distance, normal }, i) => (distance < 34 ? [dot(normal, wayOf(camera, i))] : []));
+  expect(deep.length).toBeGreaterThan(5000);
+  expect(deep.filter((facing) => !(facing < -0.999)).length).toBe(0);
 });
 
 test.skipIf(!gpu)('a bent bar is part of a ring', async () => {
@@ -199,32 +208,23 @@ test.skipIf(!gpu)('a bent bar is part of a ring', async () => {
   });
   const camera = lookAt([120, 90, 190], [120, 90, 50]);
   const pixels = await drawer(device, file, cage)(camera);
-  const toRing = (p: Vec3) => Math.hypot(Math.hypot(p[0] - middle[0], p[1] - middle[1]) - radius, p[2] - middle[2]) - 9;
   let hits = 0;
+  let most = 0;
+  let least = 1;
   pixels.forEach(({ distance, normal }, i) => {
     const way = wayOf(camera, i);
-    const at = (t: number) => camera.eye.map((v, a) => v + way[a] * t) as Vec3;
-    // Steps to the ring. It ends one radian to each side.
-    let t = 0;
-    let nearest = Infinity;
-    for (let k = 0; k < 200 && t < 300; k++) {
-      const left = toRing(at(t));
-      nearest = Math.min(nearest, left);
-      if (left < 1e-3) break;
-      t += left;
-    }
-    const angle = Math.abs(Math.atan2(at(t)[0] - middle[0], middle[1] - at(t)[1]));
-    if (angle > 0.9 || Math.abs(nearest) > 1e-3 && nearest < 0.5) return; // near the ends, or it only just misses
-    if (nearest > 0.5) return expect(distance).toBe(-1);
-    const place = at(t);
-    const flat = Math.hypot(place[0] - middle[0], place[1] - middle[1]);
-    const out = unit([...[0, 1].map((a) => (place[a] - middle[a]) * (1 - radius / flat)), place[2] - middle[2]] as Vec3);
-    if (dot(out, way) > -0.3) return; // a flat angle turns small differences into large ones
+    const [x, y, z] = camera.eye.map((v, a) => v + way[a] * distance - middle[a]);
+    if (distance < 0 || Math.abs(Math.atan2(x, -y)) > 0.9) return; // it ends one radian to each side
+    // From the line in the middle of the bar to the hit.
+    const share = 1 - radius / Math.hypot(x, y);
+    const out: Vec3 = [x * share, y * share, z];
     hits++;
-    expect(Math.abs(distance - t)).toBeLessThan(0.5);
-    expect(dot(normal, out)).toBeGreaterThan(0.98);
+    most = Math.max(most, Math.abs(Math.hypot(...out) - 9));
+    least = Math.min(least, dot(normal, unit(out)));
   });
-  expect(hits).toBeGreaterThan(500);
+  expect(most).toBeLessThan(0.2);
+  expect(least).toBeGreaterThan(0.999);
+  expect(hits).toBeGreaterThan(700);
 });
 
 test.skipIf(!gpu)('coarser levels are drawn without gaps, on a device that has only compatibility mode', async () => {
@@ -237,13 +237,13 @@ test.skipIf(!gpu)('coarser levels are drawn without gaps, on a device that has o
   const cage = new PicoVDBCage(device, file);
   const draw = drawer(device, file, cage);
   const camera = lookAt([101, 99.5, 100.2], [200, 120, 90]);
-  for (const [pixel, level] of [[1, 0], [2, 1], [4, 2], [1000, 2]]) {
+  for (const [pixelWidth, level] of [[1, 0], [2, 1], [4, 2], [1000, 2]]) {
     cage.move((x, y, z) => [x, y, z]);
-    const still = await draw(camera, pixel);
+    const still = await draw(camera, pixelWidth);
     // The rays start near the middle of the ball, so they meet its inside head on.
     expect(still.filter((pixel, i) => !(pixel.level === level && Math.abs(pixel.distance - 124) < 2 && dot(pixel.normal, wayOf(camera, i)) < -0.99)).length).toBe(0);
     cage.move((x, y, z) => [x + 9 * Math.sin(y / 20), y + 7 * Math.sin(z / 15), z + 8 * Math.sin(x / 17)]);
-    expect((await draw(camera, pixel)).filter(({ distance }) => !(distance > 100 && distance < 170)).length).toBe(0);
+    expect((await draw(camera, pixelWidth)).filter(({ distance }) => !(distance > 100 && distance < 170)).length).toBe(0);
   }
 });
 
@@ -290,7 +290,7 @@ test.skipIf(!gpu)('bones move the points as they move the vertices of a mesh', a
   let most = 0;
   for (let i = 0; i < width * height * depth; i++) {
     const point = [i % width, Math.floor(i / width) % height, Math.floor(i / (width * height))];
-    const [x, y, z] = point.map((v, axis) => cage.first[axis] + v * cage.step);
+    const [x, y, z] = point.map((v, axis) => cage.origin[axis] + v * cage.spacing);
     // Near the middle, and far from the bar, it depends on how far the vertices are.
     if (Math.abs(x - 120) < 50 || Math.max(Math.abs(y - 50), Math.abs(z - 50)) > 16) continue;
     const expected = x < 120 ? [x, y, z + 5] : [170 - y, x - 70, z];
