@@ -327,6 +327,47 @@ grids `density`, `flame`, `density`, and `flame` has two frames. To make a seque
 The viewer has an example of fire. [`viewer/fire.wgsl`](viewer/fire.wgsl) draws its smoke, and the
 flames that light it.
 
+### Bend a model
+
+A cage is a grid of points around a solid. Move the points, and the solid bends with them. It keeps
+its voxels and its paint, and nothing is converted again. Bones can move the points, as they move a
+mesh in glTF:
+
+```ts
+import { PicoVDBCage } from '@emcfarlane/picovdb/cage';
+import { PicoVDBSkin } from '@emcfarlane/picovdb/skin';
+
+const cage = new PicoVDBCage(device, file); // needs the whole file, not a stream
+// A mesh of the same shape, in voxels, with 4 bones and weights for each vertex.
+const skin = new PicoVDBSkin(cage, { positions, joints, weights });
+
+function frame(encoder: GPUCommandEncoder) {
+	skin.move(encoder, boneMatrices);
+	// Or without bones: cage.move((x, y, z) => [x + 9 * Math.sin(y / 40), y, z]);
+	const pass = encoder.beginRenderPass(descriptor);
+	pass.setPipeline(pipeline); // has PicoVDBCage.vertexBuffers, and culls the front
+	pass.setBindGroup(0, group); // has the grids, the bricks, the sampler, cage.box and cage.points
+	cage.draw(pass, 1); // where the model is nearest, a pixel is 1 voxel wide
+	pass.end();
+}
+```
+
+The rasterizer finds the leaves, since `picovdbTrace` knows only where they are at rest. Put
+`picovdbCageWgsl` from `@emcfarlane/picovdb/shaders` after `picovdbWgsl`, and declare two more
+bindings:
+
+```wgsl
+@group(0) @binding(11) var<uniform> picovdb_cage: PicoVDBCageBox;
+@group(0) @binding(12) var picovdb_cage_points: texture_3d<f32>;
+```
+
+- `picovdbCageVertex` moves the corners of the leaves, in a vertex shader.
+- `picovdbCageFind` looks for the surface in a fragment. Write its depth to `frag_depth`.
+- `picovdbCageSolve` works out the exact hit, once for each pixel.
+
+Neighboring leaves share their corners, so no gap opens between them. Where a model folds into
+itself, a ray that starts inside of the solid stops there.
+
 ## Modelling
 
 An `Editor` makes and edits solids. It can't open fog. It runs the wasm module that `zig build wasm`

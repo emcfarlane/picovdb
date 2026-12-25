@@ -632,8 +632,8 @@ fn picovdbFind(scale: PicoVDBBrickScale, brick: u32, first: vec3i, ray: PicoVDBR
 }
 
 // Works out the exact hit from the arrays, as samples have only 8 bits. The distance is from
-// picovdbFind, and the ray is the whole one, not only its part in the leaf. The accessor has to
-// be at the leaf, where picovdbReadAccessorInitLeaf starts it.
+// picovdbFind, and the ray is the whole one, not only its part in the leaf. It has to go through the
+// leaf. The accessor has to be at the leaf, where picovdbReadAccessorInitLeaf starts it.
 fn picovdbSolve(acc: ptr<function, PicoVDBReadAccessor>, brick: u32, ray: PicoVDBRay, distance: f32) -> PicoVDBHit {
     // Avoids a division by 0. The sides along such an axis are far away.
     let direction = select(ray.direction, vec3f(1e-20), ray.direction == vec3f(0.0));
