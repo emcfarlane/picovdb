@@ -1284,7 +1284,7 @@ pub const Model = struct {
         dabs: []const Dab,
         strength: f32,
 
-        const MOVES: f32 = 0;
+        const SPREAD = smooth.PASSES;
 
         /// No voxel further from the dabs changes.
         fn reach(_: Smoothing, _: f32) f32 {
@@ -1301,7 +1301,7 @@ pub const Model = struct {
         part: *const clay.Part,
         facing: *?[3]f32,
 
-        const MOVES: f32 = clay.FURTHEST_IN_PART;
+        const SPREAD: comptime_int = @ceil(clay.FURTHEST_IN_PART + smooth.REACH);
 
         fn reach(_: Laying, outside: f32) f32 {
             return outside;
@@ -1332,10 +1332,11 @@ pub const Model = struct {
         const codec: Codec(f) = .init(self.grid());
         const reach = with.reach(codec.outside);
         try self.findLeaves(dabs, reach, true);
-        // The surface may come into a leaf that is on one side so far.
+        // The surface may come into a leaf that is on one side so far. No voxel gets a
+        // value that is further than SPREAD from those that have one.
+        const SPREAD = @TypeOf(with).SPREAD;
         var first: usize = 0;
-        const rings = comptime @as(usize, @intFromFloat(@ceil((@TypeOf(with).MOVES + smooth.REACH) / 8)));
-        for (0..rings) |_| {
+        for (0..(SPREAD + 7) / 8) |_| {
             var region: ?u32 = null;
             const end = area.leaves.items.len;
             for (first..end) |i| {
@@ -1344,8 +1345,9 @@ pub const Model = struct {
                     region = place.region;
                     try self.findNear(area.regions.keys()[place.region], dabs, reach + 16);
                 }
+                const box = if (self.leafAt(place.leaf).node()) |leaf| boxOf(&storedOf(&self.file.leaves.items[leaf])) else [2][3]usize{ @splat(0), @splat(7) };
                 for (area.around(&place), 0..) |block, n| {
-                    if (block < Area.INSIDE) continue;
+                    if (block < Area.INSIDE or !isNextTo(box, n, SPREAD)) continue;
                     const leaf = Area.nextTo(place.leaf, n);
                     if (nearest(1, self.edit.near.items, middleOf(leaf, 8))[0] < reach + LEAF_RADIUS) try area.add(gpa, leaf, true);
                 }
@@ -1607,6 +1609,11 @@ pub const Model = struct {
                 const edit = &own.model.edit;
                 for (edit.area.work.items[first..end], edit.results.items[first..end]) |block, *result| {
                     const old = own.model.leafAt(edit.area.leaves.items[block].leaf);
+                    // Many have no surface before or after.
+                    if (old.node() == null and std.mem.allEqual(f32, &edit.area.values.items[block], if (old == .inside) own.codec.inside else own.codec.outside)) {
+                        result.is = .same;
+                        continue;
+                    }
                     var before: [512]f32 = undefined;
                     own.model.unpackSlot(f, own.codec, old, &before);
                     result.* = packLeaf(f, own.codec, old, &before, &edit.area.values.items[block], own.always and old.node() != null, storedIn(f, &edit.area, block));
@@ -2927,6 +2934,39 @@ fn findSources(out: *[512]u32, now: *const [8]u64, was: *const [8]u64, new: *con
         }
         before += @popCount(old);
     }
+}
+
+/// The first and the last voxel on each axis of those that a leaf has in `planes`.
+fn boxOf(planes: *const [8]u64) [2][3]usize {
+    // A bit for each x, y and z that has some.
+    var on: [3]u8 = @splat(0);
+    var all: u64 = 0;
+    for (planes, 0..) |plane, x| {
+        on[0] |= @as(u8, @intFromBool(plane != 0)) << @intCast(x);
+        all |= plane;
+    }
+    for (0..8) |y| {
+        const row: u8 = @truncate(all >> @intCast(y * 8));
+        on[1] |= @as(u8, @intFromBool(row != 0)) << @intCast(y);
+        on[2] |= row;
+    }
+    var box: [2][3]usize = undefined;
+    for (&box[0], &box[1], on) |*first, *last, bits| {
+        first.* = @ctz(bits);
+        last.* = 7 - @as(usize, @min(@clz(bits), 7));
+    }
+    return box;
+}
+
+/// If leaf number n around another one, as Area.nextTo counts them, may have voxels
+/// this near to a box in that one.
+fn isNextTo(box: [2][3]usize, n: usize, reach: usize) bool {
+    for (box[0], box[1], [3]usize{ n / 9, n / 3 % 3, n % 3 }) |first, last, side| switch (side) {
+        0 => if (first >= reach) return false,
+        2 => if (last + reach < 8) return false,
+        else => {},
+    };
+    return true;
 }
 
 fn pointOf(ijk: [3]i32) [3]@Vector(1, f32) {
@@ -4487,6 +4527,49 @@ test "a surface goes across a whole leaf in one call" {
         try slow.stroke(model.grid(), .{ .kind = .move }, &dabs, @splat(0));
         try model.stroke(.{ .kind = .move }, &dabs);
         try slow.expectModel(&model);
+    }
+}
+
+test "a leaf goes from one side to the other in one call" {
+    for ([_]f32{ 30, -30 }) |way| {
+        var model: Model = try .create(testing.allocator, .u16, 3);
+        defer model.deinit();
+        try model.combineShape(&.box(.{ 0, 0, -40 }, .{ 80, 80, 40 }, 0), @splat(0), .@"union");
+        const leaf = [3]i32{ 0, 0, if (way > 0) 8 else -16 };
+        const before: Slot, const after: Slot = if (way > 0) .{ .outside, .inside } else .{ .inside, .outside };
+        try testing.expectEqual(before, model.leafAt(leaf));
+        try model.stroke(.{ .kind = .move }, &.{.{ .from = .{ 4, 4, 0 }, .to = .{ 4, 4, way }, .radius = 60 }});
+        try testing.expectEqual(after, model.leafAt(leaf));
+    }
+}
+
+test "a leaf is next to voxels that are near its side" {
+    var prng: std.Random.DefaultPrng = .init(6);
+    const random = prng.random();
+    for (0..200) |i| {
+        var planes: [8]u64 = @splat(0);
+        var least: [3]usize = @splat(7);
+        var most: [3]usize = @splat(0);
+        for (0..1 + i % 3) |_| {
+            const voxel = [3]usize{ random.uintLessThan(usize, 8), random.uintLessThan(usize, 8), random.uintLessThan(usize, 8) };
+            planes[voxel[0]] |= @as(u64, 1) << @intCast(voxel[1] * 8 + voxel[2]);
+            for (&least, &most, voxel) |*low, *high, v| {
+                low.* = @min(low.*, v);
+                high.* = @max(high.*, v);
+            }
+        }
+        const box = boxOf(&planes);
+        try testing.expectEqual([2][3]usize{ least, most }, box);
+        for (0..27) |n| for ([_]usize{ 1, 3, 5 }) |reach| {
+            var is_near = true;
+            const to = Area.nextTo(@splat(0), n);
+            for (to, least, most) |first, low, high| {
+                // From the last voxel there to the first one here, or the other way.
+                if (first < 0 and @as(i32, @intCast(low)) - (first + 7) > reach) is_near = false;
+                if (first > 0 and first - @as(i32, @intCast(high)) > reach) is_near = false;
+            }
+            try testing.expectEqual(is_near, isNextTo(box, n, reach));
+        };
     }
 }
 
