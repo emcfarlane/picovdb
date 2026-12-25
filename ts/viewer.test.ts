@@ -8,6 +8,7 @@ import { readGlb } from '../viewer/glb.ts';
 import { Loop, type Picture } from '../viewer/loop.ts';
 import { Player } from '../viewer/player.ts';
 import { Renderer, type View } from '../viewer/renderer.ts';
+import { wobble } from '../viewer/wobble.ts';
 import { box, capsule, sphere } from './edit.ts';
 import { asFog, hasWebGPU, joinFiles, makeFile, readTexture, requestDevice, uploadFile, wasm } from './gpu/test_util.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
@@ -557,6 +558,28 @@ test('the bones of a .glb file', () => {
   near(move(1, 1, [0, 30, 5]), [0, 30, 5]); // it starts again
 });
 
+test('a wobble repeats, keeps its foot on the floor, and stays in its box', () => {
+  const rest = { min: [-10, 5, 3], max: [20, 45, 30] };
+  const { clips: [clip], box } = wobble(rest);
+  const far = { min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
+  for (let i = 0; i < 48; i++) {
+    const time = (i / 48) * clip.duration;
+    const placeAt = clip.placeAt(time);
+    for (const x of [-10, 20]) for (const z of [3, 30]) {
+      expect(placeAt(x, 5, z)).toEqual([x, 5, z]);
+      for (const y of [5, 15, 25, 35, 45]) {
+        const place = placeAt(x, y, z);
+        clip.placeAt(time + clip.duration)(x, y, z).forEach((v, a) => expect(v).toBeCloseTo(place[a], 6));
+        place.forEach((v, a) => {
+          far.min[a] = Math.min(far.min[a], v);
+          far.max[a] = Math.max(far.max[a], v);
+        });
+      }
+    }
+  }
+  for (const side of ['min', 'max'] as const) far[side].forEach((v, a) => expect(v).toBeCloseTo(box[side][a], 1));
+});
+
 test.skipIf(!wasm || !(await hasWebGPU()))('a figure looks like any other model at rest, and bends', async () => {
   const device = await requestDevice();
   const file = await makeFile((model) => model.union(capsule([0, 5, 0], [0, 35, 0], 5.3), { color: [0.1, 0.2, 0.9, 1] }));
@@ -567,7 +590,7 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a figure looks like any other model 
   const { min, max } = boxOfClips(figure, rest);
   expect(min[0]).toBeLessThan(-18);
   expect([min[1], max[1]]).toEqual([0, 40]);
-  const drawing = await createFigure(renderer, file, figure, { min, max });
+  let drawing = await createFigure(renderer, file, { ...figure, box: { min, max } });
   const camera = new Camera();
   camera.fit([-25, 0, -25], [25, 40, 25], 1);
   const draw = async (isFigure: boolean, isStill: boolean) => {
@@ -596,6 +619,16 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a figure looks like any other model 
   for (const isStill of [false, true]) {
     const after = await draw(true, isStill);
     expect([isBlue(after(...middle)), isBlue(after(...left))]).toEqual([false, true]);
+  }
+  drawing.destroy();
+
+  // The same without bones.
+  const clip = { name: 'Lean', duration: 1, placeAt: (time: number) => (x: number, y: number, z: number): [number, number, number] => [x - 14 * time, y, z] };
+  drawing = await createFigure(renderer, file, { clips: [clip], step: 32, box: { min, max } });
+  for (const [time, isMoved] of [[0, false], [1, true]] as const) {
+    drawing.pose(clip, time);
+    const picture = await draw(true, false);
+    expect([isBlue(picture(...middle)), isBlue(picture(...left))]).toEqual([!isMoved, isMoved]);
   }
   drawing.destroy();
 }, 60_000);

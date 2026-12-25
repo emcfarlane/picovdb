@@ -11,18 +11,21 @@ import { PicoVDBStream, type StreamOptions } from '../ts/stream.ts';
 import { Camera } from './camera.ts';
 import { addConsole } from './console.ts';
 import type { Job, Result } from './convert.ts';
-import { boxOfClips, createFigure, type Box, type FigureDrawing } from './figure.ts';
+import { boxOfClips, createFigure, type Box, type FigureDrawing, type Motion, type Motions } from './figure.ts';
 import { createFire } from './fire.ts';
-import { readGlb, type Clip } from './glb.ts';
+import { readGlb } from './glb.ts';
 import { Loop, type Picture } from './loop.ts';
 import { Player } from './player.ts';
 import { Renderer, type Drawing, type Section, type View } from './renderer.ts';
+import { wobble } from './wobble.ts';
 
-/** A model with bones has them in a second file. */
-const EXAMPLES: { name: string; file: string; bones?: string }[] = [
+/** A file next to the page. A model with bones has them in a second one. */
+interface Example { name: string; file: string; bones?: string; wobbles?: boolean }
+const EXAMPLES: Example[] = [
   { name: 'Bunny', file: 'bunny.u8.pvdb' },
   { name: 'Dragon', file: 'dragon.u8.pvdb' },
   { name: 'Armadillo', file: 'armadillo.u8.pvdb', bones: 'armadillo.glb' },
+  { name: 'Wobbly bunny', file: 'bunny.u8.pvdb', wobbles: true },
   { name: 'Smoke', file: 'smoke.pvdb' },
   { name: 'Cloud', file: 'bunny_cloud.pvdb' },
   { name: 'Fire', file: 'fire.pvdb' },
@@ -80,14 +83,14 @@ interface Scene {
   file?: { source: Source; mesh?: Mesh };
   stream?: PicoVDBStream;
   playback?: { sequence: PicoVDBSequence; player: Player; fire?: Drawing };
-  /** A model with bones, which has a player for one of its clips. */
-  figure?: { drawing: FigureDrawing; clips: Clip[]; clip: Clip; box: Box; player: Player };
+  /** A model that bends, which has a player for one of its clips. */
+  figure?: { drawing: FigureDrawing; clips: Motion[]; clip: Motion; box: Box; player: Player };
   /** What is edited in the console, instead of a file. */
   model?: Model;
 }
 const playerOf = ({ playback, figure }: Pick<Scene, 'playback' | 'figure'>) => (playback ?? figure)?.player;
-/** The name of a file next to the examples, or a file of the device. */
-type Source = string | Blob;
+/** Where a model is from: the examples, or the device. */
+type Source = Example | Blob;
 /** What a file was converted from. */
 interface Mesh extends Job {
   stl: File;
@@ -109,10 +112,10 @@ const redraw = (isUpload = false) => void (scene && gpu?.loop.changed(isUpload))
 const press = (group: string, pressed?: Element) => {
   for (const button of document.querySelectorAll(`#${group} button`)) button.setAttribute('aria-pressed', String(button === pressed));
 };
-$('examples').append(...EXAMPLES.map(({ name, file }) => {
+$('examples').append(...EXAMPLES.map(({ name }) => {
   const button = document.createElement('button');
   button.textContent = name;
-  button.onclick = () => void openExample(file);
+  button.onclick = () => void openExample(name);
   return button;
 }));
 $('pick').onclick = () => picker.click();
@@ -274,10 +277,11 @@ function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
 
 const addressOf = (file: string) => `models/${encodeURIComponent(file)}`;
 
-/** Opens a file next to the examples. */
-function openExample(file: string): Promise<void> {
+/** Opens an example, by its name or its file, or another file next to them. */
+function openExample(name: string): Promise<void> {
   stl = null;
-  return open(EXAMPLES.find((example) => example.file === file)?.name ?? file, file);
+  const example = EXAMPLES.find((example) => example.name === name) ?? EXAMPLES.find(({ file }) => file === name) ?? { name, file: name };
+  return open(example.name, example);
 }
 
 /** Opens a file of the device. */
@@ -332,12 +336,11 @@ async function open(name: string, source: Source, mesh?: Mesh): Promise<void> {
   const trouble = `Parts of ${name} did not load.`;
   let opened: Opened;
   try {
-    const range = typeof source === 'string' ? urlRange(addressOf(source)) : async (offset: number, size: number) => new Uint8Array(await source.slice(offset, offset + size).arrayBuffer());
+    const range = source instanceof Blob ? async (offset: number, size: number) => new Uint8Array(await source.slice(offset, offset + size).arrayBuffer()) : urlRange(addressOf(source.file));
     const { grids } = await readHead(range);
     if (grids.every(({ levels }) => levels.every(({ uppers }) => uppers.length === 0))) throw new Error('it is empty');
     const isSequence = framesOf(grids.map(({ name }) => name)).length > 1;
-    const bones = EXAMPLES.find(({ file }) => file === source)?.bones;
-    opened = await (bones ? openFigure(source as string, bones) : (isSequence ? openSequence : openStream)(range, {
+    opened = await (!(source instanceof Blob) && (source.bones || source.wobbles) ? openFigure(source) : (isSequence ? openSequence : openStream)(range, {
       onload: () => {
         if (!scene) return; // the next frames of a sequence can arrive before there is a scene
         showFacts();
@@ -355,8 +358,8 @@ async function open(name: string, source: Source, mesh?: Mesh): Promise<void> {
     return;
   }
   if (turn !== asked || isLost) return destroy(opened);
-  if (typeof source === 'string') query.set('model', source);
-  else query.delete('model');
+  if (source instanceof Blob) query.delete('model');
+  else query.set('model', source.name);
   history.replaceState(null, '', `?${query}`);
   const last = scene?.file?.mesh;
   const isSameMesh = mesh !== undefined && last?.stl === mesh.stl && last.isZUp === mesh.isZUp;
@@ -385,15 +388,17 @@ async function openSequence(range: ReadRange, events: Events): Promise<Opened> {
   }
 }
 
-/** Opens a model with bones, and a player for its first clip. */
-async function openFigure(source: string, bones: string): Promise<Opened> {
-  const [file, response] = await Promise.all([fetchPicoVDB(addressOf(source)), fetch(addressOf(bones))]);
-  if (!response.ok) throw new Error(`the server answered ${response.status} for its bones`);
-  const read = readGlb(await response.arrayBuffer());
+/** Opens a model that bends, and a player for its first clip. */
+async function openFigure({ file: name, bones }: Example): Promise<Opened> {
+  // The file without bones is also one that streams. See `read`.
+  const [file, response] = await Promise.all([fetchPicoVDB(addressOf(name), { cache: bones ? 'default' : 'no-store' }), bones ? fetch(addressOf(bones)) : null]);
+  if (response && !response.ok) throw new Error(`the server answered ${response.status} for its bones`);
   const grids = file.grids.slice(0, 1);
-  const box = boxOfClips(read, boxOf({ grids }));
-  const drawing = await createFigure(gpu!.renderer, file, read, box);
-  const { clips } = read;
+  const rest = boxOf({ grids });
+  const skinned = response && readGlb(await response.arrayBuffer());
+  const motions: Motions = skinned ? { ...skinned, box: boxOfClips(skinned, rest) } : wobble(rest);
+  const drawing = await createFigure(gpu!.renderer, file, motions);
+  const { clips, box } = motions;
   const player = new Player({
     get frameCount() {
       return Math.round(figure.clip.duration * FIGURE_RATE);
@@ -409,7 +414,7 @@ async function openFigure(source: string, bones: string): Promise<Opened> {
 }
 
 /** Shows another clip. The figure stays as far through its step as it was. */
-function pickClip(clip: Clip): void {
+function pickClip(clip: Motion): void {
   const figure = scene!.figure!;
   const { player } = figure;
   const { isPlaying } = player;
@@ -442,9 +447,9 @@ function destroy({ stream, playback, figure, buffers, textures }: Opened): void 
 async function read(): Promise<Blob> {
   if (!scene?.file) throw new Error('No file is open.');
   const { source } = scene.file;
-  if (typeof source !== 'string') return source;
+  if (source instanceof Blob) return source;
   // Without this, Chrome mixes the answer up with those to the stream, which asks for ranges of the same file.
-  const response = await fetch(addressOf(source), { cache: 'no-store' });
+  const response = await fetch(addressOf(source.file), { cache: 'no-store' });
   if (!response.ok) throw new Error(`the server answered ${response.status}`);
   return response.blob();
 }
@@ -476,7 +481,7 @@ function setScene(next: Scene, place: 'new' | 'same' | 'scaled'): void {
     density.value = '0';
     sayDensity();
   } else if (place === 'scaled') camera.scale(min, max);
-  press('examples', $('examples').children[EXAMPLES.findIndex(({ file }) => file === next.file?.source)]);
+  press('examples', $('examples').children[EXAMPLES.findIndex((example) => example === next.file?.source)]);
   $<HTMLButtonElement>('save').disabled = false;
   const names = next.stream?.names ?? [];
   grid.replaceChildren(new Option('All', ''), ...names.map((name, i) => new Option(name || `Grid ${i + 1}`, String(i))));
@@ -576,7 +581,7 @@ function updateModel(): void {
 }
 setInterval(updateModel, 50);
 
-await openExample(query.get('model') || EXAMPLES[0].file);
+await openExample(query.get('model') || EXAMPLES[0].name);
 
 addConsole(gpu!.device, {
   get model() {

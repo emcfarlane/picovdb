@@ -1,5 +1,6 @@
-// Sets up figure.wgsl to draw a model that bones move, as an example of a cage.
+// Sets up figure.wgsl to draw a model that bends, as an example of a cage.
 
+import type { Vec3 } from '../ts/edit.ts';
 import { PicoVDBCage } from '../ts/gpu/cage.ts';
 import { PicoVDBSkin } from '../ts/gpu/skin.ts';
 import { PicoVDBTextures } from '../ts/gpu/textures.ts';
@@ -26,6 +27,19 @@ const NEAR = 0.01;
 
 /** A box in voxels. */
 export interface Box { min: number[]; max: number[] }
+
+/** A motion without bones that repeats. */
+export interface Bend {
+  name: string;
+  /** In seconds. */
+  duration: number;
+  /** Where each point of the cage is at a time, from its place at rest. */
+  placeAt(time: number): (...rest: Vec3) => Vec3;
+}
+export type Motion = Clip | Bend;
+
+/** How a model moves: with bones, or with a point of the cage every `step` voxels. `box` is the one around all poses. */
+export type Motions = { box: Box } & (Figure | { clips: Bend[]; step: number });
 
 const dot = (a: number[], b: number[]) => a.reduce((sum, v, i) => sum + v * b[i], 0);
 const unit = (a: number[]) => a.map((v) => v / Math.hypot(...a));
@@ -68,13 +82,14 @@ export interface FigureDrawing extends Drawing {
   /** What it draws, for Renderer.setGrids. */
   readonly buffers: GPUBuffer[];
   readonly textures: PicoVDBTextures;
-  /** Moves the bones to where they are in a clip at a time in seconds, for the next picture. */
-  pose(clip: Clip, time: number): void;
+  /** Moves the model to where it is in one of its clips at a time in seconds, for the next picture. */
+  pose(clip: Motion, time: number): void;
   destroy(): void;
 }
 
-/** Makes a drawing for Renderer.setGrids. `box` is the one around all poses. */
-export async function createFigure({ device, layouts }: Renderer, file: PicoVDBFile, { vertices }: Figure, box: Box): Promise<FigureDrawing> {
+/** Makes a drawing for Renderer.setGrids. */
+export async function createFigure({ device, layouts }: Renderer, file: PicoVDBFile, motions: Motions): Promise<FigureDrawing> {
+  const { box } = motions;
   const module = device.createShaderModule({ label: 'figure', code: picovdbWgsl + picovdbCageWgsl + sceneWgsl + figureWgsl });
   const { COMPUTE } = GPUShaderStage;
   const entries: LayoutEntry[] = [
@@ -105,10 +120,11 @@ export async function createFigure({ device, layouts }: Renderer, file: PicoVDBF
     drawLeaves('find_shadow', []),
   ]);
 
-  const cage = new PicoVDBCage(device, file); // first, as it throws if there is no surface
+  const hasBones = 'vertices' in motions;
+  const cage = new PicoVDBCage(device, file, hasBones ? undefined : motions.step); // first, as it throws if there is no surface
   const buffers = [gridBytes(file.grids), file.roots, file.uppers, file.lowers, file.leaves, file.values].map((array) => uploadBuffer(device, array, 'figure'));
   const textures = PicoVDBTextures.fromFile(device, buffers, file);
-  const skin = new PicoVDBSkin(cage, vertices);
+  const skin = hasBones ? new PicoVDBSkin(cage, motions.vertices) : null;
 
   const uniform = (label: string, size: number) => device.createBuffer({ label, size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const lenses = uniform('lenses', LENS_STRIDE * (1 + MAPS));
@@ -185,10 +201,11 @@ export async function createFigure({ device, layouts }: Renderer, file: PicoVDBF
     buffers,
     textures,
     pose(clip, time) {
-      bones = clip.bonesAt(time);
+      if ('bonesAt' in clip) bones = clip.bonesAt(time);
+      else cage.move(clip.placeAt(time));
     },
     prepare({ encoder, view, width, height, last, sample }: Preparation) {
-      if (bones) skin.move(encoder, bones);
+      if (bones) skin?.move(encoder, bones);
       bones = null;
       const { picture, depth } = targetsFor(width, height);
       const mapCount = aim(view, width, height, sample);
@@ -210,7 +227,7 @@ export async function createFigure({ device, layouts }: Renderer, file: PicoVDBF
       }), shader, Math.max(nearest, 2 * texel))); // voxels of two texels are fine enough for a shadow
     },
     destroy() {
-      skin.destroy();
+      skin?.destroy();
       cage.destroy();
       textures.destroy();
       for (const resource of [...buffers, lenses, mapsUniform, maps, targets?.picture, targets?.depth]) resource?.destroy();
