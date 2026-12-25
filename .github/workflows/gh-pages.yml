@@ -38,7 +38,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p _stage/viewer/models
-          gh release download 0.0.2 --pattern '*.pvdb' --dir _stage/viewer/models
+          gh release download 0.0.2 --pattern '*.pvdb' --pattern '*.glb' --dir _stage/viewer/models
       - uses: actions/configure-pages@v6
       - uses: actions/jekyll-build-pages@v1
         with:

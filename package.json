@@ -6,11 +6,13 @@
   "exports": {
     ".": "./ts/picovdb.ts",
     "./stl": "./ts/stl.ts",
+    "./cage": "./ts/gpu/cage.ts",
     "./edit": "./ts/edit.ts",
     "./kernels": "./ts/gpu/fill.ts",
     "./wasm": "./ts/wasm.ts",
     "./shaders": "./ts/shaders.ts",
     "./sequence": "./ts/sequence.ts",
+    "./skin": "./ts/gpu/skin.ts",
     "./stream": "./ts/stream.ts",
     "./textures": "./ts/gpu/textures.ts"
   },
@@ -21,7 +23,7 @@
     "watch:viewer": "bun run build:viewer --watch",
     "gen": "scripts/gen.sh",
     "serve": "bun scripts/serve.ts viewer 8000",
-    "dev": "mkdir -p viewer/models && cp data/*.pvdb viewer/models/ && (bun run watch:viewer & bun run serve)"
+    "dev": "mkdir -p viewer/models; cp data/*.pvdb data/*.glb viewer/models/; bun run watch:viewer & bun run serve"
   },
   "devDependencies": {
     "@types/bun": "^1.5.0",

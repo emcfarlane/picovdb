@@ -2,11 +2,14 @@
 
 import { afterEach, expect, jest, test } from 'bun:test';
 import { Camera } from '../viewer/camera.ts';
+import { boxOfClips, createFigure } from '../viewer/figure.ts';
 import { createFire } from '../viewer/fire.ts';
+import { readGlb } from '../viewer/glb.ts';
 import { Loop, type Picture } from '../viewer/loop.ts';
 import { Player } from '../viewer/player.ts';
 import { Renderer, type View } from '../viewer/renderer.ts';
-import { box, sphere } from './edit.ts';
+import { wobble } from '../viewer/wobble.ts';
+import { box, capsule, sphere } from './edit.ts';
 import { asFog, hasWebGPU, joinFiles, makeFile, readTexture, requestDevice, uploadFile, wasm } from './gpu/test_util.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
 import { encodePicoVDB, memoryRange } from './picovdb.ts';
@@ -18,26 +21,27 @@ const ROWS = 100;
 afterEach(() => void jest.useRealTimers());
 
 /** A loop whose GPU takes some milliseconds for a frame with a pixel for each of the page, and for a sample. */
-function fakeLoop(frameMs: number, sampleMs = frameMs * 3) {
+function fakeLoop(frameMs: number, sampleMs = frameMs * 3, leastRatio = 0.25) {
   jest.useFakeTimers();
   globalThis.devicePixelRatio = 2;
   globalThis.requestAnimationFrame = (run) => Number(setTimeout(() => run(performance.now()), 16 - (performance.now() % 16)));
-  const seen = { ratios: [] as number[], rows: 0, longest: 0, shows: 0, measures: [] as [string, number][][] };
+  const seen = { ratios: [] as number[], rowCount: ROWS, rows: 0, longest: 0, late: 0, shows: 0, measures: [] as [string, number][][] };
   let busyUntil = 0;
   const work = (ms: number) => (busyUntil = Math.max(busyUntil, performance.now()) + ms);
   const picture: Picture = {
     sections: ['surface', 'fog', 'light'],
+    leastRatio,
     drawMoving(ratio, last = 'light') {
       if (last === 'light') seen.ratios.push(ratio);
-      work(frameMs * ratio * ratio * { surface: 0.25, fog: 0.5, light: 1 }[last]);
+      work(seen.late + frameMs * ratio * ratio * { surface: 0.25, fog: 0.5, light: 1 }[last]);
     },
     startStill() {
       seen.rows = 0;
-      return ROWS;
+      return seen.rowCount;
     },
     addSamples(_, count) {
       seen.rows += count;
-      const ms = (sampleMs * count) / ROWS;
+      const ms = (sampleMs * count) / seen.rowCount;
       seen.longest = Math.max(seen.longest, ms);
       work(ms);
     },
@@ -86,6 +90,17 @@ test('a slow GPU gets fewer pixels while something moves, and a still picture in
   expect(seen.rows).toBeLessThan(20 * ROWS); // it stops after about 5 s
   expect(seen.shows).toBeGreaterThan(0);
   expect(jest.getTimerCount()).toBe(0);
+});
+
+test('a picture that is drawn as a whole gets one sample at a time, also after one with many rows', async () => {
+  const { loop, seen } = fakeLoop(4, 50);
+  loop.changed();
+  await pass(10_000);
+  Object.assign(seen, { rowCount: 1, longest: 0 });
+  loop.changed();
+  await pass(10_000);
+  expect(seen.rows).toBeGreaterThanOrEqual(8);
+  expect(seen.longest).toBe(50);
 });
 
 test('a still picture goes on after its tab was hidden', async () => {
@@ -138,6 +153,41 @@ test('a fast GPU gets more pixels while a sequence plays, and a slow one does no
   }
 });
 
+test('a few late frames change nothing', async () => {
+  for (const [frameMs, ratio] of [[1, 2], [10, 1]]) {
+    const { loop, seen } = fakeLoop(frameMs);
+    for (let i = 0; i < 200; i++) {
+      seen.late = i % 5 === 4 ? 100 : 0;
+      loop.changed();
+      await pass(33 + seen.late);
+    }
+    expect(seen.ratios[20]).toBe(1);
+    expect(seen.ratios.at(-1)).toBe(ratio);
+  }
+});
+
+test('a picture that takes longer now gets no more pixels for how fast it was', async () => {
+  const { loop, seen } = fakeLoop(3);
+  for (let i = 0; i < 100; i++) {
+    seen.late = i < 35 ? 0 : 15;
+    loop.changed();
+    await pass(33);
+  }
+  expect(new Set(seen.ratios)).toEqual(new Set([1]));
+});
+
+test('a picture says how few pixels it can have', async () => {
+  for (const screen of [2, 0.5]) {
+    const { loop, seen } = fakeLoop(100, 400, 0.8);
+    globalThis.devicePixelRatio = screen; // below 1 on a page that is zoomed out
+    for (let i = 0; i < 60; i++) {
+      loop.changed();
+      await pass(16);
+    }
+    expect(seen.ratios.at(-1)).toBe(0.8);
+  }
+});
+
 test('it draws all the time to measure, until it is told not to', async () => {
   const { loop, seen } = fakeLoop(4);
   loop.always = true;
@@ -186,6 +236,21 @@ test('a sequence plays 30 frames a second, again and again', async () => {
   await pass(1000);
   expect(seen).toHaveLength(length);
   expect(jest.getTimerCount()).toBe(0);
+});
+
+test('a clip keeps its speed on a page with fewer frames', async () => {
+  jest.useFakeTimers();
+  for (const [hz, frames] of [[20, 20], [31, 31], [60, 60], [120, 60]]) {
+    globalThis.requestAnimationFrame = (run) => Number(setTimeout(() => run(performance.now()), 1000 / hz));
+    globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
+    const seen: number[] = [];
+    const player = new Player({ frameCount: 1000, show: () => true }, () => seen.push(player.frame), { rate: 60, isSkipping: true });
+    player.play();
+    await pass(1000);
+    player.pause();
+    expect(Math.abs(seen.length - frames)).toBeLessThanOrEqual(2);
+    expect(Math.abs(player.frame - 60)).toBeLessThanOrEqual(4);
+  }
 });
 
 test('it waits for a frame that is not loaded, and leaves none out', async () => {
@@ -431,3 +496,133 @@ test('a pinch that opens comes closer, on a trackpad and on a screen', () => {
   send('pointermove', { pointerId: 1, clientX: 90, clientY: 90 });
   expect(changes).toBe(before);
 });
+
+// --- A figure with bones ---
+
+/** A .glb file of a post with a vertex every 2 voxels. Its upper half follows a bone that turns to the left by 90 degrees in a second. */
+function postGlb(): ArrayBuffer {
+  const views: Uint8Array[] = [];
+  const accessors: object[] = [];
+  const add = (data: Float32Array | Uint8Array, type: string, count: number) => {
+    views.push(new Uint8Array(data.buffer as ArrayBuffer));
+    return accessors.push({ bufferView: views.length - 1, componentType: data instanceof Float32Array ? 5126 : 5121, count, type }) - 1;
+  };
+  const heights = Array.from({ length: 21 }, (_, i) => i * 2);
+  const half = Math.SQRT1_2;
+  const attributes = {
+    POSITION: add(new Float32Array(heights.flatMap((y) => [0, y, 0])), 'VEC3', 21),
+    JOINTS_0: add(new Uint8Array(heights.flatMap(() => [0, 1, 0, 0])), 'VEC4', 21),
+    WEIGHTS_0: add(new Float32Array(heights.flatMap((y) => (y < 20 ? [1, 0, 0, 0] : [0, 1, 0, 0]))), 'VEC4', 21),
+  };
+  // The second joint is 20 above the first, which its parent moves down by 5.
+  const inverseBindMatrices = add(new Float32Array([[0, 0, 0], [0, -20, 0]].flatMap((v) => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ...v, 1])), 'MAT4', 2);
+  const input = add(new Float32Array([0, 1]), 'SCALAR', 2);
+  const output = add(new Float32Array([0, 0, 0, 1, 0, 0, half, half]), 'VEC4', 2);
+  const bufferViews = views.map(({ byteLength }, i) => ({ buffer: 0, byteLength, byteOffset: views.slice(0, i).reduce((sum, v) => sum + Math.ceil(v.byteLength / 4) * 4, 0) }));
+  const data = new Uint8Array(bufferViews.at(-1)!.byteOffset + bufferViews.at(-1)!.byteLength);
+  views.forEach((view, i) => data.set(view, bufferViews[i].byteOffset));
+  const json = JSON.stringify({
+    asset: { version: '2.0' },
+    nodes: [{ children: [1], translation: [0, -5, 0] }, { children: [2], translation: [0, 5, 0] }, { translation: [0, 20, 0] }],
+    meshes: [{ primitives: [{ attributes }] }],
+    skins: [{ joints: [1, 2], inverseBindMatrices }],
+    animations: [{ name: 'Bend', channels: [{ sampler: 0, target: { node: 2, path: 'rotation' } }], samplers: [{ input, output }] }],
+    accessors, bufferViews, buffers: [{ byteLength: data.length }],
+  }).padEnd(2000);
+  const bytes = new Uint8Array(28 + json.length + data.length);
+  const words = new DataView(bytes.buffer);
+  [0x46546c67, 2, bytes.length, json.length, 0x4e4f534a].forEach((v, i) => words.setUint32(i * 4, v, true));
+  bytes.set(new TextEncoder().encode(json), 20);
+  words.setUint32(20 + json.length, data.length, true);
+  words.setUint32(24 + json.length, 0x004e4942, true);
+  bytes.set(data, 28 + json.length);
+  return bytes.buffer;
+}
+
+test('the bones of a .glb file', () => {
+  const { vertices, clips: [clip] } = readGlb(postGlb());
+  expect(vertices.positions.length).toBe(63);
+  expect([...(vertices.weights as Float32Array).subarray(36, 44)]).toEqual([1, 0, 0, 0, 0, 1, 0, 0]);
+  expect(clip.name).toBe('Bend');
+  expect(clip.duration).toBe(1);
+  /** Where a bone puts a place. */
+  const move = (time: number, bone: number, [x, y, z]: number[]) => {
+    const m = clip.bonesAt(time).subarray(bone * 16);
+    return [0, 1, 2].map((a) => m[a] * x + m[a + 4] * y + m[a + 8] * z + m[a + 12]);
+  };
+  const near = (a: number[], b: number[]) => a.forEach((v, i) => expect(Math.abs(v - b[i])).toBeLessThan(1e-4));
+  near(move(0.7, 0, [3, 4, 5]), [3, 4, 5]);
+  near(move(0, 1, [3, 24, 5]), [3, 24, 5]);
+  near(move(0.5, 1, [0, 30, 5]), [-10 * Math.SQRT1_2, 20 + 10 * Math.SQRT1_2, 5]);
+  near(move(0.9999999, 1, [0, 30, 5]), [-10, 20, 5]);
+  near(move(1, 1, [0, 30, 5]), [0, 30, 5]); // it starts again
+});
+
+test('a wobble repeats, keeps its bottom on the floor, and stays in its box', () => {
+  const { clips: [{ duration, placeAt }], box } = wobble({ min: [-10, 5, 3], max: [20, 45, 30] });
+  const places: number[][] = []; // of the bottom, and of the top, which moves furthest
+  for (let i = 0; i < 48; i++) {
+    const time = (i / 48) * duration;
+    for (const [x, z] of [[-10, 3], [20, 30]]) {
+      expect(placeAt(time)(x, 5, z)).toEqual([x, 5, z]);
+      const top = placeAt(time)(x, 45, z);
+      placeAt(time + duration)(x, 45, z).forEach((v, a) => expect(v).toBeCloseTo(top[a], 6));
+      places.push([x, 5, z], top);
+    }
+  }
+  box.min.forEach((v, a) => expect(Math.min(...places.map((place) => place[a]))).toBeCloseTo(v, 1));
+  box.max.forEach((v, a) => expect(Math.max(...places.map((place) => place[a]))).toBeCloseTo(v, 1));
+});
+
+test.skipIf(!wasm || !(await hasWebGPU()))('a figure looks like any other model at rest, and bends', async () => {
+  const device = await requestDevice();
+  const file = await makeFile((model) => model.union(capsule([0, 5, 0], [0, 35, 0], 5.3), { color: [0.1, 0.2, 0.9, 1] }));
+  const buffers = uploadFile(device, file);
+  const renderer = await Renderer.create(device, 'rgba8unorm');
+  const figure = readGlb(postGlb());
+  const rest = { min: [-5, 0, -5], max: [5, 40, 5] };
+  const { min, max } = boxOfClips(figure, rest);
+  expect(min[0]).toBeLessThan(-18);
+  expect([min[1], max[1]]).toEqual([0, 40]);
+  const textures = PicoVDBTextures.fromFile(device, buffers, file);
+  let drawing = await createFigure(renderer, file, buffers, textures, { ...figure, box: { min, max } });
+  const camera = new Camera();
+  camera.fit([-25, 0, -25], [25, 40, 25], 1);
+  const draw = async (isFigure: boolean, isStill: boolean) => {
+    renderer.setGrids(buffers, textures, isFigure ? drawing : undefined);
+    renderer.setView(SIZE, SIZE, { ...camera.view(SIZE, SIZE), floor: 0, extinction: 1, toKey: [-0.6, 0.64, 0.48], show: 'light', grids: [0, 1] });
+    if (isStill) {
+      renderer.clear();
+      renderer.addSamples(0, 32 * renderer.rows);
+    } else renderer.drawMoving();
+    return pixelsOf(device, renderer);
+  };
+  const all = Array.from({ length: SIZE * SIZE }, (_, i) => [i % SIZE, Math.floor(i / SIZE)] as const);
+  for (const isStill of [false, true]) {
+    const [expected, actual] = [await draw(false, isStill), await draw(true, isStill)];
+    const differences = all.map(([x, y]) => Math.max(...expected(x, y).map((v, i) => Math.abs(v - actual(x, y)[i]))));
+    // Shadows of a map have soft edges.
+    expect(differences.filter((v) => v > (isStill ? 14 : 3)).length).toBeLessThan(isStill ? 50 : 20);
+  }
+
+  const isBlue = ([r, , b]: number[]) => b > 1.5 * r;
+  const [middle, left] = [[32, 18], [21, 31]] as const;
+  const before = await draw(true, false);
+  expect([isBlue(before(...middle)), isBlue(before(...left))]).toEqual([true, false]);
+  drawing.pose(figure.clips[0], 0.999);
+  for (const isStill of [false, true]) {
+    const after = await draw(true, isStill);
+    expect([isBlue(after(...middle)), isBlue(after(...left))]).toEqual([false, true]);
+  }
+  drawing.destroy();
+
+  // The same without bones.
+  const clip = { name: 'Lean', duration: 1, placeAt: (time: number) => (x: number, y: number, z: number): [number, number, number] => [x - 14 * time, y, z] };
+  drawing = await createFigure(renderer, file, buffers, textures, { clips: [clip], box: { min, max } });
+  for (const [time, isMoved] of [[0, false], [1, true]] as const) {
+    drawing.pose(clip, time);
+    const picture = await draw(true, false);
+    expect([isBlue(picture(...middle)), isBlue(picture(...left))]).toEqual([!isMoved, isMoved]);
+  }
+  drawing.destroy();
+}, 60_000);

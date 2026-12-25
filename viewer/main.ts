@@ -5,20 +5,27 @@ import { Grid, Kind } from '../ts/gen/gpu.ts';
 import { uploadBuffer } from '../ts/gpu/device.ts';
 import { PicoVDBTextures } from '../ts/gpu/textures.ts';
 import { Reader } from '../ts/laze.ts';
-import { readHead, urlRange, type ReadRange } from '../ts/picovdb.ts';
+import { fetchPicoVDB, gridBytes, readHead, urlRange, type ReadRange } from '../ts/picovdb.ts';
 import { PicoVDBSequence, framesOf } from '../ts/sequence.ts';
 import { PicoVDBStream, type StreamOptions } from '../ts/stream.ts';
 import { Camera } from './camera.ts';
 import { addConsole } from './console.ts';
 import type { Job, Result } from './convert.ts';
+import { boxOfClips, createFigure, type Box, type FigureDrawing, type Motion, type Motions } from './figure.ts';
 import { createFire } from './fire.ts';
+import { readGlb } from './glb.ts';
 import { Loop, type Picture } from './loop.ts';
 import { Player } from './player.ts';
 import { Renderer, type Drawing, type Section, type View } from './renderer.ts';
+import { wobble } from './wobble.ts';
 
-const EXAMPLES = [
+/** A file next to the page. If the model has bones, `bones` is the .glb file with them. */
+interface Example { name: string; file: string; bones?: string; isWobbly?: boolean }
+const EXAMPLES: Example[] = [
   { name: 'Bunny', file: 'bunny.u8.pvdb' },
   { name: 'Dragon', file: 'dragon.u8.pvdb' },
+  { name: 'Armadillo', file: 'armadillo.u8.pvdb', bones: 'armadillo.glb' },
+  { name: 'Wobbly bunny', file: 'bunny.u8.pvdb', isWobbly: true },
   { name: 'Smoke', file: 'smoke.pvdb' },
   { name: 'Cloud', file: 'bunny_cloud.pvdb' },
   { name: 'Fire', file: 'fire.pvdb' },
@@ -30,6 +37,8 @@ const MOST_PIXELS = 1 << 22;
 const FOG_DEPTH = 150;
 /** The same for the densest smoke of a fire. */
 const SMOKE_DEPTH = 25;
+/** How many poses of a figure to show in a second. */
+const FIGURE_RATE = 60;
 /** How high the key light is, in radians. */
 const LIGHT_HEIGHT = 0.73;
 const SECTION_NAMES: Record<Section, string> = { surface: 'Camera rays', fog: 'Fog', light: 'Light and shadows' };
@@ -70,15 +79,18 @@ interface Scene {
   /** The arrays and textures of the grids. */
   buffers: GPUBuffer[];
   textures: PicoVDBTextures;
-  /** Where it is from. A file with one frame has a stream, and one with more has a playback. */
+  /** Where it is from. A file with one frame has a stream or a figure, and one with more has a playback. */
   file?: { source: Source; mesh?: Mesh };
   stream?: PicoVDBStream;
   playback?: { sequence: PicoVDBSequence; player: Player; fire?: Drawing };
+  /** A model that bends. The player plays `clip`, one of its clips. */
+  figure?: { drawing: FigureDrawing; clips: Motion[]; clip: Motion; box: Box; player: Player };
   /** What is edited in the console, instead of a file. */
   model?: Model;
 }
-/** The name of a file next to the examples, or a file of the device. */
-type Source = string | Blob;
+const playerOf = ({ playback, figure }: Pick<Scene, 'playback' | 'figure'>) => (playback ?? figure)?.player;
+/** Where a model is from: the examples, or the device. */
+type Source = Example | Blob;
 /** What a file was converted from. */
 interface Mesh extends Job {
   stl: File;
@@ -100,12 +112,8 @@ const redraw = (isUpload = false) => void (scene && gpu?.loop.changed(isUpload))
 const press = (group: string, pressed?: Element) => {
   for (const button of document.querySelectorAll(`#${group} button`)) button.setAttribute('aria-pressed', String(button === pressed));
 };
-$('examples').append(...EXAMPLES.map(({ name, file }) => {
-  const button = document.createElement('button');
-  button.textContent = name;
-  button.onclick = () => void openExample(file);
-  return button;
-}));
+const buttonOf = (textContent: string, onclick: () => void) => Object.assign(document.createElement('button'), { textContent, onclick });
+$('examples').append(...EXAMPLES.map(({ name }) => buttonOf(name, () => void openExample(name))));
 $('pick').onclick = () => picker.click();
 picker.onchange = () => {
   if (picker.files![0]) openFile(picker.files![0]);
@@ -150,13 +158,13 @@ camera.listen(canvas, () => {
   redraw();
 });
 $('play').onclick = () => {
-  const { player } = scene!.playback!;
+  const player = playerOf(scene!)!;
   if (player.isPlaying) player.pause();
   else player.play();
   showPlayer();
 };
 $('frame').oninput = () => {
-  scene!.playback!.player.seek($<HTMLInputElement>('frame').valueAsNumber);
+  playerOf(scene!)!.seek($<HTMLInputElement>('frame').valueAsNumber);
   showPlayer();
 };
 $('full').hidden = !document.fullscreenEnabled;
@@ -200,8 +208,8 @@ async function start() {
   });
   void device.lost.then(() => {
     loop.stop();
-    scene?.playback?.player.pause();
-    $('player').hidden = true;
+    if (scene) playerOf(scene)?.pause();
+    $('player').hidden = $('motion').hidden = true;
     say('The GPU stopped. Reload the page to go on.', true);
     isLost = true;
   });
@@ -219,7 +227,7 @@ function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
     // Fog has no sharp edges, and is too slow for all the pixels of a sharp screen.
     const sharpest = Math.min(has('density') ? 1 : devicePixelRatio, Math.sqrt(MOST_PIXELS / (clientWidth * clientHeight)));
     const [width, height] = [clientWidth, clientHeight].map((v) => Math.max(1, Math.floor(v * Math.min(ratio, sharpest))));
-    const { min, max } = boxOf(scene!.grids);
+    const { min, max } = boxOf(scene!);
     const { playback, stream } = scene!;
     const depth = playback?.fire ? SMOKE_DEPTH / playback.sequence.largestValues[0] : FOG_DEPTH;
     const extinction = (depth * 2 ** density.valueAsNumber) / Math.max(...max.map((v, a) => v - min[a]));
@@ -238,6 +246,11 @@ function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
     renderer.show(context.getCurrentTexture());
   };
   return {
+    // A figure that plays never rests, so with fewer pixels it would never be sharp. It would not
+    // gain much either: half the ratio, which is a quarter of the pixels, still takes half as long.
+    get leastRatio() {
+      return scene!.figure ? 1 : 0.25;
+    },
     get sections(): Section[] {
       return [...(has('distance') ? ['surface' as const] : []), ...(has('density') ? ['fog' as const] : []), 'light'];
     },
@@ -261,10 +274,11 @@ function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
 
 const addressOf = (file: string) => `models/${encodeURIComponent(file)}`;
 
-/** Opens a file next to the examples. */
-function openExample(file: string): Promise<void> {
+/** Opens an example, by its name or its file, or another file next to them. */
+function openExample(name: string): Promise<void> {
   stl = null;
-  return open(EXAMPLES.find((example) => example.file === file)?.name ?? file, file);
+  const example = EXAMPLES.find((example) => example.name === name) ?? EXAMPLES.find(({ file }) => file === name) ?? { name, file: name };
+  return open(example.name, example);
 }
 
 /** Opens a file of the device. */
@@ -319,11 +333,11 @@ async function open(name: string, source: Source, mesh?: Mesh): Promise<void> {
   const trouble = `Parts of ${name} did not load.`;
   let opened: Opened;
   try {
-    const range = typeof source === 'string' ? urlRange(addressOf(source)) : async (offset: number, size: number) => new Uint8Array(await source.slice(offset, offset + size).arrayBuffer());
+    const range = source instanceof Blob ? async (offset: number, size: number) => new Uint8Array(await source.slice(offset, offset + size).arrayBuffer()) : urlRange(addressOf(source.file));
     const { grids } = await readHead(range);
     if (grids.every(({ levels }) => levels.every(({ uppers }) => uppers.length === 0))) throw new Error('it is empty');
     const isSequence = framesOf(grids.map(({ name }) => name)).length > 1;
-    opened = await (isSequence ? openSequence : openStream)(range, {
+    opened = await (!(source instanceof Blob) && (source.bones || source.isWobbly) ? openFigure(source) : (isSequence ? openSequence : openStream)(range, {
       onload: () => {
         if (!scene) return; // the next frames of a sequence can arrive before there is a scene
         showFacts();
@@ -335,14 +349,14 @@ async function open(name: string, source: Source, mesh?: Mesh): Promise<void> {
         console.error(error);
         if (turn === asked) say(trouble, true); // it tries again
       },
-    });
+    }));
   } catch (error) {
     if (turn === asked) fail(`${name} did not open: ${messageOf(error)}`);
     return;
   }
   if (turn !== asked || isLost) return destroy(opened);
-  if (typeof source === 'string') query.set('model', source);
-  else query.delete('model');
+  if (source instanceof Blob) query.delete('model');
+  else query.set('model', source.name);
   history.replaceState(null, '', `?${query}`);
   const last = scene?.file?.mesh;
   const isSameMesh = mesh !== undefined && last?.stl === mesh.stl && last.isZUp === mesh.isZUp;
@@ -361,10 +375,7 @@ async function openStream(range: ReadRange, events: Events): Promise<Opened> {
 /** Opens a sequence and its player. One with the grids density and flame is drawn as fire. */
 async function openSequence(range: ReadRange, events: Events): Promise<Opened> {
   const sequence = await PicoVDBSequence.open(gpu!.device, range, events);
-  const player = new Player(sequence, () => {
-    $<HTMLInputElement>('frame').value = String(player.frame);
-    redraw();
-  });
+  const player = new Player(sequence, showFrame);
   try {
     const fire = String(sequence.names) === 'density,flame' ? await createFire(gpu!.renderer, sequence) : undefined;
     return { grids: sequence.grids, buffers: Object.values(sequence.buffers), textures: sequence.textures, playback: { sequence, player, fire } };
@@ -374,10 +385,56 @@ async function openSequence(range: ReadRange, events: Events): Promise<Opened> {
   }
 }
 
+/** Opens a model that bends, and a player for its first clip. */
+async function openFigure({ file: name, bones }: Example): Promise<Opened> {
+  // Another example streams the file without bones. `read` says why that needs no-store.
+  const [file, response] = await Promise.all([fetchPicoVDB(addressOf(name), { cache: bones ? 'default' : 'no-store' }), bones ? fetch(addressOf(bones)) : null]);
+  if (response && !response.ok) throw new Error(`the server answered ${response.status} for its bones`);
+  const grids = file.grids.slice(0, 1);
+  const rest = boxOf({ grids });
+  const skinned = response && readGlb(await response.arrayBuffer());
+  const motions: Motions = skinned ? { ...skinned, box: boxOfClips(skinned, rest) } : wobble(rest);
+  const buffers = [gridBytes(file.grids), file.roots, file.uppers, file.lowers, file.leaves, file.values].map((array) => uploadBuffer(gpu!.device, array));
+  const textures = PicoVDBTextures.fromFile(gpu!.device, buffers, file);
+  const drawing = await createFigure(gpu!.renderer, file, buffers, textures, motions);
+  const { clips, box } = motions;
+  const player = new Player({
+    get frameCount() {
+      return Math.round(figure.clip.duration * FIGURE_RATE);
+    },
+    show(frame) {
+      drawing.pose(figure.clip, frame / FIGURE_RATE);
+      return true;
+    },
+  }, showFrame, { rate: FIGURE_RATE, isSkipping: true });
+  const figure = { drawing, clips, clip: clips[0], box, player };
+  drawing.pose(figure.clip, 0);
+  return { grids, buffers, textures, figure };
+}
+
+/** Shows another clip. The figure stays as far through its step as it was. */
+function pickClip(clip: Motion): void {
+  const figure = scene!.figure!;
+  const { player } = figure;
+  const { isPlaying } = player;
+  const share = player.frame / player.frameCount;
+  figure.clip = clip;
+  player.seek(Math.floor(share * player.frameCount));
+  if (isPlaying) player.play();
+  showPlayer();
+}
+
+/** Draws the frame that a player went to. */
+function showFrame(): void {
+  $<HTMLInputElement>('frame').value = String(playerOf(scene!)!.frame);
+  redraw();
+}
+
 /** Stops the player, and frees the GPU memory. */
-function destroy({ stream, playback, buffers, textures }: Opened): void {
-  playback?.player.pause();
+function destroy({ stream, playback, figure, buffers, textures }: Opened): void {
+  playerOf({ playback, figure })?.pause();
   playback?.fire?.destroy?.();
+  figure?.drawing.destroy();
   // The stream and the sequence free the same buffers and textures. A second time does nothing.
   stream?.destroy();
   playback?.sequence.destroy();
@@ -389,9 +446,9 @@ function destroy({ stream, playback, buffers, textures }: Opened): void {
 async function read(): Promise<Blob> {
   if (!scene?.file) throw new Error('No file is open.');
   const { source } = scene.file;
-  if (typeof source !== 'string') return source;
+  if (source instanceof Blob) return source;
   // Without this, Chrome mixes the answer up with those to the stream, which asks for ranges of the same file.
-  const response = await fetch(addressOf(source), { cache: 'no-store' });
+  const response = await fetch(addressOf(source.file), { cache: 'no-store' });
   if (!response.ok) throw new Error(`the server answered ${response.status}`);
   return response.blob();
 }
@@ -415,21 +472,22 @@ function modelFile(model: Model): Uint8Array<ArrayBuffer> {
 function setScene(next: Scene, place: 'new' | 'same' | 'scaled'): void {
   if (scene) destroy(scene);
   scene = next;
-  const { playback } = next;
-  gpu!.renderer.setGrids(next.buffers, next.textures, playback?.fire);
-  const { min, max } = boxOf(next.grids);
+  const { playback, figure } = next;
+  gpu!.renderer.setGrids(next.buffers, next.textures, playback?.fire ?? figure?.drawing);
+  const { min, max } = boxOf(next);
   if (place === 'new') {
     camera.fit(min, max, canvas.clientWidth / canvas.clientHeight);
     density.value = '0';
     sayDensity();
   } else if (place === 'scaled') camera.scale(min, max);
-  press('examples', $('examples').children[EXAMPLES.findIndex(({ file }) => file === next.file?.source)]);
+  press('examples', $('examples').children[EXAMPLES.findIndex((example) => example === next.file?.source)]);
   $<HTMLButtonElement>('save').disabled = false;
   const names = next.stream?.names ?? [];
   grid.replaceChildren(new Option('All', ''), ...names.map((name, i) => new Option(name || `Grid ${i + 1}`, String(i))));
   $('grids').hidden = names.length < 2;
+  $('clips').replaceChildren(...(figure?.clips ?? []).map((clip) => buttonOf(clip.name, () => pickClip(clip))));
   showFacts();
-  if (playback && !matchMedia('(prefers-reduced-motion: reduce)').matches) playback.player.play();
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) playerOf(next)?.play();
   showPlayer();
   if (place !== 'same') say(HINT);
   pickGrids();
@@ -447,8 +505,9 @@ function sayDensity(): void {
   density.ariaValueText = `${Math.round(100 * 2 ** density.valueAsNumber)}%`;
 }
 
-/** The box around some grids. The values of a solid reach a little further than its surface. */
-function boxOf(grids: Grid[]): { min: number[]; max: number[] } {
+/** The box around what is drawn. The values of a solid reach a little further than its surface. */
+function boxOf({ grids, figure }: Pick<Scene, 'grids' | 'figure'>): Box {
+  if (figure) return figure.box;
   const bands = grids.map(({ kind, outside }) => (Kind.cases[kind] === 'distance' ? outside : 0));
   return {
     min: [0, 1, 2].map((a) => Math.min(...grids.map(({ boundsMin }, i) => boundsMin[a] + bands[i]))),
@@ -456,19 +515,24 @@ function boxOf(grids: Grid[]): { min: number[]; max: number[] } {
   };
 }
 
-/** Shows the controls of a sequence, or hides them if there is none. */
+/** Shows the controls of what plays, or hides them if nothing does. */
 function showPlayer(): void {
-  const { playback } = scene!;
-  $('player').hidden = !playback;
-  // fire.wgsl can't show levels.
-  const levels = document.querySelector<HTMLButtonElement>('#shows [data-show=levels]')!;
-  levels.disabled = !!playback?.fire;
-  if (levels.disabled && levels.ariaPressed === 'true') document.querySelector<HTMLButtonElement>('#shows [data-show=light]')!.click();
-  if (!playback) return;
-  $('play').textContent = playback.player.isPlaying ? 'Pause' : 'Play';
+  const { playback, figure } = scene!;
+  const player = playerOf(scene!);
+  $('player').hidden = !player;
+  $('motion').hidden = !figure || figure.clips.length < 2;
+  press('clips', figure && $('clips').children[figure.clips.indexOf(figure.clip)]);
+  // fire.wgsl can't show levels, and figure.wgsl counts no steps.
+  const shows = (name: string) => document.querySelector<HTMLButtonElement>(`#shows [data-show=${name}]`)!;
+  for (const [button, isMissing] of [[shows('levels'), !!playback?.fire], [shows('steps'), !!figure]] as const) {
+    button.disabled = isMissing;
+    if (isMissing && button.ariaPressed === 'true') shows('light').click();
+  }
+  if (!player) return;
+  $('play').textContent = player.isPlaying ? 'Pause' : 'Play';
   const frame = $<HTMLInputElement>('frame');
-  frame.max = String(playback.sequence.frameCount - 1);
-  frame.value = String(playback.player.frame);
+  frame.max = String(player.frameCount - 1);
+  frame.value = String(player.frame);
 }
 
 function showFacts(): void {
@@ -511,7 +575,7 @@ function updateModel(): void {
 }
 setInterval(updateModel, 50);
 
-await openExample(query.get('model') || EXAMPLES[0].file);
+await openExample(query.get('model') || EXAMPLES[0].name);
 
 addConsole(gpu!.device, {
   get model() {

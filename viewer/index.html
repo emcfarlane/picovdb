@@ -44,12 +44,12 @@ canvas:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px }
 #play { flex: none; min-width: 76px }
 legend, .quiet { padding: 0; font-size: 14px; color: var(--quiet) }
 legend { margin-bottom: 6px }
-#kinds { margin-top: 6px }
+#kinds, #credit { margin-top: 6px }
 /* The rest stays in place when these texts change. */
 #about { margin-top: 6px; min-height: 2lh }
 #name, #size, #memory { min-height: 1lh }
 .row { display: flex; flex-wrap: wrap; gap: 6px }
-#shows > *, #details > * { flex: 1 }
+#shows > *, #details > *, #clips > * { flex: 1 }
 #save { margin-top: 10px }
 button { font: inherit; font-weight: 500; min-height: 44px; padding: 0 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--page); color: var(--ink); cursor: pointer }
 button:hover { border-color: var(--accent) }
@@ -98,6 +98,7 @@ select { display: block; width: 100%; min-height: 44px; margin-top: 6px; padding
     <fieldset>
       <legend>Examples</legend>
       <div class="row" id="examples"></div>
+      <p class="quiet" id="credit">The armadillo, the bunny, and the dragon are scans from the <a href="https://graphics.stanford.edu/data/3Dscanrep/">Stanford Computer Graphics Laboratory</a>.</p>
     </fieldset>
     <section>
       <button id="pick">Open a file</button>
@@ -122,6 +123,10 @@ select { display: block; width: 100%; min-height: 44px; margin-top: 6px; padding
       <label class="check"><input id="z-up" type="checkbox" checked autocomplete="off">Z is up in the mesh</label>
     </fieldset>
     <label class="quiet" id="grids" hidden>Grid<select id="grid" autocomplete="off"></select></label>
+    <fieldset id="motion" hidden>
+      <legend>Motion</legend>
+      <div class="row" id="clips"></div>
+    </fieldset>
     <fieldset>
       <legend>Show</legend>
       <div class="row" id="shows">

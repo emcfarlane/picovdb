@@ -327,6 +327,49 @@ grids `density`, `flame`, `density`, and `flame` has two frames. To make a seque
 The viewer has an example of fire. [`viewer/fire.wgsl`](viewer/fire.wgsl) draws its smoke, and the
 flames that light it.
 
+### Bend a model
+
+A cage is a grid of points around a solid. Move the points, and the solid bends with them. It keeps
+its voxels and its paint, and nothing is converted again. Bones can move the points, as they move a
+mesh in glTF:
+
+```ts
+import { PicoVDBCage } from '@emcfarlane/picovdb/cage';
+import { PicoVDBSkin } from '@emcfarlane/picovdb/skin';
+
+const cage = new PicoVDBCage(device, file); // needs the whole file, not a stream
+// A mesh of the same shape, in voxels. Each vertex has 4 bones and a weight for each.
+const skin = new PicoVDBSkin(cage, { positions, joints, weights });
+
+function frame(encoder: GPUCommandEncoder) {
+	skin.move(encoder, boneMatrices);
+	// Or without bones: cage.move((x, y, z) => [x + 9 * Math.sin(y / 40), y, z]);
+	const pass = encoder.beginRenderPass(descriptor);
+	pass.setPipeline(pipeline); // has PicoVDBCage.vertexBuffers, a depth test, and cullMode 'front'
+	pass.setBindGroup(0, group); // the bindings of the model, cage.uniforms, and cage.points
+	cage.draw(pass, 1); // where the model is nearest, a pixel is 1 voxel wide
+	pass.end();
+}
+```
+
+`picovdbTrace` can't find a model that bends, as it looks for the leaves where they were before.
+The rasterizer draws them instead. Put `picovdbCageWgsl` from `@emcfarlane/picovdb/shaders` after
+`picovdbWgsl`, and declare two more bindings:
+
+```wgsl
+@group(0) @binding(11) var<uniform> picovdb_cage: PicoVDBCage;
+@group(0) @binding(12) var picovdb_cage_points: texture_3d<f32>;
+```
+
+- `picovdbCageVertex` moves the corners of the leaves. Call it in the vertex shader.
+- `picovdbCageFind` looks for the surface. Call it in the fragment shader.
+- `picovdbCageSolve` works out the exact hit, with the normal for the light.
+
+[`wgsl/cage.wgsl`](wgsl/cage.wgsl) starts with both shaders. They don't read `picovdb_leaps`.
+
+The viewer has two examples: an armadillo with bones that walks and runs, and a bunny that wobbles
+without any. [`viewer/figure.wgsl`](viewer/figure.wgsl) draws them, and their shadows.
+
 ## Modelling
 
 An `Editor` makes and edits solids. It can't open fog. It runs the wasm module that `zig build wasm`
@@ -657,7 +700,7 @@ bun run gen        # generate the structs from laze/ with the laze command
 Before `bun run dev`, download the example models to `data/`:
 
 ```bash
-gh release download 0.0.2 --pattern '*.pvdb' --dir data
+gh release download 0.0.2 --pattern '*.pvdb' --pattern '*.glb' --dir data
 ```
 
 The viewer opens other `.pvdb` and `.stl` files with **Open a file**. For a `.pvdb` file in `data/`,
