@@ -440,6 +440,9 @@ using core = model.copy().offset(-2); // 2 voxels smaller on every side
 model.subtract(core); // leaves a shell
 model.undo(); // takes back the last call. The model is solid again
 
+// A knob that melts into the model. The seam is round, with a radius of 8 voxels.
+model.union(sphere([0, 70, 0], 15), { blend: 8 });
+
 const file = editor.save({ model, bolt }); // one file with two grids and their coarser levels
 ```
 

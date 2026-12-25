@@ -795,6 +795,24 @@ pub const Solid = struct {
         for (lane.planes.items, area.values.items) |*planes, *values| planes.* = .of(values);
     }
 
+    /// Fills the distances of a leaf without any passes, and which of them are
+    /// right. The others are at the limit.
+    pub fn measure(self: *const Solid, lane: *Lane, leaf: [3]i32, values: *Block, is_known: *Block) Error!void {
+        switch (self.what) {
+            .shape => |shape| {
+                const low, const high = self.box();
+                is_known.* = @splat(1);
+                for (leaf, low, high) |v, a, b| if (@as(f64, @floatFromInt(v)) + 7 < a or @as(f64, @floatFromInt(v)) > b) {
+                    values.* = @splat(self.limit);
+                    return;
+                };
+                try shape.fill(floatsOf(leaf, 0), 1, values);
+            },
+            .grid => |grid| grid.fill(lane, leaf, self.limit, values, is_known),
+            .grown => unreachable, // it takes the place of the model
+        }
+    }
+
     /// Asks a shape about the middle of each leaf.
     fn findLeaves(self: *const Solid, shape: *const Shape, lane: *Lane) Error!void {
         const low, const high = self.box();

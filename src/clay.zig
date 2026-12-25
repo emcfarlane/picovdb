@@ -452,7 +452,7 @@ const Wall = struct {
     fn init(thickness: f32) !Wall {
         var self: Wall = .{ .model = try .create(testing.allocator, .u16, 3) };
         errdefer self.model.deinit();
-        try self.model.combineShape(&.box(.{ 0, 0, -thickness / 2 }, .{ 60, 40, thickness / 2 }, 0), @splat(0), .@"union");
+        try self.model.combineShape(&.box(.{ 0, 0, -thickness / 2 }, .{ 60, 40, thickness / 2 }, 0), @splat(0), .@"union", 0);
         return self;
     }
 
@@ -554,7 +554,7 @@ test "a strong tap leaves what is behind something thin, or over it" {
     // Digging, the surface gets further from the bottom of another wall.
     var wall: Wall = try .init(30);
     defer wall.deinit();
-    try wall.model.combineShape(&.box(.{ 0, 0, 13 }, .{ 60, 40, 10 }, 0), @splat(0), .@"union");
+    try wall.model.combineShape(&.box(.{ 0, 0, 13 }, .{ 60, 40, 10 }, 0), @splat(0), .@"union", 0);
     try wall.model.stroke(.{ .kind = .clay, .strength = -1 }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 30 }});
     const up = (try wall.model.trace(.{ 0, 0, 1 }, .{ 0, 0, 1 }, 1000, .now)).?.distance + 1;
     const down = (try wall.model.trace(.{ 0, 0, 1 }, .{ 0, 0, -1 }, 1000, .now)).?.distance - 1;
@@ -586,7 +586,7 @@ test "one long dab does as much as many short ones" {
     for (&heights, [_]usize{ 1, 20 }) |*height, count| {
         var model: Model = try .create(testing.allocator, .u16, 3);
         defer model.deinit();
-        try model.combineShape(&.box(.{ 0, 0, -10 }, .{ 320, 24, 10 }, 0), @splat(0), .@"union");
+        try model.combineShape(&.box(.{ 0, 0, -10 }, .{ 320, 24, 10 }, 0), @splat(0), .@"union", 0);
         var dabs: [20]Dab = undefined;
         for (dabs[0..count], 0..) |*dab, i| {
             const way = 600 / @as(f32, @floatFromInt(count));
@@ -604,7 +604,7 @@ test "the paint comes along, however far the surface goes" {
     for ([_]f32{ 1, -1 }) |strength| {
         var wall: Wall = try .init(40);
         defer wall.deinit();
-        try wall.model.combineShape(&.box(.{ 0, 0, -20 }, .{ 60, 40, 20 }, 0), .{ 200, 10, 10, 255 }, .@"union");
+        try wall.model.combineShape(&.box(.{ 0, 0, -20 }, .{ 60, 40, 20 }, 0), .{ 200, 10, 10, 255 }, .@"union", 0);
         try wall.model.stroke(.{ .kind = .paint, .color = .{ 200, 10, 10, 255 } }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 100 }});
         try wall.tap(strength, 60);
         try testing.expect(@abs(try wall.heightAt(0, 0)) > 11);
@@ -623,7 +623,7 @@ test "a gap closes without a hollow in it" {
     var wall: Wall = try .init(30);
     defer wall.deinit();
     // Another wall, 6 over the front.
-    try wall.model.combineShape(&.box(.{ 0, 0, 16 }, .{ 60, 40, 10 }, 0), @splat(0), .@"union");
+    try wall.model.combineShape(&.box(.{ 0, 0, 16 }, .{ 60, 40, 10 }, 0), @splat(0), .@"union", 0);
     var last: f32 = 0;
     for (0..8) |_| {
         const down = try wall.model.trace(.{ 0, 0, 5.9 }, .{ 0, 0, -1 }, 5.9, .now);
@@ -639,7 +639,7 @@ test "a gap closes without a hollow in it" {
 test "a thin band has no holes after strong clay" {
     var model: Model = try .create(testing.allocator, .u16, 1.5);
     defer model.deinit();
-    try model.combineShape(&.box(.{ 0, 0, -20 }, .{ 60, 40, 20 }, 0), @splat(0), .@"union");
+    try model.combineShape(&.box(.{ 0, 0, -20 }, .{ 60, 40, 20 }, 0), @splat(0), .@"union", 0);
     for (0..10) |i| {
         const x = @as(f32, @floatFromInt(i)) * 6 - 30;
         try model.stroke(.{ .kind = .clay }, &.{.{ .from = .{ x, 0, 0 }, .to = .{ x + 6, 0, 0 }, .radius = 16 }});
@@ -658,7 +658,7 @@ test "a groove fills before the wall around it rises" {
     var wall: Wall = try .init(40);
     defer wall.deinit();
     const deep = 4;
-    try wall.model.combineShape(&.capsule(.{ -60, 0, 0 }, .{ 60, 0, 0 }, deep), @splat(0), .subtract);
+    try wall.model.combineShape(&.capsule(.{ -60, 0, 0 }, .{ 60, 0, 0 }, deep), @splat(0), .subtract, 0);
     for (0..3) |_| try wall.stroke(0.5, 20);
     const middle = try wall.heightAt(0, 0);
     const beside = try wall.heightAt(0, deep + 1);
@@ -671,7 +671,7 @@ test "small dabs wear off no detail but what they fill" {
     defer wall.deinit();
     for (0..13) |i| {
         const x = @as(f32, @floatFromInt(i)) * 8 - 48;
-        try wall.model.combineShape(&.capsule(.{ x, -40, -1 }, .{ x, 40, -1 }, 2.5), @splat(0), .@"union");
+        try wall.model.combineShape(&.capsule(.{ x, -40, -1 }, .{ x, 40, -1 }, 2.5), @splat(0), .@"union", 0);
     }
     const before = try wall.heightAt(0, 0) - try wall.heightAt(4, 0);
     try testing.expect(before > 1.2);

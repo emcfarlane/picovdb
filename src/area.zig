@@ -84,6 +84,13 @@ pub const Area = struct {
         return self.blocks.items[region][picovdb.lowerCoordToOffset(leaf)];
     }
 
+    /// The same for a leaf that is mostly in the region of another one.
+    pub fn blockNear(self: *const Area, place: *const Place, leaf: [3]i32) u32 {
+        const region = regionAt(leaf);
+        if (!std.mem.eql(i32, &region, &self.regions.keys()[place.region])) return self.blockAt(leaf);
+        return self.blocks.items[place.region][picovdb.lowerCoordToOffset(leaf)];
+    }
+
     /// The blocks around a leaf and its own, or NOTHING.
     pub fn around(self: *const Area, place: *const Place) [27]u32 {
         var found: [27]u32 = undefined;

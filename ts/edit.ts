@@ -76,6 +76,16 @@ export interface Placement {
   move?: Vec3;
 }
 
+/** How two solids are joined. */
+export interface Blend {
+  /**
+   * How round the seam is, in voxels: from 0, which leaves the edge, to 64. Where
+   * the surfaces meet at a right angle it is the radius of the seam. Solids that
+   * are further apart than this stay as they are.
+   */
+  blend?: number;
+}
+
 /** A solid to join a model with, or to cut from it. */
 export type Shape =
   | { kind: 'sphere'; center: Vec3; radius: number }
@@ -322,39 +332,42 @@ export class Model {
    * cut shows the paint of the one that cuts. A shape has the color, or is bare
    * without one. A channel that only the other model has is left out: add it with
    * `channel` first.
+   *
+   * The blend makes the seam round, so that both melt into each other. On it a
+   * voxel has the paint and the channels of the surface that is nearer.
    */
-  union(other: Model, placement?: Placement): this;
-  union(shape: Shape, options?: { color?: Color }): this;
-  union(other: Model | Shape, options?: Placement & { color?: Color }): this {
+  union(other: Model, options?: Placement & Blend): this;
+  union(shape: Shape, options?: { color?: Color } & Blend): this;
+  union(other: Model | Shape, options?: Placement & { color?: Color } & Blend): this {
     return this.combine('union', other, options);
   }
 
   /** Cuts another model or a shape off. */
-  subtract(other: Model, placement?: Placement): this;
-  subtract(shape: Shape, options?: { color?: Color }): this;
-  subtract(other: Model | Shape, options?: Placement & { color?: Color }): this {
+  subtract(other: Model, options?: Placement & Blend): this;
+  subtract(shape: Shape, options?: { color?: Color } & Blend): this;
+  subtract(other: Model | Shape, options?: Placement & { color?: Color } & Blend): this {
     return this.combine('subtract', other, options);
   }
 
   /** Keeps only what is also in another model or a shape. */
-  intersect(other: Model, placement?: Placement): this;
-  intersect(shape: Shape, options?: { color?: Color }): this;
-  intersect(other: Model | Shape, options?: Placement & { color?: Color }): this {
+  intersect(other: Model, options?: Placement & Blend): this;
+  intersect(shape: Shape, options?: { color?: Color } & Blend): this;
+  intersect(other: Model | Shape, options?: Placement & { color?: Color } & Blend): this {
     return this.combine('intersect', other, options);
   }
 
-  private combine(what: (typeof OPS)[number], other: Model | Shape, { scale = 1, rotation = [0, 0, 0, 1], move = [0, 0, 0], color }: Placement & { color?: Color } = {}): this {
+  private combine(what: (typeof OPS)[number], other: Model | Shape, { scale = 1, rotation = [0, 0, 0, 1], move = [0, 0, 0], color, blend = 0 }: Placement & { color?: Color } & Blend = {}): this {
     const { ex, ptr } = this;
     using memory = new Staged(ex);
     const op = OPS.indexOf(what);
     if (other instanceof Model) {
       if (other.ex !== ex) throw new Error('a model of another editor');
-      check(ex, what, ex.picovdb_combine(ptr, other.ptr, memory.floats([scale, ...rotation, ...move]), op));
+      check(ex, what, ex.picovdb_combine(ptr, other.ptr, memory.floats([scale, ...rotation, ...move]), op, blend));
       return this;
     }
     const out = memory.words(new Array(16).fill(0));
     const colorPtr = memory.bytes(toBytes(color));
-    const call = () => ex.picovdb_combine_shape(ptr, out, colorPtr, op);
+    const call = () => ex.picovdb_combine_shape(ptr, out, colorPtr, op, blend);
     switch (other.kind) {
       case 'sphere':
         ex.picovdb_sphere(out, memory.floats(other.center), other.radius);

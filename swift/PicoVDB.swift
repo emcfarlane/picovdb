@@ -345,16 +345,21 @@ extension PicoVDB {
         /// solid that gave it its surface, so a cut shows the paint of the one
         /// that cuts. A channel that only the other model has is left out: add it
         /// with `channel` first.
-        public func combine(_ op: Op, _ other: Model, at placement: Placement = Placement()) throws {
+        ///
+        /// The blend makes the seam round, so that both melt into each other: from
+        /// 0, which leaves the edge, to 64 voxels. Where the surfaces meet at a
+        /// right angle it is the radius of the seam. On it a voxel has the paint and
+        /// the channels of the surface that is nearer.
+        public func combine(_ op: Op, _ other: Model, at placement: Placement = Placement(), blend: Float = 0) throws {
             let turn = placement.rotation.vector
             var own = picovdb_placement(scale: placement.scale, rotation: (turn.x, turn.y, turn.z, turn.w), move: (placement.move.x, placement.move.y, placement.move.z))
-            try withExtendedLifetime(other) { _ = try check(picovdb_combine(model, other.model, &own, op.rawValue)) }
+            try withExtendedLifetime(other) { _ = try check(picovdb_combine(model, other.model, &own, op.rawValue, blend)) }
         }
 
         /// Joins it with a shape. The surface that this makes gets the color.
-        public func combine(_ op: Op, _ shape: Shape, color: SIMD4<UInt8> = .zero) throws {
+        public func combine(_ op: Op, _ shape: Shape, color: SIMD4<UInt8> = .zero, blend: Float = 0) throws {
             var own = shape.shape
-            try withExtendedLifetime(shape) { _ = try check(picovdb_combine_shape(model, &own, [color.x, color.y, color.z, color.w], op.rawValue)) }
+            try withExtendedLifetime(shape) { _ = try check(picovdb_combine_shape(model, &own, [color.x, color.y, color.z, color.w], op.rawValue, blend)) }
         }
 
         /// Moves all of the surface out by so many voxels, or in if it is below

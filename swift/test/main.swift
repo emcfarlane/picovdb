@@ -120,6 +120,16 @@ let inner = try shell.trace(origin: [24, 0, 0], direction: [0, 1, 0])!
 expect(abs(inner.distance - Float(28).squareRoot()) < 0.1, "there is room inside of it: \(inner)")
 expect(shell.history.newest == 2, "an offset is one step: \(shell.history)")
 
+// A post on a flat top, with a round seam: the arc is as far above it as this.
+let blended = try PicoVDB.Model()
+try blended.combine(.union, .box(center: [0, -30, 0], half: [60, 30, 60]))
+try blended.combine(.union, .cylinder(from: .zero, to: [0, 40, 0], radius: 20), color: red, blend: 10)
+let arc = try blended.trace(origin: [23, 50, 0], direction: [0, -1, 0])!
+let above = 10 - Float(100 - 7 * 7).squareRoot()
+expect(abs(arc.distance - (50 - above)) < 0.1, "the seam is round: \(arc), not \(above) above")
+try blended.combine(.subtract, blended, at: .init(move: [0, 40, 0]), blend: 4)
+expect(blended.history.newest == 3, "each one is a step: \(blended.history)")
+
 while try body.makeRoom() {}
 follow()
 
@@ -151,5 +161,6 @@ expectError(-5, "a bad offset") { try peg.offset(.nan) }
 expectError(-6, "an offset that is too large") { try peg.offset(1e9) }
 expectError(-5, "a bad placement") { try peg.combine(.union, pair, at: .init(scale: 0)) }
 expectError(-5, "a union without an end") { try peg.combine(.union, .custom(min: .init(repeating: -.infinity), max: .zero) { $0.x }) }
+expectError(-5, "a bad blend") { try peg.combine(.union, .sphere(center: .zero, radius: 5), blend: 65) }
 expectError(-5, "an image with too few pixels") { try peg.paint(.image(pixels: Data(count: 20), width: 2, height: 3, size: 9)) }
 print("The Swift wrapper works.")

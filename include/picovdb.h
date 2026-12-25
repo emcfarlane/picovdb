@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 3
+#define PICOVDB_ABI_VERSION 4
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -234,9 +234,15 @@ typedef struct {
  * one where it is. To turn a model, join it to one with nothing in it. A voxel
  * has the paint and the channels of the model that gave it its surface, so a cut
  * shows the paint of the one that cuts. A channel that only the other model has is
- * left out: add it with picovdb_channel first. */
+ * left out: add it with picovdb_channel first.
+ *
+ * The blend makes the seam round, so that both melt into each other: from 0, which
+ * leaves the edge, to 64 voxels. Where the surfaces meet at a right angle it is the
+ * radius of the seam. Solids that are further apart than this stay as they are, and
+ * so does all that is further than this from one of the surfaces. On the seam a
+ * voxel has the paint and the channels of the surface that is nearer. */
 int32_t picovdb_combine(picovdb_model *model, const picovdb_model *other,
-                        const picovdb_placement *placement, uint32_t op);
+                        const picovdb_placement *placement, uint32_t op, float blend);
 
 typedef struct picovdb_shape picovdb_shape;
 
@@ -269,9 +275,9 @@ picovdb_shape picovdb_capsule(const float from[3], const float to[3], float radi
 picovdb_shape picovdb_cylinder(const float from[3], const float to[3], float radius);
 
 /* Joins a model with a shape. The surface that it makes gets this color, with how
- * much the paint covers at the end. */
+ * much the paint covers at the end. The blend is that of picovdb_combine. */
 int32_t picovdb_combine_shape(picovdb_model *model, const picovdb_shape *shape,
-                              const uint8_t color[4], uint32_t op);
+                              const uint8_t color[4], uint32_t op, float blend);
 
 /* Moves all of the surface out by so many voxels, or in if it is below zero. Edges
  * get round where they move away from. Each part of the surface takes the paint and
