@@ -2,11 +2,13 @@
 
 import { afterEach, expect, jest, test } from 'bun:test';
 import { Camera } from '../viewer/camera.ts';
+import { boxOfClips, createFigure } from '../viewer/figure.ts';
 import { createFire } from '../viewer/fire.ts';
+import { readGlb } from '../viewer/glb.ts';
 import { Loop, type Picture } from '../viewer/loop.ts';
 import { Player } from '../viewer/player.ts';
 import { Renderer, type View } from '../viewer/renderer.ts';
-import { box, sphere } from './edit.ts';
+import { box, capsule, sphere } from './edit.ts';
 import { asFog, hasWebGPU, joinFiles, makeFile, readTexture, requestDevice, uploadFile, wasm } from './gpu/test_util.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
 import { encodePicoVDB, memoryRange } from './picovdb.ts';
@@ -22,7 +24,7 @@ function fakeLoop(frameMs: number, sampleMs = frameMs * 3) {
   jest.useFakeTimers();
   globalThis.devicePixelRatio = 2;
   globalThis.requestAnimationFrame = (run) => Number(setTimeout(() => run(performance.now()), 16 - (performance.now() % 16)));
-  const seen = { ratios: [] as number[], rows: 0, longest: 0, shows: 0, measures: [] as [string, number][][] };
+  const seen = { ratios: [] as number[], rowCount: ROWS, rows: 0, longest: 0, shows: 0, measures: [] as [string, number][][] };
   let busyUntil = 0;
   const work = (ms: number) => (busyUntil = Math.max(busyUntil, performance.now()) + ms);
   const picture: Picture = {
@@ -33,11 +35,11 @@ function fakeLoop(frameMs: number, sampleMs = frameMs * 3) {
     },
     startStill() {
       seen.rows = 0;
-      return ROWS;
+      return seen.rowCount;
     },
     addSamples(_, count) {
       seen.rows += count;
-      const ms = (sampleMs * count) / ROWS;
+      const ms = (sampleMs * count) / seen.rowCount;
       seen.longest = Math.max(seen.longest, ms);
       work(ms);
     },
@@ -86,6 +88,17 @@ test('a slow GPU gets fewer pixels while something moves, and a still picture in
   expect(seen.rows).toBeLessThan(20 * ROWS); // it stops after about 5 s
   expect(seen.shows).toBeGreaterThan(0);
   expect(jest.getTimerCount()).toBe(0);
+});
+
+test('a picture that is drawn as a whole gets one sample at a time, also after one with many rows', async () => {
+  const { loop, seen } = fakeLoop(4, 50);
+  loop.changed();
+  await pass(10_000);
+  Object.assign(seen, { rowCount: 1, longest: 0 });
+  loop.changed();
+  await pass(10_000);
+  expect(seen.rows).toBeGreaterThanOrEqual(8);
+  expect(seen.longest).toBe(50);
 });
 
 test('a still picture goes on after its tab was hidden', async () => {
@@ -186,6 +199,21 @@ test('a sequence plays 30 frames a second, again and again', async () => {
   await pass(1000);
   expect(seen).toHaveLength(length);
   expect(jest.getTimerCount()).toBe(0);
+});
+
+test('a clip keeps its speed on a page with fewer frames', async () => {
+  jest.useFakeTimers();
+  for (const [hz, frames] of [[20, 20], [31, 31], [60, 60], [120, 60]]) {
+    globalThis.requestAnimationFrame = (run) => Number(setTimeout(() => run(performance.now()), 1000 / hz));
+    globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
+    const seen: number[] = [];
+    const player = new Player({ frameCount: 1000, show: () => true }, () => seen.push(player.frame), { rate: 60, skips: true });
+    player.play();
+    await pass(1000);
+    player.pause();
+    expect(Math.abs(seen.length - frames)).toBeLessThanOrEqual(2);
+    expect(Math.abs(player.frame - 60)).toBeLessThanOrEqual(4);
+  }
 });
 
 test('it waits for a frame that is not loaded, and leaves none out', async () => {
@@ -430,4 +458,108 @@ test('a pinch that opens comes closer, on a trackpad and on a screen', () => {
   const before = changes;
   send('pointermove', { pointerId: 1, clientX: 90, clientY: 90 });
   expect(changes).toBe(before);
+});
+
+// --- A figure with bones ---
+
+/** A .glb file of a post with a vertex every 2 voxels. Its upper half follows a bone that bends to the left by a quarter turn in a second. */
+function postGlb(): ArrayBuffer {
+  const views: Uint8Array[] = [];
+  const accessors: object[] = [];
+  const add = (data: Float32Array | Uint8Array, type: string, count: number, normalized = false) => {
+    views.push(new Uint8Array(data.buffer as ArrayBuffer));
+    return accessors.push({ bufferView: views.length - 1, componentType: data instanceof Float32Array ? 5126 : 5121, count, type, normalized }) - 1;
+  };
+  const heights = Array.from({ length: 21 }, (_, i) => i * 2);
+  const half = Math.SQRT1_2;
+  const attributes = {
+    POSITION: add(new Float32Array(heights.flatMap((y) => [0, y, 0])), 'VEC3', 21),
+    JOINTS_0: add(new Uint8Array(heights.flatMap(() => [0, 1, 0, 0])), 'VEC4', 21),
+    WEIGHTS_0: add(new Uint8Array(heights.flatMap((y) => (y < 20 ? [255, 0, 0, 0] : [0, 255, 0, 0]))), 'VEC4', 21, true),
+  };
+  // The second joint is 20 above the first, which its parent moves down by 5.
+  const inverseBindMatrices = add(new Float32Array([[0, 0, 0], [0, -20, 0]].flatMap((v) => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ...v, 1])), 'MAT4', 2);
+  const input = add(new Float32Array([0, 1]), 'SCALAR', 2);
+  const output = add(new Float32Array([0, 0, 0, 1, 0, 0, half, half]), 'VEC4', 2);
+  const bufferViews = views.map(({ byteLength }, i) => ({ buffer: 0, byteLength, byteOffset: views.slice(0, i).reduce((sum, v) => sum + Math.ceil(v.byteLength / 4) * 4, 0) }));
+  const data = new Uint8Array(bufferViews.at(-1)!.byteOffset + bufferViews.at(-1)!.byteLength);
+  views.forEach((view, i) => data.set(view, bufferViews[i].byteOffset));
+  const json = JSON.stringify({
+    asset: { version: '2.0' },
+    nodes: [{ children: [1], translation: [0, -5, 0] }, { children: [2], translation: [0, 5, 0] }, { translation: [0, 20, 0] }],
+    meshes: [{ primitives: [{ attributes }] }],
+    skins: [{ joints: [1, 2], inverseBindMatrices }],
+    animations: [{ name: 'Bend', channels: [{ sampler: 0, target: { node: 2, path: 'rotation' } }], samplers: [{ input, output }] }],
+    accessors, bufferViews, buffers: [{ byteLength: data.length }],
+  }).padEnd(2000);
+  const bytes = new Uint8Array(28 + json.length + data.length);
+  const words = new DataView(bytes.buffer);
+  [0x46546c67, 2, bytes.length, json.length, 0x4e4f534a].forEach((v, i) => words.setUint32(i * 4, v, true));
+  bytes.set(new TextEncoder().encode(json), 20);
+  words.setUint32(20 + json.length, data.length, true);
+  words.setUint32(24 + json.length, 0x004e4942, true);
+  bytes.set(data, 28 + json.length);
+  return bytes.buffer;
+}
+
+test('the bones of a .glb file', () => {
+  const { vertices, clips: [clip] } = readGlb(postGlb());
+  expect(vertices.positions.length).toBe(63);
+  expect([...(vertices.weights as Float32Array).subarray(36, 44)]).toEqual([1, 0, 0, 0, 0, 1, 0, 0]);
+  expect(clip.name).toBe('Bend');
+  expect(clip.duration).toBe(1);
+  /** Where a bone puts a place. */
+  const move = (time: number, bone: number, [x, y, z]: number[]) => {
+    const m = clip.bonesAt(time).subarray(bone * 16);
+    return [0, 1, 2].map((a) => m[a] * x + m[a + 4] * y + m[a + 8] * z + m[a + 12]);
+  };
+  const near = (a: number[], b: number[]) => a.forEach((v, i) => expect(Math.abs(v - b[i])).toBeLessThan(1e-4));
+  near(move(0.7, 0, [3, 4, 5]), [3, 4, 5]);
+  near(move(0, 1, [3, 24, 5]), [3, 24, 5]);
+  near(move(0.5, 1, [0, 30, 5]), [-10 * Math.SQRT1_2, 20 + 10 * Math.SQRT1_2, 5]);
+  near(move(0.9999999, 1, [0, 30, 5]), [-10, 20, 5]);
+  near(move(1, 1, [0, 30, 5]), [0, 30, 5]); // it starts again
+});
+
+test.skipIf(!wasm || !(await hasWebGPU()))('a figure looks like any other model at rest, and bends', async () => {
+  const device = await requestDevice();
+  const file = await makeFile((model) => model.union(capsule([0, 5, 0], [0, 35, 0], 5.3), { color: [0.1, 0.2, 0.9, 1] }));
+  const buffers = uploadFile(device, file);
+  const renderer = await Renderer.create(device, 'rgba8unorm');
+  const figure = readGlb(postGlb());
+  const rest = { min: [-5, 0, -5], max: [5, 40, 5] };
+  const { min, max } = boxOfClips(figure, rest);
+  expect(min[0]).toBeLessThan(-18);
+  expect([min[1], max[1]]).toEqual([0, 40]);
+  const drawing = await createFigure(renderer, file, figure, { min, max });
+  const camera = new Camera();
+  camera.fit([-25, 0, -25], [25, 40, 25], 1);
+  const draw = async (isFigure: boolean, isStill: boolean) => {
+    if (isFigure) renderer.setGrids(drawing.buffers, drawing.textures, drawing);
+    else renderer.setGrids(buffers, PicoVDBTextures.fromFile(device, buffers, file));
+    renderer.setView(SIZE, SIZE, { ...camera.view(SIZE, SIZE), floor: 0, extinction: 1, toKey: [-0.6, 0.64, 0.48], show: 'light', grids: [0, 1] });
+    if (isStill) {
+      renderer.clear();
+      renderer.addSamples(0, 32 * renderer.rows);
+    } else renderer.drawMoving();
+    return pixelsOf(device, renderer);
+  };
+  const all = Array.from({ length: SIZE * SIZE }, (_, i) => [i % SIZE, Math.floor(i / SIZE)] as const);
+  for (const isStill of [false, true]) {
+    const [expected, actual] = [await draw(false, isStill), await draw(true, isStill)];
+    const differences = all.map(([x, y]) => Math.max(...expected(x, y).map((v, i) => Math.abs(v - actual(x, y)[i]))));
+    // Shadows of a map have soft edges.
+    expect(differences.filter((v) => v > (isStill ? 14 : 3)).length).toBeLessThan(isStill ? 50 : 20);
+  }
+
+  const isBlue = ([r, , b]: number[]) => b > 1.5 * r;
+  const [middle, left] = [[32, 18], [21, 31]] as const;
+  const before = await draw(true, false);
+  expect([isBlue(before(...middle)), isBlue(before(...left))]).toEqual([true, false]);
+  drawing.pose(figure.clips[0], 0.999);
+  for (const isStill of [false, true]) {
+    const after = await draw(true, isStill);
+    expect([isBlue(after(...middle)), isBlue(after(...left))]).toEqual([false, true]);
+  }
+  drawing.destroy();
 });

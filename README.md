@@ -368,6 +368,10 @@ bindings:
 Neighboring leaves share their corners, so no gap opens between them. Where a model folds into
 itself, a ray that starts inside of the solid stops there.
 
+The viewer has an example of a figure that walks and runs. In
+[`viewer/figure.wgsl`](viewer/figure.wgsl), `leaf_corner` and `find_surface` are the two shaders of
+the pipeline, and `draw_figure` works out the hits and the light.
+
 ## Modelling
 
 An `Editor` makes and edits solids. It can't open fog. It runs the wasm module that `zig build wasm`
@@ -698,7 +702,7 @@ bun run gen        # generate the structs from laze/ with the laze command
 Before `bun run dev`, download the example models to `data/`:
 
 ```bash
-gh release download 0.0.2 --pattern '*.pvdb' --dir data
+gh release download 0.0.2 --pattern '*.pvdb' --pattern '*.glb' --dir data
 ```
 
 The viewer opens other `.pvdb` and `.stl` files with **Open a file**. For a `.pvdb` file in `data/`,

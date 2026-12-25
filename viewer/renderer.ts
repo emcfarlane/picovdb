@@ -35,18 +35,34 @@ export interface View {
   grids: [number, number];
 }
 
+/** The picture that a Drawing prepares. */
+export interface Preparation {
+  encoder: GPUCommandEncoder;
+  /** Groups 0 and 1, with Renderer.layouts. */
+  groups: GPUBindGroup[];
+  view: View;
+  width: number;
+  height: number;
+  /** The last section that it needs. */
+  last: Section;
+  /** The number of the sample, if the picture is still. */
+  sample?: number;
+}
+
 /** How grids are drawn: compute pipelines that add light to each pixel, as `draw` in scene.wgsl does. Their workgroups have 8 × 8 pixels. */
 export interface Drawing {
   /** For a frame while something moves, and for a sample of a still picture. Groups 0 and 1 have Renderer.layouts. */
-  moving: GPUComputePipeline;
-  still: GPUComputePipeline;
+  readonly moving: GPUComputePipeline;
+  readonly still: GPUComputePipeline;
   /** Group 2, for what else they read. */
-  group?: GPUBindGroup;
+  readonly group?: GPUBindGroup;
+  /** Whether a sample of a still picture has to be drawn for all pixels at once. The others are drawn a few rows at a time. */
+  readonly isWhole?: boolean;
   /**
-   * Runs kernels in the same pass before `moving`, with groups 0 and 1 set. `still` uses their
-   * results from the last moving frame. Their time counts as part of the first section.
+   * Adds passes that go before the pipelines. `group` is read after it. The time counts as part of
+   * the first section, except for what it leaves out if `last` doesn't need it.
    */
-  prepare?(pass: GPUComputePassEncoder): void;
+  prepare?(picture: Preparation): void;
   /** Frees its buffers and textures. The renderer never calls it. */
   destroy?(): void;
 }
@@ -71,6 +87,7 @@ export class Renderer {
   private sums: GPUBuffer | null = null;
   private picture: GPUBindGroup | null = null;
   private grids: GPUBindGroup | null = null;
+  private view: View | null = null;
   private drawing: Drawing;
 
   /** Makes the pipelines. The pictures are for textures with this format. */
@@ -111,6 +128,7 @@ export class Renderer {
   setView(width: number, height: number, view: View): void {
     this.width = width;
     this.height = height;
+    this.view = view;
     new Float32Array(this.data).set([...view.eye, view.spread, ...view.right, view.radius, ...view.up, view.floor, ...view.forward, view.extinction, ...view.toKey]);
     new Uint32Array(this.data).set([0, width, height, SHOWS.indexOf(view.show), 0, ...view.grids], 19);
     const size = width * height * 16;
@@ -122,12 +140,12 @@ export class Renderer {
 
   /** Draws the whole picture without noise. One that stops after an earlier section is only good to measure the time. */
   drawMoving(last: Section = 'light'): void {
-    this.draw(true, 0, this.rows, last);
+    this.draw(0, this.rows, last);
   }
 
-  /** How many rows of workgroups the picture has. */
+  /** How many rows a sample of the still picture has. Each is a row of workgroups, or the whole picture. */
   get rows(): number {
-    return Math.ceil(this.height / GROUP);
+    return this.drawing.isWhole ? 1 : Math.ceil(this.height / GROUP);
   }
 
   /** Starts a still picture. */
@@ -142,7 +160,7 @@ export class Renderer {
     while (count > 0) {
       const from = row % this.rows;
       const rows = Math.min(count, this.rows - from);
-      this.draw(false, from, rows);
+      this.draw(from, rows, 'light', Math.floor(row / this.rows));
       row += rows;
       count -= rows;
     }
@@ -159,20 +177,20 @@ export class Renderer {
     this.device.queue.submit([encoder.finish()]);
   }
 
-  private draw(isMoving: boolean, row: number, rows: number, last: Section = 'light'): void {
+  /** Draws a sample of the still picture, or the whole picture without noise if there is no `sample`. */
+  private draw(row: number, rows: number, last: Section, sample?: number): void {
     const numbers = new Uint32Array(this.data);
     numbers[19] = row * GROUP;
     numbers[23] = SECTIONS.indexOf(last);
     this.device.queue.writeBuffer(this.uniforms, 0, this.data);
     const encoder = this.device.createCommandEncoder();
+    const { drawing, width, height } = this;
+    const groups = [this.picture!, this.grids!];
+    drawing.prepare?.({ encoder, groups, view: this.view!, width, height, last, sample });
     const pass = encoder.beginComputePass();
-    const { moving, still, group, prepare } = this.drawing;
-    pass.setBindGroup(0, this.picture);
-    pass.setBindGroup(1, this.grids);
-    if (isMoving) prepare?.(pass);
-    pass.setPipeline(isMoving ? moving : still);
-    if (group) pass.setBindGroup(2, group);
-    pass.dispatchWorkgroups(Math.ceil(this.width / GROUP), rows);
+    pass.setPipeline(sample === undefined ? drawing.moving : drawing.still);
+    [...groups, ...(drawing.group ? [drawing.group] : [])].forEach((group, i) => pass.setBindGroup(i, group));
+    pass.dispatchWorkgroups(Math.ceil(width / GROUP), drawing.isWhole ? Math.ceil(height / GROUP) : rows);
     pass.end();
     this.device.queue.submit([encoder.finish()]);
   }

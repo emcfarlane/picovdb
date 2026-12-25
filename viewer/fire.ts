@@ -77,12 +77,17 @@ export async function createFire({ device, layouts }: Renderer, { grids, largest
     moving,
     still,
     group,
-    prepare(pass) {
+    prepare({ encoder, groups: [picture, grids], sample }) {
+      if (sample !== undefined) return; // the light is still there from the last moving frame
+      const pass = encoder.beginComputePass();
+      pass.setBindGroup(0, picture);
+      pass.setBindGroup(1, grids);
       for (const { pipeline, group, groups: [x, y, z] } of kernels) {
         pass.setPipeline(pipeline);
         pass.setBindGroup(2, group);
         pass.dispatchWorkgroups(x, y, z);
       }
+      pass.end();
     },
     destroy() {
       for (const resource of [volume, lights, cells, incomingLight]) resource.destroy();

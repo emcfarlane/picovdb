@@ -23,7 +23,7 @@
     "watch:viewer": "bun run build:viewer --watch",
     "gen": "scripts/gen.sh",
     "serve": "bun scripts/serve.ts viewer 8000",
-    "dev": "mkdir -p viewer/models && cp data/*.pvdb viewer/models/ && (bun run watch:viewer & bun run serve)"
+    "dev": "mkdir -p viewer/models; cp data/*.pvdb data/*.glb viewer/models/; bun run watch:viewer & bun run serve"
   },
   "devDependencies": {
     "@types/bun": "^1.5.0",

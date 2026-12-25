@@ -161,7 +161,7 @@ export class Loop {
     if (this.row === 0) {
       if (this.took < FAST) this.addPixels(); // for the next move
       this.took = GOOD;
-      this.batch = Math.ceil(this.batch / 8); // the view may cost more than the last one
+      this.batch = 1; // a row may cost more than one of the last picture
       this.rows = picture.startStill();
       this.spent = 0;
     }
