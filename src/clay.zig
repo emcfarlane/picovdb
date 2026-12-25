@@ -295,9 +295,20 @@ pub fn raised(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plan
     const Many = @Vector(n, f32);
     const one: Many = @splat(1);
     const zero: Many = @splat(0);
+    var share = zero;
+    for (tips, planes) |*tip, plane| if (plane != null) {
+        // Of all voxels over what moves, also those that have no distance yet.
+        var away = zero;
+        for (at, tip.center) |v, c| away += (v - @as(Many, @splat(c))) * (v - @as(Many, @splat(c)));
+        const near = greater(n, @sqrt(away) - @as(Many, @splat(outside)), zero) / @as(Many, @splat(tip.radius));
+        share += @abs(@as(Many, @splat(tip.amount))) * falloff(n, near * near);
+    };
+    share = move.shareOf(n, share);
+    // One at the end of the band may be any distance from there on.
+    const is_known = (value < @as(Many, @splat(outside))) & (value > @as(Many, @splat(inside)));
+    if (!@reduce(.Or, is_known)) return .{ value, share };
     const normal = normalOf(n, around);
     var sum = zero;
-    var share = zero;
     for (tips, planes) |*tip, found| {
         const plane = found orelse continue;
         const amount: Many = @splat(tip.amount);
@@ -308,17 +319,10 @@ pub fn raised(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plan
         const level = lesser(n, greater(n, wanted, zero), @splat(2));
         // The far side of something thin faces away.
         sum += amount * level * falloff(n, dot(n, foot, foot)) * greater(n, dot(n, normal, up), zero);
-        // Of all voxels over what moves, also those that have no distance yet.
-        var away = zero;
-        for (at, tip.center) |v, c| away += (v - @as(Many, @splat(c))) * (v - @as(Many, @splat(c)));
-        const near = greater(n, @sqrt(away) - @as(Many, @splat(outside)), zero) / @as(Many, @splat(tip.radius));
-        share += @abs(amount) * falloff(n, near * near);
     }
-    // One at the end of the band may be any distance from there on.
-    const is_known = (value < @as(Many, @splat(outside))) & (value > @as(Many, @splat(inside)));
     const most: Many = @splat(2 * MOST);
     const next = value - lesser(n, greater(n, @select(f32, is_known, sum, zero), -most), most);
-    return .{ lesser(n, greater(n, next, @splat(inside)), @splat(outside)), move.shareOf(n, share) };
+    return .{ lesser(n, greater(n, next, @splat(inside)), @splat(outside)), share };
 }
 
 /// A pass, which leaves the voxels next to the surface as they are. They moved with
@@ -342,7 +346,7 @@ pub fn apply(area: *Area, jobs: Jobs, part: *const Part, facing: *?[3]f32, outsi
         const planes = planesOf(tips, facing, Surface{ .area = area, .jobs = jobs, .outside = outside, .inside = inside });
         jobs.each(area.work.items.len, Area.PART, Raise{ .area = area, .tips = tips, .planes = planes[0..tips.len], .outside = outside, .inside = inside });
         std.mem.swap(std.ArrayList(Block), &area.values, &area.next);
-        smooth.passes(area, jobs, step, outside, inside);
+        smooth.passes(area, jobs, step, outside, inside, 1);
     }
 }
 

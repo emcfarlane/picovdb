@@ -184,7 +184,7 @@ pub fn shareOf(comptime n: comptime_int, stretch: @Vector(n, f32)) @Vector(n, f3
     return lesser(n, stretch * @as(@Vector(n, f32), @splat(4)), @splat(1));
 }
 
-/// A pass, for smooth.Tile.
+/// A pass, for smooth.passes. What is flat stays so with any share.
 pub fn step(comptime n: comptime_int, value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), share: @Vector(n, f32), outside: f32, inside: f32) @Vector(n, f32) {
     const next = value + smooth.pull(n, value, around) * share * @as(@Vector(n, f32), @splat(0.5));
     return lesser(n, greater(n, next, @splat(inside)), @splat(outside));

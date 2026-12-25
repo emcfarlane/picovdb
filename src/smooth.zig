@@ -121,27 +121,26 @@ pub fn step(comptime n: comptime_int, value: @Vector(n, f32), around: *const [3]
 pub fn apply(area: *Area, jobs: Jobs, dabs: []const Dab, strength: f32, outside: f32, inside: f32) void {
     jobs.each(area.work.items.len, Area.PART, First{ .area = area, .dabs = dabs, .strength = strength, .outside = outside, .inside = inside });
     std.mem.swap(std.ArrayList(Block), &area.values, &area.next);
-    passes(area, jobs, step, outside, inside);
+    // What is left out is no more than what pulls a flat voxel away.
+    passes(area, jobs, step, outside, inside, @min(pullAway(1, @splat(outside))[0], -pullAway(1, @splat(inside))[0]));
 }
 
 /// Pulls the values of the work back to distances. Each pass gives a voxel what
-/// `next_value` works out from it, its neighbors and what it leaves out, which
-/// is in `rest`.
-pub fn passes(area: *Area, jobs: Jobs, comptime next_value: anytype, outside: f32, inside: f32) void {
+/// `next_value` works out from it, its neighbors and its `rest`. Where that is no more
+/// than `most`, a pass leaves a voxel that is flat.
+pub fn passes(area: *Area, jobs: Jobs, comptime next_value: anytype, outside: f32, inside: f32, most: f32) void {
     const Pull = struct {
         outside: f32,
         inside: f32,
-        /// A pass that leaves out no more than this keeps values at the end of the band.
-        least: f32,
+        most: f32,
 
-        pub fn next(self: @This(), value: Eight, near: *const [3][2]Eight, left_out: Eight) Eight {
+        pub fn next(self: @This(), value: Eight, near: *const [3][2]Eight, rest: Eight) Eight {
             // Many rows are out of the band, and stay as they are.
-            if (isFlat(8, value, near, self.outside, self.inside) and @reduce(.And, @abs(left_out) <= @as(Eight, @splat(self.least)))) return value;
-            return next_value(8, value, near, left_out, self.outside, self.inside);
+            if (isFlat(8, value, near, self.outside, self.inside) and @reduce(.And, @abs(rest) <= @as(Eight, @splat(self.most)))) return value;
+            return next_value(8, value, near, rest, self.outside, self.inside);
         }
     };
-    const least = @min(pullAway(1, @splat(outside))[0], -pullAway(1, @splat(inside))[0]);
-    for (0..PASSES) |_| area.pass(jobs, outside, inside, Pull{ .outside = outside, .inside = inside, .least = least });
+    for (0..PASSES) |_| area.pass(jobs, outside, inside, Pull{ .outside = outside, .inside = inside, .most = most });
 }
 
 /// Writes the smoothed values of leaves, and what the passes leave out.
@@ -314,7 +313,7 @@ test "a pass gives each voxel what step gives it" {
             values[n] = step(1, @splat(before[n]), &around, @splat(rests[n]), 3, -3)[0];
         };
     }
-    passes(area, .{}, step, 3, -3);
+    passes(area, .{}, step, 3, -3, 0);
     for (area.leaves.items, area.values.items) |*place, *actual| {
         for (actual, 0..) |value, v| try testing.expectEqual(values[indexOf(place.leaf, v)], value);
     }

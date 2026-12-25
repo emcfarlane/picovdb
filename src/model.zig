@@ -1409,7 +1409,7 @@ pub const Model = struct {
         self.jobs.each(area.leaves.items.len, 4, Sample{ .model = self, .codec = codec, .dabs = dabs });
         self.jobs.each(area.leaves.items.len, 64, Border{ .model = self });
         try area.listWork(gpa);
-        smooth.passes(area, self.jobs, move.step, codec.outside, codec.inside);
+        smooth.passes(area, self.jobs, move.step, codec.outside, codec.inside, 1);
         const has_data = self.hasPaint() or self.hasChannel(.active);
         try self.setLeaves(f, codec, has_data);
     }
@@ -1873,12 +1873,15 @@ pub const Model = struct {
     /// Finds a source for the voxels of a leaf that have none.
     fn findNearSources(self: *const Model, from: *[512]u32, now: *const [8]u64, origin: [3]i32, on: picovdb.Voxels) void {
         var accessor: picovdb.Accessor = .init(&self.file, self.grid());
+        var had: ?Had = null;
         var count: usize = 0;
         for (now, 0..) |plane, x| {
             var bits = plane;
             while (bits != 0) : (bits &= bits - 1) {
-                if (from[count] == NONE) from[count] = nearestSource(&accessor, picovdb.slotOrigin(origin, @intCast(x * 64 + @ctz(bits)), 0, 3), on);
-                count += 1;
+                defer count += 1;
+                if (from[count] != NONE) continue;
+                if (had == null) had = .init(&accessor, origin, on);
+                from[count] = had.?.nearestSource(&accessor, @intCast(x * 64 + @ctz(bits)));
             }
         }
     }
@@ -2753,46 +2756,80 @@ fn countSlots(words: []picovdb.MaskWord) u32 {
     return children;
 }
 
-/// The neighbor that a voxel gets its data from as the surface moves to it: the
-/// one most along the slope, so that paint doesn't creep along the surface.
-/// If there is none right next to it, it looks further.
-fn nearestSource(accessor: *picovdb.Accessor, ijk: [3]i32, on: picovdb.Voxels) u32 {
-    var slope: [3]f32 = undefined;
-    for (&slope, 0..) |*to, axis| {
-        var at = ijk;
-        at[axis] += 1;
-        const above = accessor.getValue(at);
-        at[axis] -= 2;
-        to.* = above - accessor.getValue(at);
-    }
-    const steepness = slope[0] * slope[0] + slope[1] * slope[1] + slope[2] * slope[2];
-    var source: u32 = NONE;
-    var least = std.math.inf(f32);
-    for (1..FURTHEST_SOURCE + 1) |reach| {
-        const r: i32 = @intCast(reach);
-        var walk: Walk = .init(.{ ijk[0] - r, ijk[1] - r, ijk[2] - r }, .{ ijk[0] + r, ijk[1] + r, ijk[2] + r }, null, 0, 1);
-        while (walk.next()) |at| {
-            const own = solids.dataAt(accessor, at, on) orelse continue;
-            var length: f32 = 0;
-            var along: f32 = 0;
-            for (at, ijk, slope) |v, from, rise| {
-                const away: f32 = @floatFromInt(v - from);
-                length += away * away;
-                along += away * rise;
-            }
-            // Squared, how far it is off the slope. Of two on it the nearer one counts.
-            const off = length * (1.01 * steepness + 0.01) - along * along;
-            if (off < least) {
-                least = off;
-                source = own;
+/// Which voxels of a leaf and of those around it have data.
+const Had = struct {
+    /// The first voxel of the leaf.
+    origin: [3]i32,
+    on: picovdb.Voxels,
+    /// For each x and y of the 24 voxels from the leaf before it on, a bit for each z.
+    rows: [24][24]u32,
+
+    fn init(accessor: *picovdb.Accessor, origin: [3]i32, on: picovdb.Voxels) Had {
+        var self: Had = .{ .origin = origin, .on = on, .rows = @splat(@splat(0)) };
+        var leaves: Walk = .init(@splat(0), @splat(16), null, 0, 8);
+        while (leaves.next()) |at| {
+            _ = accessor.get(.{ origin[0] + at[0] - 8, origin[1] + at[1] - 8, origin[2] + at[2] - 8 });
+            if (accessor.leaf == NONE) continue;
+            const leaf = &accessor.file.leaves.items[accessor.leaf];
+            const planes = if (on == .surface) surfaceOf(leaf) else storedOf(leaf);
+            for (planes, self.rows[@intCast(at[0])..][0..8]) |plane, *rows| {
+                for (rows[@intCast(at[1])..][0..8], 0..) |*row, y| row.* |= @as(u32, @as(u8, @truncate(plane >> @intCast(y * 8)))) << @intCast(at[2]);
             }
         }
-        if (source != NONE) break;
+        return self;
     }
-    return source;
-}
 
-/// How far the surface may move in a call and still find its paint, in voxels.
+    /// The neighbor that a voxel of the leaf gets its data from as the surface moves to
+    /// it: the one most along the slope, so that paint doesn't creep along the surface.
+    /// If there is none right next to it, it looks further.
+    fn nearestSource(self: *const Had, accessor: *picovdb.Accessor, voxel: u32) u32 {
+        const ijk = picovdb.slotOrigin(self.origin, voxel, 0, 3);
+        var slope: [3]f32 = undefined;
+        for (&slope, 0..) |*to, axis| {
+            var at = ijk;
+            at[axis] += 1;
+            const above = accessor.getValue(at);
+            at[axis] -= 2;
+            to.* = above - accessor.getValue(at);
+        }
+        const steepness = slope[0] * slope[0] + slope[1] * slope[1] + slope[2] * slope[2];
+        const middle = picovdb.slotOrigin(@splat(8), voxel, 0, 3);
+        var source: ?[3]i32 = null;
+        var least = std.math.inf(f32);
+        for (1..FURTHEST_SOURCE + 1) |reach| {
+            const r: i32 = @intCast(reach);
+            const near = (@as(u32, 2) << @intCast(2 * reach)) - 1;
+            var x = -r;
+            while (x <= r) : (x += 1) {
+                var y = -r;
+                while (y <= r) : (y += 1) {
+                    var bits = self.rows[@intCast(middle[0] + x)][@intCast(middle[1] + y)] >> @intCast(middle[2] - r) & near;
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const away = [3]i32{ x, y, @as(i32, @ctz(bits)) - r };
+                        var length: f32 = 0;
+                        var along: f32 = 0;
+                        for (away, slope) |v, rise| {
+                            const far: f32 = @floatFromInt(v);
+                            length += far * far;
+                            along += far * rise;
+                        }
+                        // Squared, how far it is off the slope. Of two on it the nearer one counts.
+                        const off = length * (1.01 * steepness + 0.01) - along * along;
+                        if (off < least) {
+                            least = off;
+                            source = away;
+                        }
+                    }
+                }
+            }
+            if (source) |away| return solids.dataAt(accessor, .{ ijk[0] + away[0], ijk[1] + away[1], ijk[2] + away[2] }, self.on).?;
+        }
+        return NONE;
+    }
+};
+
+/// How far the surface may move in a call and still find its paint, in voxels. It is no
+/// more than a leaf.
 const FURTHEST_SOURCE = 8;
 comptime {
     std.debug.assert(clay.FURTHEST_IN_PART <= FURTHEST_SOURCE);
