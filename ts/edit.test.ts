@@ -84,9 +84,9 @@ test.skipIf(!gpu || !wasm)('shaders draw a model while it is edited', async () =
       const drawn = await traceRays(device, buffers, textures, rays);
       textures.destroy();
       const saved = await traceFile(device, await decodePicoVDB(editor.save({ '': model }, { maxLevels: 0 })), rays);
-      // The bricks are in other places of the texture, so what is read between samples rounds differently.
+      // The bricks are in other places of the texture, so blending their samples rounds differently.
       const expected = saved.flatMap((hit) => Object.values(hit).flat());
-      expect(drawn.flatMap((hit) => Object.values(hit).flat()).filter((v, i) => !(Math.abs(v - expected[i]) < 1e-4))).toEqual([]);
+      expect(drawn.flatMap((hit) => Object.values(hit).flat()).filter((v, i) => !Object.is(v, expected[i]) && !(Math.abs(v - expected[i]) < 1e-4))).toEqual([]);
       let others = 0;
       for (const [i, hit] of drawn.entries()) {
         // A ray that only just touches the surface may miss it in one of them. One that
