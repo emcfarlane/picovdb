@@ -82,6 +82,10 @@ export interface Blend {
    * How round the seam is, in voxels: from 0, which leaves the edge, to 64. Where
    * the surfaces meet at a right angle it is the radius of the seam. Solids that
    * are further apart than this stay as they are.
+   *
+   * To cut with a blend takes off more than the solid. What is left of a wall goes
+   * too if it is thinner than about 0.6 of the blend, also if the solid only comes
+   * near to it. A union makes the back of such a wall thicker.
    */
   blend?: number;
 }
@@ -334,7 +338,8 @@ export class Model {
    * `channel` first.
    *
    * The blend makes the seam round, so that both melt into each other. On it a
-   * voxel has the paint and the channels of the surface that is nearer.
+   * voxel has the paint and the channels of the surface that is nearer, or its own
+   * where both are as near.
    */
   union(other: Model, options?: Placement & Blend): this;
   union(shape: Shape, options?: { color?: Color } & Blend): this;

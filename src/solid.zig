@@ -585,6 +585,8 @@ pub const Lane = struct {
     first: [3]i32,
     side: usize,
     states: std.ArrayList(State),
+    /// How far each of these is from the surface, for `findLeast`.
+    squares: std.ArrayList(f32),
     leaves: windows.Leaves,
     window: windows.Window(Placed.SIDE),
 
@@ -597,6 +599,7 @@ pub const Lane = struct {
         self.disks = .empty;
         self.marks = .empty;
         self.states = .empty;
+        self.squares = .empty;
         self.window.init();
         if (solid.what.source()) |source| self.leaves.init(source.file, source.grid());
     }
@@ -607,6 +610,7 @@ pub const Lane = struct {
         self.disks.deinit(gpa);
         self.marks.deinit(gpa);
         self.states.deinit(gpa);
+        self.squares.deinit(gpa);
     }
 
     fn leafAt(self: *const Lane, i: usize) [3]i32 {
@@ -786,7 +790,7 @@ pub const Solid = struct {
             .shape => |shape| for (area.leaves.items, area.values.items) |*place, *values| try shape.fill(floatsOf(place.leaf, 0), 1, values),
             .grid => |grid| {
                 for (area.leaves.items, area.values.items, area.rest.items) |*place, *values, *is_known| grid.fill(lane, place.leaf, self.limit, values, is_known);
-                if (self.margin > 0) try bands.widen(gpa, area, self.limit, self.margin);
+                if (self.margin > 0) try bands.widen(gpa, .{}, area, self.limit, self.margin);
             },
             .grown => |grown| try grown.fill(gpa, lane, region, self.limit),
         }
@@ -795,27 +799,86 @@ pub const Solid = struct {
         for (lane.planes.items, area.values.items) |*planes, *values| planes.* = .of(values);
     }
 
-    /// Fills the distances of a leaf without any passes, and which of them are
-    /// right. The others are at the limit.
-    pub fn measure(self: *const Solid, lane: *Lane, leaf: [3]i32, values: *Block, is_known: *Block) Error!void {
+    /// Fills the distances of a leaf that the solid knows. The others are at the limit.
+    pub fn measure(self: *const Solid, lane: *Lane, leaf: [3]i32, values: *Block) Error!void {
         switch (self.what) {
             .shape => |shape| {
-                const low, const high = self.box();
-                is_known.* = @splat(1);
-                for (leaf, low, high) |v, a, b| if (@as(f64, @floatFromInt(v)) + 7 < a or @as(f64, @floatFromInt(v)) > b) {
-                    values.* = @splat(self.limit);
-                    return;
-                };
-                try shape.fill(floatsOf(leaf, 0), 1, values);
+                if (!isIn(leaf, self.box())) values.* = @splat(self.limit) else try shape.fill(floatsOf(leaf, 0), 1, values);
             },
-            .grid => |grid| grid.fill(lane, leaf, self.limit, values, is_known),
+            .grid => |grid| {
+                var is_known: Block = undefined;
+                grid.fill(lane, leaf, self.limit, values, &is_known);
+            },
             .grown => unreachable, // it takes the place of the model
         }
     }
 
+    /// The least that the voxels of each leaf of a region are away from the surface.
+    /// It is infinite if that is more than the limit.
+    pub fn findLeast(self: *const Solid, gpa: Allocator, lane: *Lane, region: [3]i32, least: *[16 * 16 * 16]f32) Error!void {
+        const inf = std.math.inf(f32);
+        const grid = switch (self.what) {
+            .grown => unreachable,
+            .grid => |grid| grid,
+            .shape => |shape| {
+                const corners = self.box();
+                var parts: picovdb.Walk = .init(region, .{ region[0] + 127, region[1] + 127, region[2] + 127 }, null, 0, 64);
+                while (parts.next()) |first| {
+                    var values: Block = undefined;
+                    try shape.fill(floatsOf(first, 3.5), 8, &values);
+                    for (values, 0..) |distance, n| {
+                        const leaf = picovdb.slotOrigin(first, @intCast(n), 3, 3);
+                        least[picovdb.lowerCoordToOffset(leaf)] = if (isIn(leaf, corners)) @max(@abs(distance) - HALF_LEAF, 0) else inf;
+                    }
+                }
+                return;
+            },
+        };
+        // First which leaves have voxels right next to the surface.
+        const around: usize = @intFromFloat(@ceil(self.limit / 8));
+        const side = 16 + 2 * around;
+        lane.side = side;
+        for (&lane.first, region) |*to, v| to.* = v - 8 * @as(i32, @intCast(around));
+        try lane.states.resize(gpa, side * side * side);
+        @memset(lane.states.items, .unknown);
+        grid.findLeaves(lane, 1);
+        least.* = @splat(inf);
+        if (std.mem.findScalar(Lane.State, lane.states.items, .near) == null) return;
+        // The squares of the ways between leaves are sums, so an axis at a time will
+        // do. Each one leaves out what is around the region along it.
+        try lane.squares.resize(gpa, 2 * side * side * side);
+        var from = lane.squares.items[0 .. side * side * side];
+        var to = lane.squares.items[side * side * side ..];
+        for (from, lane.states.items) |*square, state| square.* = if (state == .near) 0 else inf;
+        var rows = side * side;
+        for (0..3) |axis| {
+            // The first axis goes, and comes back as the last one.
+            @memset(to, inf);
+            for (0..2 * around + 1) |j| {
+                const away: f32 = @floatFromInt(@max(8 * (@max(j, around) - @min(j, around)), 7) - 7);
+                for (0..rows) |row| for (0..16) |i| {
+                    const own = &to[row * 16 + i];
+                    own.* = @min(own.*, from[(i + j) * rows + row] + away * away);
+                };
+            }
+            std.mem.swap([]f32, &from, &to);
+            rows = if (axis == 0) side * 16 else 16 * 16;
+        }
+        for (least, from[0..least.len]) |*distance, square| {
+            const away = @max(@sqrt(square) - 1, 0);
+            if (away <= self.limit) distance.* = away;
+        }
+    }
+
+    /// If a leaf has voxels in a box.
+    fn isIn(leaf: [3]i32, corners: [2][3]f64) bool {
+        for (leaf, corners[0], corners[1]) |v, low, high| if (@as(f64, @floatFromInt(v)) + 7 < low or @as(f64, @floatFromInt(v)) > high) return false;
+        return true;
+    }
+
     /// Asks a shape about the middle of each leaf.
     fn findLeaves(self: *const Solid, shape: *const Shape, lane: *Lane) Error!void {
-        const low, const high = self.box();
+        const corners = self.box();
         var walk: picovdb.Walk = .init(@splat(0), @splat(@intCast(lane.side - 1)), null, 0, 8);
         while (walk.next()) |part| {
             var values: Block = undefined;
@@ -824,10 +887,7 @@ pub const Solid = struct {
             for (values, 0..) |distance, n| {
                 const leaf = picovdb.slotOrigin(first, @intCast(n), 3, 3);
                 if (!lane.has(leaf)) continue;
-                const is_near = for (leaf, low, high) |v, a, b| {
-                    if (@as(f64, @floatFromInt(v)) + 7 < a or @as(f64, @floatFromInt(v)) > b) break false;
-                } else true;
-                lane.stateAt(leaf).* = if (!is_near) .outside else if (@abs(distance) < self.limit + HALF_LEAF) .near else if (distance < 0) .inside else .outside;
+                lane.stateAt(leaf).* = if (!isIn(leaf, corners)) .outside else if (@abs(distance) < self.limit + HALF_LEAF) .near else if (distance < 0) .inside else .outside;
             }
         }
     }

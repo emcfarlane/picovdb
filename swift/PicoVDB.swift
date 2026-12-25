@@ -349,7 +349,12 @@ extension PicoVDB {
         /// The blend makes the seam round, so that both melt into each other: from
         /// 0, which leaves the edge, to 64 voxels. Where the surfaces meet at a
         /// right angle it is the radius of the seam. On it a voxel has the paint and
-        /// the channels of the surface that is nearer.
+        /// the channels of the surface that is nearer, or its own where both are as
+        /// near.
+        ///
+        /// To cut with a blend takes off more than the solid. What is left of a wall
+        /// goes too if it is thinner than about 0.6 of the blend, also if the solid
+        /// only comes near to it. A union makes the back of such a wall thicker.
         public func combine(_ op: Op, _ other: Model, at placement: Placement = Placement(), blend: Float = 0) throws {
             let turn = placement.rotation.vector
             var own = picovdb_placement(scale: placement.scale, rotation: (turn.x, turn.y, turn.z, turn.w), move: (placement.move.x, placement.move.y, placement.move.z))

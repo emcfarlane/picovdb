@@ -240,7 +240,12 @@ typedef struct {
  * leaves the edge, to 64 voxels. Where the surfaces meet at a right angle it is the
  * radius of the seam. Solids that are further apart than this stay as they are, and
  * so does all that is further than this from one of the surfaces. On the seam a
- * voxel has the paint and the channels of the surface that is nearer. */
+ * voxel has the paint and the channels of the surface that is nearer, or its own
+ * where both are as near.
+ *
+ * To cut with a blend takes off more than the solid. What is left of a wall goes too
+ * if it is thinner than about 0.6 of the blend, also if the solid only comes near to
+ * it. A union makes the back of such a wall thicker. */
 int32_t picovdb_combine(picovdb_model *model, const picovdb_model *other,
                         const picovdb_placement *placement, uint32_t op, float blend);
 

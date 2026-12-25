@@ -78,17 +78,16 @@ pub const Area = struct {
         block.* = @intCast(self.leaves.items.len - 1);
     }
 
+    /// Takes the last leaves away again, until so many are left.
+    pub fn shrink(self: *Area, count: usize) void {
+        for (self.leaves.items[count..]) |*place| self.blocks.items[place.region][picovdb.lowerCoordToOffset(place.leaf)] = NOTHING;
+        self.leaves.shrinkRetainingCapacity(count);
+    }
+
     /// The block of a leaf, or NOTHING.
     pub fn blockAt(self: *const Area, leaf: [3]i32) u32 {
         const region = self.regions.getIndex(regionAt(leaf)) orelse return NOTHING;
         return self.blocks.items[region][picovdb.lowerCoordToOffset(leaf)];
-    }
-
-    /// The same for a leaf that is mostly in the region of another one.
-    pub fn blockNear(self: *const Area, place: *const Place, leaf: [3]i32) u32 {
-        const region = regionAt(leaf);
-        if (!std.mem.eql(i32, &region, &self.regions.keys()[place.region])) return self.blockAt(leaf);
-        return self.blocks.items[place.region][picovdb.lowerCoordToOffset(leaf)];
     }
 
     /// The blocks around a leaf and its own, or NOTHING.
@@ -159,6 +158,7 @@ pub const Area = struct {
     pub fn listChanged(self: *Area, has_changed: []const bool) void {
         self.work.clearRetainingCapacity();
         for (self.leaves.items, 0..) |*place, block| {
+            if (!place.is_work) continue;
             for ([_]usize{ 13, 4, 10, 12, 14, 16, 22 }) |n| {
                 const near = place.around[n];
                 if (near >= INSIDE or !has_changed[near]) continue;
