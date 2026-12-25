@@ -141,6 +141,11 @@ zig build
 # A NanoVDB file of a surface or of fog. The type is u8, u16, f16, or f32, the default.
 ./zig-out/bin/picovdb convert --type u8 bunny.nvdb bunny.pvdb
 
+# A sequence. Each NanoVDB file is a frame, in the order given. A shell sorts them by name, so number
+# them with leading zeros. --grids picks the grids to take from each file.
+# --levels 0 adds no coarser levels, as they only help from far away.
+./zig-out/bin/picovdb convert --type u8 --levels 0 --grids density,flame fire.*.nvdb fire.pvdb
+
 # An STL mesh. A voxel is 0.05 units of the mesh wide. The rotation turns z-up into y-up.
 ./zig-out/bin/picovdb mesh --voxel 0.05 --rotate-x -90 skeleton.stl skeleton.pvdb
 ```
@@ -172,8 +177,8 @@ const buffers = arrays.map((array) => {
 });
 ```
 
-To find surfaces, rays also need two textures. The GPU makes them from the buffers. They take at
-least 729 bytes for each leaf and 16 KB for each region:
+Rays also need two textures. The GPU makes them from the buffers. They take at least 729 bytes for
+each leaf and 16 KB for each region:
 
 ```ts
 import { PicoVDBTextures } from '@emcfarlane/picovdb/textures';
@@ -222,10 +227,14 @@ fn surface_light(eye: vec3f, direction: vec3f, spread: f32, to_sun: vec3f) -> ve
 The last two numbers of a `PicoVDBRay` are the width of the pixel at the start and how much wider
 it gets per voxel. They pick the level. If both are 0, the ray reads the full resolution.
 
+To read the distance at a point without a ray, use `picovdbSampleTrilinear`.
+
 ### Draw fog
 
-Fog has no surface to hit. A ray adds up the densities on its way instead. A shader
-that draws only fog also declares the textures and the sampler. It doesn't have to bind them.
+Fog has no surface to hit. A ray adds up the densities on its way instead. It goes from leaf to leaf
+and leaps over empty space. In a leaf it takes about one sample for each voxel. A shader that draws
+only fog doesn't read `picovdb_lowers` and `picovdb_leaves`. If its pipeline has the layout `auto`,
+leave them out of the bind group.
 
 ```wgsl
 // Fog in front of a color. End the ray at the surface that has the color.
@@ -234,10 +243,13 @@ fn fog_over(color: vec3f, ray: PicoVDBRay) -> vec3f {
 	var light = vec3f(0.0);
 	var passed = 1.0; // how much of the color gets through
 	while (passed > 0.01 && picovdbFogNext(&fog)) {
-		// One voxel or a whole node of constant density.
-		let through = exp(-fog.density * fog.length * EXTINCTION);
-		light += passed * (1.0 - through) * FOG_COLOR;
-		passed *= through;
+		// No samples in empty space, and only one in a slot with the same density all over.
+		for (var i = 0u; i < fog.sample_count; i++) {
+			let density = picovdbFogDensity(&fog, fog.start + (f32(i) + 0.5) * fog.step_size);
+			let through = exp(-density * fog.step_size * EXTINCTION);
+			light += passed * (1.0 - through) * FOG_COLOR;
+			passed *= through;
+		}
 	}
 	return light + passed * color;
 }
@@ -279,6 +291,41 @@ answers range requests. From any other server, the stream downloads the whole fi
 
 Add `?budget=16` to the address of the [live demo](https://emcfarlane.github.io/picovdb/viewer/) to
 stream its models into 16 MB.
+
+### Play a sequence
+
+A sequence is a `.pvdb` file with many frames. Each frame can hold any volumes: solids, with or
+without paint, and fog. `PicoVDBSequence` shows one frame at a time and loads the next ones ahead:
+
+```ts
+import { PicoVDBSequence } from '@emcfarlane/picovdb/sequence';
+
+const sequence = await PicoVDBSequence.open(device, 'sequence.pvdb');
+const { grids, roots, uppers, lowers, leaves, values } = sequence.buffers; // bind them once
+const { leaps, bricks, sampler } = sequence.textures; // these too
+
+let next = 0;
+let due = 0;
+
+function frame(seconds: number) {
+	// Play 30 frames per second. If the next one isn't loaded yet, the current one stays.
+	if (seconds >= due && sequence.show(next)) {
+		next = (next + 1) % sequence.frameCount;
+		due = Math.max(due + 1 / 30, seconds);
+	}
+	// Trace solids and draw fog as above.
+}
+```
+
+All frames use the same buffers and textures, which have room for the largest frame. Shaders see only
+the frame that shows. Its grids have the indices 0, 1, and so on, in the order of `sequence.names`.
+
+A new frame starts at each grid that has the name of the first grid. For example, a file with the
+grids `density`, `flame`, `density`, and `flame` has two frames. To make a sequence, give
+[`picovdb convert`](#convert-a-model) one NanoVDB file for each frame.
+
+The viewer has an example of fire. [`viewer/fire.wgsl`](viewer/fire.wgsl) draws its smoke, and the
+flames that light it.
 
 ## Modelling
 

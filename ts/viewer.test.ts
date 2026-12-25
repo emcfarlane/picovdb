@@ -2,11 +2,15 @@
 
 import { afterEach, expect, jest, test } from 'bun:test';
 import { Camera } from '../viewer/camera.ts';
+import { createFire } from '../viewer/fire.ts';
 import { Loop, type Picture } from '../viewer/loop.ts';
+import { Player } from '../viewer/player.ts';
 import { Renderer, type View } from '../viewer/renderer.ts';
 import { box, sphere } from './edit.ts';
 import { asFog, hasWebGPU, joinFiles, makeFile, readTexture, requestDevice, uploadFile, wasm } from './gpu/test_util.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
+import { encodePicoVDB, memoryRange } from './picovdb.ts';
+import { PicoVDBSequence } from './sequence.ts';
 
 // --- The loop, with a browser and a GPU that only count time ---
 
@@ -17,7 +21,7 @@ afterEach(() => void jest.useRealTimers());
 function fakeLoop(frameMs: number, sampleMs = frameMs * 3) {
   jest.useFakeTimers();
   globalThis.devicePixelRatio = 2;
-  globalThis.requestAnimationFrame = (run) => Number(setTimeout(run, 16 - (performance.now() % 16)));
+  globalThis.requestAnimationFrame = (run) => Number(setTimeout(() => run(performance.now()), 16 - (performance.now() % 16)));
   const seen = { ratios: [] as number[], rows: 0, longest: 0, shows: 0, measures: [] as [string, number][][] };
   let busyUntil = 0;
   const work = (ms: number) => (busyUntil = Math.max(busyUntil, performance.now()) + ms);
@@ -122,6 +126,18 @@ test('a fast GPU gets more pixels with each move', async () => {
   expect(seen.ratios.at(-1)).toBe(2);
 });
 
+test('a fast GPU gets more pixels while a sequence plays, and a slow one does not', async () => {
+  for (const [frameMs, ratio] of [[1, 2], [10, 1]]) {
+    const { loop, seen } = fakeLoop(frameMs);
+    for (let i = 0; i < 200; i++) {
+      loop.changed();
+      await pass(33);
+    }
+    expect(seen.ratios[50]).toBe(1);
+    expect(seen.ratios.at(-1)).toBe(ratio);
+  }
+});
+
 test('it draws all the time to measure, until it is told not to', async () => {
   const { loop, seen } = fakeLoop(4);
   loop.always = true;
@@ -143,6 +159,72 @@ test('it draws all the time to measure, until it is told not to', async () => {
   await pass(1000);
   expect(seen.ratios).toHaveLength(length);
   expect(jest.getTimerCount()).toBe(0);
+});
+
+// --- The player ---
+
+/** A player of 10 frames, on a screen that refreshes every 16 ms. The frames in `missing` aren't loaded. `seen` lists the frames that showed. */
+function fakePlayer() {
+  fakeLoop(1); // fakes the browser
+  globalThis.cancelAnimationFrame = clearTimeout;
+  const missing = new Set<number>();
+  const seen: number[] = [];
+  const player = new Player({ frameCount: 10, show: (frame) => !missing.has(frame) }, () => seen.push(player.frame));
+  return { player, missing, seen };
+}
+
+test('a sequence plays 30 frames a second, again and again', async () => {
+  const { player, seen } = fakePlayer();
+  player.play();
+  player.play(); // does nothing
+  await pass(1000);
+  expect(Math.abs(seen.length - 30)).toBeLessThanOrEqual(1);
+  seen.forEach((frame, i) => expect(frame).toBe((i + 1) % 10));
+  player.pause();
+  expect(player.isPlaying).toBe(false);
+  const { length } = seen;
+  await pass(1000);
+  expect(seen).toHaveLength(length);
+  expect(jest.getTimerCount()).toBe(0);
+});
+
+test('it waits for a frame that is not loaded, and leaves none out', async () => {
+  const { player, missing, seen } = fakePlayer();
+  missing.add(4);
+  player.play();
+  await pass(1000);
+  expect(seen).toEqual([1, 2, 3]);
+  missing.clear();
+  await pass(100);
+  expect(seen.slice(0, 5)).toEqual([1, 2, 3, 4, 5]);
+  expect(seen.length).toBeLessThan(8); // it doesn't catch up
+});
+
+test('a frame that was asked for shows as soon as it is loaded', async () => {
+  const { player, missing, seen } = fakePlayer();
+  missing.add(7).add(8);
+  player.play();
+  player.seek(7);
+  expect(player.isPlaying).toBe(false);
+  expect(player.frame).toBe(7);
+  player.loaded(); // another frame
+  expect(seen).toEqual([]);
+  missing.delete(7);
+  player.loaded();
+  expect(seen).toEqual([7]);
+  player.loaded();
+  expect(seen).toEqual([7]); // once
+
+  // It plays on from a frame that isn't loaded yet.
+  player.seek(8);
+  player.play();
+  await pass(100);
+  expect(seen).toEqual([7]);
+  missing.clear();
+  await pass(100);
+  expect(seen.slice(0, 3)).toEqual([7, 8, 9]);
+  expect(player.isPlaying).toBe(true);
+  player.pause();
 });
 
 // --- The renderer ---
@@ -225,6 +307,57 @@ test.skipIf(!wasm || !(await hasWebGPU()))('one grid of a file, or all of them',
     }
     expect(two(right - 4)).toBeGreaterThan(both(right - 4) + 20);
   }
+});
+
+test.skipIf(!wasm || !(await hasWebGPU()))('a fire lights the smoke and the floor', async () => {
+  const device = await requestDevice();
+  // A cloud of smoke over a flame. The second frame has no flame, so only the moon lights it.
+  const smoke = { ...asFog(await makeFile((model) => model.union(sphere([0, 30, 0], 14)), 'u8')), names: ['density'] };
+  const flame = { ...asFog(await makeFile((model) => model.union(sphere([0, 6, 0], 6)), 'u8')), names: ['flame'] };
+  const sequence = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB([smoke, flame, smoke].reduce(joinFiles))));
+  const renderer = await Renderer.create(device, 'rgba8unorm');
+  const drawing = await createFire(renderer, sequence);
+  renderer.setGrids(Object.values(sequence.buffers), sequence.textures, drawing);
+  const camera = new Camera();
+  camera.fit([-18, 0, -18], [18, 46, 18], 1);
+  renderer.setView(SIZE, SIZE, { ...camera.view(SIZE, SIZE), floor: 0, extinction: 0.2, toKey: [0, 1, 0], show: 'light', grids: [0, 2] });
+
+  renderer.drawMoving();
+  const moving = await pixelsOf(device, renderer);
+  renderer.clear();
+  renderer.addSamples(0, 32 * renderer.rows);
+  const still = await pixelsOf(device, renderer);
+  while (!sequence.show(1)) await Bun.sleep(1);
+  renderer.drawMoving();
+  const dark = await pixelsOf(device, renderer);
+  const [flames, under, above, floor, sky] = [[32, 54], [32, 38], [32, 14], [46, 56], [2, 2]] as const;
+  for (const at of [moving, still]) {
+    const [r, g, b] = at(...flames);
+    expect(r).toBeGreaterThan(200);
+    expect(r).toBeGreaterThan(g);
+    expect(g).toBeGreaterThan(b);
+    // The flame lights what is near it, and the moon the top of the smoke.
+    expect(at(...under)[0]).toBeGreaterThan(at(...under)[2]);
+    expect(at(...under)[0]).toBeGreaterThan(1.5 * dark(...under)[0]);
+    expect(at(...floor)[0]).toBeGreaterThan(2 * dark(...floor)[0]);
+    at(...above).forEach((v, i) => expect(Math.abs(v - dark(...above)[i])).toBeLessThan(3));
+    expect(at(...above)[2]).toBeGreaterThan(at(...above)[0]);
+    expect(at(...sky)).toEqual(dark(...sky));
+  }
+  expect(dark(...flames)[0]).toBeLessThan(60);
+  // Both pictures are the same, except for noise.
+  for (const [x, y] of [flames, under, above, floor]) still(x, y).forEach((v, i) => expect(Math.abs(v - moving(x, y)[i])).toBeLessThan(16));
+  drawing.destroy!();
+  sequence.destroy();
+});
+
+test.skipIf(!wasm || !(await hasWebGPU()))('a fire with a box that is too large says so', async () => {
+  const device = await requestDevice();
+  // The balls are 9000 voxels apart, so the box has over 2048 cells along x, the default limit of a 3D texture.
+  const frames = await Promise.all([20, 9020].map((x) => makeFile((model) => model.union(sphere([x, 0, 0], 8)), 'u8', 'density')));
+  const sequence = await PicoVDBSequence.open(device, memoryRange(await encodePicoVDB(asFog(frames.reduce(joinFiles)))));
+  await expect(createFire(await Renderer.create(device, 'rgba8unorm'), sequence)).rejects.toThrow('too large');
+  sequence.destroy();
 });
 
 test('the camera looks at all of a model, whatever the shape of the picture', () => {

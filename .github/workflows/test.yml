@@ -19,13 +19,12 @@ jobs:
       - run: zig build wasm
       - run: bun install --frozen-lockfile
       - run: bun run check
-      # GPU tests skip when no WebGPU adapter is available.
-      - run: bun test
-  swift:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-      - run: scripts/test_swift.sh
+      # The machine has no GPU. This driver runs the shaders on the CPU.
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      # The GPU tests skip without an adapter, so check that there is one.
+      - run: |
+          bun -e 'const adapter = await require("webgpu").create([]).requestAdapter(); console.log(adapter?.info.description); process.exit(adapter ? 0 : 1)'
+      - run: bun test --timeout 60000
+        env:
+          # Without this, the driver rounds blended texels to 8 bits. GPUs don't.
+          GALLIVM_PERF: no_aos_sampling

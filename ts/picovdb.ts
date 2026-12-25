@@ -28,8 +28,8 @@ export const NONE = 0xffffffff;
 export const VALUES_START = 8;
 
 const FORMAT_SIZE: Record<gpu.Format, number> = { u8: 1, u16: 2, f16: 2, f32: 4 };
-/** The largest stored value of a format, which is what a channel's max stands for. */
-const FORMAT_MAX: Record<gpu.Format, number> = { u8: 255, u16: 65535, f16: 1, f32: 1 };
+/** The stored value that stands for the max of a channel: the largest integer of the format, or 1 for floats. */
+export const FORMAT_MAX: Record<gpu.Format, number> = { u8: 255, u16: 65535, f16: 1, f32: 1 };
 
 export type { Format, Kind } from './gen/gpu.ts';
 export type PicoVDBGrid = gpu.Grid;
@@ -48,6 +48,9 @@ export interface PicoVDBFile {
   /** The values of every grid, each in its own format. The colors of a painted grid follow its values. */
   values: Uint8Array<ArrayBuffer>;
 }
+
+/** The fields of a grid without voxels. Its box is inside out. */
+const EMPTY = { upperStart: 0, upperCount: 0, coarser: NONE, colors: NONE, boundsMin: [0, 0, 0], boundsMax: [-1, -1, -1] } satisfies Partial<PicoVDBGrid>;
 
 /** The format and kind of a grid's values, by name. */
 export function gridType(grid: PicoVDBGrid): { format: gpu.Format; kind: gpu.Kind } {
@@ -128,8 +131,12 @@ function readSpans(read: ReadRange, spans: Span[]): Promise<Uint8Array<ArrayBuff
   return out;
 }
 
-/** Reads the head of a file, which says where everything else is. */
-async function readHead(read: ReadRange): Promise<pvdb.Head> {
+/**
+ * Reads the head of a file: the name and the levels of each grid, and where everything else is. Use
+ * it to see what is in a file before you open it. Throws if the file isn't a PicoVDB file, has
+ * another version, or ends before the head does.
+ */
+export async function readHead(read: ReadRange): Promise<pvdb.Head> {
   let bytes = await read(0, FIRST_READ);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (bytes.length < ROOT + pvdb.Head.size || new TextDecoder().decode(bytes.subarray(0, 4)) !== 'PVDB') throw new Error('not a PicoVDB file');
@@ -177,8 +184,14 @@ export interface Region {
   surface: number;
 }
 
-/** Where the leaves, values, and surface voxels of a region start in their arrays. */
+/**
+ * Where a region is in the arrays: the indices of its upper and lower node, and of its first leaf,
+ * value, and surface voxel. `value` counts values of the grid's format from the start of `values`.
+ * `surface` counts from the `colors` of the grid.
+ */
 export interface Place {
+  upper: number;
+  lower: number;
   leaf: number;
   value: number;
   surface: number;
@@ -209,7 +222,7 @@ interface Upper {
  * Region i is lower node i of the arrays.
  */
 export class PicoVDBReader {
-  /** The name of each grid of the file. */
+  /** The name of each grid of the file. `names[i]` is the name of `grids[i]`. */
   readonly names: string[];
   /** The grids, as PicoVDBFile has them, but for where the colors are. */
   readonly grids: PicoVDBGrid[] = [];
@@ -283,15 +296,10 @@ export class PicoVDBReader {
     return this.channels[grid].color !== null;
   }
 
-  /** The key of every upper node. */
-  roots(): Uint32Array<ArrayBuffer> {
-    return new Uint32Array(this.uppers.flatMap(({ origin }) => rootKey(origin)));
-  }
-
-  /** Writes an upper node, and the values of its constant slots, whose index starts at value. */
-  putUpper(index: number, value: number, node: Uint32Array, values: Uint8Array): void {
-    const { grid, block, firstRegion, constants } = this.uppers[index];
-    putNode(node, 0, [firstRegion, 0, value, 0], block.masks, 0, UPPER_WORDS);
+  /** Writes an upper node, and the values of its constant slots. `lower` and `value` are the indices of its first lower node and value. */
+  putUpper(index: number, { lower, value }: Pick<Place, 'lower' | 'value'>, node: Uint32Array, values: Uint8Array): void {
+    const { grid, block, constants } = this.uppers[index];
+    putNode(node, 0, [lower, 0, value, 0], block.masks, 0, UPPER_WORDS);
     putValues(values, this.channels[grid].shape, block.channels[0], [constants], constants);
   }
 
@@ -309,14 +317,14 @@ export class PicoVDBReader {
   private putRegion(index: number, block: pvdb.RegionBlock, place: Place, out: RegionArrays): void {
     const region = this.regions[index];
     const { shape, color } = this.channels[region.grid];
-    const [children, constants] = putNode(out.lower, 0, [place.leaf, region.upper, place.value, region.slot], block.masks, 0, LOWER_WORDS);
+    const [children, constants] = putNode(out.lower, 0, [place.leaf, place.upper, place.value, region.slot], block.masks, 0, LOWER_WORDS);
     if (children !== region.leaves || block.leaves.length !== children * LEAF_WORDS * 2) throw new Error(`a region has ${children} children, and masks for ${block.leaves.length / LEAF_WORDS / 2} of ${region.leaves} leaves`);
     const values = [constants];
     const colors: number[] = [];
     let value = place.value + constants;
     let surface = place.surface;
     childSlots(block.masks).forEach((slot, i) => {
-      const [crossings, count] = putNode(out.leaves, i * LEAF_U32, [surface, index, value, slot], block.leaves, i * LEAF_WORDS * 2, LEAF_WORDS);
+      const [crossings, count] = putNode(out.leaves, i * LEAF_U32, [surface, place.lower, value, slot], block.leaves, i * LEAF_WORDS * 2, LEAF_WORDS);
       values.push(count);
       colors.push(crossings);
       surface += crossings;
@@ -328,58 +336,92 @@ export class PicoVDBReader {
   }
 
   /** Reads everything. */
-  async readAll(): Promise<PicoVDBFile> {
-    const { uppers, regions } = this;
-    const file: PicoVDBFile = {
-      names: this.names,
-      grids: this.grids.map((grid) => ({ ...grid })),
-      roots: this.roots(),
-      uppers: new Uint32Array(uppers.length * UPPER_U32),
-      lowers: new Uint32Array(regions.length * LOWER_U32),
-      leaves: new Uint32Array(regions.reduce((n, region) => n + region.leaves, 0) * LEAF_U32),
-      values: new Uint8Array(0),
-    };
-    // Everything gets its place first, in depth first order: the constants of
-    // a node, then its children.
-    const constants: number[] = [];
-    const places: Place[] = [];
+  readAll(): Promise<PicoVDBFile> {
+    return this.readGrids([...this.grids.keys()]);
+  }
+
+  /**
+   * Returns the bytes of each array that `readGrids` makes of these grids, in the order of the
+   * bindings: grids, roots, uppers, lowers, leaves, and values. It fetches nothing, so you can make
+   * the buffers first.
+   */
+  arraySizes(indices: number[]): number[] {
+    const { grids, uppers, lowers, leaves, values } = this.place(indices);
+    return [grids.length * gpu.Grid.size, uppers.length * gpu.Root.size, uppers.length * gpu.Upper.size, lowers.length * gpu.Lower.size, leaves * gpu.Leaf.size, values];
+  }
+
+  /**
+   * Works out where everything in some grids goes in the arrays. The order is depth first: the
+   * constants of a node, then its children. Also counts the leaves, and the bytes of values.
+   */
+  private place(indices: number[]) {
+    // A grid whose coarser level isn't in the list has none: -1 becomes NONE.
+    const grids = indices.map((index) => (index < 0 ? { ...this.grids[0], ...EMPTY } : { ...this.grids[index], coarser: indices.indexOf(this.grids[index].coarser) >>> 0 }));
+    const uppers: { index: number; lower: number; value: number }[] = [];
+    const lowers: (Place & { index: number })[] = [];
     let end = VALUES_START;
     let leaf = 0;
-    file.grids.forEach((grid, g) => {
-      const size = this.valueSize(g);
+    grids.forEach((grid, g) => {
+      if (indices[g] < 0) return;
+      const size = this.valueSize(indices[g]);
       let value = alignTo(end, 4) / size;
       let surface = 0;
-      for (const upper of uppers.slice(grid.upperStart, grid.upperStart + grid.upperCount)) {
-        constants.push(value);
-        value += upper.constants;
-        for (const region of regions.slice(upper.firstRegion, upper.firstRegion + upper.block.regions.length)) {
-          places.push({ leaf, value, surface });
+      const first = grid.upperStart;
+      grid.upperStart = uppers.length;
+      for (let index = first; index < first + grid.upperCount; index++) {
+        const { constants, firstRegion, block } = this.uppers[index];
+        const upper = uppers.length;
+        uppers.push({ index, lower: lowers.length, value });
+        value += constants;
+        for (let index = firstRegion; index < firstRegion + block.regions.length; index++) {
+          const region = this.regions[index];
+          lowers.push({ index, upper, lower: lowers.length, leaf, value, surface });
           leaf += region.leaves;
           value += region.values;
           surface += region.surface;
         }
       }
       end = value * size;
-      if (this.isPainted(g)) {
+      if (this.isPainted(indices[g])) {
         grid.colors = alignTo(end, 4) / 4;
         end = (grid.colors + surface) * 4;
       }
     });
-    file.values = new Uint8Array(alignTo(end, 16));
+    return { grids, uppers, lowers, leaves: leaf, values: alignTo(end, 16) };
+  }
+
+  /**
+   * Reads some of the grids, such as those of one frame. The indices are those of `grids`, and the
+   * result keeps their order. List the grids at full resolution first, then the coarser levels that
+   * you want. An index of -1 makes a grid without voxels or a name, with the kind and outside value
+   * of the first grid of the file.
+   */
+  async readGrids(indices: number[]): Promise<PicoVDBFile> {
+    const { grids, uppers, lowers, leaves, values } = this.place(indices);
+    const file: PicoVDBFile = {
+      names: indices.filter((index) => index < this.names.length).map((index) => this.names[index] ?? ''),
+      grids,
+      roots: new Uint32Array(uppers.flatMap(({ index }) => rootKey(this.uppers[index].origin))),
+      uppers: new Uint32Array(uppers.length * UPPER_U32),
+      lowers: new Uint32Array(lowers.length * LOWER_U32),
+      leaves: new Uint32Array(leaves * LEAF_U32),
+      values: new Uint8Array(values),
+    };
 
     const part = <T extends Uint8Array | Uint32Array>(array: T, first: number, count: number, size: number) => array.subarray(first * size, (first + count) * size) as T;
-    uppers.forEach((upper, i) => {
-      this.putUpper(i, constants[i], part(file.uppers, i, 1, UPPER_U32), part(file.values, constants[i], upper.constants, this.valueSize(upper.grid)));
+    uppers.forEach((place, i) => {
+      const { grid, constants } = this.uppers[place.index];
+      this.putUpper(place.index, place, part(file.uppers, i, 1, UPPER_U32), part(file.values, place.value, constants, this.valueSize(grid)));
     });
-    await Promise.all(this.readRegions([...regions.keys()]).map(async (read, i) => {
+    await Promise.all(this.readRegions(lowers.map(({ index }) => index)).map(async (read, i) => {
       const put = await read;
-      const { grid, leaves, values, surface } = regions[i];
-      const place = places[i];
+      const place = lowers[i];
+      const { grid, leaves, values, surface } = this.regions[place.index];
       put(place, {
         lower: part(file.lowers, i, 1, LOWER_U32),
         leaves: part(file.leaves, place.leaf, leaves, LEAF_U32),
         values: part(file.values, place.value, values, this.valueSize(grid)),
-        colors: this.isPainted(grid) ? part(file.values, file.grids[grid].colors + place.surface, surface, 4) : new Uint8Array(0),
+        colors: this.isPainted(grid) ? part(file.values, grids[indices.indexOf(grid)].colors + place.surface, surface, 4) : new Uint8Array(0),
       });
     }));
     return file;
@@ -508,8 +550,12 @@ function putValues(out: Uint8Array, { format, components, coding }: Coded, store
   let i = 0;
   if (format === 'u8') {
     for (const values of runs) {
-      const first = i + size;
-      for (const end = i + values * size; i < end; i++) out[i] = stored[i] + (i < first ? 128 : out[i - size]);
+      const end = i + values * size;
+      for (let component = 0; component < size; component++) {
+        let value = 128;
+        for (let k = i + component; k < end; k += size) out[k] = value = (value + stored[k]) & 0xff;
+      }
+      i = end;
     }
   } else {
     for (const values of runs) {

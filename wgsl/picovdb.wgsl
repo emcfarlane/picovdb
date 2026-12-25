@@ -2,9 +2,9 @@
 // Reads the arrays of a file: values, colors, fog, and surfaces along rays.
 //
 // A shader that includes this file has to declare these, with any group and binding numbers.
-// Only picovdbTrace reads all of the textures and the sampler. picovdbFind and picovdbSolve do
-// without the leaps. Entry points don't have to bind what they don't read. PicoVDBTextures in
-// ts/gpu/textures.ts makes the textures.
+// PicoVDBTextures in ts/gpu/textures.ts makes the textures and the sampler. An entry point only has
+// to bind what it reads. picovdbFind and picovdbSolve don't read picovdb_leaps. The functions for
+// fog read neither picovdb_lowers nor picovdb_leaves.
 //
 //@group(0) @binding(0) var<storage> picovdb_grids: array<PicoVDBGrid>;
 //@group(0) @binding(1) var<storage> picovdb_roots: array<PicoVDBRoot>;
@@ -296,90 +296,12 @@ fn picovdbReadAccessorPeek(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) 
     return index;
 }
 
-// --- HDDA (Hierarchical Digital Differential Analyzer) ---
-const PICOVDB_HDDA_FLOAT_MAX: f32 = 1e38;
-
-struct PicoVDBHDDA {
-    voxel: vec3i,
-    dim: i32,
-    step: vec3i,
-    tmin: f32,
-    delta: vec3f,
-    tmax: f32,
-    next: vec3f,
-}
-
-fn picovdbHDDAInit(
-    hdda: ptr<function, PicoVDBHDDA>,
-    origin: vec3f,
-    tmin: f32,
-    direction: vec3f,
-    tmax: f32,
-    direction_inv: vec3f,
-    dim: i32
-) {
-    let pos = origin + direction * tmin;
-    let mask = vec3i(~(dim - 1));
-    let vox = vec3i(floor(pos)) & mask;
-
-    (*hdda).dim = dim;
-    (*hdda).tmin = tmin;
-    (*hdda).tmax = tmax;
-    (*hdda).voxel = vox;
-    (*hdda).step = vec3i(sign(direction));
-    (*hdda).delta = abs(f32(dim) * direction_inv); // Pre-multiply delta by dim
-
-    let base = (*hdda).tmin + (vec3f(vox) - pos) * direction_inv;
-    let pos_offset = base + (*hdda).delta;
-    (*hdda).next = select(
-        select(base, pos_offset, (*hdda).step > vec3i(0)),
-        vec3f(PICOVDB_HDDA_FLOAT_MAX),
-        direction == vec3f(0.0)
-    );
-
-}
-
-// Update HDDA to switch hierarchical level
-fn picovdbHDDAUpdate(
-    hdda: ptr<function, PicoVDBHDDA>,
-    origin: vec3f,
-    dim: i32,
-    direction: vec3f,
-    direction_inv: vec3f,
-) {
-    let mask = vec3i(~(dim - 1));
-    let voxel_min = (*hdda).voxel & mask;
-    let voxel_max = ((*hdda).voxel + vec3i((*hdda).dim - 1)) & mask;
-
-    (*hdda).dim = dim;
-    (*hdda).delta = abs(f32(dim) * direction_inv);
-
-    let pos = origin + direction * (*hdda).tmin;
-    let vox = clamp(vec3i(floor(pos)) & mask, voxel_min, voxel_max);
-    (*hdda).voxel = vox;
-
-    let base = (*hdda).tmin + (vec3f(vox) - pos) * direction_inv;
-    let pos_offset = base + (*hdda).delta;
-    (*hdda).next = select(
-        select(base, pos_offset, (*hdda).step > vec3i(0)),
-        vec3f(PICOVDB_HDDA_FLOAT_MAX),
-        direction == vec3f(0.0)
-    );
-}
-
-fn picovdbHDDAStep(hdda: ptr<function, PicoVDBHDDA>) {
-    // Determine which axis has the nearest boundary.
-    let next = (*hdda).next;
-    let is_x = next.x <= next.y && next.x <= next.z;
-    let is_y = !is_x && next.y < next.z;
-    let mask = vec3<bool>(is_x, is_y, !is_x && !is_y);
-    (*hdda).tmin = select(select(next.z, next.y, is_y), next.x, is_x);
-    (*hdda).next += select(vec3f(0.0), (*hdda).delta, mask);
-    (*hdda).voxel += select(vec3i(0), vec3i((*hdda).dim) * (*hdda).step, mask);
-}
-
-// Clips the ray's range to a bounding box. Returns false when nothing is left.
-fn picovdbHDDARayClip(
+// Clips the range of a ray, tmin to tmax, to the part inside of a box. dir_inv is 1 / direction.
+// Returns false when nothing is left.
+//
+// The box of a grid without voxels can be inside out along all axes. No ray hits that, and checking
+// one axis is enough. To check all three takes 5% of the time of fog on an Apple GPU.
+fn picovdbClipRay(
     bbox_min: vec3f,
     bbox_max: vec3f,
     origin: vec3f,
@@ -395,15 +317,8 @@ fn picovdbHDDARayClip(
     let tfar = min(tmax3.x, min(tmax3.y, tmax3.z));
     *tmin = max(*tmin, tnear);
     *tmax = min(*tmax, tfar);
-    return *tmin <= *tmax;
+    return *tmin <= *tmax && bbox_min.x <= bbox_max.x;
 }
-
-// Dimension based on level (for HDDA stepping)
-// Level 0 (Leaf) -> 1
-// Level 1 (Lower) -> 8 (2^3)
-// Level 2 (Upper) -> 128 (2^7)
-// Level 3 (Root) -> 4096 (2^12)
-const picovdbDimForLevel = array(1, 8, 128, 4096);
 
 // The stored value at an index, before valueMin and valueScale. It has no branch,
 // because a switch on the format takes 10% of a ray's time.
@@ -448,18 +363,9 @@ fn picovdbGetLevel(grid: u32, pixel_width: f32) -> PicoVDBLevel {
     return level;
 }
 
-// Check if a voxel at the given coordinate is a surface voxel (value=1, state=1 at leaf level).
-// The accessor's leaf cache must already be set (call after getLevelIndex returns level 0).
-fn picovdbIsSurface(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) -> bool {
-    let n = picovdbLeafCoordToOffset(ijk);
-    let leaf = &picovdb_leaves[(*acc).leaf];
-    let word = (*leaf).words[n >> 5u];
-    let bit = 1u << (n & 31u);
-    return (word.value & word.state & bit) != 0u;
-}
-
-// Get the surface/texture index for a surface voxel (value=1, state=1 at leaf level).
-// Only valid when picovdbIsSurface returns true.
+// The index of a surface voxel among those of its grid, which is where its color and other data are.
+// Read the voxel with picovdbReadAccessorGetLevelIndex first. The index is only valid if that
+// returns isSurface.
 fn picovdbGetSurfaceIndex(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) -> u32 {
     let n = picovdbLeafCoordToOffset(ijk);
     let word_index = n >> 5u;
@@ -542,25 +448,34 @@ fn picovdbGetLevelEnd(level: PicoVDBLevel, ray: PicoVDBRay, t: f32) -> f32 {
     return min(ray.tmax, max(t, ((level.scale * 2.0) - ray.width) / ray.spread));
 }
 
-// Rays don't look for a surface in the arrays, but in two textures that the GPU makes
-// from them. A region is a lower node: 128^3 voxels, in 16^3 slots of 8^3 voxels.
+// Rays look for surfaces and fog in two textures, which the GPU makes from the lower nodes and
+// leaves. A region is a lower node: 128^3 voxels, in 16^3 slots of 8^3 voxels.
 //
-// picovdb_leaps has a page of 16^3 texels for each loaded region of a distance grid,
-// one for each slot. In a slot with a surface, bit 31 is set and the other bits are the
-// index of its brick. In any other slot, there are 3 bits for each of the 8 octants of
-// directions. They say how many slots a ray can cross at once: an index into 1, 2, 3, 4,
-// 6, 8, 12 and 16. A leap ends at the side of the region at the latest, so a page
-// depends on no other region.
+// picovdb_leaps has a page for each loaded region, with a texel for each of its 16^3 slots:
 //
-// The first pages are a directory. They have a texel for each lower node with the page
-// of its leaps, or 0 when the region isn't loaded.
+// - Bit 31 is set: the slot has a leaf with a surface, or any leaf of a density grid. In a
+//   distance grid, the other bits are the index of its brick. In a density grid, bits 0 to 21 are
+//   the index, and bits 22 to 30 the density that a sample of 1 stands for, see
+//   picovdbBrickMaxDensity.
+// - Bit 30 is set and bit 31 isn't: fog with the same density all over. The bits below are
+//   the density as an f32, shifted right by 2.
+// - Neither is set: no surface and no fog. A ray can leap over a cube of such slots, with its
+//   own slot at a corner. Each of the 8 octants of directions has 3 bits for the width of its
+//   cube in slots: an index into 1, 2, 3, 4, 6, 8, 12 and 16. No leap goes past the side of the
+//   region, so a page depends on no other region.
 //
-// picovdb_bricks has a brick of 9^3 samples for each leaf of a distance grid: its 8^3
-// voxels, and the next ones along each axis. So the texture filter can blend the 8
-// corners of every cell of the leaf. A sample is 0 at the inside value of the grid,
-// and 1 at the outside value.
+// The first pages are a directory: a texel for each lower node with the page of its leaps, or 0 if
+// the region isn't loaded.
+//
+// picovdb_bricks has room for a brick for each leaf, with the same index. A brick is 9^3 samples:
+// the 8^3 voxels of the leaf, and the next ones along each axis, so that the texture filter can
+// blend the 8 corners of every cell. In a distance grid, only leaves with a surface need a brick,
+// and samples go from 0 at the inside value of the grid to 1 at the outside value. In a density
+// grid, 0 is no fog, and each brick has its own density for 1. So 8 bits are enough for thin fog.
 
 const PICOVDB_LEAP_LEAF = 0x80000000u; // bit 31 of a leap: the slot has a brick
+const PICOVDB_LEAP_CONSTANT = 0x40000000u; // bit 30: fog with the same density all over
+const PICOVDB_FOG_BRICK_MASK = 0x3FFFFFu; // bits 0 to 21: the index of a brick of fog
 
 // A safety limit, in case rounding stops a ray from moving on.
 const PICOVDB_WALK_STEPS = 1 << 20;
@@ -594,6 +509,35 @@ fn picovdbAtlasCoord(index: u32) -> vec3u {
 // The texel of a slot in a page of leaps, or of a lower node in a page of the directory.
 fn picovdbPageTexel(page: u32, slot: u32) -> vec3u {
     return (picovdbAtlasCoord(page) * 16u) + vec3u(slot >> 8u, (slot >> 4u) & 15u, slot & 15u);
+}
+
+// The density that a sample of 1 stands for in a brick of fog. entry is the texel of its slot in
+// picovdb_leaps. Bits 22 to 30 are the exponent of an f32 and the first bit of its fraction, so the
+// density is 0, or a power of 2 times 1 or 1.5.
+fn picovdbBrickMaxDensity(entry: u32) -> f32 {
+    return bitcast<f32>(entry & 0x7FC00000u);
+}
+
+// Where the 3 bits for a ray start in the texel of an empty slot: at 3 times its octant. is_forward
+// says which coordinates of the ray grow: x adds 4 to the octant, y 2 and z 1.
+fn picovdbOctantShift(is_forward: vec3<bool>) -> u32 {
+    return dot(select(vec3u(0u), vec3u(12u, 6u, 3u), is_forward), vec3u(1u));
+}
+
+// The width of the cube that a ray can leap over from an empty slot, 8 to 128 voxels. entry is the
+// texel of the slot, and octant_shift comes from picovdbOctantShift.
+fn picovdbLeapSize(entry: u32, octant_shift: u32) -> i32 {
+    // Each hex digit is the size of a leap in slots, less one.
+    return 8 * (1 + i32((0xFB753210u >> (((entry >> octant_shift) & 7u) * 4u)) & 15u));
+}
+
+// The value of a slot without a lower node, in an upper node. ijk is any voxel in the slot.
+fn picovdbUpperTile(upper: u32, ijk: vec3i, grid: u32) -> f32 {
+    let n = picovdbUpperCoordToOffset(ijk);
+    let word = picovdb_uppers[upper].words[n >> 5u];
+    let bit = 1u << (n & 31u);
+    let index = select(u32((word.state & bit) != 0u), picovdbWordTileIndex(word, picovdb_uppers[upper].tileBase, n & 31u), (word.value & bit) != 0u);
+    return picovdbGetValue(grid, index);
 }
 
 // Moves the accessor to the lower node of a voxel that is in another region than the
@@ -644,14 +588,14 @@ struct PicoVDBFound {
 
 // Steps a ray through the brick of one leaf, up to the surface. picovdbWalk calls it for each
 // leaf on its way. With ray tracing hardware, an intersection shader calls it for the leaf of
-// its box, and the app calls picovdbSolve once the ray is done, for the nearest hit only.
+// its box, and then the app calls picovdbSolve for the nearest hit only.
 //
-// The brick has the index of the leaf, but not in a stream. first is the first voxel of the
-// leaf. The ray goes from where it enters the box to where it leaves it. is_start says that it
-// starts inside of the box, so maybe on a surface, which it then doesn't find again.
+// brick is the index of the leaf, and first is its first voxel. The ray goes from where it enters
+// the box of the leaf to where it leaves it. is_start says that it starts inside of the box. If
+// that is on a surface, the ray doesn't find it again.
 //
 // side is 1 for a ray that started outside of the solid, and -1 for one from inside. With 0, the
-// first sample tells. Hardware visits leaves in any order, so its rays can't know: give them 1.
+// first sample tells. Hardware visits leaves in any order, so give its rays 1.
 fn picovdbFind(scale: PicoVDBBrickScale, brick: u32, first: vec3i, ray: PicoVDBRay, is_start: bool, side: f32) -> PicoVDBFound {
     let corner = picovdbBrickCorner(brick);
     // Keep these as they are. One more variable for the first sample makes rays 5% slower on an
@@ -736,13 +680,12 @@ fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> Pico
     let direction = select(ray.direction, vec3f(1e-20), ray.direction == vec3f(0.0));
     let direction_inv = 1.0 / direction;
     let is_forward = direction > vec3f(0.0);
-    // Where a leap has the 3 bits for this ray. The octant counts 4, 2 and 1 for x, y and z forward.
-    let octant_shift = dot(select(vec3u(0u), vec3u(12u, 6u, 3u), is_forward), vec3u(1u));
+    let octant_shift = picovdbOctantShift(is_forward);
     let scale = picovdbGetBrickScale((*acc).grid, ray.direction);
     var t = ray.tmin;
     var tmax = ray.tmax;
     var walk = PicoVDBWalk(PICOVDB_WALK_MISS, 0u, t, tmax, vec3f(0.0), vec3i(0));
-    if (!picovdbHDDARayClip(vec3f((*grid).boundsMin), vec3f((*grid).boundsMax + vec3i(1)), origin, &t, direction_inv, &tmax)) {
+    if (!picovdbClipRay(vec3f((*grid).boundsMin), vec3f((*grid).boundsMax + vec3i(1)), origin, &t, direction_inv, &tmax)) {
         return walk;
     }
     var voxel = clamp(vec3i(floor(origin + (direction * t))), (*grid).boundsMin, (*grid).boundsMax);
@@ -766,9 +709,7 @@ fn picovdbWalk(acc: ptr<function, PicoVDBReadAccessor>, ray: PicoVDBRay) -> Pico
         low = voxel & vec3i(-size);
         if (page != 0u) {
             entry = textureLoad(picovdb_leaps, picovdbPageTexel(page, picovdbLowerCoordToOffset(voxel)), 0).r;
-            // The digits are the sizes of leaps, less one.
-            let slots = 1 + i32((0xFB753210u >> (((entry >> octant_shift) & 7u) * 4u)) & 15u);
-            size = select(8 * slots, 8, entry >= PICOVDB_LEAP_LEAF);
+            size = select(picovdbLeapSize(entry, octant_shift), 8, entry >= PICOVDB_LEAP_LEAF);
             low = (voxel & vec3i(-8)) - select(vec3i(size - 8), vec3i(0), is_forward);
         }
         let sides = (vec3f(select(low, low + size, is_forward)) - origin) * direction_inv;
@@ -836,7 +777,9 @@ fn picovdbTrace(grid: u32, ray: PicoVDBRay) -> PicoVDBHit {
     var tmax = ray.tmax;
     let bounds_min = vec3f(picovdb_grids[grid].boundsMin);
     let bounds_max = vec3f(picovdb_grids[grid].boundsMax + vec3i(1));
-    if (!picovdbHDDARayClip(bounds_min, bounds_max, ray.origin, &t, 1 / ray.direction, &tmax)) {
+    // Avoids a division by 0. The sides along such an axis are far away.
+    let direction_inv = 1.0 / select(ray.direction, vec3f(1e-20), ray.direction == vec3f(0.0));
+    if (!picovdbClipRay(bounds_min, bounds_max, ray.origin, &t, direction_inv, &tmax)) {
         return hit;
     }
     var level = hit.level;
@@ -937,39 +880,66 @@ fn picovdbHitNormal(ray: PicoVDBRay, hit: PicoVDBHit) -> vec3f {
     return mix(blended, single, smoothstep(0.25, 0.5, pixel));
 }
 
-// A march through the fog of a density grid, one stretch of the ray at a time.
-// What the fog looks like is up to the caller:
+// A march through the fog of a grid with the kind PICOVDB_KIND_DENSITY, for shaders that add up
+// light along a ray. If only the amount of fog matters, as for a shadow, use picovdbFogDepth.
 //
+// Each call of picovdbFogNext goes on to the next part of the ray. A part is empty, has the same
+// density all over, or crosses a leaf. sample_count is how many samples it needs: none, one, or
+// about one for each voxel on the way. This example draws fog of a single color:
+//
+//   // grid is an index of picovdb_grids. ray is a PicoVDBRay whose direction has length 1, and
+//   // ray.tmax is the distance to what is behind the fog.
 //   var fog = picovdbFogStart(grid, ray);
-//   while (picovdbFogNext(&fog)) {
-//       let passed = exp(-fog.density * fog.length * extinction);
-//       light += transmittance * (1.0 - passed) * color;
-//       transmittance *= passed;
+//   var light = vec3f(0.0);
+//   var passed = 1.0; // how much of the light from behind gets through
+//   while (passed > 0.01 && picovdbFogNext(&fog)) {
+//       for (var i = 0u; i < fog.sample_count; i++) {
+//           let t = fog.start + (f32(i) + 0.5) * fog.step_size; // the middle of the step
+//           let through = exp(-picovdbFogDensity(&fog, t) * fog.step_size * extinction);
+//           light += passed * (1.0 - through) * color;
+//           passed *= through;
+//       }
 //   }
+//   return light + passed * background;
 //
-// Density is linear between voxels, and a stretch ends where the ray leaves a
-// voxel's cell. So there is no step size to choose, and density * length is
-// exact.
+// extinction sets how thick the fog is: exp(-extinction) of the light passes a voxel of density 1.
+// As in picovdbTrace, the width and spread of the ray pick the level. A coarser level takes fewer
+// samples. Where a region isn't loaded, the march reads the next coarser level that is.
+//
+// Keep both loops. One loop for both takes 1.3 to 1.8 times as long on an Apple GPU: rays run side
+// by side, and those that need another part would hold up those that only need a sample.
 struct PicoVDBFog {
-    // The stretch, in voxels of the full resolution.
-    distance: f32, // along the ray, to where it starts
-    length: f32,
-    density: f32, // its mean, 0 where there is no fog
-    steps: u32, // so far, to show the cost
-
-    ray: PicoVDBRay,
-    grid: u32,
-    // The level that is read, and how far along the ray.
-    level: PicoVDBLevel,
+    // The current part of the ray, for the caller to read. Distances along the ray are in voxels of
+    // the full resolution if its direction has length 1.
+    start: f32,
     end: f32,
-    // Of this level, in its voxels.
-    acc: PicoVDBReadAccessor,
-    hdda: PicoVDBHDDA,
+    sample_count: u32, // how many samples to take, 0 if there is no fog
+    step_size: f32, // the length that each sample stands for, only valid if there are samples
+    steps: u32, // about how many parts the ray has crossed, to show the cost
+
+    // What the march keeps between calls. Callers may read level too: the samples come from it.
+    ray: PicoVDBRay,
+    grid: u32, // the one at full resolution
+    level: PicoVDBLevel,
+    level_end: f32, // how far along the ray to read this level
+    tmax: f32, // where the ray leaves the bounds of the level, or level_end if that comes first
+    acc: PicoVDBReadAccessor, // at the lower node of the region
+    page: u32, // of the region in picovdb_leaps, or 0
+    next: vec3i, // the first voxel after this part
+    max_density: f32, // the density of the whole part, or of a sample of 1 in its brick
+    is_brick: bool, // whether the density comes from a brick
+    // At a distance t, the place in picovdb_bricks is texture_origin + (texture_direction * t).
+    texture_origin: vec3f,
+    texture_direction: vec3f,
 }
 
+// Starts a march at ray.tmin. There is no fog before fog.end, where the first part starts. Call
+// picovdbFogNext to go to that part.
 fn picovdbFogStart(grid: u32, ray: PicoVDBRay) -> PicoVDBFog {
     var fog: PicoVDBFog;
     fog.ray = ray;
+    // Avoids a division by 0. The sides along such an axis are far away.
+    fog.ray.direction = select(ray.direction, vec3f(1e-20), ray.direction == vec3f(0.0));
     fog.grid = grid;
     picovdbFogEnter(&fog, ray.tmin);
     return fog;
@@ -982,91 +952,115 @@ fn picovdbFogEnter(fog: ptr<function, PicoVDBFog>, t: f32) {
     picovdbFogEnterLevel(fog, level, t, picovdbGetLevelEnd(level, ray, t));
 }
 
+// Goes on at t, in this level, and reads it up to end.
 fn picovdbFogEnterLevel(fog: ptr<function, PicoVDBFog>, level: PicoVDBLevel, t: f32, end: f32) {
     let grid = &picovdb_grids[level.grid];
     let origin = (*fog).ray.origin / level.scale;
-    let direction = (*fog).ray.direction;
-    let direction_inv = 1 / direction;
-    var tmin = t / level.scale;
-    var tmax = end / level.scale;
+    let direction = (*fog).ray.direction / level.scale;
     // The cells before the first voxels have fog too.
-    if (!picovdbHDDARayClip(vec3f((*grid).boundsMin - vec3i(1)), vec3f((*grid).boundsMax + vec3i(1)), origin, &tmin, direction_inv, &tmax)) {
-        tmax = tmin;
+    let first = (*grid).boundsMin - vec3i(1);
+    var tmin = t;
+    var tmax = end;
+    if (!picovdbClipRay(vec3f(first), vec3f((*grid).boundsMax + vec3i(1)), origin, &tmin, 1 / direction, &tmax)) {
+        tmin = t;
+        tmax = t;
     }
     var acc: PicoVDBReadAccessor;
     picovdbReadAccessorInit(&acc, level.grid);
-    var hdda: PicoVDBHDDA;
-    picovdbHDDAInit(&hdda, origin, tmin, direction, tmax, direction_inv, 8);
-    (*fog).level = level;
-    (*fog).end = end;
     (*fog).acc = acc;
-    (*fog).hdda = hdda;
+    (*fog).level = level;
+    (*fog).level_end = end;
+    (*fog).tmax = tmax;
+    (*fog).end = tmin;
+    (*fog).next = clamp(vec3i(floor(origin + (direction * tmin))), first, (*grid).boundsMax);
 }
 
-// Moves on to the next stretch. False at the end of the ray.
+// Goes on to the next part of the ray, which starts where the last one ended. Returns false at the
+// end of the ray, or earlier if the rest of it is outside of the grid.
 //
-// It has no loop on purpose. Rays run side by side, and one that looks for its
-// next fog in here would hold up all the others at every call.
+// It also returns true for parts without fog. To loop in here until there is fog would hold up the
+// rays next to this one.
 fn picovdbFogNext(fog: ptr<function, PicoVDBFog>) -> bool {
-    let ray = (*fog).ray;
-    let level = (*fog).level;
-    var hdda = (*fog).hdda;
-    (*fog).length = 0.0;
-    (*fog).density = 0.0;
+    let start = (*fog).end;
+    (*fog).start = start;
+    (*fog).sample_count = 0u;
+    (*fog).max_density = 0.0;
+    (*fog).is_brick = false;
     // Written so that a ray which isn't a number ends too.
-    if (!(hdda.tmin < hdda.tmax)) {
+    if (!(start < (*fog).tmax)) {
         // A little further, so that rounding doesn't leave it in the same cell.
-        let t = (*fog).end + max(1e-4, (*fog).end * 1e-6);
-        if (t >= ray.tmax) { return false; }
+        let t = (*fog).level_end + max(1e-4, (*fog).level_end * 1e-6);
+        if (t >= (*fog).ray.tmax) { return false; }
         picovdbFogEnter(fog, t);
         return true;
     }
     (*fog).steps += 1u;
-    let origin = ray.origin / level.scale;
-    var acc = (*fog).acc;
-    let found = picovdbReadAccessorGetLevelIndex(&acc, hdda.voxel);
-    let dim = picovdbDimForLevel[found.level];
-    if (hdda.dim != dim) {
-        // Look again, at the voxel that the ray is in at this level of the tree.
-        picovdbHDDAUpdate(&hdda, origin, dim, ray.direction, 1 / ray.direction);
+    let voxel = (*fog).next;
+    let level = (*fog).level;
+    let origin = (*fog).ray.origin / level.scale;
+    let direction = (*fog).ray.direction / level.scale;
+    let is_forward = direction > vec3f(0.0);
+    if (any((voxel >> vec3u(7u)) != ((*fog).acc.key >> vec3u(7u)))) {
+        var acc = (*fog).acc;
+        picovdbReadAccessorFindLower(&acc, voxel);
         (*fog).acc = acc;
-        (*fog).hdda = hdda;
-        return true;
+        (*fog).page = 0u;
+        if (acc.lower != PICOVDB_INVALID_INDEX) {
+            (*fog).page = textureLoad(picovdb_leaps, picovdbPageTexel(acc.lower >> 12u, acc.lower & 4095u), 0).r;
+        }
     }
-
-    let voxel = hdda.voxel;
-    let start = hdda.tmin;
-    picovdbHDDAStep(&hdda);
-    let exit = min(hdda.tmin, hdda.tmax);
-    var density = 0.0;
-    var is_gap = found.index == PICOVDB_INVALID_INDEX;
-    if (dim > 1) {
-        // The last cells of a constant slot reach into the next one. The fog there
-        // is left out: in a cloud it is 0.007% of all, and would cost many lookups.
-        density = picovdbGetValue(level.grid, found.index);
+    // The size and the first voxel of the cube that this part crosses, in voxels of the level.
+    var size = 8;
+    var low = voxel & vec3i(-8);
+    if ((*fog).page != 0u) {
+        let entry = textureLoad(picovdb_leaps, picovdbPageTexel((*fog).page, picovdbLowerCoordToOffset(voxel)), 0).r;
+        if (entry >= PICOVDB_LEAP_LEAF) {
+            (*fog).max_density = picovdbBrickMaxDensity(entry);
+            (*fog).is_brick = (*fog).max_density > 0.0;
+            let texel = 1.0 / vec3f(textureDimensions(picovdb_bricks));
+            (*fog).texture_origin = (picovdbBrickCorner(entry & PICOVDB_FOG_BRICK_MASK) + (origin - vec3f(low))) * texel;
+            (*fog).texture_direction = direction * texel;
+        } else if (entry >= PICOVDB_LEAP_CONSTANT) {
+            (*fog).max_density = bitcast<f32>(entry << 2u);
+        } else {
+            size = picovdbLeapSize(entry, picovdbOctantShift(is_forward));
+            low -= select(vec3i(size - 8), vec3i(0), is_forward);
+        }
     } else {
-        let stencil = picovdbSampleStencil(&acc, voxel);
-        // The last voxels of a region read their far corners from the next one.
-        is_gap = any((voxel & vec3i(127)) == vec3i(127)) && picovdbStencilIsUnknown(stencil);
-        // Along a line through a cell the density is a cubic, so this is its exact mean.
-        let first = origin + (ray.direction * start) - vec3f(voxel);
-        let last = origin + (ray.direction * exit) - vec3f(voxel);
-        density = (picovdbTrilinearInterpolation(first, stencil)
-            + (4.0 * picovdbTrilinearInterpolation((first + last) * 0.5, stencil))
-            + picovdbTrilinearInterpolation(last, stencil)) / 6.0;
+        size = select(128, 4096, (*fog).acc.upper == PICOVDB_INVALID_INDEX);
+        low = voxel & vec3i(-size);
+        if (size == 128 && (*fog).acc.lower == PICOVDB_INVALID_INDEX) { (*fog).max_density = picovdbUpperTile((*fog).acc.upper, voxel, level.grid); }
     }
-    (*fog).acc = acc;
-    (*fog).hdda = hdda;
-    let coarser = picovdb_grids[level.grid].coarser;
-    if (is_gap && coarser != PICOVDB_INVALID_INDEX) {
-        // Cross it in the coarser level, then come back to this one.
-        picovdbFogEnterLevel(fog, PicoVDBLevel(coarser, level.scale * 2.0), start * level.scale, exit * level.scale);
-        return true;
+    let sides = (vec3f(select(low, low + size, is_forward)) - origin) / direction;
+    let side = min(sides.x, min(sides.y, sides.z));
+    let end = max(start, min(side, (*fog).tmax));
+    // Cross the nearest side. The clamp keeps rounding from moving the ray out of the cube along
+    // the other two axes.
+    let along = clamp(vec3i(floor(origin + (direction * side))), low, low + size - 1);
+    let is_x = sides.x == side;
+    let is_y = !is_x && sides.y == side;
+    (*fog).next = select(along, select(low - 1, low + size, is_forward), vec3<bool>(is_x, is_y, !is_x && !is_y));
+    (*fog).end = end;
+    if ((*fog).max_density > 0.0 && end > start) {
+        // A sample for each voxel of the level. The 0.01 keeps rounding from adding one more.
+        let count = select(1.0, max(1.0, ceil(((end - start) * length(direction)) - 0.01)), (*fog).is_brick);
+        (*fog).sample_count = u32(count);
+        (*fog).step_size = (end - start) / count;
     }
-    (*fog).distance = start * level.scale;
-    (*fog).length = (exit - start) * level.scale;
-    (*fog).density = select(max(density, 0.0), 0.0, is_gap);
+    if ((*fog).page == 0u && (*fog).acc.lower != PICOVDB_INVALID_INDEX && end > start) {
+        // The region isn't loaded. Cross it in the next coarser level, then come back to this one.
+        let coarser = picovdb_grids[level.grid].coarser;
+        if (coarser != PICOVDB_INVALID_INDEX) { picovdbFogEnterLevel(fog, PicoVDBLevel(coarser, level.scale * 2.0), start, end); }
+    }
     return true;
+}
+
+// The density at a distance t along the ray, which has to be from fog.start to fog.end. In a leaf,
+// it is linear between voxels. A slot without a leaf has the same density up to its sides, as
+// blending there would cost many lookups. That leaves out 0.007% of the fog in a cloud.
+fn picovdbFogDensity(fog: ptr<function, PicoVDBFog>, t: f32) -> f32 {
+    if (!(*fog).is_brick) { return (*fog).max_density; }
+    return (*fog).max_density * textureSampleLevel(picovdb_bricks, picovdb_sampler, (*fog).texture_origin + ((*fog).texture_direction * t), 0.0).r;
 }
 
 // The density along a ray, added up. exp(-depth * extinction) of the light
@@ -1075,7 +1069,9 @@ fn picovdbFogDepth(grid: u32, ray: PicoVDBRay, limit: f32) -> f32 {
     var fog = picovdbFogStart(grid, ray);
     var depth = 0.0;
     while (depth < limit && picovdbFogNext(&fog)) {
-        depth += fog.density * fog.length;
+        for (var i = 0u; i < fog.sample_count; i++) {
+            depth += picovdbFogDensity(&fog, fog.start + ((f32(i) + 0.5) * fog.step_size)) * fog.step_size;
+        }
     }
     return depth;
 }
@@ -1152,6 +1148,8 @@ fn picovdbTrilinearInterpolation(uvw: vec3f, s: PicoVDBStencil) -> f32 {
     return mix(v0, v1, uvw.x);
 }
 
+// The value at any point, linear between the 8 voxels around it. pos is in voxels of the accessor's
+// grid. If one of the 8 is in a region that is not loaded, the result means nothing.
 fn picovdbSampleTrilinear(
     acc: ptr<function, PicoVDBReadAccessor>,
     pos: vec3f

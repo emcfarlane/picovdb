@@ -9,7 +9,7 @@ import { createStorage, uploadBuffer } from './device.ts';
 import { Kernels } from './kernels.ts';
 import texturesWgsl from '../../wgsl/textures.wgsl' with { type: 'text' };
 import storeBricksWgsl from '../../wgsl/store_bricks.wgsl' with { type: 'text' };
-import { asFog, countDifferent, countStale, hasWebGPU, joinFiles, makeFile, mulberry32, pageTexel, readTexture, requestDevice, traceFile, traceLeaves, traceRays, uploadFile, wasm, type Ray } from './test_util.ts';
+import { asFog, countDifferent, countStale, hasWebGPU, makeFile, mulberry32, pageTexel, readTexture, requestDevice, traceFile, traceLeaves, traceRays, uploadFile, wasm, type Ray } from './test_util.ts';
 
 const gpu = wasm && (await hasWebGPU());
 const TIER1 = 'texture-formats-tier1';
@@ -21,7 +21,7 @@ const hasSurface = (file: PicoVDBFile, leaf: number) => Array.from({ length: 16 
 /** The regions that a model has now. */
 function regionsOfModel(model: Model): TextureRegion[] {
   const [, roots, , lowers, leaves] = ARRAYS.map((_, array) => new Uint32Array(model.array(array).slice().buffer));
-  return regionsOf({ grids: [{ upperStart: 0, upperCount: Infinity }], roots, lowers }).map((region) => ({ ...region, sides: sidesOf(leaves, region) }));
+  return regionsOf({ grids: [{ upperStart: 0, upperCount: Infinity, kind: 0 }], roots, lowers }).map((region) => ({ ...region, sides: sidesOf(leaves, region) }));
 }
 
 /** Copies what changed in a model to its buffers. */
@@ -98,16 +98,17 @@ test.skipIf(!gpu)('leaps are as long as they can be, and lead to the leaves', as
   expect(wrong.slice(0, 5)).toEqual([]);
 });
 
-test.skipIf(!gpu)('fog takes no room in the textures', async () => {
+test.skipIf(!gpu)('bricks of thin fog use the 8 bits of a sample too', async () => {
   const device = await requestDevice();
-  const [solid, other] = [await makeFile(solids), await makeFile((model) => model.union(sphere([300, 0, 0], 50)))];
-  const make = (file: PicoVDBFile) => PicoVDBTextures.fromFile(device, uploadFile(device, file), file);
-  const { size } = make(solid);
-  expect(make(joinFiles(asFog(other), solid)).size).toBe(size);
-  expect(make(asFog(other)).size).toBeLessThan(20_000);
-  // Behind the fog, whose nodes are the first.
-  const [hit] = await traceFile(device, joinFiles(asFog(other), solid), [{ grid: 1, origin: [-200, 0.3, 0.3], dir: [1, 0, 0], tmin: 0, tmax: 1e5 }]);
-  expect(hit.distance).toBeCloseTo(130, 1);
+  const file = asFog(await makeFile((model) => model.union(sphere([125, 3, 2], 21))));
+  const bricks = await readTexture(device, PicoVDBTextures.fromFile(device, uploadFile(device, file), file).bricks, 1);
+  // A sample of 255 stands for at most 1.5 times the largest density of the brick, so the largest sample is at least 255 / 1.5.
+  const tops = Array.from({ length: file.leaves.length / LEAF_U32 }, (_, brick) => {
+    const [x, y] = [(brick % 128) * 9, Math.floor(brick / 128) * 9];
+    return Math.max(...Array.from({ length: 729 }, (_, n) => bricks.at(x + (n % 9), y + (Math.floor(n / 9) % 9), Math.floor(n / 81))));
+  });
+  expect(tops.length).toBeGreaterThan(50);
+  expect(tops.filter((top) => top < 170)).toEqual([]);
 });
 
 test.skipIf(!gpu)('rays hit where Model.trace does', async () => {

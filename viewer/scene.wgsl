@@ -168,21 +168,27 @@ fn fog_before(ray: PicoVDBRay, distance: f32) -> Fog {
     var mean = 0.0;
     for (var grid = view.grids.x; grid < view.grids.y; grid++) {
         if (picovdb_grids[grid].kind == PICOVDB_KIND_DISTANCE) { continue; }
-        // The loop stops at 0.01, so every place has to come before.
-        let turns_at = mix(0.01, 1.0, random(16u + grid).x);
+        // The ray ends once only this much light is left: 1%, or a random share if it turns.
+        let turns = !IS_MOVING && view.show != SHOW_STEPS;
+        let least = select(0.01, mix(0.01, 1.0, random(16u + grid).x), turns);
         var part = ray;
         part.tmax = found.distance;
         var fog = picovdbFogStart(grid, part);
         var through = 1.0;
-        while (through > 0.01 && picovdbFogNext(&fog)) {
-            let after = through * exp(-fog.density * fog.length * view.extinction);
-            if (!IS_MOVING && view.show != SHOW_STEPS && after < turns_at) {
-                found = Fog(fog.distance + log(through / turns_at) / (fog.density * view.extinction), 0.0, fog.level.scale);
-                break;
+        while (through > least && picovdbFogNext(&fog)) {
+            for (var i = 0u; i < fog.sample_count; i++) {
+                let start = fog.start + f32(i) * fog.step_size;
+                let density = picovdbFogDensity(&fog, start + 0.5 * fog.step_size) * view.extinction;
+                let after = through * exp(-density * fog.step_size);
+                if (turns && after <= least) {
+                    found = Fog(start + log(through / least) / density, 0.0, fog.level.scale);
+                    through = 0.0;
+                    break;
+                }
+                if (IS_MOVING && after < through) { found.scale = fog.level.scale; }
+                mean += found.through * (through - after) * (start + 0.5 * fog.step_size);
+                through = after;
             }
-            if (IS_MOVING && after < through) { found.scale = fog.level.scale; }
-            mean += found.through * (through - after) * (fog.distance + 0.5 * fog.length);
-            through = after;
         }
         if (IS_MOVING) { found.through *= through; }
         steps += fog.steps;
@@ -229,18 +235,25 @@ fn surface_light(ray: PicoVDBRay, surface: Surface, to_floor: f32, to_key: vec3f
     return light + color * mix(surface.color * 0.15, light_around(start, way), exp(-depth_along(start, way, width, 5.0)));
 }
 
+// How far the floor is along a ray, or FAR if it doesn't show. From below it never does, or it
+// would hide the model.
+fn floor_distance(ray: PicoVDBRay) -> f32 {
+    let distance = (view.floor - ray.origin.y) / ray.direction.y;
+    return select(FAR, distance, ray.direction.y < 0.0 && distance > 0.0 && distance < FAR);
+}
+
+// The color for SHOW_STEPS: black, then red, yellow and white at 128 steps.
+fn color_of_steps() -> vec3f {
+    return clamp(f32(steps) / 128.0 * 3.0 - vec3f(0.0, 1.0, 2.0), vec3f(0.0), vec3f(1.0));
+}
+
 fn light_of(ray: PicoVDBRay) -> vec3f {
     let surface = first_surface(ray);
     if (view.section == SECTION_SURFACE) { return surface.color + surface.normal * surface.distance; }
-    var to_floor = (view.floor - ray.origin.y) / ray.direction.y;
-    // From below it doesn't show, or it would hide the model.
-    if (!(ray.direction.y < 0.0 && to_floor > 0.0 && to_floor < FAR)) { to_floor = FAR; }
+    let to_floor = floor_distance(ray);
     let fog = fog_before(ray, min(surface.distance, to_floor));
     if (view.section == SECTION_FOG) { return surface.color + surface.normal * fog.distance + fog.through; }
-    if (view.show == SHOW_STEPS) {
-        // Black, then red, yellow and white at 128 steps.
-        return clamp(f32(steps) / 128.0 * 3.0 - vec3f(0.0, 1.0, 2.0), vec3f(0.0), vec3f(1.0));
-    }
+    if (view.show == SHOW_STEPS) { return color_of_steps(); }
     let to_key = normalize(view.to_key + select(KEY_RADIUS, 0.0, IS_MOVING) * on_ball(random(1u)));
     var light = vec3f(0.0);
     if (fog.through > 0.0) { light = fog.through * surface_light(ray, surface, to_floor, to_key); }
@@ -251,17 +264,26 @@ fn light_of(ray: PicoVDBRay) -> vec3f {
     return light;
 }
 
+// Makes the ray from the camera for the next sample of the pixel. Set pixel first. This also sets
+// sample_index, which random reads.
+fn next_ray() -> PicoVDBRay {
+    // How many samples the pixel has already.
+    sample_index = select(u32(sums[pixel.y * view.size.x + pixel.x].a), 0u, IS_MOVING);
+    let at = (vec2f(pixel) + select(random(0u), vec2f(0.5), IS_MOVING)) / vec2f(view.size) * 2.0 - 1.0;
+    return PicoVDBRay(view.eye, 0.0, normalize(view.forward + at.x * view.right - at.y * view.up), FAR, 0.0, view.spread);
+}
+
+// Adds light to the pixel. While something moves, it replaces what was there.
+fn add_sample(light: vec3f) {
+    let index = pixel.y * view.size.x + pixel.x;
+    sums[index] = select(sums[index], vec4f(0.0), IS_MOVING) + vec4f(light, 1.0);
+}
+
 @compute @workgroup_size(8, 8)
 fn draw(@builtin(global_invocation_id) id: vec3u) {
     pixel = id.xy + vec2u(0u, view.row);
     if (any(pixel >= view.size)) { return; }
-    let index = pixel.y * view.size.x + pixel.x;
-    // The first sample is that of the first run that adds to the buffer after it was cleared.
-    let before = select(sums[index], vec4f(0.0), IS_MOVING);
-    sample_index = u32(before.a);
-    let at = (vec2f(pixel) + select(random(0u), vec2f(0.5), IS_MOVING)) / vec2f(view.size) * 2.0 - 1.0;
-    let ray = PicoVDBRay(view.eye, 0.0, normalize(view.forward + at.x * view.right - at.y * view.up), FAR, 0.0, view.spread);
-    sums[index] = before + vec4f(light_of(ray), 1.0);
+    add_sample(light_of(next_ray()));
 }
 
 @vertex

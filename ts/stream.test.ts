@@ -2,9 +2,9 @@
 // a budget, and what happens when requests fail.
 import { expect, test } from 'bun:test';
 import { mat4 } from 'wgpu-matrix';
-import { Editor, sphere } from './edit.ts';
-import { FORMATS, countStale, hasWebGPU, joinFiles, makeFile, mulberry32, readBackU32, requestDevice, srgb, traceFile, traceRays, wasm, type Hit, type Ray } from './gpu/test_util.ts';
-import { LOWER_U32, NONE, VALUES_START, decodePicoVDB, encodePicoVDB, memoryRange, urlRange, type Format } from './picovdb.ts';
+import { Editor, box, sphere } from './edit.ts';
+import { FORMATS, asFog, countStale, hasWebGPU, joinFiles, joinLevels, makeFile, marchRays, mulberry32, readBackU32, requestDevice, srgb, traceFile, traceRays, wasm, type Hit, type Ray } from './gpu/test_util.ts';
+import { LEAF_U32, LOWER_U32, NONE, VALUES_START, decodePicoVDB, encodePicoVDB, memoryRange, urlRange, type Format } from './picovdb.ts';
 import { PicoVDBStream, Pool, frustumPlanes, type StreamOptions, type View } from './stream.ts';
 
 const gpu = wasm && (await hasWebGPU());
@@ -210,6 +210,38 @@ test.skipIf(!gpu)('a small budget holds what is most visible', async () => {
   }
   stream.destroy();
   await expect(open({ budget: 1 << 16 })).rejects.toThrow('over the budget');
+});
+
+test.skipIf(!gpu)('coarse regions with few leaves do not waste a small budget', async () => {
+  // Two balls in 5 levels. One is on the corner of 8 regions in every level, so its coarse regions each take a page for very few leaves.
+  const levels = await Promise.all([1, 2, 4, 8, 16].map((scale) => makeFile((model) => model.union(sphere([0, 0, 0], 120 / scale)).union(sphere([1000 / scale, 0, 0], 120 / scale)))));
+  const stream = await PicoVDBStream.open(await requestDevice(), memoryRange(await encodePicoVDB(joinLevels(levels))), { budget: 3 << 20 });
+  stream.update([{ eye: [500, 0, 0], spread: 0, width: 1 }]);
+  await stream.settled();
+  expect(stream.pending).toBeGreaterThan(0);
+  const leaves = [...stream['loaded']].reduce((sum, { needs }) => sum + needs.leaves, 0);
+  expect(leaves).toBeGreaterThan((0.7 * stream.buffers.leaves.size) / (LEAF_U32 * 4));
+  stream.destroy();
+});
+
+test.skipIf(!gpu)('fog that is the same all over each slot needs no leaves', async () => {
+  const device = await requestDevice();
+  const file = asFog(await makeFile((model) => model.union(box([64, 64, 64], [80, 80, 80]))));
+  // Each slot with a leaf becomes all inside. The new bounds are those of these slots, 176 voxels wide.
+  file.lowers.forEach((_, i) => {
+    const word = (i % LOWER_U32) - 4;
+    if (word >= 0 && word % 3 > 0) file.lowers[i] = 0; // no value and no child
+  });
+  file.leaves = new Uint32Array(0);
+  Object.assign(file.grids[0], { boundsMin: [-24, -24, -24], boundsMax: [151, 151, 151] });
+  const stream = await PicoVDBStream.open(device, memoryRange(await encodePicoVDB(file)));
+  stream.update([everything]);
+  await stream.settled();
+  // The ray crosses three regions. The middle one is a constant slot of the upper node, without a lower node.
+  const [{ depth, isInOrder }] = await marchRays(device, arrays(stream), stream.textures, [{ origin: [-100, 60, 60], dir: [1, 0, 0], tmin: 0, tmax: 1e5 }]);
+  expect(depth).toBeCloseTo(176, 1);
+  expect(isInOrder).toBe(true);
+  stream.destroy();
 });
 
 test.skipIf(!gpu)('a view loads the levels that its rays read', async () => {
