@@ -363,18 +363,9 @@ fn picovdbGetLevel(grid: u32, pixel_width: f32) -> PicoVDBLevel {
     return level;
 }
 
-// Check if a voxel at the given coordinate is a surface voxel (value=1, state=1 at leaf level).
-// The accessor's leaf cache must already be set (call after getLevelIndex returns level 0).
-fn picovdbIsSurface(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) -> bool {
-    let n = picovdbLeafCoordToOffset(ijk);
-    let leaf = &picovdb_leaves[(*acc).leaf];
-    let word = (*leaf).words[n >> 5u];
-    let bit = 1u << (n & 31u);
-    return (word.value & word.state & bit) != 0u;
-}
-
-// Get the surface/texture index for a surface voxel (value=1, state=1 at leaf level).
-// Only valid when picovdbIsSurface returns true.
+// The index of a surface voxel among those of its grid, which is where its color and other data are.
+// Read the voxel with picovdbReadAccessorGetLevelIndex first. The index is only valid if that
+// returns isSurface.
 fn picovdbGetSurfaceIndex(acc: ptr<function, PicoVDBReadAccessor>, ijk: vec3i) -> u32 {
     let n = picovdbLeafCoordToOffset(ijk);
     let word_index = n >> 5u;
@@ -1157,6 +1148,8 @@ fn picovdbTrilinearInterpolation(uvw: vec3f, s: PicoVDBStencil) -> f32 {
     return mix(v0, v1, uvw.x);
 }
 
+// The value at any point, linear between the 8 voxels around it. pos is in voxels of the accessor's
+// grid. If one of the 8 is in a region that is not loaded, the result means nothing.
 fn picovdbSampleTrilinear(
     acc: ptr<function, PicoVDBReadAccessor>,
     pos: vec3f

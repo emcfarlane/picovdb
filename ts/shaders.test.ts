@@ -230,6 +230,23 @@ test.skipIf(!gpu)('lookups are right wherever the accessor was before', async ()
   expect(found.some(({ index }) => index >= 1000 && index < 10_000)).toBe(true);
 });
 
+test.skipIf(!gpu)('values between voxels are linear', async () => {
+  const random = mulberry32(7);
+  // The ball is around the corner of 8 regions, so the voxels around a point can be in several.
+  const points = Array.from({ length: 5000 }, () => [0, 0, 0].map(() => (random() - 0.5) * 52) as Ray['origin']);
+  const values = (await trace(await requestDevice(), await ballFile([0, 0, 0], 20), points.map((origin) => ({ origin, dir: X, tmin: 0, tmax: 0 })))).map(({ value }) => value);
+  const expected = points.map((point) => {
+    let sum = 0;
+    for (let n = 0; n < 8; n++) {
+      const voxel = point.map((v, axis) => Math.floor(v) + ((n >> axis) & 1));
+      const weight = voxel.reduce((product, v, axis) => product * (1 - Math.abs(point[axis] - v)), 1);
+      sum += weight * Math.min(Math.max(Math.hypot(...voxel) - 20, -3), 3);
+    }
+    return sum;
+  });
+  expect(Math.max(...values.map((value, i) => Math.abs(value - expected[i])))).toBeLessThan(1e-3);
+});
+
 test.skipIf(!gpu)('unused roots are not tiles', async () => {
   const device = await requestDevice();
   // One upper node away from the origin. The spare root has key 0, the key

@@ -227,6 +227,8 @@ fn surface_light(eye: vec3f, direction: vec3f, spread: f32, to_sun: vec3f) -> ve
 The last two numbers of a `PicoVDBRay` are the width of the pixel at the start and how much wider
 it gets per voxel. They pick the level. If both are 0, the ray reads the full resolution.
 
+To read the distance at a point without a ray, use `picovdbSampleTrilinear`.
+
 ### Draw fog
 
 Fog has no surface to hit. A ray adds up the densities on its way instead. It goes from leaf to leaf

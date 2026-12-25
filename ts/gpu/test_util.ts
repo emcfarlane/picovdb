@@ -248,7 +248,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let ray = PicoVDBRay(rays[id.x][0].xyz, rays[id.x][0].w, rays[id.x][1].xyz, rays[id.x][1].w, rays[id.x][2].y, rays[id.x][2].z);
     var acc: PicoVDBReadAccessor;
     picovdbReadAccessorInit(&acc, grid);
-    let value = picovdbGetValue(grid, picovdbReadAccessorGetLevelIndex(&acc, vec3i(floor(ray.origin))).index);
+    let value = picovdbSampleTrilinear(&acc, ray.origin);
     let hit = picovdbTrace(grid, ray);
     results[id.x] = Result(value, select(-1.0, hit.distance, hit.hit), hit.level.grid, hit.steps, picovdbHitColor(ray, hit), normalize(hit.normal), normalize(picovdbHitNormal(ray, hit)));
 }
