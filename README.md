@@ -560,11 +560,12 @@ These are the other brushes. `dabs` is a list like the one above:
 model.stroke({ kind: 'carve', color: [0.8, 0.1, 0.1, 1] }, dabs); // cuts into the surface and paints the cut
 model.stroke({ kind: 'paint', color: [0.8, 0.1, 0.1, 1] }, dabs);
 model.stroke({ kind: 'smooth', strength: event.pressure }, dabs); // smooths a little more with each call
+model.stroke({ kind: 'clay', strength: 0.5 }, dabs); // lays on a soft layer, or digs one off below 0. Trace the surface as it is now
 model.stroke({ kind: 'move', strength: event.pressure }, dabs); // moves the surface from `from` to `to`
 ```
 
 Sculpt with `u16` values, the default for new models. In the bunny, `u8` values are 0.02 voxels
-apart. That is too coarse for a gentle smooth brush. To sculpt a `u8` file, open it with
+apart. That is too coarse for a gentle smooth or clay brush. To sculpt a `u8` file, open it with
 `editor.open(bytes, { format: 'u16' })`.
 
 ### Draw a model while it changes

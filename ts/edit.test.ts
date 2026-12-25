@@ -72,7 +72,7 @@ test.skipIf(!gpu || !wasm)('shaders draw a model while it is edited', async () =
     model.stroke({ kind: 'add', color: [1, 0.5, 0, 1] }, [{ from: [0, 0, 0], radius: 40 }]);
     mirror.follow(model);
     let hits = 0;
-    const kinds = ['add', 'carve', 'paint', 'smooth', 'move', 'carve', 'undo', 'add', 'move', 'smooth', 'undo', 'undo', 'redo'] as const;
+    const kinds = ['add', 'carve', 'paint', 'smooth', 'clay', 'move', 'carve', 'undo', 'add', 'move', 'smooth', 'undo', 'undo', 'redo'] as const;
     for (const kind of kinds) {
       model.endStroke();
       if (kind === 'undo') expect(model.undo()).toBe(true);

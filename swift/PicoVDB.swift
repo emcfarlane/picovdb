@@ -124,6 +124,9 @@ extension PicoVDB {
             case smooth = 3
             /// Takes the surface along from one end of a dab to the other.
             case move = 4
+            /// Lays clay on the surface, or digs it off: most where it is low, and none
+            /// where it is high over the rest.
+            case clay = 5
         }
 
         public var kind: Kind
@@ -131,7 +134,8 @@ extension PicoVDB {
         /// the paint of new surface that add and carve make.
         public var color: SIMD4<UInt8>
         /// How much a smooth brush does in one call, or how much of the way the
-        /// surface goes with a move brush, from 0 to 1.
+        /// surface goes with a move brush, from 0 to 1. For a clay brush it is how
+        /// much a stroke lays on, up to 1, or digs off, down to -1.
         public var strength: Float
 
         public init(_ kind: Kind, color: SIMD4<UInt8> = .zero, strength: Float = 1) {

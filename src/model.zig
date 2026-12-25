@@ -15,6 +15,7 @@ const picovdb = @import("picovdb.zig");
 const color = @import("color.zig");
 const room = @import("room.zig");
 const smooth = @import("smooth.zig");
+const clay = @import("clay.zig");
 const move = @import("move.zig");
 const ray = @import("ray.zig");
 const Jobs = @import("jobs.zig").Jobs;
@@ -92,15 +93,25 @@ pub const Brush = struct {
     color: picovdb.Color = @splat(0),
     /// How much a smooth brush does in one call, from 0 to 1. For a move brush
     /// it is how far the surface in its middle moves: at 1 it keeps up with the
-    /// brush. Both keep the paint, and have no use for a color.
+    /// brush. A clay brush adds as much as it is, or digs if it is below 0, down
+    /// to -1. All three keep the paint, and have no use for a color.
     strength: f32 = 1,
 
     /// A move brush takes the surface along from one end of a dab to the other,
-    /// one dab after the other.
-    pub const Kind = enum { add, carve, paint, smooth, move };
+    /// one dab after the other. A clay brush adds by the way that it goes, so it
+    /// makes no difference how many dabs that is.
+    pub const Kind = enum { add, carve, paint, smooth, move, clay };
 
     fn keepsPaint(self: *const Brush) bool {
-        return self.kind == .smooth or self.kind == .move;
+        return switch (self.kind) {
+            .add, .carve, .paint => false,
+            .smooth, .move, .clay => true,
+        };
+    }
+
+    fn isValid(self: *const Brush) bool {
+        const least: f32 = if (self.kind == .clay) -1 else 0;
+        return !self.keepsPaint() or (self.strength >= least and self.strength <= 1);
     }
 };
 
@@ -190,6 +201,8 @@ pub const Model = struct {
     /// before the path.
     path: move.Path = .{},
     past: Area = .{},
+    /// Where a clay brush was last in this stroke.
+    clay_end: ?[3]f32 = null,
     /// Bytes that only the steps need, and how many they may.
     kept: usize = 0,
     undo_limit: usize = UNDO_LIMIT,
@@ -270,12 +283,14 @@ pub const Model = struct {
 
     /// Applies a brush along some dabs, which act as one shape together. All
     /// strokes until endStroke are one step to undo. After an error the model
-    /// is as it was before the call.
+    /// is as it was before the call, but a clay brush may have gone a part of
+    /// its way.
     pub fn stroke(self: *Model, with: Brush, dabs: []const Dab) (Error || error{ BadDab, BadBrush })!void {
         for (dabs) |*dab| if (!dab.isValid()) return error.BadDab;
         var brush = with;
         if (brush.color[3] == 0 or brush.keepsPaint()) brush.color = @splat(0); // bare
-        if (brush.keepsPaint() and !(brush.strength >= 0 and brush.strength <= 1)) return error.BadBrush;
+        if (!brush.isValid()) return error.BadBrush;
+        if (brush.kind == .clay) for (dabs) |*dab| if (!(move.lengthOf(dab) <= clay.FURTHEST * dab.radius)) return error.BadDab;
         if (brush.kind != .move or self.path.isLong()) self.endPath();
         errdefer self.endPath();
         defer self.edit.clear();
@@ -288,8 +303,20 @@ pub const Model = struct {
                     try self.resurface(f, brush, dabs, null);
                 },
                 .smooth => {
-                    try self.smoothSurface(f, brush.strength, dabs);
+                    try self.changeSurface(f, dabs, Smoothing{ .dabs = dabs, .strength = brush.strength });
                     try self.resurface(f, brush, dabs, null);
+                },
+                .clay => {
+                    var facing: ?[3]f32 = null;
+                    var parts: clay.Parts = .init(dabs, brush.strength, self.band(), self.clay_end);
+                    while (parts.next()) |*part| {
+                        const places = part.places();
+                        try self.changeSurface(f, places, Laying{ .part = part, .facing = &facing });
+                        try self.resurface(f, brush, places, null);
+                        try self.commit(true);
+                        self.edit.clear();
+                    }
+                    self.clay_end = parts.last;
                 },
                 .move => {
                     if (self.path.legs.items.len == 0) self.splitStroke();
@@ -397,6 +424,7 @@ pub const Model = struct {
         const is_open = self.in_stroke or self.splits;
         self.endPath();
         self.endStep();
+        self.clay_end = null;
         self.splits = false;
         self.edit.release(self.gpa);
         if (self.past.leaves.capacity >= 2048) self.past.clearAndFree(self.gpa);
@@ -1241,8 +1269,41 @@ pub const Model = struct {
         return self.leafAt(ijk) == .inside;
     }
 
-    /// Smooths the leaves near the dabs.
-    fn smoothSurface(self: *Model, comptime f: Format, strength: f32, dabs: []const Dab) Error!void {
+    /// What a smooth brush does to an area.
+    const Smoothing = struct {
+        dabs: []const Dab,
+        strength: f32,
+
+        const MOVES: f32 = 0;
+
+        /// No voxel further from the dabs changes.
+        fn reach(_: Smoothing, _: f32) f32 {
+            return smooth.REACH;
+        }
+
+        fn apply(self: Smoothing, area: *Area, jobs: Jobs, outside: f32, inside: f32) void {
+            smooth.apply(area, jobs, self.dabs, self.strength, outside, inside);
+        }
+    };
+
+    /// And a clay brush.
+    const Laying = struct {
+        part: *const clay.Part,
+        facing: *?[3]f32,
+
+        const MOVES: f32 = clay.FURTHEST_IN_PART;
+
+        fn reach(_: Laying, outside: f32) f32 {
+            return outside;
+        }
+
+        fn apply(self: Laying, area: *Area, jobs: Jobs, outside: f32, inside: f32) void {
+            clay.apply(area, jobs, self.part, self.facing, outside, inside);
+        }
+    };
+
+    /// Changes the values of the leaves near the dabs.
+    fn changeSurface(self: *Model, comptime f: Format, dabs: []const Dab, with: anytype) Error!void {
         const Read = struct {
             model: *Model,
             codec: Codec(f),
@@ -1259,25 +1320,32 @@ pub const Model = struct {
         const gpa = self.gpa;
         const area = &self.edit.area;
         const codec: Codec(f) = .init(self.grid());
-        try self.findLeaves(dabs, smooth.REACH, true);
+        const reach = with.reach(codec.outside);
+        try self.findLeaves(dabs, reach, true);
         // The surface may come into a leaf that is on one side so far.
-        var region: ?u32 = null;
-        for (0..area.leaves.items.len) |i| {
-            const place = area.leaves.items[i]; // a copy, as there may be more
-            if (place.region != region) {
-                region = place.region;
-                try self.findNear(area.regions.keys()[place.region], dabs, smooth.REACH + 16);
+        var first: usize = 0;
+        const rings = comptime @as(usize, @intFromFloat(@ceil((@TypeOf(with).MOVES + smooth.REACH) / 8)));
+        for (0..rings) |_| {
+            var region: ?u32 = null;
+            const end = area.leaves.items.len;
+            for (first..end) |i| {
+                const place = area.leaves.items[i]; // a copy, as there may be more
+                if (place.region != region) {
+                    region = place.region;
+                    try self.findNear(area.regions.keys()[place.region], dabs, reach + 16);
+                }
+                for (area.around(&place), 0..) |block, n| {
+                    if (block < Area.INSIDE) continue;
+                    const leaf = Area.nextTo(place.leaf, n);
+                    if (nearest(1, self.edit.near.items, middleOf(leaf, 8))[0] < reach + LEAF_RADIUS) try area.add(gpa, leaf, true);
+                }
             }
-            for (area.around(&place), 0..) |block, n| {
-                if (block < Area.INSIDE) continue;
-                const leaf = Area.nextTo(place.leaf, n);
-                if (nearest(1, self.edit.near.items, middleOf(leaf, 8))[0] < smooth.REACH + LEAF_RADIUS) try area.add(gpa, leaf, true);
-            }
+            first = end;
         }
         try area.reserve(gpa);
         try area.listWork(gpa);
         self.jobs.each(area.leaves.items.len, Area.PART, Read{ .model = self, .codec = codec });
-        smooth.apply(area, self.jobs, dabs, strength, codec.outside, codec.inside);
+        with.apply(area, self.jobs, codec.outside, codec.inside);
         try self.setLeaves(f, codec, false);
     }
 
@@ -2687,6 +2755,7 @@ fn countSlots(words: []picovdb.MaskWord) u32 {
 
 /// The neighbor that a voxel gets its data from as the surface moves to it: the
 /// one most along the slope, so that paint doesn't creep along the surface.
+/// If there is none right next to it, it looks further.
 fn nearestSource(accessor: *picovdb.Accessor, ijk: [3]i32, on: picovdb.Voxels) u32 {
     var slope: [3]f32 = undefined;
     for (&slope, 0..) |*to, axis| {
@@ -2699,24 +2768,34 @@ fn nearestSource(accessor: *picovdb.Accessor, ijk: [3]i32, on: picovdb.Voxels) u
     const steepness = slope[0] * slope[0] + slope[1] * slope[1] + slope[2] * slope[2];
     var source: u32 = NONE;
     var least = std.math.inf(f32);
-    for (0..27) |n| {
-        const at = picovdb.slotOrigin(.{ ijk[0] - 1, ijk[1] - 1, ijk[2] - 1 }, @intCast(n / 9 * 16 + n / 3 % 3 * 4 + n % 3), 0, 2);
-        const own = solids.dataAt(accessor, at, on) orelse continue;
-        var length: f32 = 0;
-        var along: f32 = 0;
-        for (at, ijk, slope) |v, from, rise| {
-            const away: f32 = @floatFromInt(v - from);
-            length += away * away;
-            along += away * rise;
+    for (1..FURTHEST_SOURCE + 1) |reach| {
+        const r: i32 = @intCast(reach);
+        var walk: Walk = .init(.{ ijk[0] - r, ijk[1] - r, ijk[2] - r }, .{ ijk[0] + r, ijk[1] + r, ijk[2] + r }, null, 0, 1);
+        while (walk.next()) |at| {
+            const own = solids.dataAt(accessor, at, on) orelse continue;
+            var length: f32 = 0;
+            var along: f32 = 0;
+            for (at, ijk, slope) |v, from, rise| {
+                const away: f32 = @floatFromInt(v - from);
+                length += away * away;
+                along += away * rise;
+            }
+            // Squared, how far it is off the slope. Of two on it the nearer one counts.
+            const off = length * (1.01 * steepness + 0.01) - along * along;
+            if (off < least) {
+                least = off;
+                source = own;
+            }
         }
-        // Squared, how far it is off the slope. Of two on it the nearer one counts.
-        const off = length * (1.01 * steepness + 0.01) - along * along;
-        if (off < least) {
-            least = off;
-            source = own;
-        }
+        if (source != NONE) break;
     }
     return source;
+}
+
+/// How far the surface may move in a call and still find its paint, in voxels.
+const FURTHEST_SOURCE = 8;
+comptime {
+    std.debug.assert(clay.FURTHEST_IN_PART <= FURTHEST_SOURCE);
 }
 
 /// Where each voxel of `now` had its data: from `base` on for those of `was`
@@ -2801,6 +2880,7 @@ const Slow = struct {
         path: move.Path = .{},
         before: []Voxel = &.{},
         middle: [3]i32 = undefined,
+        clay_end: ?[3]f32 = null,
 
         fn deinit(self: *Way) void {
             self.path.deinit(testing.allocator);
@@ -2964,11 +3044,20 @@ const Slow = struct {
     }
 
     fn stroke(self: Slow, grid: *const picovdb.Grid, brush: Brush, dabs: []const Dab, fill: [2]u8) !void {
+        if (brush.kind != .clay) return self.strokeWith(grid, brush, dabs, fill, null, undefined);
+        var facing: ?[3]f32 = null;
+        var parts: clay.Parts = .init(dabs, brush.strength, grid.outside, if (self.way) |way| way.clay_end else null);
+        while (parts.next()) |*part| try self.strokeWith(grid, brush, part.places(), fill, part, &facing);
+        if (self.way) |way| way.clay_end = parts.last;
+    }
+
+    fn strokeWith(self: Slow, grid: *const picovdb.Grid, brush: Brush, dabs: []const Dab, fill: [2]u8, part: ?*const clay.Part, facing: *?[3]f32) !void {
         const before = try testing.allocator.dupe(Voxel, self.voxels);
         defer testing.allocator.free(before);
         const smoothed = try testing.allocator.alloc(f32, self.voxels.len);
         defer testing.allocator.free(smoothed);
         if (brush.kind == .smooth) try self.smoothInto(grid, brush.strength, dabs, smoothed);
+        if (part) |clay_part| try self.clayInto(grid, clay_part, facing, smoothed);
         if (brush.kind == .move) {
             if (!try self.moveInto(grid, brush.strength, dabs, smoothed)) return;
         } else if (self.way) |way| way.path.clear();
@@ -2978,7 +3067,7 @@ const Slow = struct {
                 const after = std.math.clamp(switch (brush.kind) {
                     .add => @min(voxel.value, d),
                     .carve => @max(voxel.value, -d),
-                    .smooth, .move => smoothed[n],
+                    .smooth, .move, .clay => smoothed[n],
                     .paint => unreachable,
                 }, grid.inside, grid.outside);
                 setValue(voxel, grid, after);
@@ -3198,6 +3287,45 @@ const Slow = struct {
         }
     }
 
+    /// The values that a part of a clay brush gives all voxels.
+    fn clayInto(self: Slow, grid: *const picovdb.Grid, part: *const clay.Part, facing: *?[3]f32, out: []f32) !void {
+        const Surface = struct {
+            slow: Slow,
+            values: []const f32,
+
+            pub fn sumsOf(own: @This(), tip: *const clay.Tip, what: clay.What, side: ?[3]f32) clay.Sums {
+                var sums: clay.Sums = .{};
+                for (own.values, 0..) |value, n| {
+                    if (!isAtEnd(n)) clay.measure(1, &sums, tip, what, side, pointOf(own.slow.position(n)), @splat(value), &around(own.values, n));
+                }
+                return sums;
+            }
+        };
+        const gpa = testing.allocator;
+        const values = try gpa.alloc(f32, out.len);
+        defer gpa.free(values);
+        const shares = try gpa.alloc(f32, out.len);
+        defer gpa.free(shares);
+        for (out, self.voxels) |*to, voxel| to.* = voxel.value;
+        for (0..part.count) |i| {
+            const tips = part.round(i);
+            @memcpy(values, out);
+            const planes = clay.planesOf(tips, facing, Surface{ .slow = self, .values = values });
+            for (values, out, shares, 0..) |value, *to, *share, n| {
+                if (isAtEnd(n)) continue;
+                const next, const own = clay.raised(1, tips, planes[0..tips.len], pointOf(self.position(n)), @splat(value), &around(values, n), grid.outside, grid.inside);
+                to.* = next[0];
+                share.* = own[0];
+            }
+            for (0..smooth.PASSES) |_| {
+                @memcpy(values, out);
+                for (values, out, shares, 0..) |value, *to, share, n| {
+                    if (!isAtEnd(n)) to.* = clay.step(1, @splat(value), &around(values, n), @splat(share), grid.outside, grid.inside)[0];
+                }
+            }
+        }
+    }
+
     /// The values that a move brush gives all voxels. Returns false if it goes nowhere.
     fn moveInto(self: Slow, grid: *const picovdb.Grid, strength: f32, dabs: []const Dab, out: []f32) !bool {
         const gpa = testing.allocator;
@@ -3286,24 +3414,39 @@ const Slow = struct {
         const steepness = slope[0] * slope[0] + slope[1] * slope[1] + slope[2] * slope[2];
         var best: ?usize = null;
         var least = std.math.inf(f32);
-        var x: f32 = -1;
-        while (x <= 1) : (x += 1) {
-            var y: f32 = -1;
-            while (y <= 1) : (y += 1) {
-                var z: f32 = -1;
-                while (z <= 1) : (z += 1) {
-                    const at: usize = @intCast(@as(i64, @intCast(n)) + @as(i64, @intFromFloat((x * SIDE + y) * SIDE + z)));
-                    if (!(if (on == .surface) voxels[at].surface else voxels[at].stored)) continue;
-                    const along = x * slope[0] + y * slope[1] + z * slope[2];
-                    const off = (x * x + y * y + z * z) * (1.01 * steepness + 0.01) - along * along;
-                    if (off < least) {
-                        least = off;
-                        best = at;
+        for (1..FURTHEST_SOURCE + 1) |reach| {
+            const r: f32 = @floatFromInt(reach);
+            var x = -r;
+            while (x <= r) : (x += 1) {
+                var y = -r;
+                while (y <= r) : (y += 1) {
+                    var z = -r;
+                    while (z <= r) : (z += 1) {
+                        const at = neighborOf(n, .{ x, y, z }) orelse continue;
+                        if (!(if (on == .surface) voxels[at].surface else voxels[at].stored)) continue;
+                        const along = x * slope[0] + y * slope[1] + z * slope[2];
+                        const off = (x * x + y * y + z * z) * (1.01 * steepness + 0.01) - along * along;
+                        if (off < least) {
+                            least = off;
+                            best = at;
+                        }
                     }
                 }
             }
+            if (best != null) break;
         }
         return best;
+    }
+
+    /// The voxel this far from another one, if it is in the box.
+    fn neighborOf(n: usize, by: [3]f32) ?usize {
+        var to: usize = 0;
+        for ([3]usize{ n / SIDE / SIDE, n / SIDE % SIDE, n % SIDE }, by) |at, v| {
+            const own = @as(f32, @floatFromInt(at)) + v;
+            if (own < 0 or own >= SIDE) return null;
+            to = to * SIDE + @as(usize, @intFromFloat(own));
+        }
+        return to;
     }
 
     fn isCrossed(self: Slow, n: usize) bool {
@@ -3531,9 +3674,10 @@ fn randomDabs(random: std.Random, around: [3]i32, out: *[3]Dab) []Dab {
 }
 
 fn randomBrush(random: std.Random) Brush {
-    const kinds = [_]Brush.Kind{ .add, .add, .carve, .carve, .paint, .smooth, .move, .move, .move };
+    const kinds = [_]Brush.Kind{ .add, .add, .carve, .carve, .paint, .smooth, .move, .move, .move, .clay, .clay };
     var brush: Brush = .{ .kind = kinds[random.uintLessThan(usize, kinds.len)] };
     if (random.boolean()) brush.strength = random.float(f32);
+    if (brush.kind == .clay and random.boolean()) brush.strength = -brush.strength;
     if (random.boolean()) {
         random.bytes(&brush.color);
         brush.color[3] |= 1;
@@ -3572,7 +3716,10 @@ fn testEdits(format: Format, seed: u64) !void {
     for (0..24) |_| {
         const before = actual;
         const action = random.uintLessThan(u32, 13);
-        if (action < 3) way.path.clear();
+        if (action < 3) {
+            way.path.clear();
+            way.clay_end = null;
+        }
         switch (action) {
             0 => {
                 const could = try model.undo();
@@ -3599,6 +3746,12 @@ fn testEdits(format: Format, seed: u64) !void {
                 var brush = randomBrush(random);
                 if (states.items.len == 1) brush.kind = .add; // nothing else does anything yet
                 const dabs = randomDabs(random, middle, &dabs_buffer);
+                // Some go on from the last clay.
+                if (way.clay_end) |end| {
+                    var is_inside = random.boolean();
+                    for (end, middle) |v, m| is_inside = is_inside and @abs(v - @as(f32, @floatFromInt(m))) <= Slow.SIDE / 2 - 5 - dabs[0].radius;
+                    if (is_inside) dabs[0].from = end;
+                }
                 random.bytes(&fill);
                 if (has_channel) _ = try model.channel("rough", .u8, 2, &fill);
                 const next: Slow = .{ .voxels = try gpa.dupe(Slow.Voxel, before.voxels), .middle = middle, .way = &way };
@@ -3724,7 +3877,7 @@ test "channels of a file stay with their voxels" {
     var way: Slow.Way = .{};
     defer way.deinit();
     slow.way = &way;
-    for ([_]Brush.Kind{ .carve, .add, .move, .move, .paint, .move, .move, .move, .smooth, .move, .carve, .smooth }, [_]f32{ 3, 5, -2, 0, 0, 3, -4, -9, -1, -4, -9, -3 }) |kind, offset| {
+    for ([_]Brush.Kind{ .carve, .add, .move, .move, .paint, .move, .move, .move, .smooth, .move, .carve, .smooth, .clay }, [_]f32{ 3, 5, -2, 0, 0, 3, -4, -9, -1, -4, -9, -3, 2 }) |kind, offset| {
         const brush: Brush = .{ .kind = kind, .color = .{ 9, 8, 7, 100 } };
         var dabs = [_]Dab{ball(offset, 7)};
         if (kind == .move) dabs[0].to[1] += 4;
@@ -3835,6 +3988,7 @@ test "an edit that runs out of memory changes nothing" {
     var dab = ball(5, 5);
     dab.to[2] += 6;
     try testFailures(.{ .kind = .move }, dab);
+    try testFailures(.{ .kind = .clay }, dab);
 }
 
 fn testFailures(brush: Brush, dab: Dab) !void {
@@ -4351,7 +4505,7 @@ test "paint changes no shape, and a wide brush stays with the model" {
     defer model.deinit();
     var regions: [20][3]i32 = undefined;
     const wide: Dab = .{ .from = @splat(0), .to = .{ 0, 1, 0 }, .radius = 1 << 21 };
-    for ([_]Brush.Kind{ .carve, .paint, .smooth, .move }) |kind| {
+    for ([_]Brush.Kind{ .carve, .paint, .smooth, .move, .clay }) |kind| {
         try model.stroke(.{ .kind = kind, .color = .{ 1, 2, 3, 255 } }, &.{wide});
         try testing.expectEqual(0, model.steps.items.len);
     }
@@ -4417,10 +4571,11 @@ test "bad dabs, brushes and grids are refused" {
     }
     for ([_]f32{ -0.1, 1.1, std.math.nan(f32) }) |bad| {
         for ([_]Brush.Kind{ .smooth, .move }) |kind| try testing.expectError(error.BadBrush, model.stroke(.{ .kind = kind, .strength = bad }, &.{good}));
+        try testing.expectError(error.BadBrush, model.stroke(.{ .kind = .clay, .strength = bad * 11 }, &.{good}));
     }
     var far = good;
     far.to[0] += 257 * far.radius;
-    try testing.expectError(error.BadDab, model.stroke(.{ .kind = .move }, &.{ good, far }));
+    for ([_]Brush.Kind{ .move, .clay }) |kind| try testing.expectError(error.BadDab, model.stroke(.{ .kind = kind }, &.{ good, far }));
     try testing.expectEqual(0, model.steps.items.len);
     try model.stroke(.{ .kind = .add }, &.{});
     try testing.expect(!try model.undo());
