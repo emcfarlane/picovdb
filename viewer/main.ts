@@ -247,6 +247,10 @@ function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
     renderer.show(context.getCurrentTexture());
   };
   return {
+    // A figure that plays never rests, so it would never be sharp. A quarter of the pixels still takes half as long.
+    get leastRatio() {
+      return scene!.figure ? 1 : 0.25;
+    },
     get sections(): Section[] {
       return [...(has('distance') ? ['surface' as const] : []), ...(has('density') ? ['fog' as const] : []), 'light'];
     },

@@ -70,7 +70,7 @@ struct Maps {
 }
 
 @group(2) @binding(3) var<uniform> light_from: Maps;
-@group(2) @binding(4) var all_maps: texture_depth_2d;
+@group(2) @binding(4) var all_maps: texture_depth_2d_array;
 @group(2) @binding(5) var nearer: sampler_comparison;
 @group(2) @binding(6) var picture: texture_2d<u32>;
 
@@ -84,7 +84,7 @@ fn lit_from(map: u32, position: vec3f, normal: vec3f) -> f32 {
     // The 4 texels that are read are up to 1.5 away. Without this distance a surface shades itself.
     let at = light.matrix * vec4f(position + normal * 1.5 * light.texel, 1.0);
     // The depth is 0 where the map is empty, and less than that behind the ball.
-    return textureSampleCompareLevel(all_maps, nearer, at.xy, max(at.z, 0.0));
+    return textureSampleCompareLevel(all_maps, nearer, at.xy, map, max(at.z, 0.0));
 }
 
 fn figure_light(ray: PicoVDBRay, surface: Surface) -> vec3f {

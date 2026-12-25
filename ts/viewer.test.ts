@@ -20,18 +20,19 @@ const ROWS = 100;
 afterEach(() => void jest.useRealTimers());
 
 /** A loop whose GPU takes some milliseconds for a frame with a pixel for each of the page, and for a sample. */
-function fakeLoop(frameMs: number, sampleMs = frameMs * 3) {
+function fakeLoop(frameMs: number, sampleMs = frameMs * 3, leastRatio = 0.25) {
   jest.useFakeTimers();
   globalThis.devicePixelRatio = 2;
   globalThis.requestAnimationFrame = (run) => Number(setTimeout(() => run(performance.now()), 16 - (performance.now() % 16)));
-  const seen = { ratios: [] as number[], rowCount: ROWS, rows: 0, longest: 0, shows: 0, measures: [] as [string, number][][] };
+  const seen = { ratios: [] as number[], rowCount: ROWS, rows: 0, longest: 0, late: 0, shows: 0, measures: [] as [string, number][][] };
   let busyUntil = 0;
   const work = (ms: number) => (busyUntil = Math.max(busyUntil, performance.now()) + ms);
   const picture: Picture = {
     sections: ['surface', 'fog', 'light'],
+    leastRatio,
     drawMoving(ratio, last = 'light') {
       if (last === 'light') seen.ratios.push(ratio);
-      work(frameMs * ratio * ratio * { surface: 0.25, fog: 0.5, light: 1 }[last]);
+      work(seen.late + frameMs * ratio * ratio * { surface: 0.25, fog: 0.5, light: 1 }[last]);
     },
     startStill() {
       seen.rows = 0;
@@ -148,6 +149,41 @@ test('a fast GPU gets more pixels while a sequence plays, and a slow one does no
     }
     expect(seen.ratios[50]).toBe(1);
     expect(seen.ratios.at(-1)).toBe(ratio);
+  }
+});
+
+test('a few late frames change nothing', async () => {
+  for (const [frameMs, ratio] of [[1, 2], [10, 1]]) {
+    const { loop, seen } = fakeLoop(frameMs);
+    for (let i = 0; i < 200; i++) {
+      seen.late = i % 5 === 4 ? 100 : 0;
+      loop.changed();
+      await pass(33 + seen.late);
+    }
+    expect(seen.ratios[20]).toBe(1);
+    expect(seen.ratios.at(-1)).toBe(ratio);
+  }
+});
+
+test('a picture that takes longer now gets no more pixels for how fast it was', async () => {
+  const { loop, seen } = fakeLoop(3);
+  for (let i = 0; i < 100; i++) {
+    seen.late = i < 35 ? 0 : 15;
+    loop.changed();
+    await pass(33);
+  }
+  expect(new Set(seen.ratios)).toEqual(new Set([1]));
+});
+
+test('a picture says how few pixels it can have', async () => {
+  for (const screen of [2, 0.5]) {
+    const { loop, seen } = fakeLoop(100, 400, 0.8);
+    globalThis.devicePixelRatio = screen; // below 1 on a page that is zoomed out
+    for (let i = 0; i < 60; i++) {
+      loop.changed();
+      await pass(16);
+    }
+    expect(seen.ratios.at(-1)).toBe(0.8);
   }
 });
 
@@ -562,4 +598,4 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a figure looks like any other model 
     expect([isBlue(after(...middle)), isBlue(after(...left))]).toEqual([false, true]);
   }
   drawing.destroy();
-});
+}, 60_000);

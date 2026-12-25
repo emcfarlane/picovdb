@@ -14,11 +14,9 @@ import sceneWgsl from './scene.wgsl' with { type: 'text' };
 /** SKY_MAPS and KEY_RADIUS of the shaders. */
 const SKY_MAPS = 4;
 const KEY_RADIUS = 0.15;
-/** Texels along each side of the map of the key light, and of a map of the sky. They are next to each other in one texture. */
-const KEY_SIZE = 2048;
-const SKY_SIZE = 1024;
-const MAPS = [{ x: 0, y: 0, size: KEY_SIZE }, ...Array.from({ length: SKY_MAPS }, (_, i) => ({ x: KEY_SIZE + (i % 2) * SKY_SIZE, y: (i >> 1) * SKY_SIZE, size: SKY_SIZE }))];
-const MAPS_WIDTH = KEY_SIZE + 2 * SKY_SIZE;
+/** The maps of the key light and of the sky, which are the layers of a texture, and the texels along each side of one. */
+const MAPS = 1 + SKY_MAPS;
+const MAP_SIZE = 1024;
 /** Bytes of a Lens and of a Map in the shader. Offsets in a uniform buffer are multiples of 256. */
 const LENS_BYTES = 80;
 const LENS_STRIDE = 256;
@@ -83,7 +81,7 @@ export async function createFigure({ device, layouts }: Renderer, file: PicoVDBF
     { buffer: {} },
     { texture: { sampleType: 'unfilterable-float', viewDimension: '3d' } },
     { buffer: {} },
-    { texture: { sampleType: 'depth' } },
+    { texture: { sampleType: 'depth', viewDimension: '2d-array' } },
     { sampler: { type: 'comparison' } },
     { texture: { sampleType: 'uint' } },
   ];
@@ -113,16 +111,17 @@ export async function createFigure({ device, layouts }: Renderer, file: PicoVDBF
   const skin = new PicoVDBSkin(cage, vertices);
 
   const uniform = (label: string, size: number) => device.createBuffer({ label, size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  const lenses = uniform('lenses', LENS_STRIDE * (1 + MAPS.length));
-  const mapsUniform = uniform('maps', MAP_BYTES * MAPS.length + 32);
+  const lenses = uniform('lenses', LENS_STRIDE * (1 + MAPS));
+  const mapsUniform = uniform('maps', MAP_BYTES * MAPS + 32);
   const target = (label: string, format: GPUTextureFormat, size: number[]) => device.createTexture({ label, format, size, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
-  const maps = target('maps', 'depth32float', [MAPS_WIDTH, KEY_SIZE]);
+  const maps = target('maps', 'depth32float', [MAP_SIZE, MAP_SIZE, MAPS]);
+  const mapViews = Array.from({ length: MAPS }, (_, map) => maps.createView({ dimension: '2d', baseArrayLayer: map, arrayLayerCount: 1 }));
   const nearer = device.createSampler({ compare: 'greater-equal', magFilter: 'linear', minFilter: 'linear' });
   const bind = (layout: GPUBindGroupLayout, resources: Record<number, GPUBindingResource>) =>
     device.createBindGroup({ layout, entries: Object.entries(resources).map(([binding, resource]) => ({ binding: Number(binding), resource })) });
   const moved = { 0: { buffer: cage.box }, 1: cage.points.createView() };
   /** Groups 1 and 2 to draw the leaves with each lens. */
-  const lensGroups = [finder, ...MAPS.map(() => shader)].map((pipeline, i) => [
+  const lensGroups = [finder, ...Array<GPURenderPipeline>(MAPS).fill(shader)].map((pipeline, i) => [
     bind(pipeline.getBindGroupLayout(1), { 0: { buffer: buffers[0] }, 7: textures.bricks.createView(), 8: textures.sampler }),
     bind(pipeline.getBindGroupLayout(2), { ...moved, 2: { buffer: lenses, offset: LENS_STRIDE * i, size: LENS_BYTES } }),
   ]);
@@ -130,6 +129,7 @@ export async function createFigure({ device, layouts }: Renderer, file: PicoVDBF
   const center = box.min.map((v, axis) => (v + box.max[axis]) / 2);
   const radius = Math.hypot(...box.max.map((v, axis) => v - box.min[axis])) / 2;
   const reach = radius * 1.01;
+  const texel = (2 * reach) / MAP_SIZE;
   let targets: { picture: GPUTexture; depth: GPUTexture; group: GPUBindGroup } | null = null;
   let bones: Float32Array<ArrayBuffer> | null = null;
 
@@ -167,13 +167,11 @@ export async function createFigure({ device, layouts }: Renderer, file: PicoVDBF
         return [...row, (k === 2 ? 0.5 : 0) - dot(row, center)];
       });
       device.queue.writeBuffer(lenses, LENS_STRIDE * (1 + i), new Float32Array([...fromRows([...rows, [0, 0, 0, 1]]), ...way.map((v) => v * 2 * reach), 0]));
-      const { x, y, size } = MAPS[i];
       // From -1 to 1 in the map to 0 to 1 in the texture, where y goes down.
-      const across = rows[0].map((v, k) => (v / 2 * size + (k === 3 ? size / 2 + x : 0)) / MAPS_WIDTH);
-      const down = rows[1].map((v, k) => (-v / 2 * size + (k === 3 ? size / 2 + y : 0)) / KEY_SIZE);
-      device.queue.writeBuffer(mapsUniform, MAP_BYTES * i, new Float32Array([...fromRows([across, down, rows[2], [0, 0, 0, 1]]), ...way, (2 * reach) / size]));
+      const [across, down] = [0.5, -0.5].map((by, axis) => rows[axis].map((v, k) => v * by + (k === 3 ? 0.5 : 0)));
+      device.queue.writeBuffer(mapsUniform, MAP_BYTES * i, new Float32Array([...fromRows([across, down, rows[2], [0, 0, 0, 1]]), ...way, texel]));
     });
-    device.queue.writeBuffer(mapsUniform, MAP_BYTES * MAPS.length, new Float32Array([...center, radius, ...shift]));
+    device.queue.writeBuffer(mapsUniform, MAP_BYTES * MAPS, new Float32Array([...center, radius, ...shift]));
     return ways.length;
   };
 
@@ -194,26 +192,22 @@ export async function createFigure({ device, layouts }: Renderer, file: PicoVDBF
       bones = null;
       const { picture, depth } = targetsFor(width, height);
       const mapCount = aim(view, width, height, sample);
-      const pixel = Math.max(Math.hypot(...view.eye.map((v, axis) => v - center[axis])) - radius, 0) * view.spread;
-      const drawWith = (pass: GPURenderPassEncoder, lens: number) => {
+      const drawWith = (lens: number, pass: GPURenderPassEncoder, pipeline: GPURenderPipeline, pixel: number) => {
+        pass.setPipeline(pipeline);
         lensGroups[lens].forEach((group, i) => pass.setBindGroup(i + 1, group));
         cage.draw(pass, pixel);
+        pass.end();
       };
-      const finding = encoder.beginRenderPass({
+      const nearest = Math.max(Math.hypot(...view.eye.map((v, axis) => v - center[axis])) - radius, 0) * view.spread;
+      drawWith(0, encoder.beginRenderPass({
         colorAttachments: [{ view: picture.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0xffffffff, 0, 0, 0] }],
         depthStencilAttachment: { view: depth.createView(), depthLoadOp: 'clear', depthStoreOp: 'discard', depthClearValue: 0 },
-      });
-      finding.setPipeline(finder);
-      drawWith(finding, 0);
-      finding.end();
+      }), finder, nearest);
       if (last === 'surface') return;
-      const shading = encoder.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: maps.createView(), depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: 0 } });
-      shading.setPipeline(shader);
-      MAPS.slice(0, mapCount).forEach(({ x, y, size }, i) => {
-        shading.setViewport(x, y, size, size, 0, 1);
-        drawWith(shading, 1 + i);
-      });
-      shading.end();
+      mapViews.slice(0, mapCount).forEach((map, i) => drawWith(1 + i, encoder.beginRenderPass({
+        colorAttachments: [],
+        depthStencilAttachment: { view: map, depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: 0 },
+      }), shader, Math.max(nearest, 2 * texel))); // voxels of two texels are fine enough for a shadow
     },
     destroy() {
       skin.destroy();
