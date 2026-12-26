@@ -3451,17 +3451,11 @@ const Slow = struct {
             for (&unit, direction) |*to, v| to.* = v / ray.lengthOf(.{ direction[0], direction[1], direction[2] });
             var expected: f64 = std.math.inf(f64);
             for (cells.items) |n| {
-                const voxel = self.position(n);
-                var first: f64 = 0;
-                var last: f64 = @min(furthest, expected);
-                for (voxel, origin, unit) |v, from, along| {
-                    const low = @as(f64, @floatFromInt(v)) - from;
-                    if (along != 0) {
-                        first = @max(first, @min(low / along, (low + 1) / along));
-                        last = @min(last, @max(low / along, (low + 1) / along));
-                    } else if (low > 0 or low <= -1) last = -1;
-                }
-                if (first > last) continue;
+                const first, const in_cell = self.wayIn(n, origin, unit);
+                const last = @min(in_cell, furthest, expected);
+                // From within the solid a ray may only touch a cell, at an edge of it, and
+                // meet the surface there or not.
+                if (last - first < 1e-9) continue;
                 for (0..33) |i| {
                     const t = first + (last - first) * @as(f64, @floatFromInt(i)) / 32;
                     if (self.distanceAt(n, origin, unit, t) >= 0) continue;
@@ -3484,10 +3478,23 @@ const Slow = struct {
             const value = self.distanceAt(n, origin, unit, hit.distance);
             // Behind the surface it is where the ray comes into the cell.
             if (value < -1e-3) {
-                try testing.expectApproxEqAbs(expected, hit.distance, 1e-3);
+                try testing.expectApproxEqAbs(self.wayIn(n, origin, unit)[0], hit.distance, 1e-3);
             } else try testing.expect(value < 1e-3);
             try testing.expectApproxEqAbs(1, ray.lengthOf(.{ hit.normal[0], hit.normal[1], hit.normal[2] }), 1e-5);
         }
+    }
+
+    /// Where a ray comes into the cell of a voxel and out of it.
+    fn wayIn(self: Slow, n: usize, origin: [3]f32, direction: [3]f64) [2]f64 {
+        var ends = [2]f64{ 0, std.math.inf(f64) };
+        for (self.position(n), origin, direction) |v, from, along| {
+            const low = @as(f64, @floatFromInt(v)) - from;
+            if (along != 0) {
+                ends[0] = @max(ends[0], @min(low / along, (low + 1) / along));
+                ends[1] = @min(ends[1], @max(low / along, (low + 1) / along));
+            } else if (low > 0 or low <= -1) ends[1] = -1;
+        }
+        return ends;
     }
 
     /// The distance at a point of a ray, between the voxels of a cell.
