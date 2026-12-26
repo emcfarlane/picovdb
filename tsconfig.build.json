@@ -1,0 +1,23 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "stripInternal": true,
+    "rootDir": "ts",
+    "outDir": "dist",
+    "types": [
+      "@webgpu/types",
+      "bun"
+    ],
+    "rewriteRelativeImportExtensions": true
+  },
+  "include": [
+    "ts"
+  ],
+  "exclude": [
+    "ts/**/*.test.ts",
+    "ts/gpu/test_*.ts"
+  ]
+}

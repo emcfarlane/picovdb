@@ -1,6 +1,6 @@
 <div align="center" markdown="1">
 
-<img src="bunny.png" alt="The Stanford bunny in slices, drawn with PicoVDB. The first has light and shadows, the next three are colored by level of detail, and the last glows where rays take many steps." width="640">
+<img src="https://raw.githubusercontent.com/emcfarlane/picovdb/main/bunny.png" alt="The Stanford bunny in slices, drawn with PicoVDB. The first has light and shadows, the next three are colored by level of detail, and the last glows where rays take many steps." width="640">
 
 <sub>Left to right: light and shadows, three levels of detail, and the steps that each ray takes.</sub>
 
@@ -130,10 +130,10 @@ TypeScript, and WGSL from them.
 
 Open an STL mesh in the [live demo](https://emcfarlane.github.io/picovdb/viewer/) to convert it in
 the browser. It stays on your device. The triangles of a mesh all have to face the same way. Small
-holes do no harm.
+holes do no harm. In your own app, use `importSTL` from `@emcfarlane/picovdb/stl`.
 
-For NanoVDB files, build the converter with Zig 0.17.1. It reads uncompressed files with `float`
-values or colors, and STL meshes too:
+For NanoVDB files, build the converter in this repository with Zig 0.17.1. It reads uncompressed
+files with `float` values or colors, and STL meshes too:
 
 ```bash
 zig build
@@ -166,6 +166,13 @@ add them later, pass `--levels 0` first:
 ```
 
 ## Draw it
+
+```bash
+npm install @emcfarlane/picovdb
+```
+
+In TypeScript, set `lib` to `esnext` and `dom`. TypeScript 5 and 6 also need the package
+`@webgpu/types`, named in `types`.
 
 Load the file and copy each array to a storage buffer:
 
@@ -371,6 +378,17 @@ A new frame starts at each grid that has the name of the first grid. For example
 grids `density`, `flame`, `density`, and `flame` has two frames. To make a sequence, give
 [`picovdb convert`](#convert-a-model) one NanoVDB file for each frame.
 
+Or make one from [models](#modelling) in TypeScript. `save` needs a different name for each, so give
+all frames the same name after it:
+
+```ts
+import { decodePicoVDB, encodePicoVDB } from '@emcfarlane/picovdb';
+
+const file = await decodePicoVDB(editor.save({ 0: first, 1: second })); // in the order of the numbers
+file.names.fill('model');
+const sequence = await encodePicoVDB(file);
+```
+
 The viewer has an example of fire. [`viewer/fire.wgsl`](viewer/fire.wgsl) draws its smoke, and the
 flames that light it.
 
@@ -419,8 +437,7 @@ without any. [`viewer/figure.wgsl`](viewer/figure.wgsl) draws them, and their sh
 
 ## Modelling
 
-An `Editor` makes and edits solids. It can't open fog. It runs the wasm module that `zig build wasm`
-makes. All sizes are in voxels.
+An `Editor` makes and edits solids. It can't open fog. All sizes are in voxels.
 
 ```ts
 import { Editor, box, cylinder, sphere } from '@emcfarlane/picovdb/edit';
@@ -445,6 +462,23 @@ const file = editor.save({ model, bolt }); // one file with two grids and their 
 
 If a call throws, the model stays as it was. Undo keeps up to 64 MiB of steps. Change that with
 `model.setUndoLimit(bytes)`.
+
+The editor and the STL import run in a WebAssembly module, which is in the package. Vite 8 and
+webpack find it by themselves. For the dev server of an older Vite, add
+`optimizeDeps: { exclude: ['@emcfarlane/picovdb'] }` to its config. With another bundler, or in Node,
+load the module before the first use:
+
+```ts
+import { initWasm } from '@emcfarlane/picovdb/wasm';
+
+// esbuild and Bun, with their `file` loader for .wasm. If the script isn't in the folder of the page,
+// set --public-path to the folder of the script.
+import wasmURL from '@emcfarlane/picovdb/picovdb.wasm';
+await initWasm({ wasmURL });
+
+// Node
+await initWasm({ wasmBinary: await readFile(new URL(import.meta.resolve('@emcfarlane/picovdb/picovdb.wasm'))) });
+```
 
 To make any other shape, write a function that returns the distance from a point to the surface.
 Inside, the distance is negative. `min` and `max` are the corners of a box that contains the whole
@@ -527,7 +561,8 @@ fn hit_material(hit: PicoVDBHit) -> vec4f {
 }
 ```
 
-`editor.save` and `editor.open` keep the channel. `fetchPicoVDB` and `PicoVDBStream` skip it.
+`editor.save` and `editor.open` keep the channel. All other readers skip it, so a file that you write
+with `encodePicoVDB` doesn't have it.
 
 ### Sculpt
 
@@ -740,7 +775,8 @@ zig build test
 bun run check      # type check
 bun test           # skips the GPU tests without a GPU
 bun run dev        # serve the viewer at http://localhost:8000
-bun run build      # bundle the file reader to dist/
+bun run build      # build the npm package
+scripts/test_package.sh # install the package in an empty app and use it
 bun run gen        # generate the structs from laze/ with the laze command
 ```
 
@@ -752,6 +788,15 @@ gh release download 0.0.2 --pattern '*.pvdb' --pattern '*.glb' --dir data
 
 The viewer opens other `.pvdb` and `.stl` files with **Open a file**. For a `.pvdb` file in `data/`,
 you can also add its name to the address, such as `?model=sphere.pvdb`.
+
+### Release
+
+1. Set `version` in `package.json` with a pull request, and merge it.
+2. Once the checks of `main` pass, publish a GitHub release whose tag is the version, such as
+   `gh release create 0.1.0 --target main --generate-notes`. Add `--prerelease` for one that
+   `npm install` shouldn't pick by itself.
+3. [`release.yml`](.github/workflows/release.yml) builds the package, tests it, and stages it on npm.
+4. Approve it on npmjs.com, or with `npm stage list` and `npm stage approve <id>`.
 
 ## Related projects
 
