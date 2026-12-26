@@ -4,37 +4,13 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // Add OpenVDB dependency for NanoVDB headers
-    const openvdb = b.dependency("openvdb", .{});
-
     const mod = b.addModule("picovdb", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
 
-    // NanoVDB's C accessors, for reading .nvdb files.
-    const pnanovdb = b.addTranslateC(.{
-        .root_source_file = openvdb.path("nanovdb/nanovdb/PNanoVDB.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-    pnanovdb.defineCMacro("PNANOVDB_C", "1");
-    pnanovdb.defineCMacro("PNANOVDB_BUF_BOUNDS_CHECK", "1");
-
-    const exe = b.addExecutable(.{
-        .name = "picovdb",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "picovdb", .module = mod },
-                .{ .name = "pnanovdb", .module = pnanovdb.createModule() },
-            },
-        }),
-    });
-
+    const exe = b.addExecutable(.{ .name = "picovdb", .root_module = cli(b, mod) });
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run the app");
@@ -49,6 +25,39 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     for ([_]*std.Build.Module{ mod, exe.root_module, cApi(b, target, optimize) }) |module| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
+    }
+
+    // The CLI for each system, packed for a GitHub release.
+    const release_step = b.step("release", "Build the CLI for macOS, Linux and Windows, and pack each");
+    const macos: std.Target.Query.OsVersion = .{ .semver = .{ .major = 13, .minor = 0, .patch = 0 } };
+    for ([_]std.Target.Query{
+        .{ .cpu_arch = .aarch64, .os_tag = .macos, .os_version_min = macos },
+        .{ .cpu_arch = .x86_64, .os_tag = .macos, .os_version_min = macos },
+        .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl },
+        .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl },
+        .{ .cpu_arch = .x86_64, .os_tag = .windows },
+    }) |query| {
+        const program = b.addExecutable(.{
+            .name = "picovdb",
+            .root_module = cli(b, b.createModule(.{
+                .root_source_file = b.path("src/root.zig"),
+                .target = b.resolveTargetQuery(query),
+                // It opens files that others made. The checks make it about 10% slower.
+                .optimize = .ReleaseSafe,
+            })),
+        });
+        program.root_module.strip = true;
+        const folder = b.addWriteFiles();
+        _ = folder.addCopyFile(program.getEmittedBin(), program.out_filename);
+        _ = folder.addCopyFile(b.path("LICENSE"), "LICENSE");
+
+        const name = b.fmt("picovdb-{t}-{t}.tar.gz", .{ query.cpu_arch.?, query.os_tag.? });
+        const pack = b.addSystemCommand(&.{ "tar", "-czf" });
+        const archive = pack.addOutputFileArg(name);
+        pack.addArg("-C");
+        pack.addDirectoryArg(folder.getDirectory());
+        pack.addArgs(&.{ program.out_filename, "LICENSE" });
+        release_step.dependOn(&b.addInstallFile(archive, b.fmt("release/{s}", .{name})).step);
     }
 
     // WASM build of the C API (consumed by stl.ts and edit.ts).
@@ -103,6 +112,27 @@ pub fn build(b: *std.Build) void {
         .install_dir = .prefix,
         .install_subdir = "PicoVDB.xcframework",
     }).step);
+}
+
+/// The CLI, with the library under it.
+fn cli(b: *std.Build, library: *std.Build.Module) *std.Build.Module {
+    const target = library.resolved_target.?;
+    const optimize = library.optimize.?;
+    const nanovdb = b.addTranslateC(.{
+        .root_source_file = b.path("src/nanovdb.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    nanovdb.addIncludePath(b.dependency("openvdb", .{}).path("nanovdb"));
+    return b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "picovdb", .module = library },
+            .{ .name = "nanovdb", .module = nanovdb.createModule() },
+        },
+    });
 }
 
 /// The C API, with the library under it.

@@ -131,26 +131,36 @@ Open an STL mesh in the [live demo](https://emcfarlane.github.io/picovdb/viewer/
 the browser. It stays on your device. The triangles of a mesh all have to face the same way. Small
 holes do no harm. In your own app, use `importSTL` from `@emcfarlane/picovdb/stl`.
 
-For NanoVDB files, build the converter in this repository with Zig 0.17.1. It reads uncompressed
-files with `float` values or colors, and STL meshes too:
+For NanoVDB files, use the command `picovdb`. It reads uncompressed files with `float` values or
+colors, and STL meshes too. Each [release](https://github.com/emcfarlane/picovdb/releases/latest)
+has it for macOS, Linux, and Windows:
 
 ```bash
-zig build
+# For other systems, put x86_64-macos, aarch64-linux, x86_64-linux, or x86_64-windows.
+curl -LO https://github.com/emcfarlane/picovdb/releases/latest/download/picovdb-aarch64-macos.tar.gz
+tar -xzf picovdb-aarch64-macos.tar.gz
+```
 
+On a Mac, use `curl`. macOS blocks the program if a browser downloaded it.
+
+To build it from this repository instead, use Zig 0.17.1. `zig build -Doptimize=ReleaseSafe` puts it
+in `zig-out/bin/`.
+
+```bash
 # A NanoVDB file of a surface or of fog. The type is u8, u16, f16, or f32, the default.
-./zig-out/bin/picovdb convert --type u8 bunny.nvdb bunny.pvdb
+./picovdb convert --type u8 bunny.nvdb bunny.pvdb
 
 # A sequence. Each NanoVDB file is a frame, in the order given. A shell sorts them by name, so number
 # them with leading zeros. --grids picks the grids to take from each file.
 # --levels 0 adds no coarser levels, as they only help from far away.
-./zig-out/bin/picovdb convert --type u8 --levels 0 --grids density,flame fire.*.nvdb fire.pvdb
+./picovdb convert --type u8 --levels 0 --grids density,flame fire.*.nvdb fire.pvdb
 
 # Fog with colors. The grid color has three floats for each voxel. If --grids names it, it becomes
 # the grids color.r, color.g, and color.b. The viewer needs them to be the last ones.
-./zig-out/bin/picovdb convert --type u8 --grids density,color cloud.nvdb cloud.pvdb
+./picovdb convert --type u8 --grids density,color cloud.nvdb cloud.pvdb
 
 # An STL mesh. A voxel is 0.05 units of the mesh wide. The rotation turns z-up into y-up.
-./zig-out/bin/picovdb mesh --voxel 0.05 --rotate-x -90 skeleton.stl skeleton.pvdb
+./picovdb mesh --voxel 0.05 --rotate-x -90 skeleton.stl skeleton.pvdb
 ```
 
 Both commands add [coarser levels](#levels-of-detail) until one is at most 128 voxels across. To
@@ -158,10 +168,10 @@ add them later, pass `--levels 0` first:
 
 ```bash
 # Only the full resolution, 4.0 MB
-./zig-out/bin/picovdb convert --type u8 --levels 0 bunny.nvdb full.pvdb
+./picovdb convert --type u8 --levels 0 bunny.nvdb full.pvdb
 
 # With all levels, 5.5 MB
-./zig-out/bin/picovdb levels full.pvdb bunny.pvdb
+./picovdb levels full.pvdb bunny.pvdb
 ```
 
 ## Draw it
@@ -815,6 +825,7 @@ you can also add its name to the address, such as `?model=sphere.pvdb`.
    `gh release create 0.1.0 --target main --generate-notes`. Add `--prerelease` for one that
    `npm install` shouldn't pick by itself.
 3. [`release.yml`](.github/workflows/release.yml) builds the package, tests it, and stages it on npm.
+   Then it adds the command `picovdb` for each system to the GitHub release.
 4. Approve it on npmjs.com, or with `npm stage list` and `npm stage approve <id>`.
 
 ## Related projects

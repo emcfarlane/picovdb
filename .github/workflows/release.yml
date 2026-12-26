@@ -1,5 +1,6 @@
 name: Release
-# Publishing a GitHub release uploads the package to npm. It is public once a maintainer approves it there.
+# Publishing a GitHub release uploads the package to npm. It is public once a maintainer approves it
+# there. The programs of the CLI are added to the release itself.
 on:
   release:
     types: [published]
@@ -30,3 +31,18 @@ jobs:
       # Without scripts it doesn't build again, so this is what was tested. npm refuses a version such
       # as 0.2.0-rc.1 if the release isn't marked as a prerelease.
       - run: npm stage publish --ignore-scripts ${{ github.event.release.prerelease && '--tag next' || '' }}
+  cli:
+    needs: npm # which checks the version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to add files to the release
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+          use-cache: false
+      - run: zig build release
+      - run: gh release upload "$GITHUB_REF_NAME" zig-out/release/* --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
