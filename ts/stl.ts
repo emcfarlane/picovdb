@@ -29,7 +29,7 @@ export interface STLImportOptions {
   /** Narrow band half-width in voxels (default 3). */
   halfWidth?: number;
   /** How distances are stored (default f32). */
-  valueType?: Format;
+  format?: Format;
   /** Rotations in degrees, applied about x, then y, then z. */
   rotateDeg?: [number, number, number];
   /**
@@ -94,7 +94,7 @@ export async function importSTL(stl: Uint8Array, options: STLImportOptions): Pro
   opts.setBigUint64(0, BigInt(Number.isFinite(maxVoxels) ? Math.floor(maxVoxels) : 0), true);
   opts.setFloat32(8, options.voxelsPerUnit, true);
   opts.setFloat32(12, options.halfWidth ?? LEVEL_SET_HALF_WIDTH, true);
-  opts.setUint32(16, VALUE_TYPES.indexOf(options.valueType ?? 'f32'), true);
+  opts.setUint32(16, VALUE_TYPES.indexOf(options.format ?? 'f32'), true);
   rotateDeg.forEach((angle, axis) => opts.setFloat32(20 + axis * 4, angle, true));
   opts.setUint32(32, maxLevels, true);
   const optsPtr = stage(ex, new Uint8Array(opts.buffer));

@@ -64,7 +64,10 @@ interface Run {
   size: number;
 }
 
-/** Hands out runs of a fixed range. */
+/**
+ * Hands out runs of a fixed range.
+ * @internal
+ */
 export class Pool {
   /** In order, and never next to each other. */
   private readonly free: Run[];

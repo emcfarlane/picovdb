@@ -28,3 +28,50 @@ jobs:
         env:
           # Without this, the driver rounds blended texels to 8 bits. GPUs don't.
           GALLIVM_PERF: no_aos_sampling
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: scripts/test_package.sh
+  cli:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli
+          path: zig-out/release/
+  # Runs what a release has for each system. The programs for macOS aren't tried, as its machines are
+  # slow to get.
+  run-cli:
+    needs: cli
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, cli: x86_64-linux }
+          - { os: ubuntu-24.04-arm, cli: aarch64-linux }
+          - { os: windows-latest, cli: x86_64-windows }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: cli
+      - run: tar -xzf picovdb-${{ matrix.cli }}.tar.gz
+      - name: Convert a mesh, and open the file again
+        run: |
+          cat > corner.stl <<'STL'
+          solid corner
+          facet normal 0 0 0 outer loop vertex 0 0 0 vertex 0 9 0 vertex 9 0 0 endloop endfacet
+          facet normal 0 0 0 outer loop vertex 0 0 0 vertex 9 0 0 vertex 0 0 9 endloop endfacet
+          facet normal 0 0 0 outer loop vertex 0 0 0 vertex 0 0 9 vertex 0 9 0 endloop endfacet
+          facet normal 0 0 0 outer loop vertex 9 0 0 vertex 0 9 0 vertex 0 0 9 endloop endfacet
+          endsolid corner
+          STL
+          ./picovdb mesh --voxel 0.05 --levels 0 corner.stl corner.pvdb
+          ./picovdb levels corner.pvdb levels.pvdb

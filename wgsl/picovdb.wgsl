@@ -1,6 +1,9 @@
 
 // Reads the arrays of a file: values, colors, fog, and surfaces along rays.
 //
+// The read accessor is based on PNanoVDB.h of NanoVDB, and changed for these arrays.
+// Copyright Contributors to the OpenVDB Project. SPDX-License-Identifier: Apache-2.0
+//
 // A shader that includes this file has to declare these, with any group and binding numbers.
 // PicoVDBTextures in ts/gpu/textures.ts makes the textures and the sampler. An entry point only has
 // to bind what it reads. picovdbFind and picovdbSolve don't read picovdb_leaps. The functions for
