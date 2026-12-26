@@ -113,21 +113,14 @@ pub const Part = struct {
 
 /// How far a brush moves the surface while it goes as far as its radius, or down if it
 /// is less than nothing.
-pub const Amount = union(enum) {
+pub const Amount = struct {
     of_radius: f32,
-    voxels: f32,
+    /// In voxels, for a brush that is so small that this is more.
+    least: f32 = 0,
 
     fn over(self: Amount, way: f32, radius: f32) f32 {
-        return switch (self) {
-            .of_radius => |part| part * way,
-            .voxels => |far| far * way / radius,
-        };
-    }
-
-    fn isNothing(self: Amount) bool {
-        return switch (self) {
-            inline else => |much| much == 0,
-        };
+        const far = self.of_radius * radius;
+        return (if (@abs(far) > self.least) far else self.least) * way / radius;
     }
 };
 
@@ -212,7 +205,7 @@ pub const Parts = struct {
         var places: f32 = 0;
         for (dabs, ways[0..dabs.len], 0..) |*dab, *way, side| {
             const length = move.lengthOf(dab);
-            if (length == 0 and self.isAt(side, dab.from) or self.amount.isNothing()) continue;
+            if (length == 0 and self.isAt(side, dab.from) or self.amount.of_radius == 0) continue;
             way.* = if (length > 0) length else dab.radius * TAP;
             places = @max(places, @ceil(length / (dab.radius * SPACING)), 1);
         }

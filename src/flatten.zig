@@ -21,9 +21,11 @@ const Tip = clay.Tip;
 const Part = clay.Part;
 const Dab = @import("model.zig").Dab;
 
-/// What is this high over the plane, in voxels, goes down as fast as what is higher. So
-/// a round moves the surface no further than one of clay.
-const HIGHEST = 4;
+/// What is this high over the plane goes down as fast as what is higher: so much of the
+/// radius, or in voxels if the brush is small. With less, all that is under a wide brush on a
+/// round form would go down as fast, and the end of the brush would show as a groove.
+const HIGHEST = 0.08;
+const LEAST_HIGHEST = 4;
 /// How often over a stroke of full strength could take off all of that, if a tip didn't
 /// go by what the ones before have left.
 const RATE = 4;
@@ -55,7 +57,7 @@ const DEEPEST = 8 - melt.THIN;
 
 /// The parts of a brush that flattens.
 pub fn partsOf(dabs: []const Dab, sides: usize, strength: f32, outside: f32, last: [2]?[3]f32) clay.Parts {
-    return .init(dabs, sides, .{ .voxels = strength * RATE * HIGHEST }, outside, last);
+    return .init(dabs, sides, .{ .of_radius = strength * RATE * HIGHEST, .least = strength * RATE * LEAST_HIGHEST }, outside, last);
 }
 
 /// What a tip flattens the surface to, from its middle in radii.
@@ -229,7 +231,7 @@ pub fn moved(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane
         const foot = clay.footOf(n, tip, at, value, &normal);
         const over = plane.heightOf(n, foot) * @as(Many, @splat(tip.radius));
         const faces = clay.dot(n, normal, clay.splat(n, plane.up));
-        const own = @as(Many, @splat(tip.amount)) * ramp(n, over, .{ 0, HIGHEST }) * clay.falloff(n, clay.dot(n, foot, foot)) * turned(n, faces);
+        const own = @as(Many, @splat(tip.amount)) * ramp(n, over, .{ 0, @max(LEAST_HIGHEST, HIGHEST * tip.radius) }) * clay.falloff(n, clay.dot(n, foot, foot)) * turned(n, faces);
         side.down += own;
         side.tilted += own * (@as(Many, @splat(1)) - ramp(n, faces, OTHER_FACE));
         side.to_surface += own * value * faces;
@@ -563,6 +565,17 @@ test "a blade between two sides gets flat on both, as with a stroke on each" {
     }
     try testing.expect(left[0] > 0.5);
     try testing.expectApproxEqAbs(2 * left[0], left[1], 0.02);
+}
+
+test "a wide brush leaves no groove between two strokes" {
+    var model: Model = try .create(testing.allocator, .u16, 3);
+    defer model.deinit();
+    try model.combineShape(&.sphere(@splat(0), 160), @splat(0), .@"union", 0);
+    for ([_]f32{ -25, 25 }) |y| try stroke(&model, .{ .kind = .flatten, .strength = 0.5 }, 100, y, 50, 8);
+    var heights: [101]f32 = undefined;
+    for (&heights, 0..) |*height, i| height.* = try heightAt(&model, 0, @as(f32, @floatFromInt(i)) - 50);
+    try testing.expect(heights[50] < 155);
+    for (heights[0..61], heights[20..81], heights[40..]) |a, middle, b| try testing.expect((a + b) / 2 - middle < 0.05);
 }
 
 test "two sides flatten as much as one, wherever they meet" {
