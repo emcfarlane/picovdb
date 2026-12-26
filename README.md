@@ -562,7 +562,7 @@ These are the other brushes. `dabs` is a list like the one above:
 ```ts
 model.stroke({ kind: 'carve', color: [0.8, 0.1, 0.1, 1] }, dabs); // cuts into the surface and paints the cut
 model.stroke({ kind: 'paint', color: [0.8, 0.1, 0.1, 1] }, dabs);
-model.stroke({ kind: 'smooth', strength: event.pressure }, dabs); // smooths a little more with each call
+model.stroke({ kind: 'smooth', strength: event.pressure }, dabs); // melts what is narrower than half the radius, a little more with each call
 model.stroke({ kind: 'clay', strength: 0.5 }, dabs); // lays on a soft layer, or digs one off below 0. Trace the surface as it is now
 model.stroke({ kind: 'move', strength: event.pressure }, dabs); // moves the surface from `from` to `to`
 ```

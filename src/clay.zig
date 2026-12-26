@@ -224,7 +224,7 @@ fn footOf(comptime n: comptime_int, tip: *const Tip, at: [3]@Vector(n, f32), val
 }
 
 /// Which way the values rise, with a length of 1. It is shorter where they don't.
-fn normalOf(comptime n: comptime_int, around: *const [3][2]@Vector(n, f32)) [3]@Vector(n, f32) {
+pub fn normalOf(comptime n: comptime_int, around: *const [3][2]@Vector(n, f32)) [3]@Vector(n, f32) {
     var normal: [3]@Vector(n, f32) = undefined;
     for (&normal, around) |*to, pair| to.* = pair[1] - pair[0];
     const length = greater(n, @sqrt(dot(n, normal, normal)), @splat(1e-3));
@@ -232,11 +232,11 @@ fn normalOf(comptime n: comptime_int, around: *const [3][2]@Vector(n, f32)) [3]@
     return normal;
 }
 
-fn dot(comptime n: comptime_int, a: [3]@Vector(n, f32), b: [3]@Vector(n, f32)) @Vector(n, f32) {
+pub fn dot(comptime n: comptime_int, a: [3]@Vector(n, f32), b: [3]@Vector(n, f32)) @Vector(n, f32) {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
-fn splat(comptime n: comptime_int, v: [3]f32) [3]@Vector(n, f32) {
+pub fn splat(comptime n: comptime_int, v: [3]f32) [3]@Vector(n, f32) {
     return .{ @splat(v[0]), @splat(v[1]), @splat(v[2]) };
 }
 
@@ -350,8 +350,8 @@ pub fn apply(area: *Area, jobs: Jobs, part: *const Part, facing: *?[3]f32, outsi
     }
 }
 
-/// The voxels of an area, for `planesOf`.
-const Surface = struct {
+/// The voxels of an area, for `planesOf` and `melt.Side`.
+pub const Surface = struct {
     area: *const Area,
     jobs: Jobs,
     outside: f32,

@@ -169,6 +169,8 @@ typedef enum {
     PICOVDB_ADD = 0,
     PICOVDB_CARVE = 1,
     PICOVDB_PAINT = 2,
+    /* Melts ridges and dents that are narrower than half its radius. With a radius
+     * of 12 voxels or less it only takes off what is a few voxels wide. */
     PICOVDB_SMOOTH = 3,
     /* Takes the surface along from one end of a dab to the other. */
     PICOVDB_MOVE = 4,

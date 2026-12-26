@@ -16,6 +16,7 @@ const blends = @import("blend.zig");
 const color = @import("color.zig");
 const room = @import("room.zig");
 const smooth = @import("smooth.zig");
+const melt = @import("melt.zig");
 const clay = @import("clay.zig");
 const move = @import("move.zig");
 const ray = @import("ray.zig");
@@ -98,9 +99,10 @@ pub const Brush = struct {
     /// to -1. All three keep the paint, and have no use for a color.
     strength: f32 = 1,
 
-    /// A move brush takes the surface along from one end of a dab to the other,
-    /// one dab after the other. A clay brush adds by the way that it goes, so it
-    /// makes no difference how many dabs that is.
+    /// A smooth brush melts what is narrower than half its radius. A move brush takes
+    /// the surface along from one end of a dab to the other, one dab after the
+    /// other. A clay brush adds by the way that it goes, so it makes no difference
+    /// how many dabs that is.
     pub const Kind = enum { add, carve, paint, smooth, move, clay };
 
     fn keepsPaint(self: *const Brush) bool {
@@ -304,7 +306,7 @@ pub const Model = struct {
                     try self.resurface(f, brush, dabs, null);
                 },
                 .smooth => {
-                    try self.changeSurface(f, dabs, Smoothing{ .dabs = dabs, .strength = brush.strength });
+                    try self.changeSurface(f, dabs, Smoothing{ .model = self, .dabs = dabs, .strength = brush.strength });
                     try self.resurface(f, brush, dabs, null);
                 },
                 .clay => {
@@ -1006,6 +1008,7 @@ pub const Model = struct {
         missing: std.ArrayList([3]i32) = .empty,
         /// The leaves to smooth or to move with their values, and what they become.
         area: Area = .{},
+        melt: melt.Melt = .{},
         results: std.ArrayList(Result) = .empty,
         /// The leaves that the surface may move to.
         close: std.AutoArrayHashMapUnmanaged([3]i32, LowerMask) = .empty,
@@ -1281,6 +1284,7 @@ pub const Model = struct {
 
     /// What a smooth brush does to an area.
     const Smoothing = struct {
+        model: *Model,
         dabs: []const Dab,
         strength: f32,
 
@@ -1291,8 +1295,8 @@ pub const Model = struct {
             return smooth.REACH;
         }
 
-        fn apply(self: Smoothing, area: *Area, jobs: Jobs, outside: f32, inside: f32) void {
-            smooth.apply(area, jobs, self.dabs, self.strength, outside, inside);
+        fn apply(self: Smoothing, area: *Area, jobs: Jobs, outside: f32, inside: f32) Allocator.Error!void {
+            try smooth.apply(self.model.gpa, area, &self.model.edit.melt, jobs, self.dabs, self.strength, outside, inside);
         }
     };
 
@@ -1307,7 +1311,7 @@ pub const Model = struct {
             return outside;
         }
 
-        fn apply(self: Laying, area: *Area, jobs: Jobs, outside: f32, inside: f32) void {
+        fn apply(self: Laying, area: *Area, jobs: Jobs, outside: f32, inside: f32) Allocator.Error!void {
             clay.apply(area, jobs, self.part, self.facing, outside, inside);
         }
     };
@@ -1357,7 +1361,7 @@ pub const Model = struct {
         try area.reserve(gpa);
         try area.listWork(gpa);
         self.jobs.each(area.leaves.items.len, Area.PART, Read{ .model = self, .codec = codec });
-        with.apply(area, self.jobs, codec.outside, codec.inside);
+        try with.apply(area, self.jobs, codec.outside, codec.inside);
         try self.setLeaves(f, codec, false);
     }
 
@@ -1505,7 +1509,7 @@ pub const Model = struct {
     /// Returns false if there are none.
     fn moveLeaf(self: *const Model, comptime f: Format, source: *PastValues(f), leaf: [3]i32, dabs: []const Dab, values: *Block, shares: *Block) bool {
         var buffer: [16]Dab = undefined;
-        const near = smooth.dabsNear(dabs, leaf, 0, &buffer);
+        const near = smooth.dabsNear(Dab, dabs, leaf, 0, &buffer);
         const none: [8]bool = @splat(false);
         var under: [64][8]bool = @splat(none);
         var points: [64][3][8]f32 = undefined;
@@ -1826,7 +1830,7 @@ pub const Model = struct {
                 // A leaf under a move brush always has new values.
                 const is_moved = self.brush.kind == .move and new.has_values;
                 var buffer: [16]Dab = undefined;
-                const near = smooth.dabsNear(self.dabs, origin, 2, &buffer);
+                const near = smooth.dabsNear(Dab, self.dabs, origin, 2, &buffer);
                 if (seam == null and !self.brush.keepsPaint() and self.has_paint) {
                     for (&painted, surface, was, new.moved, new.crossed, 0..) |*plane, now, before, moved, crossed, x| {
                         plane.* |= now & before & moved & crossed;
@@ -3417,22 +3421,39 @@ const Slow = struct {
                 };
             }
         }
+        var buffer: [8]melt.Side = undefined;
+        const sides = buffer[0..dabs.len];
+        for (sides, dabs) |*side, *dab| side.* = .of(dab, Surface{ .slow = self, .values = values });
+        var patches: Patches = try .init(self, sides, dabs[0].to, values);
+        defer patches.deinit();
         @memcpy(out, values);
         for (values, out, rest, 0..) |value, *to, *left, n| {
             if (from_band[n] == 255 or isAtEnd(n)) continue;
-            const weight = smooth.weights(1, dabs, strength, pointOf(self.position(n)));
+            const at = pointOf(self.position(n));
             var by_x: [3]f32 = undefined;
             for (&by_x, 0..) |*sum_y, x| {
                 var by_y: [3]f32 = undefined;
                 for (&by_y, 0..) |*sum, y| {
-                    const at = n + x * AWAY[0] + y * AWAY[1] - AWAY[0] - AWAY[1];
-                    sum.* = values[at - 1] + values[at] + values[at] + values[at + 1];
+                    const m = n + x * AWAY[0] + y * AWAY[1] - AWAY[0] - AWAY[1];
+                    sum.* = values[m - 1] + values[m] + values[m] + values[m + 1];
                 }
                 sum_y.* = by_y[0] + by_y[1] + by_y[1] + by_y[2];
             }
             const mean = (by_x[0] + by_x[1] + by_x[1] + by_x[2]) / 64;
-            to.* = smooth.smoothed(1, @splat(value), @splat(mean), &around(values, n), weight)[0];
-            left.* = smooth.restOf(1, @splat(value), smooth.pull(1, @splat(value), &around(values, n)), weight, grid.outside, grid.inside)[0];
+            var share = smooth.weights(1, sides, strength, at);
+            var mild = share;
+            var shift: @Vector(1, f32) = .{0};
+            if (patches.isWide()) {
+                const normal = clay.normalOf(1, &around(values, n));
+                const all, const own = melt.weights(1, sides, at, &normal);
+                const wide: @Vector(1, f32) = if (value < grid.outside and value > grid.inside) own else .{0};
+                share = all * @as(@Vector(1, f32), @splat(strength));
+                mild = (all - wide / @as(@Vector(1, f32), @splat(2))) * @as(@Vector(1, f32), @splat(strength));
+                shift = try patches.shiftAt(n, wide, strength, &normal, grid);
+            }
+            const after = smooth.smoothed(1, @splat(value), @splat(mean), &around(values, n), mild);
+            to.* = (if (patches.isWide()) smooth.moved(1, @splat(value), after, shift, grid.outside, grid.inside) else after)[0];
+            left.* = smooth.restOf(1, @splat(value), smooth.pull(1, @splat(value), &around(values, n)), share, grid.outside, grid.inside)[0];
         }
         for (0..smooth.PASSES) |_| {
             @memcpy(values, out);
@@ -3442,20 +3463,281 @@ const Slow = struct {
         }
     }
 
+    /// The leaves of the box on an axis.
+    const LEAVES = SIDE / 8;
+
+    /// The patches of the surface that a wide smooth brush moves, as melt.Melt finds them.
+    /// The leaves of the box have to be those of the model.
+    const Patches = struct {
+        slow: Slow,
+        sides: []const melt.Side,
+        origin: [3]f32,
+        values: []const f32,
+        /// The patch of each voxel, or NONE.
+        of: []u32,
+        list: std.ArrayList(Patch) = .empty,
+        /// If a patch hangs together with another one in the leaves around it, for all pairs.
+        is_near: []bool = &.{},
+
+        const Patch = struct { leaf: usize, sums: melt.Sums = @splat(0), means: melt.Sums = undefined, next: melt.Sums = undefined, pull: melt.Pull = undefined };
+
+        fn init(slow: Slow, sides: []const melt.Side, origin: [3]f32, values: []const f32) !Patches {
+            const gpa = testing.allocator;
+            var self: Patches = .{ .slow = slow, .sides = sides, .origin = origin, .values = values, .of = try gpa.alloc(u32, values.len) };
+            errdefer self.deinit();
+            @memset(self.of, NONE);
+            if (!self.isWide()) return self;
+            for (0..LEAVES * LEAVES * LEAVES) |leaf| try self.find(leaf);
+            try self.meet();
+            try self.spread();
+            return self;
+        }
+
+        fn deinit(self: *Patches) void {
+            self.list.deinit(testing.allocator);
+            testing.allocator.free(self.is_near);
+            testing.allocator.free(self.of);
+        }
+
+        fn isWide(self: *const Patches) bool {
+            for (self.sides) |*side| if (side.part > 0) return true;
+            return false;
+        }
+
+        /// The voxels of a leaf in order.
+        fn voxelOf(leaf: usize, voxel: usize) usize {
+            return firstOf(leaf) + (voxel / 64 * SIDE + voxel / 8 % 8) * SIDE + voxel % 8;
+        }
+
+        /// Finds the patches of a leaf.
+        fn find(self: *Patches, leaf: usize) !void {
+            var sums: [512][8]f32 = undefined;
+            for (&sums, 0..) |*to, voxel| {
+                const n = voxelOf(leaf, voxel);
+                to.* = @splat(0);
+                if (isAtEnd(n)) continue;
+                const own = melt.sumsOf(1, self.sides, self.origin, pointOf(self.slow.position(n)), @splat(self.values[n]), &clay.normalOf(1, &around(self.values, n)));
+                if (own[0][0] > 1e-6) for (to, own) |*sum, v| {
+                    sum.* = v[0];
+                };
+            }
+            for (0..melt.Patches.MOST_PATCHES) |i| {
+                const patch: u32 = @intCast(self.list.items.len);
+                var lanes: [8][8]f32 = @splat(@splat(0));
+                var has_more = true;
+                while (has_more) {
+                    has_more = false;
+                    for (&sums, 0..) |*own, voxel| {
+                        const n = voxelOf(leaf, voxel);
+                        if (own[0] == 0 or self.of[n] != NONE) continue;
+                        // The first that is left, and then those next to another one. The last
+                        // patch takes all.
+                        var is_in = patch == self.list.items.len or i == melt.Patches.MOST_PATCHES - 1;
+                        for (AWAY) |away| for ([2]usize{ n - away, n + away }) |next| {
+                            is_in = is_in or (leafOf(next) == leaf and self.of[next] == patch);
+                        };
+                        if (!is_in) continue;
+                        if (patch == self.list.items.len) try self.list.append(testing.allocator, .{ .leaf = leaf });
+                        self.of[n] = patch;
+                        has_more = true;
+                    }
+                }
+                if (patch == self.list.items.len) break;
+                // By lanes of a row, as those are added up.
+                for (&sums, 0..) |*own, voxel| if (self.of[voxelOf(leaf, voxel)] == patch) for (&lanes, own) |*lane, v| {
+                    lane[voxel % 8] += v;
+                };
+                var all: [8]f32 = @splat(0);
+                for (&all, lanes) |*to, lane| for (lane) |v| {
+                    to.* += v;
+                };
+                self.list.items[patch].sums = all;
+            }
+        }
+
+        /// Finds which patches hang together: from one to the next that it touches, and over
+        /// each axis once at most.
+        fn meet(self: *Patches) !void {
+            const gpa = testing.allocator;
+            const count = self.list.items.len;
+            const touches = try gpa.alloc(bool, count * count);
+            defer gpa.free(touches);
+            @memset(touches, false);
+            for (self.of, 0..) |a, n| if (a != NONE) for (AWAY) |away| {
+                const b = self.of[n + away];
+                if (b == NONE) continue;
+                touches[a * count + b] = true;
+                touches[b * count + a] = true;
+            };
+            self.is_near = try gpa.alloc(bool, count * count);
+            for (0..count) |a| for (0..count) |b| {
+                self.is_near[a * count + b] = self.hasWay(touches, a, b);
+            };
+        }
+
+        /// If there is a way between two patches that gets nearer with every leaf.
+        fn hasWay(self: *const Patches, touches: []const bool, from: usize, to: usize) bool {
+            if (from == to) return true;
+            const target = self.list.items[to].leaf;
+            const away = apart(self.list.items[from].leaf, target) orelse return false;
+            for (self.list.items, 0..) |*other, i| {
+                if (!touches[from * self.list.items.len + i]) continue;
+                if ((apart(other.leaf, target) orelse continue) < away and self.hasWay(touches, i, to)) return true;
+            }
+            return false;
+        }
+
+        /// Over how many axes two leaves next to each other are apart.
+        fn apart(a: usize, b: usize) ?usize {
+            var count: usize = 0;
+            for ([3]usize{ LEAVES * LEAVES, LEAVES, 1 }) |step| {
+                const from = a / step % LEAVES;
+                const to = b / step % LEAVES;
+                if (@max(from, to) - @min(from, to) > 1) return null;
+                count += @intFromBool(from != to);
+            }
+            return count;
+        }
+
+        fn spread(self: *Patches) !void {
+            const gpa = testing.allocator;
+            const patches = self.list.items;
+            const shares = try gpa.alloc(f32, patches.len * patches.len);
+            defer gpa.free(shares);
+            @memset(shares, 0);
+            const passes: melt.Passes = .of(self.sides);
+            for (patches) |*patch| patch.means = patch.sums / @as(melt.Sums, @splat(patch.sums[0]));
+            for (patches, 0..) |*patch, i| {
+                const own = shares[i * patches.len ..][0..patches.len];
+                var all: f32 = 0;
+                for (0..27) |away| for (patches, own, 0..) |*other, *share, j| {
+                    if (nextLeaf(patch.leaf, away) != other.leaf or !self.is_near[i * patches.len + j]) continue;
+                    var squared: f32 = 0;
+                    for (@as([8]f32, patch.means)[1..4], @as([8]f32, other.means)[1..4]) |a, b| squared += (a - b) * (a - b);
+                    share.* = melt.nearness(squared) * other.sums[0];
+                    all += share.*;
+                };
+                for (own) |*share| share.* *= passes.part / all;
+                own[i] += 1 - passes.part;
+            }
+            for (0..passes.count) |_| {
+                for (patches, 0..) |*patch, i| {
+                    patch.next = @splat(0);
+                    for (0..27) |away| for (patches, 0..) |*other, j| {
+                        if (nextLeaf(patch.leaf, away) != other.leaf or !self.is_near[i * patches.len + j]) continue;
+                        patch.next += other.means * @as(melt.Sums, @splat(shares[i * patches.len + j]));
+                    };
+                }
+                for (patches) |*patch| patch.means = patch.next;
+            }
+            for (patches) |*patch| patch.pull = melt.pullOf(patch.sums, patch.means);
+        }
+
+        /// How far a voxel moves out, with the sheet that the surface next to it is on.
+        fn shiftAt(self: *const Patches, n: usize, weight: @Vector(1, f32), strength: f32, normal: *const [3]@Vector(1, f32), grid: *const picovdb.Grid) !@Vector(1, f32) {
+            if (weight[0] == 0) return .{0};
+            const gpa = testing.allocator;
+            const patches = self.list.items;
+            const leaf = leafOf(n);
+            const at = pointOf(self.slow.position(n));
+            const value: @Vector(1, f32) = @splat(self.values[n]);
+            // From the first voxel of the leaf, as nearestTo and belowOf count.
+            const own = pointOf(.{ @intCast(n / SIDE / SIDE % 8), @intCast(n / SIDE % SIDE % 8), @intCast(n % SIDE % 8) });
+            const foot = melt.footOf(1, @splat(0), own, value, normal);
+            // The sheet of each patch around: the first one that it hangs together with there.
+            const sheets = try gpa.alloc(?usize, patches.len);
+            defer gpa.free(sheets);
+            for (sheets, patches, 0..) |*sheet, *patch, i| sheet.* = if (apart(leaf, patch.leaf) != null) i else null;
+            var has_more = true;
+            while (has_more) {
+                has_more = false;
+                for (sheets, 0..) |*a, i| for (sheets, 0..) |b, j| {
+                    if (a.* == null or b == null or b.? >= a.*.? or !self.is_near[i * patches.len + j]) continue;
+                    a.* = b;
+                    has_more = true;
+                };
+            }
+            const first = for (sheets) |sheet| {
+                if (sheet) |i| break i;
+            } else return .{0};
+            const is_one = for (sheets) |sheet| {
+                if (sheet) |i| if (i != first) break false;
+            } else true;
+            const wanted = if (is_one) first else wanted: {
+                const there = self.nextTo(leaf, melt.nearestTo(1, foot)) orelse return .{0};
+                if (self.of[there] == NONE) return .{0};
+                break :wanted sheets[self.of[there]].?;
+            };
+            // One axis after the other.
+            var by_z: melt.Pull = @splat(0);
+            for (0..3) |z| {
+                var by_y: melt.Pull = @splat(0);
+                for (0..3) |y| {
+                    var by_x: melt.Pull = @splat(0);
+                    for (0..3) |x| {
+                        var pull: melt.Pull = @splat(0);
+                        for (patches, sheets) |*patch, sheet| if (sheet == wanted and patch.leaf == nextLeaf(leaf, (x * 3 + y) * 3 + z)) {
+                            pull += patch.pull;
+                        };
+                        by_x += pull * @as(melt.Pull, @splat(melt.BLEND[x][n / SIDE / SIDE % 8]));
+                    }
+                    by_y += by_x * @as(melt.Pull, @splat(melt.BLEND[y][n / SIDE % 8]));
+                }
+                by_z += by_y * @as(melt.Pull, @splat(melt.BLEND[z][n % 8]));
+            }
+            var pull: [9]@Vector(1, f32) = undefined;
+            for (&pull, @as([12]f32, by_z)[0..9]) |*to, v| to.* = .{v};
+            const shift = melt.shiftOf(1, weight, strength, &pull, self.origin, at, value, normal);
+            if (shift[0] >= 0) return shift;
+            const below, const depth = melt.belowOf(1, foot, normal);
+            const under = if (self.nextTo(leaf, below)) |there| self.values[there] else grid.outside;
+            return shift * melt.freeOf(1, @splat(under), depth, grid.inside);
+        }
+
+        /// The voxel at a place counted over the leaves around one, if it is in the box.
+        fn nextTo(_: *const Patches, leaf: usize, at: [3]@Vector(1, u32)) ?usize {
+            var n: usize = 0;
+            for (at) |v| n = n * 3 + v[0] / 8;
+            const near = nextLeaf(leaf, n) orelse return null;
+            return voxelOf(near, (at[0][0] % 8 * 8 + at[1][0] % 8) * 8 + at[2][0] % 8);
+        }
+    };
+
+    /// The leaf of the box that holds a voxel, and the first voxel of a leaf.
+    fn leafOf(n: usize) usize {
+        return (n / SIDE / SIDE / 8 * LEAVES + n / SIDE % SIDE / 8) * LEAVES + n % SIDE / 8;
+    }
+
+    fn firstOf(leaf: usize) usize {
+        return ((leaf / LEAVES / LEAVES * SIDE + leaf / LEAVES % LEAVES) * SIDE + leaf % LEAVES) * 8;
+    }
+
+    /// The leaf that is number `away` of those around one, as Area.nextTo counts them.
+    fn nextLeaf(leaf: usize, away: usize) ?usize {
+        var near: usize = 0;
+        for ([3]usize{ leaf / LEAVES / LEAVES, leaf / LEAVES % LEAVES, leaf % LEAVES }, [3]usize{ away / 9, away / 3 % 3, away % 3 }) |at, step| {
+            if (at + step < 1 or at + step > LEAVES) return null;
+            near = near * LEAVES + at + step - 1;
+        }
+        return near;
+    }
+
+    /// The voxels, for clay.planesOf and melt.Side.
+    const Surface = struct {
+        slow: Slow,
+        values: []const f32,
+
+        pub fn sumsOf(own: @This(), tip: *const clay.Tip, what: clay.What, side: ?[3]f32) clay.Sums {
+            var sums: clay.Sums = .{};
+            for (own.values, 0..) |value, n| {
+                if (!isAtEnd(n)) clay.measure(1, &sums, tip, what, side, pointOf(own.slow.position(n)), @splat(value), &around(own.values, n));
+            }
+            return sums;
+        }
+    };
+
     /// The values that a part of a clay brush gives all voxels.
     fn clayInto(self: Slow, grid: *const picovdb.Grid, part: *const clay.Part, facing: *?[3]f32, out: []f32) !void {
-        const Surface = struct {
-            slow: Slow,
-            values: []const f32,
-
-            pub fn sumsOf(own: @This(), tip: *const clay.Tip, what: clay.What, side: ?[3]f32) clay.Sums {
-                var sums: clay.Sums = .{};
-                for (own.values, 0..) |value, n| {
-                    if (!isAtEnd(n)) clay.measure(1, &sums, tip, what, side, pointOf(own.slow.position(n)), @splat(value), &around(own.values, n));
-                }
-                return sums;
-            }
-        };
         const gpa = testing.allocator;
         const values = try gpa.alloc(f32, out.len);
         defer gpa.free(values);
@@ -3500,7 +3782,6 @@ const Slow = struct {
         if (length == 0 or strength == 0) return false;
 
         // Only leaves that are close to one with a surface change.
-        const LEAVES = SIDE / 8;
         var has_leaf: [LEAVES][LEAVES][LEAVES][2]bool = @splat(@splat(@splat(@splat(false))));
         for (self.voxels, 0..) |voxel, n| {
             const own = &has_leaf[n / SIDE / SIDE / 8][n / SIDE % SIDE / 8][n % SIDE / 8];
@@ -4028,6 +4309,29 @@ fn addChannels(file: *picovdb.File) !void {
     }
 }
 
+test "a smooth brush wider than a solid matches the same one voxel at a time" {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(5);
+    const random = prng.random();
+    for ([_]Format{ .u16, .f32, .u8 }, [_]f32{ 25, 60, 200 }) |format, widest| {
+        var model: Model = try .create(gpa, format, 3);
+        defer model.deinit();
+        var buffer: [3]Dab = undefined;
+        for ([_]Brush.Kind{ .add, .add, .carve, .clay }) |kind| try model.stroke(.{ .kind = kind }, randomDabs(random, Slow.UPPERS, &buffer));
+        var slow: Slow = try .read(&model, Slow.UPPERS);
+        defer slow.deinit();
+        for (0..3) |i| {
+            // Also some that are narrow next to one that is wide.
+            const dabs = randomDabs(random, Slow.UPPERS, &buffer);
+            dabs[i % dabs.len].radius = widest;
+            const brush: Brush = .{ .kind = .smooth, .strength = 1 - 0.3 * @as(f32, @floatFromInt(i)) };
+            try slow.stroke(model.grid(), brush, dabs, @splat(0));
+            try model.stroke(brush, dabs);
+            try slow.expectModel(&model);
+        }
+    }
+}
+
 test "channels of a file stay with their voxels" {
     const gpa = testing.allocator;
     var file = try fileWithChannels();
@@ -4124,7 +4428,7 @@ test "edits give the same bytes however many jobs share them" {
         // Across the corner of eight regions.
         var dabs: [3]Dab = undefined;
         for (&dabs) |*dab| {
-            dab.* = ball(0, 6 + 14 * random.float(f32));
+            dab.* = ball(0, 6 + 24 * random.float(f32));
             for (&dab.from, &dab.to) |*from, *to| {
                 from.* += 40 * random.float(f32) - 20;
                 to.* = from.* + 12 * random.float(f32) - 6;
@@ -4147,6 +4451,7 @@ test "an edit that runs out of memory changes nothing" {
     // The first grows every array, and is the first one with paint.
     try testFailures(.{ .kind = .add, .color = .{ 9, 8, 7, 255 } }, ball(1, 14));
     try testFailures(.{ .kind = .smooth }, ball(5, 5));
+    try testFailures(.{ .kind = .smooth }, ball(5, 20));
     var dab = ball(5, 5);
     dab.to[2] += 6;
     try testFailures(.{ .kind = .move }, dab);
@@ -4534,7 +4839,7 @@ test "a leaf goes from one side to the other in one call" {
     for ([_]f32{ 30, -30 }) |way| {
         var model: Model = try .create(testing.allocator, .u16, 3);
         defer model.deinit();
-        try model.combineShape(&.box(.{ 0, 0, -40 }, .{ 80, 80, 40 }, 0), @splat(0), .@"union");
+        try model.combineShape(&.box(.{ 0, 0, -40 }, .{ 80, 80, 40 }, 0), @splat(0), .@"union", 0);
         const leaf = [3]i32{ 0, 0, if (way > 0) 8 else -16 };
         const before: Slot, const after: Slot = if (way > 0) .{ .outside, .inside } else .{ .inside, .outside };
         try testing.expectEqual(before, model.leafAt(leaf));
@@ -4597,7 +4902,7 @@ test "smoothing takes the surface into a region that was inside all through" {
     defer model.deinit();
     try testing.expectEqual(Slot.inside, model.regionAt(corner));
     // At the corner, then at a face with leaves behind it that are inside.
-    for ([_]i32{ 0, 30 }, [_]f32{ 17, 14 }) |along, radius| {
+    for ([_]i32{ 0, 32 }, [_]f32{ 17, 14 }) |along, radius| {
         const middle = [3]i32{ corner[0], corner[1] + along, corner[2] + along };
         var slow: Slow = try .read(&model, middle);
         defer slow.deinit();

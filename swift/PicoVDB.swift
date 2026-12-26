@@ -121,6 +121,8 @@ extension PicoVDB {
             case add = 0
             case carve = 1
             case paint = 2
+            /// Melts ridges and dents that are narrower than half its radius. With a
+            /// radius of 12 voxels or less it only takes off what is a few voxels wide.
             case smooth = 3
             /// Takes the surface along from one end of a dab to the other.
             case move = 4
