@@ -4090,7 +4090,7 @@ const Slow = struct {
             const tips = part.round(i);
             @memcpy(values, out);
             const planes = brush.planesOf(tips, part.sides, with.facing, Surface{ .slow = self, .values = values, .grid = grid });
-            if (part.sides == 2) try with.laid.add(gpa, tips, grid.outside);
+            if (part.sides == 2) try with.laid.add(gpa, tips, planes[0..tips.len], grid.outside);
             for (values, out, shares, 0..) |value, *to, *share, n| {
                 if (isAtEnd(n)) continue;
                 const under: Under = .{ .values = values, .n = n, .outside = grid.outside, .inside = grid.inside };

@@ -185,6 +185,11 @@ pub fn planesOf(tips: []const Tip, sides: usize, facing: *[2]?[3]f32, surface: a
     return planes;
 }
 
+/// How much a tip does where the surface is turned from its plane, by the cosine.
+pub fn turned(comptime n: comptime_int, faces: @Vector(n, f32)) @Vector(n, f32) {
+    return ramp(n, faces, OTHER_FACE) * faces;
+}
+
 /// What the tips of a side do to some voxels.
 fn Lowering(comptime n: comptime_int) type {
     const zero: @Vector(n, f32) = @splat(0);
@@ -215,7 +220,7 @@ pub fn moved(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane
         const foot = clay.footOf(n, tip, at, value, &normal);
         const over = plane.heightOf(n, foot) * @as(Many, @splat(tip.radius));
         const faces = clay.dot(n, normal, clay.splat(n, plane.up));
-        const own = @as(Many, @splat(tip.amount)) * ramp(n, over, .{ 0, HIGHEST }) * clay.falloff(n, clay.dot(n, foot, foot)) * ramp(n, faces, OTHER_FACE) * faces;
+        const own = @as(Many, @splat(tip.amount)) * ramp(n, over, .{ 0, HIGHEST }) * clay.falloff(n, clay.dot(n, foot, foot)) * turned(n, faces);
         side.down += own;
         side.to_surface += own * value * faces;
         side.to_plane += own * over;
@@ -239,7 +244,7 @@ pub fn moved(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane
         const spare = over + under.thicknessAt(away, &up) - @as(Many, @splat(melt.THIN));
         down *= steepness(n, around) * lesser(n, greater(n, spare / greater(n, over, least), zero), @splat(1));
         // What the other side has done in passing is not done again.
-        if (laid) |both| down *= greater(n, both.partAt(n, at, &up_here), zero);
+        if (laid) |both| down *= greater(n, both.partAt(@This(), n, at, &normal, &up_here), zero);
     }
     // Where the surface stays, the distances to it do too: more passes would only round
     // the edges of what is flat already.
@@ -493,6 +498,31 @@ test "a flat side stays as it is, up to its border" {
         const was = values[0].getValue(at);
         if (@abs(was) < 1.5) try testing.expectEqual(was, values[1].getValue(at));
     };
+}
+
+test "a blade between two sides gets flat on both, as with a stroke on each" {
+    var left: [2]f32 = undefined;
+    for (&left, [_]bool{ false, true }) |*thick, pairs| {
+        // Two balls make a round blade, which stands in the plane between the sides.
+        var model: Model = try .create(testing.allocator, .u16, 3);
+        defer model.deinit();
+        try model.combineShape(&.sphere(.{ 90, 0, 0 }, 97), @splat(0), .@"union", 0);
+        try model.combineShape(&.sphere(.{ -90, 0, 0 }, 97), @splat(0), .intersect, 0);
+        var last: ?[2]f32 = null;
+        for (0..13) |i| {
+            const y = @as(f32, @floatFromInt(i)) * 3 - 18;
+            const to = [2]f32{ 100 - try distanceTo(&model, .{ 100, y, 0 }, .{ -1, 0, 0 }), y };
+            if (last) |from| {
+                const dab: Dab = .{ .from = .{ from[0], from[1], 0 }, .to = .{ to[0], to[1], 0 }, .radius = 20 };
+                const other: Dab = .{ .from = .{ -from[0], from[1], 0 }, .to = .{ -to[0], to[1], 0 }, .radius = 20 };
+                try model.stroke(.{ .kind = .flatten, .strength = 0.5, .pairs = pairs }, if (pairs) &.{ dab, other } else &.{dab});
+            }
+            last = to;
+        }
+        thick.* = 14 - (200 - try distanceTo(&model, .{ 100, 0, 0 }, .{ -1, 0, 0 }) - try distanceTo(&model, .{ -100, 0, 0 }, .{ 1, 0, 0 }));
+    }
+    try testing.expect(left[0] > 0.5);
+    try testing.expectApproxEqAbs(2 * left[0], left[1], 0.02);
 }
 
 test "two sides flatten as much as one, wherever they meet" {
