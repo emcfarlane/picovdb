@@ -147,8 +147,8 @@ extension PicoVDB {
         /// time: one dab for the first side, then one for the second. Where both
         /// reach, a brush does about as much as on one side, with no crease between
         /// them, and one for clay or that flattens also where one side comes by later
-        /// in the stroke than the other. If there is nothing on one side, give the dab
-        /// of the other one twice: that does as much as once.
+        /// in the stroke than the other. If there is nothing on one side, give it a dab
+        /// with a radius of 0.
         public var pairs: Bool
 
         public init(_ kind: Kind, color: SIMD4<UInt8> = .zero, strength: Float = 1, pairs: Bool = false) {

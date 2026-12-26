@@ -73,11 +73,11 @@ for kind in [PicoVDB.Brush.Kind.move, .smooth, .clay, .flatten, .move] {
 }
 for array in 0 ... pigment { expect(threaded.bytes(of: array)!.elementsEqual(alone.bytes(of: array)!), "threads change array \(array)") }
 
-// A brush on two sides does as much as one where both are the same.
+// A brush on two sides does as much as one where the other has nothing.
 let dab = PicoVDB.Dab(from: [24, 26, -3], to: [30, 24, -4], radius: 14)
-try threaded.stroke(.init(.clay, strength: 0.5, pairs: true), [dab, dab])
+try threaded.stroke(.init(.clay, strength: 0.5, pairs: true), [dab, .init(from: .zero, radius: 0)])
 try alone.stroke(.init(.clay, strength: 0.5), [dab])
-expect(threaded.bytes(of: 5)!.elementsEqual(alone.bytes(of: 5)!), "a pair of the same dabs")
+expect(threaded.bytes(of: 5)!.elementsEqual(alone.bytes(of: 5)!), "a pair with nothing on one side")
 
 // Whole models.
 let peg = try PicoVDB.Model()

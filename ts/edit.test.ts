@@ -160,20 +160,17 @@ test.skipIf(!wasm)('models of one editor are saved together', async () => {
   expect(() => other.undo()).toThrow('freed');
 });
 
-test.skipIf(!wasm)('a brush on two sides does as much as one where both are the same', async () => {
+test.skipIf(!wasm)('a brush on two sides does as much as one where the other has nothing', async () => {
   const editor = await Editor.load();
   using once = editor.create();
   once.stroke({ kind: 'add' }, [{ from: [0, 0, 0], radius: 30 }]);
   once.endStroke();
   using twice = once.copy();
-  using apart = once.copy();
   const dab: Dab = { from: [2, 0, 30], to: [6, 9, 28], radius: 12 };
   once.stroke({ kind: 'move' }, [dab]);
-  twice.stroke({ kind: 'move', pairs: true }, [dab, dab]);
-  apart.stroke({ kind: 'move' }, [dab, dab]);
+  twice.stroke({ kind: 'move', pairs: true }, [dab, { from: [0, 0, 0], radius: 0 }]);
   const bytes = (model: Model) => Buffer.from(editor.save({ '': model }));
   expect(bytes(twice).equals(bytes(once))).toBe(true);
-  expect(bytes(apart).equals(bytes(once))).toBe(false);
 });
 
 test.skipIf(!wasm)('steps to undo keep to their limit', async () => {

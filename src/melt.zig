@@ -56,7 +56,7 @@ pub const Side = struct {
         const ends = [2][3]f32{ dab.from, dab.to };
         var sums: clay.Sums = .{};
         for (ends[0..if (std.meta.eql(dab.from, dab.to)) 1 else 2]) |end| {
-            const tip: clay.Tip = .{ .center = end, .radius = dab.radius / 2, .amount = 0, .layer = 0, .goes_on = false };
+            const tip: clay.Tip = .{ .center = end, .radius = dab.radius / 2, .amount = 0, .goes_on = false };
             for (&sums.normal, clay.sumsOf(surface, &tip, .direction, null).normal) |*to, v| to.* += v;
         }
         const up = sums.direction() orelse return .{ .dab = dab.* };

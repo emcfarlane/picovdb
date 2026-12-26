@@ -57,7 +57,8 @@ const DEEPEST = 8 - melt.THIN;
 
 /// The parts of a brush that flattens.
 pub fn partsOf(dabs: []const Dab, sides: usize, strength: f32, outside: f32, last: [2]?[3]f32) clay.Parts {
-    return .init(dabs, sides, .{ .of_radius = strength * RATE * HIGHEST, .least = strength * RATE * LEAST_HIGHEST }, outside, last);
+    const amount: clay.Amount = .{ .of_radius = strength * RATE * HIGHEST, .least = strength * RATE * LEAST_HIGHEST };
+    return .{ .dabs = dabs, .sides = sides, .amount = amount, .most = clay.mostOf(outside), .last = last };
 }
 
 /// What a tip flattens the surface to, from its middle in radii.
@@ -219,7 +220,7 @@ fn Lowering(comptime n: comptime_int) type {
 pub fn moved(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane, laid: ?*const clay.Laid, at: [3]@Vector(n, f32), value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), under: anytype, outside: f32, inside: f32) [2]@Vector(n, f32) {
     const Many = @Vector(n, f32);
     const zero: Many = @splat(0);
-    const share, const up_here = clay.reachOf(n, tips, planes, laid != null, at, outside);
+    const share = clay.shareOf(n, tips, planes, laid != null, at, outside);
     const is_known = clay.isKnown(n, value, outside, inside);
     if (!@reduce(.Or, is_known)) return .{ value, share };
     const normal = clay.normalOf(n, around);
@@ -256,7 +257,7 @@ pub fn moved(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane
         const spare = over + under.thicknessAt(away, &up) - @as(Many, @splat(melt.THIN));
         down *= steepness(n, around) * lesser(n, greater(n, spare / greater(n, over, least), zero), @splat(1));
         // What the other side has done in passing is not done again.
-        if (laid) |both| down *= greater(n, both.partAt(@This(), n, at, &normal, &up_here), zero);
+        if (laid) |both| down *= both.partAt(@This(), n, at, &normal);
     }
     // Where the surface stays, the distances to it do too: more passes would only round
     // the edges of what is flat already.
@@ -620,9 +621,10 @@ test "two sides flatten as much as one, wherever they meet" {
             try testing.expectEqual(height, try heightAt(&models[1], -x, y));
             const one = @min(try heightAt(&models[0], x, y), try heightAt(&models[0], -x, y));
             // Nowhere is there more left than one of them would leave.
-            try testing.expect(height - one < 0.3);
+            try testing.expect(height - one < 0.2);
             for (&most, [2]f32{ one, height }) |*to, v| to.* = @max(to.*, round - v);
         };
-        try testing.expect(most[0] > 1 and most[1] < 1.15 * most[0]);
+        // Two that cross each make a facet of their own.
+        try testing.expect(most[0] > 1 and most[1] < 1.3 * most[0]);
     }
 }

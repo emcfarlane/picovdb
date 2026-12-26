@@ -39,18 +39,14 @@ const TAP = 1.0;
 const PASSING = 2 * (1 - 2.0 / 5.0 + 1.0 / 9.0);
 /// The way between two places where the brush acts, of the radius.
 const SPACING = 0.25;
-/// How far apart two sides of the brush are if they lay a layer next to each other, and
-/// not the same one, of the radius.
-const APART = 0.7;
-/// The most that the tips of a round add to a level surface, in voxels.
-const MOST = 0.7;
+/// The most that a round moves the surface, in voxels.
+const MOST = 1.4;
 /// The rounds of a part.
 const ROUNDS = 3;
 /// How far the tips of a part are from its first one, of the radius.
 const REACH = 2;
-/// The most that a part moves the surface, in voxels. In a hollow a tip does twice
-/// as much as on a level surface.
-pub const FURTHEST_IN_PART = 2 * MOST * ROUNDS;
+/// The most that a part moves the surface, in voxels.
+pub const FURTHEST_IN_PART = MOST * ROUNDS;
 /// How long a dab can be, of its radius.
 pub const FURTHEST = 256;
 /// A brush that would do more than this at a place does as much, in voxels.
@@ -66,8 +62,6 @@ pub const Tip = struct {
     /// How far it moves a level surface in its middle, in voxels. For `flatten` it is
     /// one that is far over its plane.
     amount: f32,
-    /// How far all the tips of a stroke move one that they go over, or a tap does.
-    layer: f32,
     /// The way the stroke goes, of length 1, or 0 if it stays where it is.
     way: [3]f32 = @splat(0),
     /// If it is next to the tip before it, on the same side of something thin.
@@ -126,22 +120,50 @@ pub const Amount = struct {
 
 /// The parts of a call.
 pub const Parts = struct {
-    /// With two sides every dab is followed by the one on the other side.
+    /// With two sides every dab is followed by the one on the other side, which has no radius
+    /// if there is nothing.
     dabs: []const Dab,
     sides: usize,
     amount: Amount,
-    /// The most that a round adds. The voxels next to the surface need a distance after
-    /// it too, so with a thin band it is less.
+    /// The most that the tips of a round do together.
     most: f32,
     /// Where the brush was on each side before these dabs, if the stroke has begun. If it
     /// is still there it does nothing.
     last: [2]?[3]f32,
-    /// The next tip of the first dab.
-    tip: usize = 0,
+    leg: ?Leg = null,
 
-    pub fn init(dabs: []const Dab, sides: usize, amount: Amount, outside: f32, last: [2]?[3]f32) Parts {
-        return .{ .dabs = dabs, .sides = sides, .amount = amount, .most = @min(MOST, @max(outside - 1, 0.2) / 2), .last = last };
-    }
+    /// Where the brush goes on each side: along a dab, or some that are short.
+    const Leg = struct {
+        dabs: [2]Dab,
+        /// How far it goes, or that a tap does as much as. 0 for a side that does nothing.
+        ways: [2]f32 = @splat(0),
+        /// If it was there before.
+        goes_on: [2]bool = @splat(false),
+        /// How many places it acts at, how often at each, and how much it does each time. The
+        /// sides go in step, however long their ways are.
+        places: usize = 0,
+        at_place: usize = 0,
+        amounts: [2]f32 = @splat(0),
+        /// The next of all those times.
+        tip: usize = 0,
+
+        /// Goes on along the next dabs. Returns false if that needs another place: a brush acts
+        /// at one in a quarter of its radius, however many dabs that is.
+        fn join(self: *Leg, dabs: []const Dab) bool {
+            var ways = self.ways;
+            for (self.dabs[0..dabs.len], self.goes_on[0..dabs.len], dabs, ways[0..dabs.len]) |*own, goes_on, *dab, *way| {
+                if (own.radius != dab.radius) return false;
+                if (dab.radius == 0) continue;
+                way.* += move.lengthOf(dab);
+                if (way.* > dab.radius * SPACING or !std.meta.eql(own.to, dab.from)) return false;
+                // A tap that is no part of the stroke so far.
+                if (way.* == 0 and !goes_on) return false;
+            }
+            self.ways = ways;
+            for (self.dabs[0..dabs.len], dabs) |*own, *dab| own.to = dab.to;
+            return true;
+        }
+    };
 
     pub fn next(self: *Parts) ?Part {
         var part: Part = .{ .sides = self.sides };
@@ -149,43 +171,33 @@ pub const Parts = struct {
         for (&part.ends) |*end| {
             const first = count;
             var sum: f32 = 0;
-            while (self.dabs.len > 0 and count - first < self.sides * Part.TIPS_OF_SIDE) {
-                const dabs = self.dabs[0..self.sides];
-                const steps = self.stepsOf(dabs);
-                if (self.tip == steps.places * steps.at_place) {
-                    // A side that has no more dabs is over.
-                    self.last = @splat(null);
-                    for (self.last[0..dabs.len], dabs) |*last, *dab| last.* = dab.to;
-                    self.dabs = self.dabs[dabs.len..];
-                    self.tip = 0;
-                    continue;
-                }
-                const along = (@as(f32, @floatFromInt(self.tip / steps.at_place)) + 0.5) / @as(f32, @floatFromInt(steps.places));
+            while (count - first < self.sides * Part.TIPS_OF_SIDE) {
+                if (self.leg == null) self.leg = self.nextLeg() orelse break;
+                const leg = &self.leg.?;
+                const along = (@as(f32, @floatFromInt(leg.tip / leg.at_place)) + 0.5) / @as(f32, @floatFromInt(leg.places));
                 // Both sides together do no more than one.
                 var most: f32 = 0;
                 var is_far = false;
-                for (dabs, part.tips[count..][0..dabs.len], part.dabs[count..][0..dabs.len], 0..) |*dab, *tip, *place, side| {
-                    tip.* = .{
-                        .center = undefined,
-                        .radius = dab.radius,
-                        .amount = steps.amounts[side],
-                        .layer = @abs(self.amount.over(dab.radius, dab.radius)) * @as(f32, if (std.meta.eql(dab.from, dab.to)) TAP / PASSING else 1),
-                        .goes_on = self.tip > 0 or self.isAt(side, dab.from),
-                    };
+                for (0..self.sides) |side| {
+                    const tip = &part.tips[count + side];
+                    // A side with nothing goes with the other one, and does nothing.
+                    const dab = &leg.dabs[if (leg.dabs[side].radius > 0) side else 1 - side];
+                    tip.* = .{ .center = undefined, .radius = dab.radius, .amount = leg.amounts[side], .goes_on = leg.tip > 0 or leg.goes_on[side] };
                     const length = move.lengthOf(dab);
                     for (&tip.center, &tip.way, dab.from, dab.to) |*to, *way, a, b| {
                         to.* = a + (b - a) * along;
                         if (length > 0) way.* = (b - a) / length;
                     }
-                    place.* = .{ .from = tip.center, .to = tip.center, .radius = tip.radius };
+                    part.dabs[count + side] = .{ .from = tip.center, .to = tip.center, .radius = tip.radius };
                     most = @max(most, @abs(tip.amount));
                     const start = &part.tips[side];
                     is_far = is_far or move.lengthOf(&.{ .from = start.center, .to = tip.center, .radius = 0 }) > REACH * start.radius;
                 }
                 if (count > first and sum + most > self.most or is_far) break;
                 sum += most;
-                count += dabs.len;
-                self.tip += 1;
+                count += self.sides;
+                leg.tip += 1;
+                if (leg.tip == leg.places * leg.at_place) self.leg = null;
             }
             if (count == first) break;
             end.* = count;
@@ -194,39 +206,55 @@ pub const Parts = struct {
         return if (count > 0) part else null;
     }
 
-    fn isAt(self: *const Parts, side: usize, point: [3]f32) bool {
-        return if (self.last[side]) |last| std.meta.eql(last, point) else false;
-    }
-
-    /// How many places of a dab the brush acts at, how often at each, and how much it
-    /// does each time on each side. The sides go in step, however long their dabs are.
-    fn stepsOf(self: *const Parts, dabs: []const Dab) struct { places: usize, at_place: usize, amounts: [2]f32 } {
-        var ways: [2]f32 = @splat(0);
-        var places: f32 = 0;
-        for (dabs, ways[0..dabs.len], 0..) |*dab, *way, side| {
-            const length = move.lengthOf(dab);
-            if (length == 0 and self.isAt(side, dab.from) or self.amount.of_radius == 0) continue;
-            way.* = if (length > 0) length else dab.radius * TAP;
-            places = @max(places, @ceil(length / (dab.radius * SPACING)), 1);
+    /// The next way on which the brush does something.
+    fn nextLeg(self: *Parts) ?Leg {
+        while (self.dabs.len > 0) {
+            var leg: Leg = .{ .dabs = undefined };
+            for (self.dabs[0..self.sides], 0..) |*dab, side| {
+                leg.dabs[side] = dab.*;
+                if (dab.radius == 0) continue;
+                leg.goes_on[side] = if (self.last[side]) |last| std.meta.eql(last, dab.from) else false;
+                const length = move.lengthOf(dab);
+                leg.ways[side] = if (length > 0) length else if (leg.goes_on[side]) 0 else dab.radius * TAP;
+            }
+            self.dabs = self.dabs[self.sides..];
+            while (self.dabs.len > 0 and leg.join(self.dabs[0..self.sides])) self.dabs = self.dabs[self.sides..];
+            // A side that has no more dabs is over.
+            self.last = @splat(null);
+            for (self.last[0..self.sides], leg.dabs[0..self.sides]) |*last, *dab| {
+                if (dab.radius > 0) last.* = dab.to;
+            }
+            var places: f32 = 0;
+            for (leg.dabs[0..self.sides], leg.ways[0..self.sides]) |*dab, way| {
+                if (way > 0) places = @max(places, @ceil(move.lengthOf(dab) / (dab.radius * SPACING)), 1);
+            }
+            if (places == 0 or self.amount.of_radius == 0) continue;
+            var most: f32 = 0;
+            for (leg.dabs[0..self.sides], leg.ways[0..self.sides], leg.amounts[0..self.sides]) |*dab, way, *amount| {
+                if (way == 0) continue;
+                amount.* = std.math.clamp(self.amount.over(way, dab.radius) / places / PASSING, -MOST_AT_PLACE, MOST_AT_PLACE);
+                most = @max(most, @abs(amount.*));
+            }
+            const at_place = @max(@ceil(most / self.most), 1);
+            for (&leg.amounts) |*amount| amount.* /= at_place;
+            leg.places = @intFromFloat(places);
+            leg.at_place = @intFromFloat(at_place);
+            return leg;
         }
-        if (places == 0) return .{ .places = 0, .at_place = 1, .amounts = @splat(0) };
-        var amounts: [2]f32 = @splat(0);
-        var most: f32 = 0;
-        for (&amounts, ways, 0..) |*amount, way, side| {
-            if (way == 0) continue;
-            const wanted = self.amount.over(way, dabs[side].radius) / places / PASSING;
-            amount.* = std.math.clamp(wanted, -MOST_AT_PLACE, MOST_AT_PLACE);
-            most = @max(most, @abs(amount.*));
-        }
-        const at_place = @max(@ceil(most / self.most), 1);
-        for (&amounts) |*amount| amount.* /= at_place;
-        return .{ .places = @intFromFloat(places), .at_place = @intFromFloat(at_place), .amounts = amounts };
+        return null;
     }
 };
 
 /// The parts of a clay brush.
 pub fn partsOf(dabs: []const Dab, sides: usize, strength: f32, outside: f32, last: [2]?[3]f32) Parts {
-    return .init(dabs, sides, .{ .of_radius = strength * RISE }, outside, last);
+    // In a hollow a tip does twice as much as on a level surface.
+    return .{ .dabs = dabs, .sides = sides, .amount = .{ .of_radius = strength * RISE }, .most = mostOf(outside) / 2, .last = last };
+}
+
+/// The most that a round may move the surface, in voxels. Those next to it need a distance
+/// after that too, so with a thin band it is less.
+pub fn mostOf(outside: f32) f32 {
+    return @min(MOST, @max(outside - 1, 0.2));
 }
 
 /// How much a tip does at a distance from its middle, of which the square is
@@ -235,21 +263,6 @@ pub fn falloff(comptime n: comptime_int, squared: @Vector(n, f32)) @Vector(n, f3
     const one: @Vector(n, f32) = @splat(1);
     const rest = greater(n, one - squared * squared, @splat(0));
     return rest * rest;
-}
-
-/// How much a stroke does next to its way, of what it does on it. The square of the distance
-/// is given in radii. It is the area under `falloff` along the way.
-fn passing(comptime n: comptime_int, squared: @Vector(n, f32)) @Vector(n, f32) {
-    const Many = @Vector(n, f32);
-    const one: Many = @splat(1);
-    const u = lesser(n, squared, one);
-    const s = one - u;
-    const top = one - u * u;
-    // Of (top - 2ut² - t⁴)², from 0 to the end of the tip.
-    const area = @sqrt(s) * (top * top - s * (top * u * @as(Many, @splat(4.0 / 3.0)) -
-        s * (@as(Many, @splat(4.0 / 5.0)) * u * u - @as(Many, @splat(2.0 / 5.0)) * top +
-            s * (@as(Many, @splat(4.0 / 7.0)) * u + s * @as(Many, @splat(1.0 / 9.0))))));
-    return area / @as(Many, @splat(PASSING / 2.0));
 }
 
 /// The surface around a tip: its mean height over the middle of the tip along
@@ -382,6 +395,7 @@ const Measure = struct {
 pub fn planesOf(tips: []const Tip, sides: usize, facing: *[2]?[3]f32, surface: anytype) [Part.TIPS]?Plane {
     var planes: [Part.TIPS]?Plane = @splat(null);
     for (planes[0..tips.len], tips, 0..) |*plane, *tip, i| {
+        if (tip.amount == 0) continue; // it does nothing
         const last = &facing[i % sides];
         const way = if (tip.goes_on) last.* else null;
         last.* = sumsOf(surface, tip, .direction, way).direction() orelse
@@ -393,7 +407,7 @@ pub fn planesOf(tips: []const Tip, sides: usize, facing: *[2]?[3]f32, surface: a
 
 /// What the two sides of a brush have laid in a stroke, so that they lay one layer where
 /// both come by, be it at the same time or one after the other. It is known at places in
-/// space that are about a quarter of the radius apart, with a smooth curve between them.
+/// space that are about a third of the radius apart, with a smooth curve between them.
 pub const Laid = struct {
     /// The voxels from one place to the next. It is odd, and the places are in the middle
     /// between its multiples, so none is at a voxel. Then a voxel is in the same cell seen
@@ -404,14 +418,12 @@ pub const Laid = struct {
     near: [2]Near = @splat(.{}),
     /// Whether there was anything of both sides at one of them.
     meets: bool = false,
-    layer: f32 = 0,
-    radius: f32 = 0,
 
-    /// For each side how much it lays, and by that the sum of where its tips are, of where
-    /// their ways are the closest to the place, and of which way the surface faces there.
-    const Dose = [2 * OF_SIDE]f32;
-    const Doses = @Vector(2 * OF_SIDE, f32);
-    const OF_SIDE = 10;
+    /// For each side how much it lays, times the way that the surface faces there: what is
+    /// on the other face of something thin is no part of this layer.
+    const Dose = [2 * 3]f32;
+    const Doses = @Vector(2 * 3, f32);
+    const NOTHING: Dose = @splat(0);
     const Brick = [8 * 8 * 8]Dose;
 
     /// A box of places: what there was before a round, and what its tips do.
@@ -482,24 +494,21 @@ pub const Laid = struct {
     /// Adds a round, for voxels that are less than `outside` from the surface. The planes are
     /// those of the tips.
     pub fn add(self: *Laid, gpa: Allocator, tips: []const Tip, planes: anytype, outside: f32) Allocator.Error!void {
-        self.radius = tips[0].radius;
-        const wanted = 2 * @as(i32, @intFromFloat(self.radius / 8)) + 1;
+        const wanted = 2 * @as(i32, @intFromFloat(tips[0].radius / 6)) + 1;
         // A brush that gets much larger or smaller begins again.
         if (wanted > 2 * self.spacing or 2 * wanted < self.spacing) {
             self.clear(gpa);
             self.spacing = wanted;
         }
-        // The curve goes under the top of what a stroke does, the more the further apart the
-        // places are, and a wide layer gets a little higher than a narrow one.
-        const apart = @as(f32, @floatFromInt(self.spacing)) / self.radius;
-        self.layer = 0;
-        for (tips) |*tip| self.layer = @max(self.layer, tip.layer * (1 - 5.0 / 3.0 * apart * apart));
         self.meets = false;
         for (&self.near, 0..) |*near, side| {
             try self.reset(gpa, near, tips, side, outside);
             for (tips, planes, 0..) |*tip, plane, i| if (plane) |found| self.addTip(near, tip, found.up, i % 2);
             for (near.before.items, near.round.items) |before, round| {
-                if (before[0] + round[0] > 0 and before[OF_SIDE] + round[OF_SIDE] > 0) self.meets = true;
+                const all = @as(Doses, before) != @as(Doses, @splat(0));
+                const more = @as(Doses, round) != @as(Doses, @splat(0));
+                const has: [2 * 3]bool = all | more;
+                if ((has[0] or has[1] or has[2]) and (has[3] or has[4] or has[5])) self.meets = true;
             }
         }
         for (&self.near, 0..) |*near, side| try self.keep(gpa, near, side);
@@ -508,14 +517,21 @@ pub const Laid = struct {
     /// Makes the box hold all places around the voxels that the tips of a side reach, with what
     /// there was.
     fn reset(self: *Laid, gpa: Allocator, near: *Near, tips: []const Tip, side: usize, outside: f32) Allocator.Error!void {
+        near.before.clearRetainingCapacity();
+        near.round.clearRetainingCapacity();
         var count: usize = 1;
         for (&near.first, &near.size, 0..) |*first, *size, axis| {
             var least = std.math.inf(f32);
             var most = -std.math.inf(f32);
             var i = side;
             while (i < tips.len) : (i += 2) {
+                if (tips[i].amount == 0) continue;
                 least = @min(least, tips[i].center[axis] - tips[i].radius);
                 most = @max(most, tips[i].center[axis] + tips[i].radius);
+            }
+            if (least > most) {
+                near.size = @splat(0);
+                return; // there is nothing on this side
             }
             // And of all their rows.
             const more: i32 = if (axis == 2) 7 else 0;
@@ -525,7 +541,7 @@ pub const Laid = struct {
         }
         try near.before.resize(gpa, count);
         try near.round.resize(gpa, count);
-        @memset(near.round.items, @splat(0));
+        @memset(near.round.items, NOTHING);
         const row: usize = @intCast(near.size[2]);
         for (0..count / row) |i| self.read(near.before.items[i * row ..][0..row], near.placeOf(i * row));
     }
@@ -537,7 +553,7 @@ pub const Laid = struct {
             const place = [3]i32{ first[0], first[1], first[2] + @as(i32, @intCast(i)) };
             const at = inBrick(place);
             const count = @min(8 - at % 8, to.len - i);
-            if (self.bricks.get(brickOf(place))) |brick| @memcpy(to[i..][0..count], brick[at..][0..count]) else @memset(to[i..][0..count], @splat(0));
+            if (self.bricks.get(brickOf(place))) |brick| @memcpy(to[i..][0..count], brick[at..][0..count]) else @memset(to[i..][0..count], NOTHING);
             i += count;
         }
     }
@@ -558,21 +574,13 @@ pub const Laid = struct {
                 place[2] = low[2];
                 while (place[2] < high[2]) : (place[2] += 1) {
                     var squared: f32 = 0;
-                    var along: f32 = 0;
-                    for (place, tip.center, tip.way) |v, c, way| {
+                    for (place, tip.center) |v, c| {
                         const off = @as(f32, @floatFromInt((2 * v + 1) * self.spacing)) / 2 - c;
                         squared += off * off;
-                        along += off * way;
                     }
                     const much = @abs(tip.amount) * falloff(1, .{squared / (tip.radius * tip.radius)})[0];
                     if (much == 0) continue;
-                    const own = near.round.items[near.indexOf(place)][side * OF_SIDE ..][0..OF_SIDE];
-                    own[0] += much;
-                    for (own[1..4], own[4..7], own[7..10], tip.center, tip.way, up) |*from, *closest, *to_up, c, way, v| {
-                        from.* += much * c;
-                        closest.* += much * (c + along * way);
-                        to_up.* += much * v;
-                    }
+                    for (near.round.items[near.indexOf(place)][side * 3 ..][0..3], up) |*to, v| to.* += much * v;
                 }
             }
         }
@@ -581,16 +589,16 @@ pub const Laid = struct {
     /// Adds what a side did to what there was.
     fn keep(self: *Laid, gpa: Allocator, near: *const Near, side: usize) Allocator.Error!void {
         for (near.round.items, 0..) |*round, i| {
-            const own = round[side * OF_SIDE ..][0..OF_SIDE];
-            if (own[0] == 0) continue;
+            const own = round[side * 3 ..][0..3];
+            if (own[0] == 0 and own[1] == 0 and own[2] == 0) continue;
             const place = near.placeOf(i);
             const entry = try self.bricks.getOrPut(gpa, brickOf(place));
             if (!entry.found_existing) {
                 errdefer self.bricks.removeByPtr(entry.key_ptr);
                 entry.value_ptr.* = try gpa.create(Brick);
-                entry.value_ptr.*.* = @splat(@splat(0));
+                entry.value_ptr.*.* = @splat(NOTHING);
             }
-            for (entry.value_ptr.*[inBrick(place)][side * OF_SIDE ..][0..OF_SIDE], own) |*to, v| to.* += v;
+            for (entry.value_ptr.*[inBrick(place)][side * 3 ..][0..3], own) |*to, v| to.* += v;
         }
     }
 
@@ -602,13 +610,12 @@ pub const Laid = struct {
         return @intCast((place[0] & 7) * 64 + (place[1] & 7) * 8 + (place[2] & 7));
     }
 
-    /// How much of what the tips of the last round would do counts, at voxels that follow
-    /// each other along z. It can be less than nothing, where what a side has laid turns out
-    /// to be the same layer as that of the other. `normal` is the way that the surface faces
-    /// there, and `ups` that of the tips together.
-    pub fn partAt(self: *const Laid, comptime brush: type, comptime n: comptime_int, at: [3]@Vector(n, f32), normal: *const [3]@Vector(n, f32), ups: *const [3]@Vector(n, f32)) @Vector(n, f32) {
+    /// How much of what the tips of the last round would do counts, from 0 to 1, at voxels
+    /// that follow each other along z. `normal` is the way that the surface faces there.
+    pub fn partAt(self: *const Laid, comptime brush: type, comptime n: comptime_int, at: [3]@Vector(n, f32), normal: *const [3]@Vector(n, f32)) @Vector(n, f32) {
         const Many = @Vector(n, f32);
-        if (!self.meets) return @splat(1);
+        const one: Many = @splat(1);
+        if (!self.meets) return one;
         const x: Between = .init(@intFromFloat(at[0][0]), self.spacing);
         const y: Between = .init(@intFromFloat(at[1][0]), self.spacing);
         var zs: [n]Between = undefined;
@@ -617,7 +624,7 @@ pub const Laid = struct {
         const last = zs[n - 1].first + 3;
         const near = for (&self.near) |*near| {
             if (near.has(first, .{ x.first + 3, y.first + 3, last })) break near;
-        } else return @splat(0); // no tip reaches them
+        } else return one; // no tip reaches them
         // What there was and what comes, along z.
         var lines: [2][n + 3]Dose = undefined;
         for (&lines, [2][]const Dose{ near.before.items, near.round.items }) |*line, doses| {
@@ -631,99 +638,50 @@ pub const Laid = struct {
                 to.* = y.at(rows);
             }
         }
-        var before: [2 * OF_SIDE][n]f32 = undefined;
-        var after: [2 * OF_SIDE][n]f32 = undefined;
-        var comes: [2][n]f32 = undefined;
-        for (&zs, 0..) |*z, i| {
-            const k: usize = @intCast(z.first - first[2]);
-            const was = z.at(lines[0][k..][0..4].*);
-            const round = z.at(lines[1][k..][0..4].*);
-            for (&before, &after, was, round) |*a, *b, v, more| {
-                a[i] = v;
-                b[i] = v + more;
+        var much: [2][2]Many = undefined;
+        for (&much, &lines) |*sides, *line| {
+            var doses: [2 * 3][n]f32 = undefined;
+            for (&zs, 0..) |*z, i| {
+                for (&doses, z.at(line[@intCast(z.first - first[2])..][0..4].*)) |*to, v| to[i] = v;
             }
-            for (&comes, 0..) |*much, side| much[i] = round[side * OF_SIDE];
+            for (sides, [2]*const [3][n]f32{ doses[0..3], doses[3..6] }) |*to, dose| {
+                const way: [3]Many = .{ dose[0], dose[1], dose[2] };
+                const length = @sqrt(dot(n, way, way));
+                to.* = length * brush.turned(n, dot(n, way, normal.*) / greater(n, length, @splat(1e-12)));
+            }
         }
-        const none: Many = @splat(0);
-        const one: Many = @splat(1);
-        // What a side has laid on the other face of something thin is next to none of this
-        // layer. It is never nothing, for where only single tips face this way.
-        var counts: [2]Many = undefined;
-        var all = none;
-        for (&counts, comes, 0..) |*much, round, side| {
-            const own = after[side * OF_SIDE ..][0..OF_SIDE];
-            const up = dot(n, normal.*, .{ own[7], own[8], own[9] });
-            much.* = greater(n, brush.turned(n, up / greater(n, own[0], @splat(1e-12))), @splat(1e-3));
-            all += @as(Many, round) * much.*;
-        }
-        const part = (self.together(n, at, ups, &counts, &after) - self.together(n, at, ups, &counts, &before)) / all;
+        const was, const comes = much;
+        const all = comes[0] + comes[1];
+        const grows = together(n, was[0] + comes[0], was[1] + comes[1]) - together(n, was[0], was[1]);
         // Where next to nothing comes there are not enough digits to tell.
-        return @select(f32, all > none, lesser(n, greater(n, part, -one), @splat(2)), none);
+        return @select(f32, all > @as(Many, @splat(1e-6)), lesser(n, greater(n, grows / all, @splat(0)), one), one);
     }
 
-    /// What there is of both sides together at some points. What they lay from the same place
-    /// counts once. What they lay from others adds up, but only to a layer: if both go the
-    /// same way to what one of them would lay there if it went by, and if not to all of it.
-    fn together(self: *const Laid, comptime n: comptime_int, at: [3]@Vector(n, f32), ups: *const [3]@Vector(n, f32), counts: *const [2]@Vector(n, f32), dose: *const [2 * OF_SIDE][n]f32) @Vector(n, f32) {
+    /// What there is of both sides together: about as much as there is of the one that did more.
+    /// It never gets less, and has no bend where both did as much.
+    fn together(comptime n: comptime_int, a: @Vector(n, f32), b: @Vector(n, f32)) @Vector(n, f32) {
         const Many = @Vector(n, f32);
-        const one: Many = @splat(1);
-        const zero: Many = @splat(0);
-        const one_side = dose[0..OF_SIDE];
-        const other_side = dose[OF_SIDE..];
-        const same = self.nextTo(n, ups, one_side[0], other_side[0], one_side[1..4], other_side[1..4]);
-        const same_way = self.nextTo(n, ups, one_side[0], other_side[0], one_side[4..7], other_side[4..7]);
-        var squared = zero;
-        for (at, one_side[4..7], other_side[4..7]) |v, from, other| {
-            const off = (v - (@as(Many, from) + @as(Many, other)) / (@as(Many, one_side[0]) + @as(Many, other_side[0]))) / @as(Many, @splat(self.radius));
-            squared += off * off;
-        }
-        const a = @as(Many, one_side[0]) * counts[0];
-        const b = @as(Many, other_side[0]) * counts[1];
-        const sum = a + b;
-        const least = lesser(n, a, b);
         const most = greater(n, a, b);
-        const layer = @as(Many, @splat(self.layer)) * (one - same_way * (one - passing(n, squared)));
-        const beside = lesser(n, sum, greater(n, most, layer));
-        const part = least / most;
-        const power = part * part * part * part;
-        const as_one = most * (one + power * part) / (one + power);
-        return @select(f32, least > zero, as_one * same + beside * (one - same), sum);
-    }
-
-    /// How close together what two sides did is, from the sums of where it is: 1 if it is at
-    /// the same place, and 0 if it is so far apart that it makes two layers. How high it was
-    /// makes no difference: what comes later is over what the other has laid.
-    fn nextTo(self: *const Laid, comptime n: comptime_int, ups: *const [3]@Vector(n, f32), a: @Vector(n, f32), b: @Vector(n, f32), froms: *const [3][n]f32, others: *const [3][n]f32) @Vector(n, f32) {
-        const Many = @Vector(n, f32);
-        var off: [3]Many = undefined;
-        for (&off, froms, others) |*to, from, other| to.* = @as(Many, from) / a - @as(Many, other) / b;
-        const up = dot(n, off, ups.*);
-        const length = greater(n, dot(n, ups.*, ups.*), @splat(1e-12));
-        const away = greater(n, dot(n, off, off) - up * up / length, @splat(0));
-        const near = greater(n, @as(Many, @splat(1)) - away / @as(Many, @splat(APART * APART * self.radius * self.radius)), @splat(0));
-        return near * near;
+        const part = lesser(n, a, b) / greater(n, most, @splat(1e-12));
+        const squared = part * part;
+        return most * @sqrt(@sqrt(@as(Many, @splat(1)) + squared * squared));
     }
 };
 
-/// How much a pass is to do at voxels after a round, for the tips that have found a surface,
-/// and which way up is there, with any length.
-pub fn reachOf(comptime n: comptime_int, tips: []const Tip, planes: anytype, is_paired: bool, at: [3]@Vector(n, f32), outside: f32) struct { @Vector(n, f32), [3]@Vector(n, f32) } {
+/// How much a pass is to do at voxels after a round, for the tips that have found a surface.
+pub fn shareOf(comptime n: comptime_int, tips: []const Tip, planes: anytype, is_paired: bool, at: [3]@Vector(n, f32), outside: f32) @Vector(n, f32) {
     const Many = @Vector(n, f32);
     const zero: Many = @splat(0);
     // Each side by itself, so that rounding does the same to both.
     var shares: [2]Many = @splat(zero);
-    var ups: [2][3]Many = @splat(@splat(zero));
-    for (tips, planes, 0..) |*tip, found, i| if (found) |plane| {
+    for (tips, planes, 0..) |*tip, plane, i| if (plane != null) {
         // Of all voxels over what moves, also those that have no distance yet.
         var away = zero;
         for (at, tip.center) |v, c| away += (v - @as(Many, @splat(c))) * (v - @as(Many, @splat(c)));
         const near = greater(n, @sqrt(away) - @as(Many, @splat(outside)), zero) / @as(Many, @splat(tip.radius));
-        const own = @abs(@as(Many, @splat(tip.amount))) * falloff(n, near * near);
-        shares[i % 2] += own;
-        for (&ups[i % 2], plane.up) |*to, v| to.* += own * @as(Many, @splat(v));
+        shares[i % 2] += @abs(@as(Many, @splat(tip.amount))) * falloff(n, near * near);
     };
-    const share = move.shareOf(n, if (is_paired) greater(n, shares[0], shares[1]) else shares[0] + shares[1]);
-    return .{ share, .{ ups[0][0] + ups[1][0], ups[0][1] + ups[1][1], ups[0][2] + ups[1][2] } };
+    return move.shareOf(n, if (is_paired) greater(n, shares[0], shares[1]) else shares[0] + shares[1]);
 }
 
 /// Which voxels have a distance. One at the end of the band may be any from there on.
@@ -744,11 +702,11 @@ pub fn moved(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane
     const Many = @Vector(n, f32);
     const one: Many = @splat(1);
     const zero: Many = @splat(0);
-    const share, const up_here = reachOf(n, tips, planes, laid != null, at, outside);
+    const share = shareOf(n, tips, planes, laid != null, at, outside);
     const is_known = isKnown(n, value, outside, inside);
     if (!@reduce(.Or, is_known)) return .{ value, share };
     const normal = normalOf(n, around);
-    const part: Many = if (laid) |both| both.partAt(@This(), n, at, &normal, &up_here) else one;
+    const part: Many = if (laid) |both| both.partAt(@This(), n, at, &normal) else one;
     var sums: [2]Many = @splat(zero);
     for (tips, planes, 0..) |*tip, found, i| {
         const plane = found orelse continue;
@@ -756,13 +714,13 @@ pub fn moved(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane
         const foot = footOf(n, tip, at, value, &normal);
         const up = splat(n, plane.up);
         const over = dot(n, foot, up) - @as(Many, @splat(plane.height / tip.radius));
-        const wanted = one - std.math.sign(amount * part) * over / @as(Many, @splat(LIMIT));
+        const wanted = one - std.math.sign(amount) * over / @as(Many, @splat(LIMIT));
         const level = lesser(n, greater(n, wanted, zero), @splat(2));
         const fade = falloff(n, dot(n, foot, foot));
         sums[i % 2] += amount * level * fade * turned(n, dot(n, normal, up));
     }
     const sum = (sums[0] + sums[1]) * part;
-    const most: Many = @splat(2 * MOST);
+    const most: Many = @splat(MOST);
     const next = value - lesser(n, greater(n, @select(f32, is_known, sum, zero), -most), most);
     return .{ lesser(n, greater(n, next, @splat(inside)), @splat(outside)), share };
 }
@@ -1021,12 +979,69 @@ test "two sides lay one layer, wherever they meet" {
             off = @max(off, @max(try one.heightAt(x, y), try one.heightAt(-x, y)) - height);
             bend = @max(bend, @abs(try both.heightAt(x - 1, y) + try both.heightAt(x + 1, y) - 2 * height));
         };
-        // A wide layer gets a little higher, as it is less high over what is around the tip.
+        // Where both have been it is up to a fifth higher, so that there is no crease.
         const layer = 0.5 * RISE * Wall.RADIUS;
-        try testing.expect(most < 1.2 * layer);
+        try testing.expect(most < 1.25 * layer);
         try testing.expect(off < 0.1 * layer);
-        try testing.expect(bend < 0.35);
+        try testing.expect(bend < 0.2);
     }
+}
+
+test "strokes at an angle across the plane between two sides leave no marks" {
+    // By a hand that goes there and back and presses more and less, with many dabs.
+    for ([_]f32{ 0.12, 0.5 }) |slope| for ([_]f32{ 1, -1 }) |sign| {
+        var bends: [2]f32 = @splat(0);
+        for (&bends, [_]bool{ false, true }) |*bend, pairs| {
+            var wall: Wall = try .init(40);
+            defer wall.deinit();
+            for (0..2) |_| {
+                var last: ?[3]f32 = null;
+                for (0..49) |i| {
+                    const x = @as(f32, @floatFromInt(i)) * 1.5 - 36;
+                    const to = [3]f32{ x, x * slope, try wall.heightAt(x, x * slope) };
+                    if (last) |from| {
+                        var pair: [2]Dab = @splat(.{ .from = from, .to = to, .radius = Wall.RADIUS });
+                        pair[1].from[0] = -from[0];
+                        pair[1].to[0] = -to[0];
+                        const strength = sign * (0.4 + 0.2 * @sin(@as(f32, @floatFromInt(i)) * 0.8));
+                        try wall.model.stroke(.{ .kind = .clay, .strength = strength, .pairs = pairs }, pair[0..if (pairs) 2 else 1]);
+                    }
+                    last = to;
+                }
+                wall.model.endStroke();
+            }
+            for (0..41) |a| for (0..9) |b| {
+                const x = @as(f32, @floatFromInt(a)) - 20;
+                const y = x * slope + @as(f32, @floatFromInt(b)) - 4;
+                const height = try wall.heightAt(x, y);
+                bend.* = @max(bend.*, @abs(try wall.heightAt(x - 1, y) + try wall.heightAt(x + 1, y) - 2 * height));
+                bend.* = @max(bend.*, @abs(try wall.heightAt(x, y - 1) + try wall.heightAt(x, y + 1) - 2 * height));
+            };
+        }
+        try testing.expect(bends[1] < bends[0] + 0.05);
+    };
+}
+
+test "a brush acts at one place in a quarter of its radius, however many dabs that is" {
+    var dabs: [2 * 100]Dab = undefined;
+    for (&dabs, 0..) |*dab, i| {
+        const x: f32 = @floatFromInt(i / 2);
+        dab.* = .{ .from = .{ x, 0, 0 }, .to = .{ x + 1, 0, 0 }, .radius = 100 };
+        // Nothing on the other side for the first half.
+        if (i % 2 == 1) dab.* = if (i < 100) .{ .from = @splat(0), .to = @splat(0), .radius = 0 } else .{ .from = .{ -x, 0, 0 }, .to = .{ -x - 1, 0, 0 }, .radius = 100 };
+    }
+    var parts = partsOf(&dabs, 2, 0.05, 3, @splat(null));
+    var count: usize = 0;
+    var sums: [2]f32 = @splat(0);
+    while (parts.next()) |*part| for (part.tips[0..part.places().len], 0..) |*tip, i| {
+        count += 1;
+        sums[i % 2] += tip.amount;
+    };
+    try testing.expectEqual(2 * 4, count);
+    // All of the way counts.
+    try testing.expectApproxEqAbs(0.05 * RISE * 100 / PASSING, sums[0], 1e-4);
+    try testing.expectApproxEqAbs(sums[0] / 2, sums[1], 1e-4);
+    try testing.expectEqual([2]?[3]f32{ .{ 100, 0, 0 }, .{ -100, 0, 0 } }, parts.last);
 }
 
 test "each face of something thin between two sides gets a whole layer" {

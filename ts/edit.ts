@@ -56,8 +56,7 @@ export interface Brush {
    * one dab for the first side, then one for the second. Where both reach, a brush
    * does about as much as on one side, with no crease between them, and one for clay
    * or that flattens also where one side comes by later in the stroke than the other.
-   * If there is nothing on one side, give the dab of the other one twice: that does
-   * as much as once.
+   * If there is nothing on one side, give it a dab with a radius of 0.
    */
   pairs?: boolean;
 }

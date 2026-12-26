@@ -200,10 +200,10 @@ typedef struct {
      * time: one dab for the first side, then one for the second. Where both reach, a
      * brush does about as much as on one side, with no crease between them, and one
      * for clay or that flattens also where one side comes by later in the stroke than
-     * the other. If there is nothing on one side, give the dab of the other one twice:
-     * that does as much as once. If the solid is the same on both sides of the plane
-     * x = 0 and the dabs are too, so is what comes out, but for a smooth brush with a
-     * radius over 12, which can be a fraction of a voxel off. */
+     * the other. If there is nothing on one side, give it a dab with a radius of 0. If
+     * the solid is the same on both sides of the plane x = 0 and the dabs are too, so is
+     * what comes out, but for a smooth brush with a radius over 12: next to small detail
+     * that can be up to a voxel off after a stroke, and more after some. */
     uint32_t pairs;
 } picovdb_brush;
 

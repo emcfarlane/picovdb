@@ -103,8 +103,8 @@ pub const Brush = struct {
     /// If the dabs come in pairs: every other one is for a second side, where the brush
     /// is at the same time. Where both reach, a brush does about as much as on one side, and
     /// no more. One for clay or that flattens does so too where one side comes by later in the
-    /// stroke than the other. A pair of the same dabs does as much as one of them. For all but
-    /// those and the move brush the dabs of a call are one shape anyway.
+    /// stroke than the other. A dab without a radius is for a side with nothing on it. For all
+    /// but those and the move brush the dabs of a call are one shape anyway.
     pairs: bool = false,
 
     /// A smooth brush melts what is narrower than half its radius. A move brush takes
@@ -313,18 +313,23 @@ pub const Model = struct {
     /// strokes until endStroke are one step to undo. After an error the model
     /// is as it was before the call, but a brush of clay or one that flattens may
     /// have gone a part of its way.
-    pub fn stroke(self: *Model, with: Brush, dabs: []const Dab) (Error || error{ BadDab, BadBrush })!void {
-        for (dabs) |*dab| if (!dab.isValid()) return error.BadDab;
+    pub fn stroke(self: *Model, with: Brush, given: []const Dab) (Error || error{ BadDab, BadBrush })!void {
         var brush = with;
         if (brush.color[3] == 0 or brush.keepsPaint()) brush.color = @splat(0); // bare
         if (!brush.isValid()) return error.BadBrush;
         const sides = brush.sides();
-        if (dabs.len % sides != 0) return error.BadDab;
-        if (brush.kind == .clay or brush.kind == .flatten) for (dabs) |*dab| if (!(move.lengthOf(dab) <= clay.FURTHEST * dab.radius)) return error.BadDab;
+        if (given.len % sides != 0) return error.BadDab;
+        const has_tips = brush.kind == .clay or brush.kind == .flatten;
+        for (given, 0..) |*dab, i| {
+            if (sides == 2 and dab.radius == 0 and given[i ^ 1].radius > 0) continue; // nothing on this side
+            if (!dab.isValid()) return error.BadDab;
+            if (has_tips and !(move.lengthOf(dab) <= clay.FURTHEST * dab.radius)) return error.BadDab;
+        }
         if (brush.kind != .move or self.path.isOver(sides)) self.endPath();
         errdefer self.endPath();
         defer self.edit.clear();
         errdefer self.abandon();
+        const dabs = if (sides == 1 or has_tips) given else try self.edit.withBothSides(self.gpa, given);
         switch (self.format()) {
             _ => unreachable,
             inline else => |f| switch (brush.kind) {
@@ -1087,6 +1092,8 @@ pub const Model = struct {
     const Edit = struct {
         regions: std.AutoArrayHashMapUnmanaged([3]i32, Region) = .empty,
         leaves: std.ArrayList(NewLeaf) = .empty,
+        /// Pairs of dabs that all have something on both sides.
+        pairs: std.ArrayList(Dab) = .empty,
         /// Dabs near to a region or a leaf.
         near: std.ArrayList(Dab) = .empty,
         /// Regions without a lower node.
@@ -1119,6 +1126,16 @@ pub const Model = struct {
             if (@max(self.area.leaves.capacity, self.sources.capacity) < 2048) return;
             self.deinit(gpa);
             self.* = .{};
+        }
+
+        /// Has a side with nothing do what the other one does, for a brush that then does as
+        /// much as with that alone.
+        fn withBothSides(self: *Edit, gpa: Allocator, dabs: []const Dab) Allocator.Error![]const Dab {
+            try self.pairs.appendSlice(gpa, dabs);
+            for (self.pairs.items, 0..) |*dab, i| if (dab.radius == 0) {
+                dab.* = dabs[i ^ 1];
+            };
+            return self.pairs.items;
         }
 
         /// Marks the leaves at most so many from this one.
@@ -3525,7 +3542,12 @@ const Slow = struct {
         var facing: [2]?[3]f32 = @splat(null);
         var parts = switch (brush.kind) {
             inline .clay, .flatten => |kind| TipBrush(kind).partsOf(dabs, brush.sides(), brush.strength, grid.outside, way.tip_ends),
-            else => return self.strokeWith(grid, brush, dabs, fill, null),
+            else => {
+                // A side with nothing does what the other one does.
+                var both: [3]Dab = undefined;
+                for (dabs, both[0..dabs.len], 0..) |dab, *to, i| to.* = if (dab.radius > 0) dab else dabs[i ^ 1];
+                return self.strokeWith(grid, brush, both[0..dabs.len], fill, null);
+            },
         };
         while (parts.next()) |*part| try self.strokeWith(grid, brush, part.places(), fill, .{ .part = part, .facing = &facing, .laid = &way.laid });
         way.tip_ends = parts.last;
@@ -4544,6 +4566,7 @@ fn testEdits(format: Format, seed: u64) !void {
                     for (end, middle) |v, m| is_inside = is_inside and @abs(v - @as(f32, @floatFromInt(m))) <= Slow.SIDE / 2 - 5 - dab.radius;
                     if (is_inside) dab.from = end;
                 };
+                if (brush.pairs and random.uintLessThan(u32, 4) == 0) dabs[random.uintLessThan(usize, 2)].radius = 0;
                 random.bytes(&fill);
                 if (has_channel) _ = try model.channel("rough", .u8, 2, &fill);
                 const next: Slow = .{ .voxels = try gpa.dupe(Slow.Voxel, before.voxels), .middle = middle, .way = &way };
@@ -4659,27 +4682,27 @@ test "what is the same on both sides of a plane stays so with a pair of dabs" {
         };
         try testing.expect(count > 1000);
     };
-    // The same dab for both sides does as much as one.
+    // With nothing on a side it is as with the other one alone.
     var once: Model = try model.copy();
     defer once.deinit();
     var twice: Model = try model.copy();
     defer twice.deinit();
-    for ([_]Brush.Kind{ .smooth, .move, .clay, .flatten }) |kind| {
+    const none: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 0 };
+    for ([_]Brush.Kind{ .add, .smooth, .move, .clay, .flatten, .carve }) |kind| {
         const dabs = [_]Dab{ .{ .from = .{ 5, 3, 40 }, .to = .{ 7, 9, 41 }, .radius = 15 }, .{ .from = .{ 7, 9, 41 }, .to = .{ 8, 20, 42 }, .radius = 15 } };
         try once.stroke(.{ .kind = kind }, &dabs);
-        try twice.stroke(.{ .kind = kind, .pairs = true }, &.{ dabs[0], dabs[0], dabs[1], dabs[1] });
+        try twice.stroke(.{ .kind = kind, .pairs = true }, if (kind == .clay) &.{ none, dabs[0], none, dabs[1] } else &.{ dabs[0], none, dabs[1], none });
         var a: picovdb.Accessor = .init(&once.file, once.grid());
         var b: picovdb.Accessor = .init(&twice.file, twice.grid());
         for (0..50) |x| for (0..60) |y| for (0..40) |z| {
             const at = [3]i32{ @as(i32, @intCast(x)) - 15, @as(i32, @intCast(y)) - 20, @as(i32, @intCast(z)) + 20 };
-            // A brush of tips is not the same to the last bit, as what both sides have done is
-            // only known at some places.
-            try testing.expectApproxEqAbs(a.getValue(at), b.getValue(at), @as(f32, if (kind == .clay or kind == .flatten) 0.001 else 0));
+            try testing.expectEqual(a.getValue(at), b.getValue(at));
         };
     }
-    // A side can't be left out.
+    // One of them has to have something, and a side can't be left out.
     const dab: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 5 };
-    try testing.expectError(error.BadDab, model.stroke(.{ .kind = .clay, .pairs = true }, &.{dab}));
+    for ([_][]const Dab{ &.{dab}, &.{ none, none } }) |dabs| try testing.expectError(error.BadDab, model.stroke(.{ .kind = .clay, .pairs = true }, dabs));
+    try testing.expectError(error.BadDab, model.stroke(.{ .kind = .clay }, &.{ dab, none }));
 }
 
 /// Near the corner of eight upper nodes.
