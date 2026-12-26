@@ -51,6 +51,15 @@ export interface Brush {
    * is how soon it gets there, from 0 to 1. The default is 1.
    */
   strength?: number;
+  /**
+   * If the dabs come in pairs, for a brush that is on two sides at the same time:
+   * one dab for the first side, then one for the second. Where both reach, a brush
+   * does about as much as on one side, with no crease between them, and one for clay
+   * or that flattens also where one side comes by later in the stroke than the other.
+   * If there is nothing on one side, give the dab of the other one twice: that does
+   * as much as once.
+   */
+  pairs?: boolean;
 }
 
 /** A ball, or one moved from one point to another, in voxels. */
@@ -324,7 +333,7 @@ export class Model {
   stroke(brush: Brush, dabs: Dab[]): void {
     using memory = new Staged(this.ex);
     const strength = new Uint8Array(new Float32Array([brush.strength ?? 1]).buffer);
-    const brushPtr = memory.bytes(new Uint8Array([BRUSHES.indexOf(brush.kind), 0, 0, 0, ...toBytes(brush.color), ...strength]));
+    const brushPtr = memory.bytes(new Uint8Array([BRUSHES.indexOf(brush.kind), 0, 0, 0, ...toBytes(brush.color), ...strength, brush.pairs ? 1 : 0, 0, 0, 0]));
     const dabsPtr = memory.floats(dabs.flatMap(({ from, to, radius }) => [...from, ...(to ?? from), radius]));
     check(this.ex, 'stroke', this.ex.picovdb_stroke(this.ptr, brushPtr, dabsPtr, dabs.length));
   }

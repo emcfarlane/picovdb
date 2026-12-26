@@ -100,6 +100,12 @@ pub const Brush = struct {
     /// to -1. For one that flattens it is how soon the surface gets there, from 0 to
     /// 1. All four keep the paint, and have no use for a color.
     strength: f32 = 1,
+    /// If the dabs come in pairs: every other one is for a second side, where the brush
+    /// is at the same time. Where both reach, a brush does about as much as on one side, and
+    /// no more. One for clay or that flattens does so too where one side comes by later in the
+    /// stroke than the other. A pair of the same dabs does as much as one of them. For all but
+    /// those and the move brush the dabs of a call are one shape anyway.
+    pairs: bool = false,
 
     /// A smooth brush melts what is narrower than half its radius. A move brush takes
     /// the surface along from one end of a dab to the other, one dab after the
@@ -113,6 +119,10 @@ pub const Brush = struct {
             .add, .carve, .paint => false,
             .smooth, .move, .clay, .flatten => true,
         };
+    }
+
+    fn sides(self: *const Brush) usize {
+        return if (self.pairs) 2 else 1;
     }
 
     fn isValid(self: *const Brush) bool {
@@ -216,8 +226,10 @@ pub const Model = struct {
     /// before the path.
     path: move.Path = .{},
     past: Area = .{},
-    /// Where the last tip of a clay brush, or one that flattens, was in this stroke.
-    tip_end: ?[3]f32 = null,
+    /// Where the last tip of a clay brush, or one that flattens, was in this stroke, on each
+    /// side, and what both sides have laid.
+    tip_ends: [2]?[3]f32 = @splat(null),
+    laid: clay.Laid = .{},
     /// Bytes that only the steps need, and how many they may.
     kept: usize = 0,
     undo_limit: usize = UNDO_LIMIT,
@@ -286,6 +298,7 @@ pub const Model = struct {
         for (self.steps.items) |*step| step.deinit(gpa);
         self.steps.deinit(gpa);
         self.path.deinit(gpa);
+        self.laid.deinit(gpa);
         self.past.deinit(gpa);
         self.edit.deinit(gpa);
         self.* = undefined;
@@ -305,8 +318,10 @@ pub const Model = struct {
         var brush = with;
         if (brush.color[3] == 0 or brush.keepsPaint()) brush.color = @splat(0); // bare
         if (!brush.isValid()) return error.BadBrush;
+        const sides = brush.sides();
+        if (dabs.len % sides != 0) return error.BadDab;
         if (brush.kind == .clay or brush.kind == .flatten) for (dabs) |*dab| if (!(move.lengthOf(dab) <= clay.FURTHEST * dab.radius)) return error.BadDab;
-        if (brush.kind != .move or self.path.isLong()) self.endPath();
+        if (brush.kind != .move or self.path.isOver(sides)) self.endPath();
         errdefer self.endPath();
         defer self.edit.clear();
         errdefer self.abandon();
@@ -323,23 +338,25 @@ pub const Model = struct {
                 },
                 inline .clay, .flatten => |kind| {
                     const tips = TipBrush(kind);
-                    var facing: ?[3]f32 = null;
-                    var parts = tips.partsOf(dabs, brush.strength, self.band(), self.tip_end);
+                    var facing: [2]?[3]f32 = @splat(null);
+                    var parts = tips.partsOf(dabs, sides, brush.strength, self.band(), self.tip_ends);
                     while (parts.next()) |*part| {
                         const places = part.places();
-                        try self.changeSurface(f, places, Tipping(tips){ .part = part, .facing = &facing });
+                        errdefer self.laid.clear(self.gpa);
+                        try self.changeSurface(f, places, Tipping(tips){ .model = self, .part = part, .facing = &facing });
                         try self.resurface(f, brush, places, null);
                         try self.commit(true);
                         self.edit.clear();
                     }
-                    self.tip_end = parts.last;
+                    self.tip_ends = parts.last;
                 },
                 .move => {
                     if (self.path.legs.items.len == 0) self.splitStroke();
                     var length: f32 = 0;
-                    for (dabs) |*dab| {
-                        if (!try self.path.add(self.gpa, dab, brush.strength)) return error.BadDab;
-                        length += move.lengthOf(dab);
+                    for (0..dabs.len / sides) |i| {
+                        const step = dabs[i * sides ..][0..sides];
+                        if (!try self.path.add(self.gpa, step, brush.strength)) return error.BadDab;
+                        length += move.furthest(step);
                     }
                     if (length == 0 or brush.strength == 0) return;
                     try self.moveSurface(f, dabs, length);
@@ -500,7 +517,8 @@ pub const Model = struct {
         const is_open = self.in_stroke or self.splits;
         self.endPath();
         self.endStep();
-        self.tip_end = null;
+        self.tip_ends = @splat(null);
+        self.laid.clear(self.gpa);
         self.splits = false;
         self.edit.release(self.gpa);
         if (self.past.leaves.capacity >= 2048) self.past.clearAndFree(self.gpa);
@@ -1371,8 +1389,9 @@ pub const Model = struct {
     /// And a brush that goes in rounds of tips.
     fn Tipping(comptime tips: type) type {
         return struct {
+            model: *Model,
             part: *const clay.Part,
-            facing: *?[3]f32,
+            facing: *[2]?[3]f32,
 
             const SPREAD: comptime_int = @ceil(clay.FURTHEST_IN_PART + smooth.REACH);
 
@@ -1381,7 +1400,7 @@ pub const Model = struct {
             }
 
             fn apply(self: @This(), area: *Area, jobs: Jobs, outside: f32, inside: f32) Allocator.Error!void {
-                clay.apply(tips, area, jobs, self.part, self.facing, outside, inside);
+                try clay.apply(tips, self.model.gpa, area, jobs, self.part, self.facing, &self.model.laid, outside, inside);
             }
         };
     }
@@ -3327,10 +3346,12 @@ const Slow = struct {
         path: move.Path = .{},
         before: []Voxel = &.{},
         middle: [3]i32 = undefined,
-        tip_end: ?[3]f32 = null,
+        tip_ends: [2]?[3]f32 = @splat(null),
+        laid: clay.Laid = .{},
 
         fn deinit(self: *Way) void {
             self.path.deinit(testing.allocator);
+            self.laid.deinit(testing.allocator);
             testing.allocator.free(self.before);
         }
 
@@ -3491,28 +3512,32 @@ const Slow = struct {
     }
 
     fn stroke(self: Slow, grid: *const picovdb.Grid, brush: Brush, dabs: []const Dab, fill: [2]u8) !void {
-        const last = if (self.way) |way| way.tip_end else null;
-        var facing: ?[3]f32 = null;
+        var once: Way = .{};
+        defer once.deinit();
+        const way = self.way orelse &once;
+        var facing: [2]?[3]f32 = @splat(null);
         var parts = switch (brush.kind) {
-            inline .clay, .flatten => |kind| TipBrush(kind).partsOf(dabs, brush.strength, grid.outside, last),
-            else => return self.strokeWith(grid, brush, dabs, fill, null, undefined),
+            inline .clay, .flatten => |kind| TipBrush(kind).partsOf(dabs, brush.sides(), brush.strength, grid.outside, way.tip_ends),
+            else => return self.strokeWith(grid, brush, dabs, fill, null),
         };
-        while (parts.next()) |*part| try self.strokeWith(grid, brush, part.places(), fill, part, &facing);
-        if (self.way) |way| way.tip_end = parts.last;
+        while (parts.next()) |*part| try self.strokeWith(grid, brush, part.places(), fill, .{ .part = part, .facing = &facing, .laid = &way.laid });
+        way.tip_ends = parts.last;
     }
 
-    fn strokeWith(self: Slow, grid: *const picovdb.Grid, brush: Brush, dabs: []const Dab, fill: [2]u8, part: ?*const clay.Part, facing: *?[3]f32) !void {
+    const Tipping = struct { part: *const clay.Part, facing: *[2]?[3]f32, laid: *clay.Laid };
+
+    fn strokeWith(self: Slow, grid: *const picovdb.Grid, brush: Brush, dabs: []const Dab, fill: [2]u8, tipping: ?Tipping) !void {
         const before = try testing.allocator.dupe(Voxel, self.voxels);
         defer testing.allocator.free(before);
         const smoothed = try testing.allocator.alloc(f32, self.voxels.len);
         defer testing.allocator.free(smoothed);
         if (brush.kind == .smooth) try self.smoothInto(grid, brush.strength, dabs, smoothed);
         switch (brush.kind) {
-            inline .clay, .flatten => |kind| try self.tipsInto(TipBrush(kind), grid, part.?, facing, smoothed),
+            inline .clay, .flatten => |kind| try self.tipsInto(TipBrush(kind), grid, tipping.?, smoothed),
             else => {},
         }
         if (brush.kind == .move) {
-            if (!try self.moveInto(grid, brush.strength, dabs, smoothed)) return;
+            if (!try self.moveInto(grid, &brush, dabs, smoothed)) return;
         } else if (self.way) |way| way.path.clear();
         if (brush.kind != .paint) {
             for (self.voxels, 0..) |*voxel, n| {
@@ -4053,8 +4078,9 @@ const Slow = struct {
     };
 
     /// The values that a part of a brush of tips gives all voxels.
-    fn tipsInto(self: Slow, comptime brush: type, grid: *const picovdb.Grid, part: *const clay.Part, facing: *?[3]f32, out: []f32) !void {
+    fn tipsInto(self: Slow, comptime brush: type, grid: *const picovdb.Grid, with: Tipping, out: []f32) !void {
         const gpa = testing.allocator;
+        const part = with.part;
         const values = try gpa.alloc(f32, out.len);
         defer gpa.free(values);
         const shares = try gpa.alloc(f32, out.len);
@@ -4063,11 +4089,12 @@ const Slow = struct {
         for (0..part.count) |i| {
             const tips = part.round(i);
             @memcpy(values, out);
-            const planes = brush.planesOf(tips, facing, Surface{ .slow = self, .values = values, .grid = grid });
+            const planes = brush.planesOf(tips, part.sides, with.facing, Surface{ .slow = self, .values = values, .grid = grid });
+            if (part.sides == 2) try with.laid.add(gpa, tips, grid.outside);
             for (values, out, shares, 0..) |value, *to, *share, n| {
                 if (isAtEnd(n)) continue;
                 const under: Under = .{ .values = values, .n = n, .outside = grid.outside, .inside = grid.inside };
-                const next, const own = brush.moved(1, tips, planes[0..tips.len], pointOf(self.position(n)), @splat(value), &around(values, n), under, grid.outside, grid.inside);
+                const next, const own = brush.moved(1, tips, planes[0..tips.len], if (part.sides == 2) with.laid else null, pointOf(self.position(n)), @splat(value), &around(values, n), under, grid.outside, grid.inside);
                 to.* = next[0];
                 share.* = own[0];
             }
@@ -4081,10 +4108,11 @@ const Slow = struct {
     }
 
     /// The values that a move brush gives all voxels. Returns false if it goes nowhere.
-    fn moveInto(self: Slow, grid: *const picovdb.Grid, strength: f32, dabs: []const Dab, out: []f32) !bool {
+    fn moveInto(self: Slow, grid: *const picovdb.Grid, brush: *const Brush, dabs: []const Dab, out: []f32) !bool {
         const gpa = testing.allocator;
         const way = self.way.?;
-        if (way.path.isLong()) way.path.clear();
+        const sides = brush.sides();
+        if (way.path.isOver(sides)) way.path.clear();
         if (way.path.legs.items.len == 0) {
             gpa.free(way.before);
             way.before = &.{};
@@ -4092,11 +4120,12 @@ const Slow = struct {
             way.middle = self.middle;
         }
         var length: f32 = 0;
-        for (dabs) |*dab| {
-            try testing.expect(try way.path.add(gpa, dab, strength));
-            length += move.lengthOf(dab);
+        for (0..dabs.len / sides) |i| {
+            const step = dabs[i * sides ..][0..sides];
+            try testing.expect(try way.path.add(gpa, step, brush.strength));
+            length += move.furthest(step);
         }
-        if (length == 0 or strength == 0) return false;
+        if (length == 0 or brush.strength == 0) return false;
 
         // Only leaves that are close to one with a surface change.
         var has_leaf: [LEAVES][LEAVES][LEAVES][2]bool = @splat(@splat(@splat(@splat(false))));
@@ -4471,7 +4500,8 @@ fn testEdits(format: Format, seed: u64) !void {
         const action = random.uintLessThan(u32, 13);
         if (action < 3) {
             way.path.clear();
-            way.tip_end = null;
+            way.tip_ends = @splat(null);
+            way.laid.clear(testing.allocator);
         }
         switch (action) {
             0 => {
@@ -4499,12 +4529,13 @@ fn testEdits(format: Format, seed: u64) !void {
                 var brush = randomBrush(random);
                 if (states.items.len == 1) brush.kind = .add; // nothing else does anything yet
                 const dabs = randomDabs(random, middle, &dabs_buffer);
-                // Some go on from the last tip.
-                if (way.tip_end) |end| {
+                brush.pairs = dabs.len == 2 and random.boolean();
+                // Some go on from the last tip, on both sides or on one.
+                for (way.tip_ends[0..brush.sides()], dabs[0..brush.sides()]) |last, *dab| if (last) |end| {
                     var is_inside = random.boolean();
-                    for (end, middle) |v, m| is_inside = is_inside and @abs(v - @as(f32, @floatFromInt(m))) <= Slow.SIDE / 2 - 5 - dabs[0].radius;
-                    if (is_inside) dabs[0].from = end;
-                }
+                    for (end, middle) |v, m| is_inside = is_inside and @abs(v - @as(f32, @floatFromInt(m))) <= Slow.SIDE / 2 - 5 - dab.radius;
+                    if (is_inside) dab.from = end;
+                };
                 random.bytes(&fill);
                 if (has_channel) _ = try model.channel("rough", .u8, 2, &fill);
                 const next: Slow = .{ .voxels = try gpa.dupe(Slow.Voxel, before.voxels), .middle = middle, .way = &way };
@@ -4581,6 +4612,66 @@ test "edits of f16 values match the same edits one voxel at a time" {
 
 test "edits of f32 values match the same edits one voxel at a time" {
     for (12..16) |seed| try testEdits(.f32, seed);
+}
+
+test "what is the same on both sides of a plane stays so with a pair of dabs" {
+    const Brushed = struct { kind: Brush.Kind, strength: f32, radius: f32 };
+    var prng: std.Random.DefaultPrng = .init(9);
+    const random = prng.random();
+    var model: Model = try .create(testing.allocator, .u16, 3);
+    defer model.deinit();
+    try model.combineShape(&.sphere(@splat(0), 40), @splat(0), .@"union", 0);
+    for ([_]Brushed{
+        .{ .kind = .clay, .strength = 0.6, .radius = 14 },
+        .{ .kind = .smooth, .strength = 0.7, .radius = 10 },
+        .{ .kind = .move, .strength = 1, .radius = 18 },
+        .{ .kind = .clay, .strength = -0.6, .radius = 9 },
+        .{ .kind = .flatten, .strength = 0.5, .radius = 14 },
+        .{ .kind = .smooth, .strength = 1, .radius = 12 },
+    }) |brushed| for ([_][2]f32{ .{ 25, 28 }, .{ 5, 6 }, .{ -12, 12 }, .{ 0, 0 } }) |x| {
+        var dab: Dab = .{ .from = undefined, .to = .{ x[0], -6, 38 }, .radius = brushed.radius };
+        for (1..9) |i| {
+            dab.from = dab.to;
+            dab.to = .{ x[0] + (x[1] - x[0]) * @as(f32, @floatFromInt(i)) / 8, dab.to[1] + 2 * random.float(f32), dab.to[2] + random.float(f32) - 0.3 };
+            var other = dab;
+            other.from[0] = -dab.from[0];
+            other.to[0] = -dab.to[0];
+            try model.stroke(.{ .kind = brushed.kind, .strength = brushed.strength, .pairs = true }, &.{ dab, other });
+        }
+        model.endStroke();
+        var here: picovdb.Accessor = .init(&model.file, model.grid());
+        var there: picovdb.Accessor = .init(&model.file, model.grid());
+        var count: usize = 0;
+        var at: [3]i32 = undefined;
+        for (0..60) |a| for (0..100) |b| for (0..60) |c| {
+            at = .{ @intCast(a), @as(i32, @intCast(b)) - 50, @as(i32, @intCast(c)) + 10 };
+            const value = here.getValue(at);
+            count += @intFromBool(@abs(value) < 3);
+            try testing.expectEqual(value, there.getValue(.{ -at[0], at[1], at[2] }));
+        };
+        try testing.expect(count > 1000);
+    };
+    // The same dab for both sides does as much as one.
+    var once: Model = try model.copy();
+    defer once.deinit();
+    var twice: Model = try model.copy();
+    defer twice.deinit();
+    for ([_]Brush.Kind{ .smooth, .move, .clay, .flatten }) |kind| {
+        const dabs = [_]Dab{ .{ .from = .{ 5, 3, 40 }, .to = .{ 7, 9, 41 }, .radius = 15 }, .{ .from = .{ 7, 9, 41 }, .to = .{ 8, 20, 42 }, .radius = 15 } };
+        try once.stroke(.{ .kind = kind }, &dabs);
+        try twice.stroke(.{ .kind = kind, .pairs = true }, &.{ dabs[0], dabs[0], dabs[1], dabs[1] });
+        var a: picovdb.Accessor = .init(&once.file, once.grid());
+        var b: picovdb.Accessor = .init(&twice.file, twice.grid());
+        for (0..50) |x| for (0..60) |y| for (0..40) |z| {
+            const at = [3]i32{ @as(i32, @intCast(x)) - 15, @as(i32, @intCast(y)) - 20, @as(i32, @intCast(z)) + 20 };
+            // A brush of tips is not the same to the last bit, as what both sides have done is
+            // only known at some places.
+            try testing.expectApproxEqAbs(a.getValue(at), b.getValue(at), @as(f32, if (kind == .clay or kind == .flatten) 0.001 else 0));
+        };
+    }
+    // A side can't be left out.
+    const dab: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 5 };
+    try testing.expectError(error.BadDab, model.stroke(.{ .kind = .clay, .pairs = true }, &.{dab}));
 }
 
 /// Near the corner of eight upper nodes.

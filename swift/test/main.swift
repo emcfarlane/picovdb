@@ -73,6 +73,12 @@ for kind in [PicoVDB.Brush.Kind.move, .smooth, .clay, .flatten, .move] {
 }
 for array in 0 ... pigment { expect(threaded.bytes(of: array)!.elementsEqual(alone.bytes(of: array)!), "threads change array \(array)") }
 
+// A brush on two sides does as much as one where both are the same.
+let dab = PicoVDB.Dab(from: [24, 26, -3], to: [30, 24, -4], radius: 14)
+try threaded.stroke(.init(.clay, strength: 0.5, pairs: true), [dab, dab])
+try alone.stroke(.init(.clay, strength: 0.5), [dab])
+expect(threaded.bytes(of: 5)!.elementsEqual(alone.bytes(of: 5)!), "a pair of the same dabs")
+
 // Whole models.
 let peg = try PicoVDB.Model()
 let red = SIMD4<UInt8>(200, 30, 10, 255)
@@ -167,6 +173,7 @@ follow()
 expectError(-9, "no such grid") { _ = try PicoVDB.Model(opening: file, name: "leg") }
 expectError(-8, "no file") { _ = try PicoVDB.Model(opening: Data()) }
 expectError(-5, "a bad dab") { try body.stroke(.init(.add), [.init(from: .zero, radius: .nan)]) }
+expectError(-5, "half a pair") { try body.stroke(.init(.clay, pairs: true), [.init(from: .zero, radius: 9)]) }
 expectError(-5, "a bad fill") { _ = try body.channel("gloss", .u8, components: 2, fill: [1]) }
 expectError(-5, "a bad offset") { try peg.offset(.nan) }
 expectError(-6, "an offset that is too large") { try peg.offset(1e9) }

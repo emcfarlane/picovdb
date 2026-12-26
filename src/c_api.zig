@@ -23,7 +23,7 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 /// For savers and imports. They take and give back many large blocks. The malloc
 /// of macOS keeps those, so a program would grow by 50 MB with each save of a
@@ -115,10 +115,11 @@ pub const Brush = extern struct {
     kind: u32,
     color: picovdb.Color,
     strength: f32,
+    pairs: u32 = 0,
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Brush) == 12);
+    std.debug.assert(@sizeOf(Brush) == 16);
     std.debug.assert(@sizeOf(picovdb.model.Dab) == 28);
     std.debug.assert(@sizeOf(picovdb.ray.Hit) == 32);
     std.debug.assert(@sizeOf(picovdb.Placement) == 32);
@@ -431,7 +432,7 @@ export fn picovdb_saver_write(saver: *picovdb.Saver, out: *?[*]const u8, out_len
 export fn picovdb_stroke(model: *picovdb.Model, brush: *const Brush, dabs: [*]const picovdb.model.Dab, count: u32) i32 {
     if (model.fills_open > 0) return ERROR_IN_USE;
     const kind = std.enums.fromInt(picovdb.model.Brush.Kind, brush.kind) orelse return ERROR_BAD_OPTIONS;
-    model.stroke(.{ .kind = kind, .color = brush.color, .strength = brush.strength }, dabs[0..count]) catch |err| return mapError(err);
+    model.stroke(.{ .kind = kind, .color = brush.color, .strength = brush.strength, .pairs = brush.pairs != 0 }, dabs[0..count]) catch |err| return mapError(err);
     return 0;
 }
 

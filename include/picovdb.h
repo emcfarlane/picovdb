@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 4
+#define PICOVDB_ABI_VERSION 5
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -196,6 +196,15 @@ typedef struct {
      * a stroke lays on, up to 1, or digs off, down to -1. For one that flattens it is
      * how soon it gets there, from 0 to 1. The others don't read it. */
     float strength;
+    /* Not 0 if the dabs come in pairs, for a brush that is on two sides at the same
+     * time: one dab for the first side, then one for the second. Where both reach, a
+     * brush does about as much as on one side, with no crease between them, and one
+     * for clay or that flattens also where one side comes by later in the stroke than
+     * the other. If there is nothing on one side, give the dab of the other one twice:
+     * that does as much as once. If the solid is the same on both sides of the plane
+     * x = 0 and the dabs are too, so is what comes out, but for a smooth brush with a
+     * radius over 12, which can be a fraction of a voxel off. */
+    uint32_t pairs;
 } picovdb_brush;
 
 /* A ball moved from one point to another, which can be the same. */

@@ -143,11 +143,19 @@ extension PicoVDB {
         /// much a stroke lays on, up to 1, or digs off, down to -1. For one that
         /// flattens it is how soon it gets there, from 0 to 1.
         public var strength: Float
+        /// If the dabs come in pairs, for a brush that is on two sides at the same
+        /// time: one dab for the first side, then one for the second. Where both
+        /// reach, a brush does about as much as on one side, with no crease between
+        /// them, and one for clay or that flattens also where one side comes by later
+        /// in the stroke than the other. If there is nothing on one side, give the dab
+        /// of the other one twice: that does as much as once.
+        public var pairs: Bool
 
-        public init(_ kind: Kind, color: SIMD4<UInt8> = .zero, strength: Float = 1) {
+        public init(_ kind: Kind, color: SIMD4<UInt8> = .zero, strength: Float = 1, pairs: Bool = false) {
             self.kind = kind
             self.color = color
             self.strength = strength
+            self.pairs = pairs
         }
     }
 
@@ -342,7 +350,7 @@ extension PicoVDB {
         /// move brush takes them one after the other: give it the way since the
         /// last call. All calls until endStroke are one step to undo.
         public func stroke(_ brush: Brush, _ dabs: [Dab]) throws {
-            var own = picovdb_brush(kind: brush.kind.rawValue, color: (brush.color.x, brush.color.y, brush.color.z, brush.color.w), strength: brush.strength)
+            var own = picovdb_brush(kind: brush.kind.rawValue, color: (brush.color.x, brush.color.y, brush.color.z, brush.color.w), strength: brush.strength, pairs: brush.pairs ? 1 : 0)
             let list = dabs.map { picovdb_dab(from: ($0.from.x, $0.from.y, $0.from.z), to: ($0.to.x, $0.to.y, $0.to.z), radius: $0.radius) }
             try check(picovdb_stroke(model, &own, list, UInt32(list.count)))
         }
