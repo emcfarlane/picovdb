@@ -311,7 +311,7 @@ pub const Model = struct {
                 },
                 .clay => {
                     var facing: ?[3]f32 = null;
-                    var parts: clay.Parts = .init(dabs, brush.strength, self.band(), self.clay_end);
+                    var parts = clay.partsOf(dabs, brush.strength, self.band(), self.clay_end);
                     while (parts.next()) |*part| {
                         const places = part.places();
                         try self.changeSurface(f, places, Laying{ .part = part, .facing = &facing });
@@ -1367,7 +1367,7 @@ pub const Model = struct {
         }
 
         fn apply(self: Laying, area: *Area, jobs: Jobs, outside: f32, inside: f32) Allocator.Error!void {
-            clay.apply(area, jobs, self.part, self.facing, outside, inside);
+            clay.apply(clay, area, jobs, self.part, self.facing, outside, inside);
         }
     };
 
@@ -3478,7 +3478,7 @@ const Slow = struct {
     fn stroke(self: Slow, grid: *const picovdb.Grid, brush: Brush, dabs: []const Dab, fill: [2]u8) !void {
         if (brush.kind != .clay) return self.strokeWith(grid, brush, dabs, fill, null, undefined);
         var facing: ?[3]f32 = null;
-        var parts: clay.Parts = .init(dabs, brush.strength, grid.outside, if (self.way) |way| way.clay_end else null);
+        var parts = clay.partsOf(dabs, brush.strength, grid.outside, if (self.way) |way| way.clay_end else null);
         while (parts.next()) |*part| try self.strokeWith(grid, brush, part.places(), fill, part, &facing);
         if (self.way) |way| way.clay_end = parts.last;
     }
@@ -4000,10 +4000,10 @@ const Slow = struct {
         slow: Slow,
         values: []const f32,
 
-        pub fn sumsOf(own: @This(), tip: *const clay.Tip, what: clay.What, side: ?[3]f32) clay.Sums {
-            var sums: clay.Sums = .{};
+        pub fn total(own: @This(), comptime Total: type, tip: *const clay.Tip, _: f32, measure: anytype) Total {
+            var sums: Total = .{};
             for (own.values, 0..) |value, n| {
-                if (!isAtEnd(n)) clay.measure(1, &sums, tip, what, side, pointOf(own.slow.position(n)), @splat(value), &around(own.values, n));
+                if (!isAtEnd(n)) measure.add(1, &sums, tip, pointOf(own.slow.position(n)), @splat(value), &around(own.values, n));
             }
             return sums;
         }
@@ -4023,7 +4023,7 @@ const Slow = struct {
             const planes = clay.planesOf(tips, facing, Surface{ .slow = self, .values = values });
             for (values, out, shares, 0..) |value, *to, *share, n| {
                 if (isAtEnd(n)) continue;
-                const next, const own = clay.raised(1, tips, planes[0..tips.len], pointOf(self.position(n)), @splat(value), &around(values, n), grid.outside, grid.inside);
+                const next, const own = clay.moved(1, tips, planes[0..tips.len], pointOf(self.position(n)), @splat(value), &around(values, n), {}, grid.outside, grid.inside);
                 to.* = next[0];
                 share.* = own[0];
             }

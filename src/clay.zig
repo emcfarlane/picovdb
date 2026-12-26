@@ -21,6 +21,7 @@ const lesser = picovdb.lesser;
 const greater = picovdb.greater;
 const smooth = @import("smooth.zig");
 const move = @import("move.zig");
+const melt = @import("melt.zig");
 const Dab = @import("model.zig").Dab;
 
 /// How high a stroke of full strength gets in its middle, of the radius.
@@ -55,8 +56,11 @@ const STEEPEST = 1.3;
 pub const Tip = struct {
     center: [3]f32,
     radius: f32,
-    /// How far it moves a level surface in its middle, in voxels.
+    /// How far it moves a level surface in its middle, in voxels. For `flatten` it is
+    /// one that is far over its plane.
     amount: f32,
+    /// The way that the brush goes here, or nothing for a tap.
+    way: [3]f32 = @splat(0),
     /// If it is next to the tip before it, on the same side of something thin.
     goes_on: bool,
 
@@ -87,10 +91,24 @@ pub const Part = struct {
     }
 };
 
+/// How far a brush moves the surface while it goes as far as its radius, or down if it
+/// is less than nothing.
+pub const Amount = union(enum) {
+    of_radius: f32,
+    voxels: f32,
+
+    fn over(self: Amount, way: f32, radius: f32) f32 {
+        return switch (self) {
+            .of_radius => |part| part * way,
+            .voxels => |far| far * way / radius,
+        };
+    }
+};
+
 /// The parts of a call.
 pub const Parts = struct {
     dabs: []const Dab,
-    strength: f32,
+    amount: Amount,
     /// The most that a round adds. The voxels next to the surface need a distance after
     /// it too, so with a thin band it is less.
     most: f32,
@@ -100,8 +118,8 @@ pub const Parts = struct {
     /// The next tip of the first dab.
     tip: usize = 0,
 
-    pub fn init(dabs: []const Dab, strength: f32, outside: f32, last: ?[3]f32) Parts {
-        return .{ .dabs = dabs, .strength = strength, .most = @min(MOST, @max(outside - 1, 0.2) / 2), .last = last };
+    pub fn init(dabs: []const Dab, amount: Amount, outside: f32, last: ?[3]f32) Parts {
+        return .{ .dabs = dabs, .amount = amount, .most = @min(MOST, @max(outside - 1, 0.2) / 2), .last = last };
     }
 
     pub fn next(self: *Parts) ?Part {
@@ -127,7 +145,10 @@ pub const Parts = struct {
                     .amount = tips.amount,
                     .goes_on = self.tip > 0 or if (self.last) |last| std.meta.eql(last, dab.from) else false,
                 };
-                for (&tip.center, dab.from, dab.to) |*to, a, b| to.* = a + (b - a) * along;
+                for (&tip.center, &tip.way, dab.from, dab.to) |*to, *way, a, b| {
+                    way.* = b - a;
+                    to.* = a + way.* * along;
+                }
                 if (count > first and sum + @abs(tip.amount) > self.most) break;
                 const start = &part.tips[0];
                 if (count > 0 and move.lengthOf(&.{ .from = start.center, .to = tip.center, .radius = 0 }) > REACH * start.radius) break;
@@ -148,19 +169,25 @@ pub const Parts = struct {
     fn tipsOf(self: *const Parts, dab: *const Dab) struct { places: usize, at_place: usize, amount: f32 } {
         const way = move.lengthOf(dab);
         const is_still = way == 0 and if (self.last) |last| std.meta.eql(last, dab.from) else false;
-        if (is_still or self.strength == 0) return .{ .places = 0, .at_place = 1, .amount = 0 };
+        const full = self.amount.over(if (way > 0) way else dab.radius * TAP, dab.radius);
+        if (is_still or full == 0) return .{ .places = 0, .at_place = 1, .amount = 0 };
         const places = @max(@ceil(way / (dab.radius * SPACING)), 1);
         // What passes by a point is the area under `falloff`.
-        const wanted = self.strength * RISE * (if (way > 0) way else dab.radius * TAP) / places / (2 * (1 - 2.0 / 5.0 + 1.0 / 9.0));
+        const wanted = full / places / (2 * (1 - 2.0 / 5.0 + 1.0 / 9.0));
         const amount = std.math.clamp(wanted, -MOST_AT_PLACE, MOST_AT_PLACE);
         const at_place = @max(@ceil(@abs(amount) / self.most), 1);
         return .{ .places = @intFromFloat(places), .at_place = @intFromFloat(at_place), .amount = amount / at_place };
     }
 };
 
+/// The parts of a clay brush.
+pub fn partsOf(dabs: []const Dab, strength: f32, outside: f32, last: ?[3]f32) Parts {
+    return .init(dabs, .{ .of_radius = strength * RISE }, outside, last);
+}
+
 /// How much a tip does at a distance from its middle, of which the square is
 /// given in radii: all at first, and less and less towards the end.
-fn falloff(comptime n: comptime_int, squared: @Vector(n, f32)) @Vector(n, f32) {
+pub fn falloff(comptime n: comptime_int, squared: @Vector(n, f32)) @Vector(n, f32) {
     const one: @Vector(n, f32) = @splat(1);
     const rest = greater(n, one - squared * squared, @splat(0));
     return rest * rest;
@@ -217,7 +244,7 @@ pub const Sums = struct {
 
 /// Where the surface is next to some voxels, from the middle of a tip in radii,
 /// and which way it faces.
-fn footOf(comptime n: comptime_int, tip: *const Tip, at: [3]@Vector(n, f32), value: @Vector(n, f32), normal: *const [3]@Vector(n, f32)) [3]@Vector(n, f32) {
+pub fn footOf(comptime n: comptime_int, tip: *const Tip, at: [3]@Vector(n, f32), value: @Vector(n, f32), normal: *const [3]@Vector(n, f32)) [3]@Vector(n, f32) {
     var foot: [3]@Vector(n, f32) = undefined;
     for (&foot, at, normal, tip.center) |*to, v, along, c| to.* = (v - value * along - @as(@Vector(n, f32), @splat(c))) / @as(@Vector(n, f32), @splat(tip.radius));
     return foot;
@@ -240,6 +267,15 @@ pub fn splat(comptime n: comptime_int, v: [3]f32) [3]@Vector(n, f32) {
     return .{ @splat(v[0]), @splat(v[1]), @splat(v[2]) };
 }
 
+/// The sums of a tip, of voxels that `surface.total` adds up.
+pub fn sumsOf(surface: anytype, tip: *const Tip, what: What, side: ?[3]f32) Sums {
+    const reach = switch (what) {
+        .direction => tip.nextTo(),
+        .plane => tip.radius * AROUND,
+    };
+    return surface.total(Sums, tip, reach, Measure{ .what = what, .side = side });
+}
+
 /// What to add up for a tip.
 pub const What = enum {
     /// Which way the surface next to its middle faces.
@@ -250,50 +286,55 @@ pub const What = enum {
 
 /// Adds voxels to the sums of a tip: those of a surface that faces about the same way
 /// as `side`, or all if there is none.
-pub fn measure(comptime n: comptime_int, sums: *Sums, tip: *const Tip, what: What, side: ?[3]f32, at: [3]@Vector(n, f32), value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32)) void {
-    const one: @Vector(n, f32) = @splat(1);
-    const zero: @Vector(n, f32) = @splat(0);
-    // As much for each part of the surface, wherever it is between voxels.
-    const here = one - @abs(value);
-    if (@reduce(.Max, here) <= 0) return;
-    const normal = normalOf(n, around);
-    const foot = footOf(n, tip, at, value, &normal);
-    const squared = dot(n, foot, foot);
-    var weight = greater(n, here, zero);
-    if (side) |up| weight = @select(f32, dot(n, normal, splat(n, up)) > zero, weight, zero);
-    switch (what) {
-        .direction => {
-            const away = squared * @as(@Vector(n, f32), @splat(tip.radius * tip.radius));
-            const near = greater(n, one - away / @as(@Vector(n, f32), @splat(tip.nextTo() * tip.nextTo())), zero);
-            // A point far off is of no use here, and too large for the sums.
-            sums.add(n, weight * near * near / (one + away), &splat(n, @splat(0)), &normal);
-        },
-        .plane => {
-            const rest = greater(n, one - squared / @as(@Vector(n, f32), @splat(AROUND * AROUND)), zero);
-            sums.add(n, weight * rest * rest, &foot, &normal);
-        },
+const Measure = struct {
+    what: What,
+    side: ?[3]f32,
+
+    pub fn add(self: Measure, comptime n: comptime_int, sums: *Sums, tip: *const Tip, at: [3]@Vector(n, f32), value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32)) void {
+        const one: @Vector(n, f32) = @splat(1);
+        const zero: @Vector(n, f32) = @splat(0);
+        // As much for each part of the surface, wherever it is between voxels.
+        const here = one - @abs(value);
+        if (@reduce(.Max, here) <= 0) return;
+        const normal = normalOf(n, around);
+        const foot = footOf(n, tip, at, value, &normal);
+        const squared = dot(n, foot, foot);
+        var weight = greater(n, here, zero);
+        if (self.side) |up| weight = @select(f32, dot(n, normal, splat(n, up)) > zero, weight, zero);
+        switch (self.what) {
+            .direction => {
+                const away = squared * @as(@Vector(n, f32), @splat(tip.radius * tip.radius));
+                const near = greater(n, one - away / @as(@Vector(n, f32), @splat(tip.nextTo() * tip.nextTo())), zero);
+                // A point far off is of no use here, and too large for the sums.
+                sums.add(n, weight * near * near / (one + away), &splat(n, @splat(0)), &normal);
+            },
+            .plane => {
+                const rest = greater(n, one - squared / @as(@Vector(n, f32), @splat(AROUND * AROUND)), zero);
+                sums.add(n, weight * rest * rest, &foot, &normal);
+            },
+        }
     }
-}
+};
 
 /// The surface around each tip of a round. `facing` is the way that it faces at the
 /// last one, on the side of something thin that the brush is on: what the tips before
-/// have moved may be further away by now than the other side. `surface.sumsOf` adds up
+/// have moved may be further away by now than the other side. `surface.total` adds up
 /// all voxels.
 pub fn planesOf(tips: []const Tip, facing: *?[3]f32, surface: anytype) [Part.TIPS]?Plane {
     var planes: [Part.TIPS]?Plane = @splat(null);
     for (planes[0..tips.len], tips) |*plane, *tip| {
         const side = if (tip.goes_on) facing.* else null;
-        facing.* = surface.sumsOf(tip, .direction, side).direction() orelse
-            if (side != null) surface.sumsOf(tip, .direction, null).direction() else null;
-        if (facing.*) |up| plane.* = surface.sumsOf(tip, .plane, up).plane(tip);
+        facing.* = sumsOf(surface, tip, .direction, side).direction() orelse
+            if (side != null) sumsOf(surface, tip, .direction, null).direction() else null;
+        if (facing.*) |up| plane.* = sumsOf(surface, tip, .plane, up).plane(tip);
     }
     return planes;
 }
 
-/// The value of voxels after a round, and how much a pass is to do there.
-pub fn raised(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane, at: [3]@Vector(n, f32), value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), outside: f32, inside: f32) [2]@Vector(n, f32) {
+/// How much a pass is to do at voxels after a round, for the tips that have found a
+/// surface.
+pub fn shareOf(comptime n: comptime_int, tips: []const Tip, planes: anytype, at: [3]@Vector(n, f32), outside: f32) @Vector(n, f32) {
     const Many = @Vector(n, f32);
-    const one: Many = @splat(1);
     const zero: Many = @splat(0);
     var share = zero;
     for (tips, planes) |*tip, plane| if (plane != null) {
@@ -303,9 +344,22 @@ pub fn raised(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plan
         const near = greater(n, @sqrt(away) - @as(Many, @splat(outside)), zero) / @as(Many, @splat(tip.radius));
         share += @abs(@as(Many, @splat(tip.amount))) * falloff(n, near * near);
     };
-    share = move.shareOf(n, share);
-    // One at the end of the band may be any distance from there on.
-    const is_known = (value < @as(Many, @splat(outside))) & (value > @as(Many, @splat(inside)));
+    return move.shareOf(n, share);
+}
+
+/// Which voxels have a distance. One at the end of the band may be any from there on.
+pub fn isKnown(comptime n: comptime_int, value: @Vector(n, f32), outside: f32, inside: f32) @Vector(n, bool) {
+    return (value < @as(@Vector(n, f32), @splat(outside))) & (value > @as(@Vector(n, f32), @splat(inside)));
+}
+
+/// The value of voxels after a round, and how much a pass is to do there. Clay has no
+/// use for what is under them.
+pub fn moved(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane, at: [3]@Vector(n, f32), value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), _: anytype, outside: f32, inside: f32) [2]@Vector(n, f32) {
+    const Many = @Vector(n, f32);
+    const one: Many = @splat(1);
+    const zero: Many = @splat(0);
+    const share = shareOf(n, tips, planes, at, outside);
+    const is_known = isKnown(n, value, outside, inside);
     if (!@reduce(.Or, is_known)) return .{ value, share };
     const normal = normalOf(n, around);
     var sum = zero;
@@ -338,13 +392,15 @@ pub fn step(comptime n: comptime_int, value: @Vector(n, f32), around: *const [3]
     return @select(f32, smooth.isNear(n, value, around), near, move.step(n, value, around, share, outside, inside));
 }
 
-/// Lays the clay of a part on the work of an area, or digs it off if its tips do less
-/// than nothing. `facing` is for `planesOf`, from one part of a call to the next.
-pub fn apply(area: *Area, jobs: Jobs, part: *const Part, facing: *?[3]f32, outside: f32, inside: f32) void {
+/// Does a part of a brush on the work of an area. The brush says where the surface is
+/// around the tips of a round, and what they make of the voxels: this one lays clay, or
+/// digs it off if its tips do less than nothing. `facing` is for `planesOf`, from one
+/// part of a call to the next.
+pub fn apply(comptime brush: type, area: *Area, jobs: Jobs, part: *const Part, facing: *?[3]f32, outside: f32, inside: f32) void {
     for (0..part.count) |i| {
         const tips = part.round(i);
-        const planes = planesOf(tips, facing, Surface{ .area = area, .jobs = jobs, .outside = outside, .inside = inside });
-        jobs.each(area.work.items.len, Area.PART, Raise{ .area = area, .tips = tips, .planes = planes[0..tips.len], .outside = outside, .inside = inside });
+        const planes = brush.planesOf(tips, facing, Surface{ .area = area, .jobs = jobs, .outside = outside, .inside = inside });
+        jobs.each(area.work.items.len, Area.PART, Round(brush){ .area = area, .tips = tips, .planes = &planes, .outside = outside, .inside = inside });
         std.mem.swap(std.ArrayList(Block), &area.values, &area.next);
         smooth.passes(area, jobs, step, outside, inside, 1);
     }
@@ -357,50 +413,46 @@ pub const Surface = struct {
     outside: f32,
     inside: f32,
 
-    pub fn sumsOf(self: Surface, tip: *const Tip, what: What, side: ?[3]f32) Sums {
-        var sums: Sums = .{};
-        self.jobs.each(self.area.work.items.len, Area.PART, Measure{ .area = self.area, .tip = tip, .what = what, .side = side, .outside = self.outside, .inside = self.inside, .sums = &sums });
+    /// What `measure.add` adds to some sums for the voxels up to a reach from a tip. All
+    /// that is in the sums is i64.
+    pub fn total(self: Surface, comptime Total: type, tip: *const Tip, reach: f32, measure: anytype) Total {
+        var sums: Total = .{};
+        self.jobs.each(self.area.work.items.len, Area.PART, Adder(Total, @TypeOf(measure)){ .surface = self, .tip = tip, .reach = reach, .measure = measure, .sums = &sums });
         return sums;
     }
 };
 
-const Measure = struct {
-    area: *const Area,
-    tip: *const Tip,
-    what: What,
-    side: ?[3]f32,
-    outside: f32,
-    inside: f32,
-    sums: *Sums,
+fn Adder(comptime Total: type, comptime Which: type) type {
+    return struct {
+        surface: Surface,
+        tip: *const Tip,
+        reach: f32,
+        measure: Which,
+        sums: *Total,
 
-    pub fn run(self: Measure, _: usize, first: usize, end: usize) void {
-        const sides: Area.Sides = .{ @splat(self.outside), @splat(self.inside) };
-        var wide: Area.Wide = undefined;
-        var sums: Sums = .{};
-        const reach = switch (self.what) {
-            .direction => self.tip.nextTo(),
-            .plane => self.tip.radius * AROUND,
-        };
-        for (self.area.work.items[first..end]) |block| {
-            const leaf = self.area.leaves.items[block].leaf;
-            if (!isNear(leaf, self.tip.center, reach + 1)) continue;
-            self.area.widen(self.area.values.items, block, &sides, &wide);
-            for (0..64) |row| {
-                const at = Area.rowOf(row);
-                measure(8, &sums, self.tip, self.what, self.side, Area.placesOf(leaf, @splat(0), row), wide[at..][0..8].*, &Area.neighbors(&wide, at));
+        pub fn run(self: @This(), _: usize, first: usize, end: usize) void {
+            const area = self.surface.area;
+            const sides: Area.Sides = .{ @splat(self.surface.outside), @splat(self.surface.inside) };
+            var wide: Area.Wide = undefined;
+            var sums: Total = .{};
+            for (area.work.items[first..end]) |block| {
+                const leaf = area.leaves.items[block].leaf;
+                if (!isNear(leaf, self.tip.center, self.reach + 1)) continue;
+                area.widen(area.values.items, block, &sides, &wide);
+                for (0..64) |row| {
+                    const at = Area.rowOf(row);
+                    self.measure.add(8, &sums, self.tip, Area.placesOf(leaf, @splat(0), row), wide[at..][0..8].*, &Area.neighbors(&wide, at));
+                }
+            }
+            // Other jobs add to them as well. Without threads there are none, and in wasm no
+            // atomics of this size either.
+            const Whole = [@divExact(@sizeOf(Total), @sizeOf(i64))]i64;
+            for (@as(*Whole, @ptrCast(self.sums)), @as(*const Whole, @ptrCast(&sums))) |*to, v| {
+                if (builtin.single_threaded) to.* += v else _ = @atomicRmw(i64, to, .Add, v, .monotonic);
             }
         }
-        add(&self.sums.weight, sums.weight);
-        for (&self.sums.point, sums.point) |*to, v| add(to, v);
-        for (&self.sums.normal, sums.normal) |*to, v| add(to, v);
-    }
-
-    /// Other jobs add to it as well. Without threads there are none, and in wasm no
-    /// atomics of this size either.
-    fn add(to: *i64, v: i64) void {
-        if (builtin.single_threaded) to.* += v else _ = @atomicRmw(i64, to, .Add, v, .monotonic);
-    }
-};
+    };
+}
 
 /// If voxels of a leaf may be this near to a point.
 fn isNear(leaf: [3]i32, point: [3]f32, reach: f32) bool {
@@ -410,36 +462,55 @@ fn isNear(leaf: [3]i32, point: [3]f32, reach: f32) bool {
     return away < most * most;
 }
 
-const Raise = struct {
-    area: *Area,
-    tips: []const Tip,
-    planes: []const ?Plane,
+/// What is under a row of voxels, for a brush that leaves what is thin.
+const Under = struct {
+    area: *const Area,
+    around: *const [27]u32,
+    row: usize,
     outside: f32,
     inside: f32,
 
-    pub fn run(self: Raise, _: usize, first: usize, end: usize) void {
-        const sides: Area.Sides = .{ @splat(self.outside), @splat(self.inside) };
-        var wide: Area.Wide = undefined;
-        for (self.area.work.items[first..end]) |block| {
-            const leaf = self.area.leaves.items[block].leaf;
-            const next = &self.area.next.items[block];
-            const rest = &self.area.rest.items[block];
-            const is_near = for (self.tips) |*tip| {
-                if (isNear(leaf, tip.center, tip.radius + self.outside)) break true;
-            } else false;
-            if (!is_near) {
-                next.* = self.area.values.items[block];
-                rest.* = @splat(0);
-                continue;
-            }
-            self.area.widen(self.area.values.items, block, &sides, &wide);
-            for (0..64) |row| {
-                const at = Area.rowOf(row);
-                next[row * 8 ..][0..8].*, rest[row * 8 ..][0..8].* = raised(8, self.tips, self.planes, Area.placesOf(leaf, @splat(0), row), wide[at..][0..8].*, &Area.neighbors(&wide, at), self.outside, self.inside);
-            }
-        }
+    /// How much of its way in the surface goes, as for `melt.freeOf`.
+    pub fn freeAt(self: Under, value: Eight, normal: *const [3]Eight) Eight {
+        const foot = melt.footOf(8, @splat(0), Area.placesOf(@splat(0), @splat(0), self.row), value, normal);
+        return melt.Melt.freeAt(self.area, self.around, foot, normal, self.outside, self.inside);
     }
 };
+
+/// Writes what a round makes of the voxels.
+fn Round(comptime brush: type) type {
+    return struct {
+        area: *Area,
+        tips: []const Tip,
+        planes: *const [Part.TIPS]?brush.Plane,
+        outside: f32,
+        inside: f32,
+
+        pub fn run(self: @This(), _: usize, first: usize, end: usize) void {
+            const sides: Area.Sides = .{ @splat(self.outside), @splat(self.inside) };
+            var wide: Area.Wide = undefined;
+            for (self.area.work.items[first..end]) |block| {
+                const place = &self.area.leaves.items[block];
+                const next = &self.area.next.items[block];
+                const rest = &self.area.rest.items[block];
+                const is_near = for (self.tips) |*tip| {
+                    if (isNear(place.leaf, tip.center, tip.radius + self.outside)) break true;
+                } else false;
+                if (!is_near) {
+                    next.* = self.area.values.items[block];
+                    rest.* = @splat(0);
+                    continue;
+                }
+                self.area.widen(self.area.values.items, block, &sides, &wide);
+                for (0..64) |row| {
+                    const at = Area.rowOf(row);
+                    const under: Under = .{ .area = self.area, .around = &place.around, .row = row, .outside = self.outside, .inside = self.inside };
+                    next[row * 8 ..][0..8].*, rest[row * 8 ..][0..8].* = brush.moved(8, self.tips, self.planes[0..self.tips.len], Area.placesOf(place.leaf, @splat(0), row), wide[at..][0..8].*, &Area.neighbors(&wide, at), under, self.outside, self.inside);
+                }
+            }
+        }
+    };
+}
 
 const Model = @import("model.zig").Model;
 

@@ -48,7 +48,7 @@ pub const Side = struct {
     /// times that on.
     part: f32 = 0,
 
-    /// `surface.sumsOf` adds up the voxels, as for clay.planesOf.
+    /// `surface.total` adds up the voxels, as for clay.planesOf.
     pub fn of(dab: *const Dab, surface: anytype) Side {
         if (dab.radius <= LEAST) return .{ .dab = dab.* };
         // What is around the pen, as far as half of the brush. The ends are on the surface,
@@ -57,7 +57,7 @@ pub const Side = struct {
         var sums: clay.Sums = .{};
         for (ends[0..if (std.meta.eql(dab.from, dab.to)) 1 else 2]) |end| {
             const tip: clay.Tip = .{ .center = end, .radius = dab.radius / 2, .amount = 0, .goes_on = false };
-            for (&sums.normal, surface.sumsOf(&tip, .direction, null).normal) |*to, v| to.* += v;
+            for (&sums.normal, clay.sumsOf(surface, &tip, .direction, null).normal) |*to, v| to.* += v;
         }
         const up = sums.direction() orelse return .{ .dab = dab.* };
         const rest = 1 - (LEAST / dab.radius) * (LEAST / dab.radius);
@@ -474,7 +474,7 @@ pub const Melt = struct {
     }
 
     /// How much of its way in the surface goes at some places.
-    fn freeAt(area: *const Area, around: *const [27]u32, foot: [3]Eight, normal: *const [3]Eight, outside: f32, inside: f32) Eight {
+    pub fn freeAt(area: *const Area, around: *const [27]u32, foot: [3]Eight, normal: *const [3]Eight, outside: f32, inside: f32) Eight {
         const at, const depth = belowOf(8, foot, normal);
         var below: [8]f32 = undefined;
         for (&below, @as([8]u32, at[0]), @as([8]u32, at[1]), @as([8]u32, at[2])) |*to, x, y, z| to.* = switch (around[(x / 8 * 3 + y / 8) * 3 + z / 8]) {
