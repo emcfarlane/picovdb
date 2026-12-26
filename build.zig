@@ -52,7 +52,9 @@ pub fn build(b: *std.Build) void {
         _ = folder.addCopyFile(b.path("LICENSE"), "LICENSE");
 
         const name = b.fmt("picovdb-{t}-{t}.tar.gz", .{ query.cpu_arch.?, query.os_tag.? });
-        const pack = b.addSystemCommand(&.{ "tar", "-czf" });
+        // Without --no-xattrs and the variable, a Mac adds files that only macOS knows.
+        const pack = b.addSystemCommand(&.{ "tar", "--no-xattrs", "-czf" });
+        pack.setEnvironmentVariable("COPYFILE_DISABLE", "1");
         const archive = pack.addOutputFileArg(name);
         pack.addArg("-C");
         pack.addDirectoryArg(folder.getDirectory());

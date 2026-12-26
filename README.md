@@ -141,10 +141,11 @@ curl -LO https://github.com/emcfarlane/picovdb/releases/latest/download/picovdb-
 tar -xzf picovdb-aarch64-macos.tar.gz
 ```
 
-On a Mac, use `curl`. macOS blocks the program if a browser downloaded it.
+On Windows, run the commands in Git Bash. On a Mac, unpack the file with `tar` even if a browser
+downloaded it. macOS blocks the program if Finder unpacked it.
 
-To build it from this repository instead, use Zig 0.17.1. `zig build -Doptimize=ReleaseSafe` puts it
-in `zig-out/bin/`.
+To build it from this repository instead, run `zig build -Doptimize=ReleaseSafe` with Zig 0.17.1.
+Then use `./zig-out/bin/picovdb` in place of `./picovdb`.
 
 ```bash
 # A NanoVDB file of a surface or of fog. The type is u8, u16, f16, or f32, the default.
@@ -825,7 +826,7 @@ you can also add its name to the address, such as `?model=sphere.pvdb`.
    `gh release create 0.1.0 --target main --generate-notes`. Add `--prerelease` for one that
    `npm install` shouldn't pick by itself.
 3. [`release.yml`](.github/workflows/release.yml) builds the package, tests it, and stages it on npm.
-   Then it adds the command `picovdb` for each system to the GitHub release.
+   It also adds the command `picovdb` for each system to the GitHub release.
 4. Approve it on npmjs.com, or with `npm stage list` and `npm stage approve <id>`.
 
 ## Related projects

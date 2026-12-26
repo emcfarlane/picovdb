@@ -32,12 +32,13 @@ jobs:
       # as 0.2.0-rc.1 if the release isn't marked as a prerelease.
       - run: npm stage publish --ignore-scripts ${{ github.event.release.prerelease && '--tag next' || '' }}
   cli:
-    needs: npm # which checks the version
     runs-on: ubuntu-latest
     permissions:
       contents: write # to add files to the release
     steps:
       - uses: actions/checkout@v7
+      - name: Check that the tag is the version
+        run: test "$(jq -r .version package.json)" = "$GITHUB_REF_NAME"
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
