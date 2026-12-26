@@ -352,15 +352,16 @@ pub const Model = struct {
                 },
                 .move => {
                     if (self.path.legs.items.len == 0) self.splitStroke();
+                    const swept = &self.edit.swept;
                     var length: f32 = 0;
                     for (0..dabs.len / sides) |i| {
                         const step = dabs[i * sides ..][0..sides];
-                        if (!try self.path.add(self.gpa, step, brush.strength)) return error.BadDab;
+                        if (!try self.path.add(self.gpa, step, brush.strength, swept)) return error.BadDab;
                         length += move.furthest(step);
                     }
                     if (length == 0 or brush.strength == 0) return;
-                    try self.moveSurface(f, dabs, length);
-                    try self.resurface(f, brush, dabs, null);
+                    try self.moveSurface(f, swept.items, length);
+                    try self.resurface(f, brush, swept.items, null);
                 },
                 .paint => try self.eachLeaf(dabs, 1, PaintDabs{ .color = brush.color }),
             },
@@ -1096,7 +1097,7 @@ pub const Model = struct {
         results: std.ArrayList(Result) = .empty,
         /// The leaves that the surface may move to.
         close: std.AutoArrayHashMapUnmanaged([3]i32, LowerMask) = .empty,
-        /// The dabs of a move brush, and the new legs of its path.
+        /// The dabs that a move brush goes along, with one for those that are joined.
         swept: std.ArrayList(Dab) = .empty,
         /// The leaves that look for their surface voxels, and where those had
         /// their data. If active voxels have data too, a second part has theirs.
@@ -1548,8 +1549,8 @@ pub const Model = struct {
         }
     }
 
-    /// Unpacks what was near the new legs of the path before it. No voxel under
-    /// the dabs has its value from anywhere else.
+    /// Unpacks what was near these dabs of the path before it. No voxel under
+    /// them has its value from anywhere else.
     fn findPast(self: *Model, comptime f: Format, codec: Codec(f), dabs: []const Dab) Error!void {
         const Unpack = struct {
             model: *Model,
@@ -1565,18 +1566,15 @@ pub const Model = struct {
         };
         const gpa = self.gpa;
         const past = &self.past;
-        const swept = &self.edit.swept;
         const known = past.leaves.items.len;
-        try swept.appendSlice(gpa, dabs);
-        try self.path.takeNew(gpa, swept);
-        const first, const last = nodesNear(swept.items, move.STENCIL, 3) orelse return;
-        var regions = self.regionsNear(swept.items, move.STENCIL, false);
+        const first, const last = nodesNear(dabs, move.STENCIL, 3) orelse return;
+        var regions = self.regionsNear(dabs, move.STENCIL, false);
         while (regions.next()) |region| {
             // Without leaves there are none to add: those that the path took away
             // were under its earlier dabs. A wide brush has many such regions.
             const lower = self.regionAt(region).node() orelse continue;
             if (childCount(&self.file.lowers.items[lower]) == 0) continue;
-            try self.findNear(region, swept.items, move.STENCIL);
+            try self.findNear(region, dabs, move.STENCIL);
             if (self.edit.near.items.len == 0) continue;
             const index = try past.regionOf(gpa, region);
             var leaves: Walk = .init(first, last, region, 16, 8);
@@ -3344,6 +3342,7 @@ const Slow = struct {
     /// The path of a move brush, and the box before it.
     const Way = struct {
         path: move.Path = .{},
+        swept: std.ArrayList(Dab) = .empty,
         before: []Voxel = &.{},
         middle: [3]i32 = undefined,
         tip_ends: [2]?[3]f32 = @splat(null),
@@ -3351,6 +3350,7 @@ const Slow = struct {
 
         fn deinit(self: *Way) void {
             self.path.deinit(testing.allocator);
+            self.swept.deinit(testing.allocator);
             self.laid.deinit(testing.allocator);
             testing.allocator.free(self.before);
         }
@@ -3557,7 +3557,7 @@ const Slow = struct {
                 }, grid.inside, grid.outside);
                 setValue(voxel, grid, after);
                 if (voxel.stored and brush.keepsPaint()) {
-                    if (self.movedFrom(brush, dabs, n, .active)) |from| {
+                    if (self.movedFrom(brush, n, .active)) |from| {
                         voxel.heat = self.way.?.before[from].heat;
                     } else if (!before[n].stored) {
                         if (nextTo(before, n, .active)) |from| voxel.heat = before[from].heat;
@@ -3567,7 +3567,7 @@ const Slow = struct {
             for (self.voxels, before, 0..) |*voxel, *was, n| {
                 if (!isAtEnd(n)) voxel.surface = voxel.stored and self.isCrossed(n);
                 if (brush.keepsPaint()) {
-                    if (if (voxel.surface) self.movedFrom(brush, dabs, n, .surface) else null) |from| {
+                    if (if (voxel.surface) self.movedFrom(brush, n, .surface) else null) |from| {
                         voxel.color = self.way.?.before[from].color;
                         voxel.rough = self.way.?.before[from].rough;
                     } else if (voxel.surface and !was.surface) {
@@ -4126,10 +4126,11 @@ const Slow = struct {
             way.before = try gpa.dupe(Voxel, self.voxels);
             way.middle = self.middle;
         }
+        way.swept.clearRetainingCapacity();
         var length: f32 = 0;
         for (0..dabs.len / sides) |i| {
             const step = dabs[i * sides ..][0..sides];
-            try testing.expect(try way.path.add(gpa, step, brush.strength));
+            try testing.expect(try way.path.add(gpa, step, brush.strength, &way.swept));
             length += move.furthest(step);
         }
         if (length == 0 or brush.strength == 0) return false;
@@ -4149,7 +4150,7 @@ const Slow = struct {
         for (self.voxels, out, shares, 0..) |voxel, *to, *share, n| {
             to.* = voxel.value;
             share.* = 0;
-            if (!self.isUnder(dabs, n)) continue;
+            if (!self.isUnder(way.swept.items, n)) continue;
             var is_close = steps > 2;
             for (&has_leaf, 0..) |*plane, x| for (plane, 0..) |*row, y| for (row, 0..) |own, z| {
                 const away = @max(@abs(@as(i64, @intCast(x)) - @as(i64, @intCast(n / SIDE / SIDE / 8))), @abs(@as(i64, @intCast(y)) - @as(i64, @intCast(n / SIDE % SIDE / 8))), @abs(@as(i64, @intCast(z)) - @as(i64, @intCast(n % SIDE / 8))));
@@ -4174,8 +4175,8 @@ const Slow = struct {
     }
 
     /// The voxel that one under a move brush had its data from before the path.
-    fn movedFrom(self: Slow, brush: Brush, dabs: []const Dab, n: usize, on: picovdb.Voxels) ?usize {
-        if (brush.kind != .move or !self.isUnder(dabs, n)) return null;
+    fn movedFrom(self: Slow, brush: Brush, n: usize, on: picovdb.Voxels) ?usize {
+        if (brush.kind != .move or !self.isUnder(self.way.?.swept.items, n)) return null;
         const at = [3]usize{ n / SIDE / SIDE, n / SIDE % SIDE, n % SIDE };
         var offset: [3]f32 = @splat(0);
         if (on == .surface) {

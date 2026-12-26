@@ -37,8 +37,6 @@ pub const Path = struct {
     strength: f32 = 0,
     /// The area between the last leg of each side and the dabs that it stands for.
     area: [2]f32 = @splat(0),
-    /// The legs from here on are new since the last takeNew.
-    known: usize = 0,
 
     /// Following a path takes longer the more legs it has. From here on it is
     /// better to start another one.
@@ -68,7 +66,6 @@ pub const Path = struct {
     pub fn clear(self: *Path) void {
         self.legs.clearRetainingCapacity();
         self.last = null;
-        self.known = 0;
     }
 
     /// If another path is to follow, also one with this many sides.
@@ -76,8 +73,11 @@ pub const Path = struct {
         return self.sides != sides or self.legs.items.len >= MANY * self.sides;
     }
 
-    /// Goes on along a dab, or one for each side. Returns false if it is too long.
-    pub fn add(self: *Path, gpa: Allocator, dabs: []const Dab, strength: f32) Allocator.Error!bool {
+    /// Goes on along a dab, or one for each side. Lists what has another way after it, with
+    /// one dab for those of a list that are joined. A point that a leg moves comes from inside
+    /// its dab: at the end of the brush it moves by next to nothing. Returns false if it is
+    /// too long.
+    pub fn add(self: *Path, gpa: Allocator, dabs: []const Dab, strength: f32, swept: *std.ArrayList(Dab)) Allocator.Error!bool {
         if (furthest(dabs) == 0) return true;
         if (self.legs.items.len == 0) self.sides = dabs.len;
         std.debug.assert(self.sides == dabs.len);
@@ -87,8 +87,9 @@ pub const Path = struct {
         if (joined != null) {
             for (whole[0..dabs.len], self.last.?[0..dabs.len]) |*dab, *last| dab.from = last.from;
             self.legs.items.len -= dabs.len;
-            self.known = @min(self.known, self.legs.items.len);
+            swept.items.len -= @min(swept.items.len, dabs.len);
         }
+        try swept.appendSlice(gpa, whole[0..dabs.len]);
         self.area = joined orelse @splat(0);
         self.last = whole;
         self.strength = strength;
@@ -129,17 +130,6 @@ pub const Path = struct {
             if (!joins) return null;
         }
         return areas;
-    }
-
-    /// Lists the new legs, as dabs. A point that a leg moves comes from inside
-    /// its dab: at the end of the brush it moves by next to nothing.
-    pub fn takeNew(self: *Path, gpa: Allocator, dabs: *std.ArrayList(Dab)) Allocator.Error!void {
-        for (self.legs.items[self.known..]) |*leg| {
-            var dab: Dab = .{ .from = undefined, .to = leg.end, .radius = leg.radius };
-            for (&dab.from, leg.half, leg.end) |*from, half, end| from.* = 2 * half - end;
-            try dabs.append(gpa, dab);
-        }
-        self.known = self.legs.items.len;
     }
 
     /// Where the points were before the path, and how much the surface was
@@ -333,25 +323,27 @@ test "the middle of a brush takes the surface along" {
     const gpa = testing.allocator;
     var path: Path = .{};
     defer path.deinit(gpa);
+    var swept: std.ArrayList(Dab) = .empty;
+    defer swept.deinit(gpa);
     const from = [3]f32{ 3, -2, 7 };
     const to = [3]f32{ 20, 11, -4 };
-    try testing.expect(try path.add(gpa, &.{.{ .from = from, .to = to, .radius = 9 }}, 1));
+    try testing.expect(try path.add(gpa, &.{.{ .from = from, .to = to, .radius = 9 }}, 1, &swept));
     try testing.expectEqual(11, path.legs.items.len);
     for (from, traceOne(&path, to)) |expected, actual| try testing.expectApproxEqAbs(expected, actual, 1e-4);
     // What the brush never reaches stays.
     for ([_][3]f32{ .{ 3, -2, 16.1 }, .{ 30, 11, -4 }, .{ -7, -2, 7 } }) |p| try testing.expectEqual(p, traceOne(&path, p));
     // With half the strength it falls behind.
     path.clear();
-    try testing.expect(try path.add(gpa, &.{.{ .from = from, .to = to, .radius = 9 }}, 0.5));
+    try testing.expect(try path.add(gpa, &.{.{ .from = from, .to = to, .radius = 9 }}, 0.5, &swept));
     const behind = traceOne(&path, to);
     try testing.expect(behind[0] > 6 and behind[0] < 19);
 
     // It has an end.
     path.clear();
-    try testing.expect(!try path.add(gpa, &.{.{ .from = from, .to = .{ 1e4, 0, 0 }, .radius = 2 }}, 1));
+    try testing.expect(!try path.add(gpa, &.{.{ .from = from, .to = .{ 1e4, 0, 0 }, .radius = 2 }}, 1, &swept));
 }
 
-test "a value comes from inside the dabs or a leg" {
+test "a value comes from inside what was swept" {
     const gpa = testing.allocator;
     var random: std.Random.DefaultPrng = .init(5);
     const r = random.random();
@@ -372,17 +364,18 @@ test "a value comes from inside the dabs or a leg" {
                 dab.from = dab.to;
                 for (&dab.to) |*v| v.* += length * (r.float(f32) - 0.5);
             }
-            try testing.expect(try path.add(gpa, dabs, strength));
-            try swept.appendSlice(gpa, dabs);
-            try path.takeNew(gpa, &swept);
+            try testing.expect(try path.add(gpa, dabs, strength, &swept));
             for (path.legs.items) |*leg| {
                 for (swept.items) |*own| {
-                    if (std.meta.eql(own.to, leg.end) and own.distance(1, .{ @splat(leg.half[0]), @splat(leg.half[1]), @splat(leg.half[2]) })[0] < 1e-3 - own.radius) break;
+                    const is_on = for ([_][3]f32{ leg.half, leg.end }) |p| {
+                        if (own.distance(1, .{ @splat(p[0]), @splat(p[1]), @splat(p[2]) })[0] > 1e-3 - own.radius) break false;
+                    } else true;
+                    if (is_on) break;
                 } else return error.TestLegIsMissing;
             }
             for (0..50) |_| {
                 // Mostly at the end of the brush, where it is closest.
-                const dab = &dabs[r.uintLessThan(usize, dabs.len)];
+                const dab = &swept.items[swept.items.len - 1 - r.uintLessThan(usize, dabs.len)];
                 const along = r.float(f32);
                 var way: [3]f32 = undefined;
                 var sum: f32 = 0;
@@ -408,15 +401,17 @@ test "dabs that are joined move the surface as they do one by one" {
     defer joined.deinit(gpa);
     var apart: Path = .{};
     defer apart.deinit(gpa);
+    var swept: std.ArrayList(Dab) = .empty;
+    defer swept.deinit(gpa);
     var dab: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 18 };
     for (1..201) |i| {
         // A spiral, and small jumps to the side.
         const t: f32 = @as(f32, @floatFromInt(i)) / 40;
         dab.from = dab.to;
         dab.to = .{ 9 * @sin(t), 9 * (1 - @cos(t)), t + 0.05 * @as(f32, @floatFromInt(i % 2)) };
-        try testing.expect(try joined.add(gpa, &.{dab}, 1));
+        try testing.expect(try joined.add(gpa, &.{dab}, 1, &swept));
         apart.last = null;
-        try testing.expect(try apart.add(gpa, &.{dab}, 1));
+        try testing.expect(try apart.add(gpa, &.{dab}, 1, &swept));
     }
     try testing.expectEqual(200, apart.legs.items.len);
     try testing.expect(joined.legs.items.len < 60);
@@ -444,6 +439,8 @@ test "two sides move the surface at the same time" {
         defer twice.deinit(gpa);
         var sides: Path = .{};
         defer sides.deinit(gpa);
+        var swept: std.ArrayList(Dab) = .empty;
+        defer swept.deinit(gpa);
         var dab: Dab = .{ .from = @splat(0), .to = .{ 12 * random.float(f32), 0, 0 }, .radius = 10 };
         for (0..8) |_| {
             dab.from = dab.to;
@@ -451,9 +448,9 @@ test "two sides move the surface at the same time" {
             var other = dab;
             other.from[0] = -dab.from[0];
             other.to[0] = -dab.to[0];
-            try testing.expect(try one.add(gpa, &.{dab}, 1));
-            try testing.expect(try twice.add(gpa, &.{ dab, dab }, 1));
-            try testing.expect(try sides.add(gpa, &.{ dab, other }, 1));
+            try testing.expect(try one.add(gpa, &.{dab}, 1, &swept));
+            try testing.expect(try twice.add(gpa, &.{ dab, dab }, 1, &swept));
+            try testing.expect(try sides.add(gpa, &.{ dab, other }, 1, &swept));
         }
         for (0..200) |_| {
             var p: [3]f32 = undefined;
