@@ -33,6 +33,13 @@ const SAME_FACE = 0.87;
 /// What faces up less than the first stays where it is, and more than the second goes
 /// down. The border of a plate and the sides of a bump are in between.
 const OTHER_FACE = [2]f32{ 0.5, 0.8 };
+/// Between those a slope goes down slower the steeper it is, and that makes steps of the
+/// small waves on it, which the way that a voxel faces doesn't tell. So this times what goes
+/// down there, a voxel comes nearer to the mean of those around it.
+const EVENS = 2;
+/// A wave is no further off that mean than this, times 6 and in voxels. An edge is, and
+/// stays sharp.
+const WAVE = 0.25;
 /// How steep the values are where they tell nothing about the surface, and where they
 /// do. In the edge of a blade they rise to both sides of a voxel.
 const SLOPES = [2]f32{ 0.4, 0.8 };
@@ -195,6 +202,8 @@ fn Lowering(comptime n: comptime_int) type {
     const zero: @Vector(n, f32) = @splat(0);
     return struct {
         down: @Vector(n, f32) = zero,
+        /// How much of that is less than if the surface was level.
+        tilted: @Vector(n, f32) = zero,
         /// Sums of the way up from the planes, and of how far from the voxels it is down to
         /// the surface and from there to the planes.
         up: [3]@Vector(n, f32) = @splat(zero),
@@ -222,6 +231,7 @@ pub fn moved(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane
         const faces = clay.dot(n, normal, clay.splat(n, plane.up));
         const own = @as(Many, @splat(tip.amount)) * ramp(n, over, .{ 0, HIGHEST }) * clay.falloff(n, clay.dot(n, foot, foot)) * turned(n, faces);
         side.down += own;
+        side.tilted += own * (@as(Many, @splat(1)) - ramp(n, faces, OTHER_FACE));
         side.to_surface += own * value * faces;
         side.to_plane += own * over;
         for (&side.up, plane.up) |*to, v| to.* += own * @as(Many, @splat(v));
@@ -249,6 +259,13 @@ pub fn moved(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane
     // Where the surface stays, the distances to it do too: more passes would only round
     // the edges of what is flat already.
     const stays = is_known & (down == zero);
+    const tilted = (sides[0].tilted + sides[1].tilted) / greater(n, all, @splat(1e-9));
+    var bend = @as(Many, @splat(-6)) * value;
+    for (around) |pair| bend += pair[0] + pair[1];
+    bend = lesser(n, greater(n, bend, @splat(-WAVE)), @splat(WAVE));
+    // Further off, a voxel may have a neighbor on one side of a plane and none on the other.
+    const next_to = lesser(n, greater(n, @as(Many, @splat(2)) - @abs(value), zero), @splat(1));
+    down += lesser(n, down * tilted * @as(Many, @splat(EVENS)), @splat(1.0 / 6.0)) * bend * next_to;
     return .{ lesser(n, value + down, @splat(outside)), @select(f32, stays, zero, share) };
 }
 
@@ -261,6 +278,8 @@ const Body = struct {
     planes: []const [4]f32,
     rough: f32 = 0,
     rough_count: usize = 0,
+    /// How close together its bumps are, in radians a voxel.
+    bumps: f32 = 0.7,
     /// How far to both sides of y it is rough.
     rough_to: f32 = 1000,
     /// What is below either of the first two is in it.
@@ -282,7 +301,7 @@ const Body = struct {
             to.* = -1000;
             for (self.planes, 0..) |plane, i| {
                 const rough = if (i < self.rough_count) self.rough * std.math.clamp((self.rough_to - @abs(at[1])) / 12, 0, 1) else 0;
-                const bump = rough * (@sin(at[0] * 0.7) + @sin(at[1] * 0.9 + at[0] * 0.2)) / 2;
+                const bump = rough * (@sin(at[0] * self.bumps) + @sin((at[1] * 9 + at[0] * 2) / 7 * self.bumps)) / 2;
                 const over = plane[0] * at[0] + plane[1] * at[1] + plane[2] * at[2] - plane[3] - bump;
                 to.* = if (i == 1 and self.has_corner) @min(to.*, over) else @max(to.*, over);
             }
@@ -437,6 +456,27 @@ test "a high step goes down the same wherever the leaves lie" {
             if (moved_by == 0) height.* = here else try testing.expectApproxEqAbs(height.*, here, 0.02);
         }
     }
+}
+
+test "a slope that goes down gets no steps" {
+    // It stands up from a floor, steeper than what goes down as fast as the level.
+    const tilt = 55 * std.math.pi / 180.0;
+    const slope: Body = .{ .planes = &.{ .{ 0, 0, 1, 0 }, .{ 0, -@sin(tilt), @cos(tilt), 25 * @sin(tilt) }, .{ 0, 0, -1, 10 }, .{ 1, 0, 0, 50 }, .{ -1, 0, 0, 50 }, .{ 0, 1, 0, 30 }, .{ 0, -1, 0, 50 } }, .has_corner = true, .rough = 0.3, .rough_count = 2, .bumps = 1.5 };
+    var model = try slope.model(.{ 50, 50, 90 });
+    defer model.deinit();
+    for (0..10) |_| try stroke(&model, .{ .kind = .flatten, .strength = 0.5 }, 50, -38, 40, 16);
+    var most: f32 = 0;
+    for ([_]f32{ -8, 0, 7 }) |x| {
+        // Bends that go up, down and up again within a few voxels.
+        var bends: [3]f32 = @splat(0);
+        var y: f32 = -22;
+        while (y < 0) : (y += 1.5) {
+            const mean = (try heightAt(&model, x, y - 1.5) + try heightAt(&model, x, y + 1.5)) / 2;
+            bends = .{ bends[1], bends[2], (try heightAt(&model, x, y) - mean) * @cos(tilt) };
+            if (bends[0] * bends[1] < 0 and bends[1] * bends[2] < 0) most = @max(most, @min(@abs(bends[0]), @abs(bends[1]), @abs(bends[2])));
+        }
+    }
+    try testing.expect(most < 0.03);
 }
 
 test "a blade that is rubbed for long gets no hollow next to its edge" {
