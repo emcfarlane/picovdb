@@ -33,7 +33,7 @@ export const ARRAYS = ['grids', 'roots', 'uppers', 'lowers', 'leaves', 'values']
 /** sRGB from 0 to 1, and how much it covers of what is below. */
 export type Color = [number, number, number, number];
 
-const BRUSHES = ['add', 'carve', 'paint', 'smooth', 'move', 'clay'] as const;
+const BRUSHES = ['add', 'carve', 'paint', 'smooth', 'move', 'clay', 'flatten'] as const;
 
 export interface Brush {
   kind: (typeof BRUSHES)[number];
@@ -47,7 +47,8 @@ export interface Brush {
   /**
    * How much a smooth brush does in one call, or how much of the way the
    * surface goes with a move brush, from 0 to 1. For a clay brush it is how much
-   * a stroke lays on, up to 1, or digs off, down to -1. The default is 1.
+   * a stroke lays on, up to 1, or digs off, down to -1. For one that flattens it
+   * is how soon it gets there, from 0 to 1. The default is 1.
    */
   strength?: number;
 }

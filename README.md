@@ -566,6 +566,7 @@ model.stroke({ kind: 'carve', color: [0.8, 0.1, 0.1, 1] }, dabs); // cuts into t
 model.stroke({ kind: 'paint', color: [0.8, 0.1, 0.1, 1] }, dabs);
 model.stroke({ kind: 'smooth', strength: event.pressure }, dabs); // melts what is narrower than half the radius, a little more with each call
 model.stroke({ kind: 'clay', strength: 0.5 }, dabs); // lays on a soft layer, or digs one off below 0. Trace the surface as it is now
+model.stroke({ kind: 'flatten', strength: 0.5 }, dabs); // takes off what is over a plane through the surface, and keeps edges sharp. Trace it as it is now too
 model.stroke({ kind: 'move', strength: event.pressure }, dabs); // moves the surface from `from` to `to`
 ```
 

@@ -129,6 +129,9 @@ extension PicoVDB {
             /// Lays clay on the surface, or digs it off: most where it is low, and none
             /// where it is high over the rest.
             case clay = 5
+            /// Takes off what is over a plane through the surface under it, as a scraper
+            /// does. Where two flat places meet the edge stays sharp.
+            case flatten = 6
         }
 
         public var kind: Kind
@@ -137,7 +140,8 @@ extension PicoVDB {
         public var color: SIMD4<UInt8>
         /// How much a smooth brush does in one call, or how much of the way the
         /// surface goes with a move brush, from 0 to 1. For a clay brush it is how
-        /// much a stroke lays on, up to 1, or digs off, down to -1.
+        /// much a stroke lays on, up to 1, or digs off, down to -1. For one that
+        /// flattens it is how soon it gets there, from 0 to 1.
         public var strength: Float
 
         public init(_ kind: Kind, color: SIMD4<UInt8> = .zero, strength: Float = 1) {

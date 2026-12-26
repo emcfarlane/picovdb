@@ -18,6 +18,7 @@ const room = @import("room.zig");
 const smooth = @import("smooth.zig");
 const melt = @import("melt.zig");
 const clay = @import("clay.zig");
+const flatten = @import("flatten.zig");
 const move = @import("move.zig");
 const ray = @import("ray.zig");
 const Jobs = @import("jobs.zig").Jobs;
@@ -96,19 +97,21 @@ pub const Brush = struct {
     /// How much a smooth brush does in one call, from 0 to 1. For a move brush
     /// it is how far the surface in its middle moves: at 1 it keeps up with the
     /// brush. A clay brush adds as much as it is, or digs if it is below 0, down
-    /// to -1. All three keep the paint, and have no use for a color.
+    /// to -1. For one that flattens it is how soon the surface gets there, from 0 to
+    /// 1. All four keep the paint, and have no use for a color.
     strength: f32 = 1,
 
     /// A smooth brush melts what is narrower than half its radius. A move brush takes
     /// the surface along from one end of a dab to the other, one dab after the
     /// other. A clay brush adds by the way that it goes, so it makes no difference
-    /// how many dabs that is.
-    pub const Kind = enum { add, carve, paint, smooth, move, clay };
+    /// how many dabs that is. Nor does it for one that flattens, which takes off what
+    /// is over a plane through the surface.
+    pub const Kind = enum { add, carve, paint, smooth, move, clay, flatten };
 
     fn keepsPaint(self: *const Brush) bool {
         return switch (self.kind) {
             .add, .carve, .paint => false,
-            .smooth, .move, .clay => true,
+            .smooth, .move, .clay, .flatten => true,
         };
     }
 
@@ -117,6 +120,15 @@ pub const Brush = struct {
         return !self.keepsPaint() or (self.strength >= least and self.strength <= 1);
     }
 };
+
+/// What a brush that goes in rounds of tips does in them.
+fn TipBrush(comptime kind: Brush.Kind) type {
+    return switch (kind) {
+        .clay => clay,
+        .flatten => flatten,
+        else => unreachable,
+    };
+}
 
 /// What becomes of a model and another solid.
 pub const Op = enum(u32) {
@@ -204,8 +216,8 @@ pub const Model = struct {
     /// before the path.
     path: move.Path = .{},
     past: Area = .{},
-    /// Where a clay brush was last in this stroke.
-    clay_end: ?[3]f32 = null,
+    /// Where the last tip of a clay brush, or one that flattens, was in this stroke.
+    tip_end: ?[3]f32 = null,
     /// Bytes that only the steps need, and how many they may.
     kept: usize = 0,
     undo_limit: usize = UNDO_LIMIT,
@@ -286,14 +298,14 @@ pub const Model = struct {
 
     /// Applies a brush along some dabs, which act as one shape together. All
     /// strokes until endStroke are one step to undo. After an error the model
-    /// is as it was before the call, but a clay brush may have gone a part of
-    /// its way.
+    /// is as it was before the call, but a brush of clay or one that flattens may
+    /// have gone a part of its way.
     pub fn stroke(self: *Model, with: Brush, dabs: []const Dab) (Error || error{ BadDab, BadBrush })!void {
         for (dabs) |*dab| if (!dab.isValid()) return error.BadDab;
         var brush = with;
         if (brush.color[3] == 0 or brush.keepsPaint()) brush.color = @splat(0); // bare
         if (!brush.isValid()) return error.BadBrush;
-        if (brush.kind == .clay) for (dabs) |*dab| if (!(move.lengthOf(dab) <= clay.FURTHEST * dab.radius)) return error.BadDab;
+        if (brush.kind == .clay or brush.kind == .flatten) for (dabs) |*dab| if (!(move.lengthOf(dab) <= clay.FURTHEST * dab.radius)) return error.BadDab;
         if (brush.kind != .move or self.path.isLong()) self.endPath();
         errdefer self.endPath();
         defer self.edit.clear();
@@ -309,17 +321,18 @@ pub const Model = struct {
                     try self.changeSurface(f, dabs, Smoothing{ .model = self, .dabs = dabs, .strength = brush.strength });
                     try self.resurface(f, brush, dabs, null);
                 },
-                .clay => {
+                inline .clay, .flatten => |kind| {
+                    const tips = TipBrush(kind);
                     var facing: ?[3]f32 = null;
-                    var parts = clay.partsOf(dabs, brush.strength, self.band(), self.clay_end);
+                    var parts = tips.partsOf(dabs, brush.strength, self.band(), self.tip_end);
                     while (parts.next()) |*part| {
                         const places = part.places();
-                        try self.changeSurface(f, places, Laying{ .part = part, .facing = &facing });
+                        try self.changeSurface(f, places, Tipping(tips){ .part = part, .facing = &facing });
                         try self.resurface(f, brush, places, null);
                         try self.commit(true);
                         self.edit.clear();
                     }
-                    self.clay_end = parts.last;
+                    self.tip_end = parts.last;
                 },
                 .move => {
                     if (self.path.legs.items.len == 0) self.splitStroke();
@@ -487,7 +500,7 @@ pub const Model = struct {
         const is_open = self.in_stroke or self.splits;
         self.endPath();
         self.endStep();
-        self.clay_end = null;
+        self.tip_end = null;
         self.splits = false;
         self.edit.release(self.gpa);
         if (self.past.leaves.capacity >= 2048) self.past.clearAndFree(self.gpa);
@@ -1355,21 +1368,23 @@ pub const Model = struct {
         }
     };
 
-    /// And a clay brush.
-    const Laying = struct {
-        part: *const clay.Part,
-        facing: *?[3]f32,
+    /// And a brush that goes in rounds of tips.
+    fn Tipping(comptime tips: type) type {
+        return struct {
+            part: *const clay.Part,
+            facing: *?[3]f32,
 
-        const SPREAD: comptime_int = @ceil(clay.FURTHEST_IN_PART + smooth.REACH);
+            const SPREAD: comptime_int = @ceil(clay.FURTHEST_IN_PART + smooth.REACH);
 
-        fn reach(_: Laying, outside: f32) f32 {
-            return outside;
-        }
+            fn reach(_: @This(), outside: f32) f32 {
+                return outside;
+            }
 
-        fn apply(self: Laying, area: *Area, jobs: Jobs, outside: f32, inside: f32) Allocator.Error!void {
-            clay.apply(clay, area, jobs, self.part, self.facing, outside, inside);
-        }
-    };
+            fn apply(self: @This(), area: *Area, jobs: Jobs, outside: f32, inside: f32) Allocator.Error!void {
+                clay.apply(tips, area, jobs, self.part, self.facing, outside, inside);
+            }
+        };
+    }
 
     /// Changes the values of the leaves near the dabs.
     fn changeSurface(self: *Model, comptime f: Format, dabs: []const Dab, with: anytype) Error!void {
@@ -3312,7 +3327,7 @@ const Slow = struct {
         path: move.Path = .{},
         before: []Voxel = &.{},
         middle: [3]i32 = undefined,
-        clay_end: ?[3]f32 = null,
+        tip_end: ?[3]f32 = null,
 
         fn deinit(self: *Way) void {
             self.path.deinit(testing.allocator);
@@ -3476,11 +3491,14 @@ const Slow = struct {
     }
 
     fn stroke(self: Slow, grid: *const picovdb.Grid, brush: Brush, dabs: []const Dab, fill: [2]u8) !void {
-        if (brush.kind != .clay) return self.strokeWith(grid, brush, dabs, fill, null, undefined);
+        const last = if (self.way) |way| way.tip_end else null;
         var facing: ?[3]f32 = null;
-        var parts = clay.partsOf(dabs, brush.strength, grid.outside, if (self.way) |way| way.clay_end else null);
+        var parts = switch (brush.kind) {
+            inline .clay, .flatten => |kind| TipBrush(kind).partsOf(dabs, brush.strength, grid.outside, last),
+            else => return self.strokeWith(grid, brush, dabs, fill, null, undefined),
+        };
         while (parts.next()) |*part| try self.strokeWith(grid, brush, part.places(), fill, part, &facing);
-        if (self.way) |way| way.clay_end = parts.last;
+        if (self.way) |way| way.tip_end = parts.last;
     }
 
     fn strokeWith(self: Slow, grid: *const picovdb.Grid, brush: Brush, dabs: []const Dab, fill: [2]u8, part: ?*const clay.Part, facing: *?[3]f32) !void {
@@ -3489,7 +3507,10 @@ const Slow = struct {
         const smoothed = try testing.allocator.alloc(f32, self.voxels.len);
         defer testing.allocator.free(smoothed);
         if (brush.kind == .smooth) try self.smoothInto(grid, brush.strength, dabs, smoothed);
-        if (part) |clay_part| try self.clayInto(grid, clay_part, facing, smoothed);
+        switch (brush.kind) {
+            inline .clay, .flatten => |kind| try self.tipsInto(TipBrush(kind), grid, part.?, facing, smoothed),
+            else => {},
+        }
         if (brush.kind == .move) {
             if (!try self.moveInto(grid, brush.strength, dabs, smoothed)) return;
         } else if (self.way) |way| way.path.clear();
@@ -3499,7 +3520,7 @@ const Slow = struct {
                 const after = std.math.clamp(switch (brush.kind) {
                     .add => @min(voxel.value, d),
                     .carve => @max(voxel.value, -d),
-                    .smooth, .move, .clay => smoothed[n],
+                    .smooth, .move, .clay, .flatten => smoothed[n],
                     .paint => unreachable,
                 }, grid.inside, grid.outside);
                 setValue(voxel, grid, after);
@@ -3777,11 +3798,6 @@ const Slow = struct {
             return false;
         }
 
-        /// The voxels of a leaf in order.
-        fn voxelOf(leaf: usize, voxel: usize) usize {
-            return firstOf(leaf) + (voxel / 64 * SIDE + voxel / 8 % 8) * SIDE + voxel % 8;
-        }
-
         /// Finds the patches of a leaf.
         fn find(self: *Patches, leaf: usize) !void {
             var sums: [512][8]f32 = undefined;
@@ -3914,9 +3930,7 @@ const Slow = struct {
             const leaf = leafOf(n);
             const at = pointOf(self.slow.position(n));
             const value: @Vector(1, f32) = @splat(self.values[n]);
-            // From the first voxel of the leaf, as nearestTo and belowOf count.
-            const own = pointOf(.{ @intCast(n / SIDE / SIDE % 8), @intCast(n / SIDE % SIDE % 8), @intCast(n % SIDE % 8) });
-            const foot = melt.footOf(1, @splat(0), own, value, normal);
+            const foot = melt.footOf(1, @splat(0), inLeaf(n), value, normal);
             // The sheet of each patch around: the first one that it hangs together with there.
             const sheets = try gpa.alloc(?usize, patches.len);
             defer gpa.free(sheets);
@@ -3937,7 +3951,7 @@ const Slow = struct {
                 if (sheet) |i| if (i != first) break false;
             } else true;
             const wanted = if (is_one) first else wanted: {
-                const there = self.nextTo(leaf, melt.nearestTo(1, foot)) orelse return .{0};
+                const there = voxelAt(leaf, melt.nearestTo(1, foot)) orelse return .{0};
                 if (self.of[there] == NONE) return .{0};
                 break :wanted sheets[self.of[there]].?;
             };
@@ -3962,19 +3976,29 @@ const Slow = struct {
             for (&pull, @as([12]f32, by_z)[0..9]) |*to, v| to.* = .{v};
             const shift = melt.shiftOf(1, weight, strength, &pull, self.origin, at, value, normal);
             if (shift[0] >= 0) return shift;
-            const below, const depth = melt.belowOf(1, foot, normal);
-            const under = if (self.nextTo(leaf, below)) |there| self.values[there] else grid.outside;
-            return shift * melt.freeOf(1, @splat(under), depth, grid.inside);
-        }
-
-        /// The voxel at a place counted over the leaves around one, if it is in the box.
-        fn nextTo(_: *const Patches, leaf: usize, at: [3]@Vector(1, u32)) ?usize {
-            var n: usize = 0;
-            for (at) |v| n = n * 3 + v[0] / 8;
-            const near = nextLeaf(leaf, n) orelse return null;
-            return voxelOf(near, (at[0][0] % 8 * 8 + at[1][0] % 8) * 8 + at[2][0] % 8);
+            return shift * freeAt(self.values, leaf, foot, normal, grid);
         }
     };
+
+    /// How much of its way in the surface goes, at a place from the first voxel of a leaf.
+    fn freeAt(values: []const f32, leaf: usize, foot: [3]@Vector(1, f32), normal: *const [3]@Vector(1, f32), grid: *const picovdb.Grid) @Vector(1, f32) {
+        const below, const depth = melt.belowOf(1, foot, normal);
+        const under = if (voxelAt(leaf, below)) |there| values[there] else grid.outside;
+        return melt.freeOf(1, @splat(under), depth, grid.inside);
+    }
+
+    /// The voxel at a place counted over the leaves around one, if it is in the box.
+    fn voxelAt(leaf: usize, at: [3]@Vector(1, u32)) ?usize {
+        var n: usize = 0;
+        for (at) |v| n = n * 3 + v[0] / 8;
+        const near = nextLeaf(leaf, n) orelse return null;
+        return voxelOf(near, (at[0][0] % 8 * 8 + at[1][0] % 8) * 8 + at[2][0] % 8);
+    }
+
+    /// Where a voxel is from the first one of its leaf, as nearestTo and belowOf count.
+    fn inLeaf(n: usize) [3]@Vector(1, f32) {
+        return pointOf(.{ @intCast(n / SIDE / SIDE % 8), @intCast(n / SIDE % SIDE % 8), @intCast(n % SIDE % 8) });
+    }
 
     /// The leaf of the box that holds a voxel, and the first voxel of a leaf.
     fn leafOf(n: usize) usize {
@@ -3983,6 +4007,11 @@ const Slow = struct {
 
     fn firstOf(leaf: usize) usize {
         return ((leaf / LEAVES / LEAVES * SIDE + leaf / LEAVES % LEAVES) * SIDE + leaf % LEAVES) * 8;
+    }
+
+    /// The voxels of a leaf in order.
+    fn voxelOf(leaf: usize, voxel: usize) usize {
+        return firstOf(leaf) + (voxel / 64 * SIDE + voxel / 8 % 8) * SIDE + voxel % 8;
     }
 
     /// The leaf that is number `away` of those around one, as Area.nextTo counts them.
@@ -4009,8 +4038,19 @@ const Slow = struct {
         }
     };
 
-    /// The values that a part of a clay brush gives all voxels.
-    fn clayInto(self: Slow, grid: *const picovdb.Grid, part: *const clay.Part, facing: *?[3]f32, out: []f32) !void {
+    /// What is under a voxel, for a brush that leaves what is thin.
+    const Under = struct {
+        values: []const f32,
+        n: usize,
+        grid: *const picovdb.Grid,
+
+        pub fn freeAt(self: Under, value: @Vector(1, f32), normal: *const [3]@Vector(1, f32)) @Vector(1, f32) {
+            return Slow.freeAt(self.values, leafOf(self.n), melt.footOf(1, @splat(0), inLeaf(self.n), value, normal), normal, self.grid);
+        }
+    };
+
+    /// The values that a part of a brush of tips gives all voxels.
+    fn tipsInto(self: Slow, comptime brush: type, grid: *const picovdb.Grid, part: *const clay.Part, facing: *?[3]f32, out: []f32) !void {
         const gpa = testing.allocator;
         const values = try gpa.alloc(f32, out.len);
         defer gpa.free(values);
@@ -4020,10 +4060,11 @@ const Slow = struct {
         for (0..part.count) |i| {
             const tips = part.round(i);
             @memcpy(values, out);
-            const planes = clay.planesOf(tips, facing, Surface{ .slow = self, .values = values });
+            const planes = brush.planesOf(tips, facing, Surface{ .slow = self, .values = values });
             for (values, out, shares, 0..) |value, *to, *share, n| {
                 if (isAtEnd(n)) continue;
-                const next, const own = clay.moved(1, tips, planes[0..tips.len], pointOf(self.position(n)), @splat(value), &around(values, n), {}, grid.outside, grid.inside);
+                const under: Under = .{ .values = values, .n = n, .grid = grid };
+                const next, const own = brush.moved(1, tips, planes[0..tips.len], pointOf(self.position(n)), @splat(value), &around(values, n), under, grid.outside, grid.inside);
                 to.* = next[0];
                 share.* = own[0];
             }
@@ -4383,7 +4424,7 @@ fn randomDabs(random: std.Random, around: [3]i32, out: *[3]Dab) []Dab {
 }
 
 fn randomBrush(random: std.Random) Brush {
-    const kinds = [_]Brush.Kind{ .add, .add, .carve, .carve, .paint, .smooth, .move, .move, .move, .clay, .clay };
+    const kinds = [_]Brush.Kind{ .add, .add, .carve, .carve, .paint, .smooth, .move, .move, .move, .clay, .clay, .flatten, .flatten };
     var brush: Brush = .{ .kind = kinds[random.uintLessThan(usize, kinds.len)] };
     if (random.boolean()) brush.strength = random.float(f32);
     if (brush.kind == .clay and random.boolean()) brush.strength = -brush.strength;
@@ -4427,7 +4468,7 @@ fn testEdits(format: Format, seed: u64) !void {
         const action = random.uintLessThan(u32, 13);
         if (action < 3) {
             way.path.clear();
-            way.clay_end = null;
+            way.tip_end = null;
         }
         switch (action) {
             0 => {
@@ -4455,8 +4496,8 @@ fn testEdits(format: Format, seed: u64) !void {
                 var brush = randomBrush(random);
                 if (states.items.len == 1) brush.kind = .add; // nothing else does anything yet
                 const dabs = randomDabs(random, middle, &dabs_buffer);
-                // Some go on from the last clay.
-                if (way.clay_end) |end| {
+                // Some go on from the last tip.
+                if (way.tip_end) |end| {
                     var is_inside = random.boolean();
                     for (end, middle) |v, m| is_inside = is_inside and @abs(v - @as(f32, @floatFromInt(m))) <= Slow.SIDE / 2 - 5 - dabs[0].radius;
                     if (is_inside) dabs[0].from = end;
@@ -4616,7 +4657,7 @@ test "channels of a file stay with their voxels" {
     var way: Slow.Way = .{};
     defer way.deinit();
     slow.way = &way;
-    for ([_]Brush.Kind{ .carve, .add, .move, .move, .paint, .move, .move, .move, .smooth, .move, .carve, .smooth, .clay }, [_]f32{ 3, 5, -2, 0, 0, 3, -4, -9, -1, -4, -9, -3, 2 }) |kind, offset| {
+    for ([_]Brush.Kind{ .carve, .add, .move, .move, .paint, .move, .move, .move, .smooth, .move, .carve, .smooth, .clay, .flatten }, [_]f32{ 3, 5, -2, 0, 0, 3, -4, -9, -1, -4, -9, -3, 2, 1 }) |kind, offset| {
         const brush: Brush = .{ .kind = kind, .color = .{ 9, 8, 7, 100 } };
         var dabs = [_]Dab{ball(offset, 7)};
         if (kind == .move) dabs[0].to[1] += 4;
@@ -4729,6 +4770,7 @@ test "an edit that runs out of memory changes nothing" {
     dab.to[2] += 6;
     try testFailures(.{ .kind = .move }, dab);
     try testFailures(.{ .kind = .clay }, dab);
+    try testFailures(.{ .kind = .flatten }, dab);
 }
 
 fn testFailures(brush: Brush, dab: Dab) !void {
@@ -5288,7 +5330,7 @@ test "paint changes no shape, and a wide brush stays with the model" {
     defer model.deinit();
     var regions: [20][3]i32 = undefined;
     const wide: Dab = .{ .from = @splat(0), .to = .{ 0, 1, 0 }, .radius = 1 << 21 };
-    for ([_]Brush.Kind{ .carve, .paint, .smooth, .move, .clay }) |kind| {
+    for ([_]Brush.Kind{ .carve, .paint, .smooth, .move, .clay, .flatten }) |kind| {
         try model.stroke(.{ .kind = kind, .color = .{ 1, 2, 3, 255 } }, &.{wide});
         try testing.expectEqual(0, model.steps.items.len);
     }
@@ -5353,12 +5395,12 @@ test "bad dabs, brushes and grids are refused" {
         try testing.expectError(error.BadDab, model.stroke(.{ .kind = .add }, &.{ good, dab }));
     }
     for ([_]f32{ -0.1, 1.1, std.math.nan(f32) }) |bad| {
-        for ([_]Brush.Kind{ .smooth, .move }) |kind| try testing.expectError(error.BadBrush, model.stroke(.{ .kind = kind, .strength = bad }, &.{good}));
+        for ([_]Brush.Kind{ .smooth, .move, .flatten }) |kind| try testing.expectError(error.BadBrush, model.stroke(.{ .kind = kind, .strength = bad }, &.{good}));
         try testing.expectError(error.BadBrush, model.stroke(.{ .kind = .clay, .strength = bad * 11 }, &.{good}));
     }
     var far = good;
     far.to[0] += 257 * far.radius;
-    for ([_]Brush.Kind{ .move, .clay }) |kind| try testing.expectError(error.BadDab, model.stroke(.{ .kind = kind }, &.{ good, far }));
+    for ([_]Brush.Kind{ .move, .clay, .flatten }) |kind| try testing.expectError(error.BadDab, model.stroke(.{ .kind = kind }, &.{ good, far }));
     try testing.expectEqual(0, model.steps.items.len);
     try model.stroke(.{ .kind = .add }, &.{});
     try testing.expect(!try model.undo());

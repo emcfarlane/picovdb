@@ -205,17 +205,17 @@ pub const Sums = struct {
     normal: [3]i64 = @splat(0),
 
     /// What a voxel can weigh at most.
-    const ONE = 1 << 24;
+    pub const ONE = 1 << 24;
 
-    pub fn add(self: *Sums, comptime n: comptime_int, weight: @Vector(n, f32), foot: *const [3]@Vector(n, f32), normal: *const [3]@Vector(n, f32)) void {
-        const scaled = weight * @as(@Vector(n, f32), @splat(ONE));
-        self.weight += sumOf(n, scaled);
-        for (&self.point, foot) |*to, v| to.* += sumOf(n, scaled * v);
-        for (&self.normal, normal) |*to, v| to.* += sumOf(n, scaled * v);
+    fn add(self: *Sums, comptime n: comptime_int, weight: @Vector(n, f32), foot: *const [3]@Vector(n, f32), normal: *const [3]@Vector(n, f32)) void {
+        self.weight += sumOf(n, weight);
+        for (&self.point, foot) |*to, v| to.* += sumOf(n, weight * v);
+        for (&self.normal, normal) |*to, v| to.* += sumOf(n, weight * v);
     }
 
-    fn sumOf(comptime n: comptime_int, values: @Vector(n, f32)) i64 {
-        const whole: @Vector(n, i32) = @intFromFloat(values);
+    /// Of numbers up to 1.
+    pub fn sumOf(comptime n: comptime_int, values: @Vector(n, f32)) i64 {
+        const whole: @Vector(n, i32) = @intFromFloat(values * @as(@Vector(n, f32), @splat(ONE)));
         return @reduce(.Add, @as(@Vector(n, i64), whole));
     }
 

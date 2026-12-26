@@ -178,7 +178,11 @@ typedef enum {
     PICOVDB_MOVE = 4,
     /* Lays clay on the surface, or digs it off: most where it is low, and none
      * where it is high over the rest. Strokes over each other build up. */
-    PICOVDB_CLAY = 5
+    PICOVDB_CLAY = 5,
+    /* Takes off what is over a plane through the surface under it, as a scraper does.
+     * What is rough or round gets flat, and where two flat places meet the edge stays
+     * sharp. More strokes come to an end. */
+    PICOVDB_FLATTEN = 6
 } picovdb_brush_kind;
 
 typedef struct {
@@ -189,7 +193,8 @@ typedef struct {
     uint8_t color[4];
     /* How much a smooth brush does in one call, or how much of the way the
      * surface goes with a move brush, from 0 to 1. For a clay brush it is how much
-     * a stroke lays on, up to 1, or digs off, down to -1. The others don't read it. */
+     * a stroke lays on, up to 1, or digs off, down to -1. For one that flattens it is
+     * how soon it gets there, from 0 to 1. The others don't read it. */
     float strength;
 } picovdb_brush;
 
@@ -207,6 +212,7 @@ typedef struct {
  * way until then.
  *
  * A clay brush does as much as it goes, so the number of dabs makes no difference.
+ * One that flattens does too, and all of this is true for it as well.
  * A dab that goes nowhere is a tap, but if the stroke is there already, as with a pen
  * that is held still, it does nothing. Its way has the same limit. Give it points on
  * the surface as it is now, and add and carve points on the one before the stroke,
