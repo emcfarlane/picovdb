@@ -9,7 +9,7 @@ import { Loop, type Picture } from '../viewer/loop.ts';
 import { Player } from '../viewer/player.ts';
 import { Renderer, type View } from '../viewer/renderer.ts';
 import { wobble } from '../viewer/wobble.ts';
-import { box, capsule, sphere } from './edit.ts';
+import { box, capsule, sphere, type Model } from './edit.ts';
 import { asFog, hasWebGPU, joinFiles, makeFile, readTexture, requestDevice, uploadFile, wasm } from './gpu/test_util.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
 import { encodePicoVDB, memoryRange } from './picovdb.ts';
@@ -371,6 +371,41 @@ test.skipIf(!wasm || !(await hasWebGPU()))('one grid of a file, or all of them',
       expect([left, right].map((x) => Math.abs(blue(x) - backdrop) > 20)).toEqual([isLeft, isRight]);
     }
     expect(two(right - 4)).toBeGreaterThan(both(right - 4) + 20);
+  }
+});
+
+test.skipIf(!wasm || !(await hasWebGPU()))('fog has the colors of three more grids', async () => {
+  const device = await requestDevice();
+  // One cloud behind the other. The left half of both is red. The right half has no color, and
+  // neither has the space between them.
+  const clouds = (model: Model) => model.union(sphere([0, 0, 14], 8)).union(sphere([0, 0, -14], 8));
+  const white = asFog(await makeFile(clouds));
+  const red = asFog(await makeFile((model) => clouds(model).subtract(box([20, 0, 0], [20, 20, 40]))));
+  const none = asFog(await makeFile((model) => model.union(sphere([0, 0, 500], 8))));
+  const file = [white, red, none, none].reduce(joinFiles);
+  const buffers = uploadFile(device, file);
+  const renderer = await Renderer.create(device, 'rgba8unorm');
+  renderer.setGrids(buffers, PicoVDBTextures.fromFile(device, buffers, file));
+  const view: View = { eye: [0, 0, 100], spread: 0.3 / SIZE, right: [0.15, 0, 0], up: [0, 0.15, 0], forward: [0, 0, -1], radius: 25, floor: -1000, extinction: 0.03, toKey: [0, 0, 1], show: 'light', grids: [0, 1] };
+  // Both clouds show about as much, so the middle of all fog on the way is between them.
+  for (const colors of [undefined, 1]) {
+    renderer.setView(SIZE, SIZE, { ...view, colors });
+    renderer.drawMoving();
+    const moving = await pixelsOf(device, renderer);
+    renderer.clear();
+    renderer.addSamples(0, 64 * renderer.rows);
+    const still = await pixelsOf(device, renderer);
+    for (const at of [moving, still]) {
+      const [backdrop, red, black] = [at(2, 2), at(26, 32), at(38, 32)];
+      if (colors) {
+        expect(red[0]).toBeGreaterThan(1.5 * red[1]);
+        expect(red[1]).toBeLessThan(backdrop[1] - 40);
+        black.forEach((v, i) => expect(v).toBeLessThan(backdrop[i] - 40));
+      } else {
+        expect(red[1]).toBeGreaterThan(0.8 * red[0]);
+        red.forEach((v, i) => expect(Math.abs(v - black[i])).toBeLessThan(12));
+      }
+    }
   }
 });
 

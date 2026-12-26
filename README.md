@@ -133,7 +133,7 @@ the browser. It stays on your device. The triangles of a mesh all have to face t
 holes do no harm.
 
 For NanoVDB files, build the converter with Zig 0.17.1. It reads uncompressed files with `float`
-values, and STL meshes too:
+values or colors, and STL meshes too:
 
 ```bash
 zig build
@@ -145,6 +145,10 @@ zig build
 # them with leading zeros. --grids picks the grids to take from each file.
 # --levels 0 adds no coarser levels, as they only help from far away.
 ./zig-out/bin/picovdb convert --type u8 --levels 0 --grids density,flame fire.*.nvdb fire.pvdb
+
+# Fog with colors. The grid color has three floats for each voxel. If --grids names it, it becomes
+# the grids color.r, color.g, and color.b. The viewer needs them to be the last ones.
+./zig-out/bin/picovdb convert --type u8 --grids density,color cloud.nvdb cloud.pvdb
 
 # An STL mesh. A voxel is 0.05 units of the mesh wide. The rotation turns z-up into y-up.
 ./zig-out/bin/picovdb mesh --voxel 0.05 --rotate-x -90 skeleton.stl skeleton.pvdb
@@ -264,6 +268,48 @@ fn sunlight(position: vec3f, to_sun: vec3f) -> f32 {
 
 [`viewer/scene.wgsl`](viewer/scene.wgsl) draws solids and fog with soft shadows.
 
+### Color the fog
+
+A fog grid has one number for each voxel. To give each voxel a color, add three more fog grids for
+its red, green, and blue. [`picovdb convert`](#convert-a-model) makes them from a grid of colors.
+The march through the density then reads the colors on its way:
+
+```wgsl
+// The value of a fog grid at t. Each call goes on from the last one, so t must not get smaller.
+fn fog_at(fog: ptr<function, PicoVDBFog>, t: f32) -> f32 {
+	while ((*fog).end <= t && picovdbFogNext(fog)) {}
+	return picovdbFogDensity(fog, t);
+}
+
+fn colored_fog_over(color: vec3f, ray: PicoVDBRay) -> vec3f {
+	var fog = picovdbFogStart(0u, ray);
+	var red = picovdbFogStart(1u, ray);
+	var green = picovdbFogStart(2u, ray);
+	var blue = picovdbFogStart(3u, ray);
+	var light = vec3f(0.0);
+	var passed = 1.0;
+	while (passed > 0.01 && picovdbFogNext(&fog)) {
+		if (fog.sample_count == 0u) { continue; }
+		// One for each voxel, also in a slot with the same density all over. Its colors can differ.
+		let count = ceil((fog.end - fog.start) / fog.level.scale);
+		let step_size = (fog.end - fog.start) / count;
+		for (var i = 0.0; i < count; i += 1.0) {
+			let t = fog.start + (i + 0.5) * step_size;
+			let through = exp(-picovdbFogDensity(&fog, t) * step_size * EXTINCTION);
+			light += passed * (1.0 - through) * vec3f(fog_at(&red, t), fog_at(&green, t), fog_at(&blue, t));
+			passed *= through;
+		}
+	}
+	return light + passed * color;
+}
+```
+
+Fog with colors takes about four times the GPU memory of fog without. Outside of the fog the colors
+are black, so its edge gets slightly darker.
+
+If one number decides the color, such as a temperature, store only that and work out the color in
+the shader. [`viewer/fire.wgsl`](viewer/fire.wgsl) does so for flames, which also give off light.
+
 ### Load what is in view
 
 `PicoVDBStream` makes the [range requests](#range-requests) for you. Its buffers never grow.
@@ -280,7 +326,8 @@ const { leaps, bricks, sampler } = stream.textures; // these too
 
 function frame() {
 	// The camera, in voxels. spread is the same as in the shader above.
-	// Give one view for each place that shows the model.
+	// Give one view for each place that shows the model. If the file has more grids, such as colors,
+	// give one for each of them, with its index as grid.
 	stream.update([{ eye, spread, planes: frustumPlanes(clipFromVoxel) }]);
 	// Trace as above.
 }

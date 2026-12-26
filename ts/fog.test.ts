@@ -1,8 +1,8 @@
 // The fog march of the renderer library: what a ray adds up in density grids,
 // against the integral of a ball of fog.
 import { expect, test } from 'bun:test';
-import { sphere } from './edit.ts';
-import { asFog, hasWebGPU, joinLevels, makeFile, marchRays, mulberry32, requestDevice, uploadFile, wasm, type Ray } from './gpu/test_util.ts';
+import { box, sphere } from './edit.ts';
+import { asFog, hasWebGPU, joinFiles, joinLevels, makeFile, marchColors, marchRays, mulberry32, requestDevice, uploadFile, wasm, type Ray } from './gpu/test_util.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
 import { NONE, decodePicoVDB, encodePicoVDB, memoryRange, type Format, type PicoVDBFile } from './picovdb.ts';
 import { PicoVDBStream } from './stream.ts';
@@ -128,6 +128,30 @@ test.skipIf(!gpu)('a pixel reads the fog of the coarsest level whose voxels fit 
     if (!(Math.abs(depth - expected) < TOLERANCE * SCALES[2])) throw new Error(`ray ${i}: ${depth} is not ${expected}, ${parts}`);
     if (!isInOrder) throw new Error(`ray ${i}: the parts are not in order`);
   });
+});
+
+test.skipIf(!gpu)('three more grids give fog a color', async () => {
+  const device = await requestDevice();
+  // The trees of the colors differ from that of the ball. Red has all of the ball in its fog, green
+  // is part of it and part outside, with numbers over 1, and blue is somewhere else.
+  const shapes = [[box(C, [R + 10, R + 10, R + 10]), 1], [sphere([C[0] + 60, C[1], C[2]], R), 20], [sphere([C[0], C[1] + 900, C[2]], 20), 1]] as const;
+  const colors = await Promise.all(shapes.map(async ([shape, most]) => asFog(await makeFile((model) => model.union(shape), 'u8'), most)));
+  const file = [asFog(balls[0]), ...colors].reduce(joinFiles);
+  const rays = randomRays(300, 4);
+  const marches = await marchColors(device, ...upload(device, file), rays);
+  let greens = 0;
+  marches.forEach(({ light, fresh, isDone }, i) => {
+    if (!isDone) throw new Error(`ray ${i} did not end`);
+    const depth = integral(rays[i], rays[i].tmin, rays[i].tmax);
+    if (!(Math.abs(light[0] - depth) < TOLERANCE)) throw new Error(`ray ${i}: ${light[0]} is not ${depth}`);
+    light.forEach((v, c) => {
+      if (!(Math.abs(v - fresh[c]) < 1e-3 * (1 + depth))) throw new Error(`ray ${i}, color ${c}: ${v} is not ${fresh[c]}`);
+    });
+    expect(light[2]).toBe(0);
+    if (light[1] > 20) greens++;
+  });
+  expect(greens).toBeGreaterThan(50);
+  expect(greens).toBeLessThan(290);
 });
 
 test.skipIf(!gpu)('the depth stops at its limit', async () => {

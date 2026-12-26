@@ -216,8 +216,15 @@ async function start() {
   return (gpu = { device, renderer, loop });
 }
 
-/** The first grid that is drawn, and the one after the last. Shaders see only one frame of a sequence. */
-const range = (): [number, number] => (grid.value === '' ? [0, (scene!.playback?.sequence.names ?? scene!.grids).length] : [Number(grid.value), Number(grid.value) + 1]);
+/** The first grid that is drawn, the one after the last, and the first one of the colors of the fog, if there are any. Shaders see only one frame of a sequence. */
+function pickedGrids(): { grids: [number, number]; colors?: number } {
+  if (grid.value !== '') return { grids: [Number(grid.value), Number(grid.value) + 1] };
+  const names = (scene!.playback?.sequence ?? scene!.stream)?.names ?? [''];
+  // picovdb convert gives these names to the grids that it makes of one with colors. They have to be the last ones.
+  const colors = names.length - 3;
+  const isColored = colors > 0 && ['.r', '.g', '.b'].every((end, i) => names[colors + i].endsWith(end));
+  return isColored ? { grids: [0, colors], colors } : { grids: [0, names.length] };
+}
 const has = (kind: 'distance' | 'density') => (grid.value === '' ? scene!.grids : [scene!.grids[Number(grid.value)]]).some((grid) => Kind.cases[grid.kind] === kind);
 
 function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
@@ -234,10 +241,11 @@ function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
     const turn = (light.valueAsNumber * Math.PI) / 180;
     const toKey = [Math.cos(LIGHT_HEIGHT) * Math.sin(turn), Math.sin(LIGHT_HEIGHT), Math.cos(LIGHT_HEIGHT) * Math.cos(turn)];
     const show = document.querySelector<HTMLElement>('#shows [aria-pressed=true]')!.dataset.show as View['show'];
-    renderer.setView(width, height, { ...camera.view(width, height), floor: min[1], extinction, toKey, show, grids: range() });
+    const { grids: [first, end], colors } = pickedGrids();
+    renderer.setView(width, height, { ...camera.view(width, height), floor: min[1], extinction, toKey, show, grids: [first, end], colors });
     // What the still picture needs, or each frame that moves would take back what it asked for.
     const view = camera.view(clientWidth * sharpest, clientHeight * sharpest);
-    stream?.update(scene!.grids.map((_, grid) => ({ ...view, grid })).slice(...range()));
+    stream?.update(scene!.grids.map((_, grid) => ({ ...view, grid })).slice(first, colors ? colors + 3 : end));
   };
   const show = () => {
     // A new size clears the canvas, so it has to wait until there is something to show.
