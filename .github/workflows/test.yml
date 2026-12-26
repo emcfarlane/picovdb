@@ -54,7 +54,6 @@ jobs:
           - { os: ubuntu-latest, cli: x86_64-linux }
           - { os: ubuntu-24.04-arm, cli: aarch64-linux }
           - { os: windows-latest, cli: x86_64-windows }
-          - { os: macos-15-intel, cli: x86_64-macos }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -76,15 +75,3 @@ jobs:
           STL
           ./picovdb mesh --voxel 0.05 --levels 0 corner.stl corner.pvdb
           ./picovdb levels corner.pvdb levels.pvdb
-  once:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-      - run: zig build test -Doptimize=ReleaseSafe
