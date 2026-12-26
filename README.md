@@ -17,24 +17,23 @@
 
 ## Overview
 
-PicoVDB stores a value only for the active voxels of a volume, such as those near a surface or in
-fog. The space around them takes almost no memory.
+PicoVDB stores only active voxels near a surface or inside fog. The rest takes almost no memory.
 
-- **Small files.** The [Stanford bunny](http://graphics.stanford.edu/data/3Dscanrep/) is 67 MB
-  as a NanoVDB file and 5.5 MB as a PicoVDB file with `u8` values.
-- **Made for shaders.** A file loads as six arrays that you copy to storage buffers. A WGSL
-  library reads values from them, traces rays, and works out normals.
-- **Fast rays.** A ray crosses an empty block of 128³ voxels in one step. Far from the camera, it
-  reads a coarser copy of the model.
-- **Loads what is in view.** The whole model shows first at a low resolution. Finer parts load
-  where the camera looks, up to the memory budget that you set.
-- **Solids and fog.** A voxel holds its distance to a surface or a density of fog. Both kinds use
-  the same tree, files, and shader library.
-- **Modelling and sculpting.** You join and cut solids, change them with brushes, and undo each
-  step.
-- **Your own data.** You can store more numbers for each voxel on the surface, such as its
-  roughness. Edits keep them.
-- **Browser and native.** The editor is a Zig library that you call from TypeScript, Swift, or C.
+- **Small size.** The [Stanford bunny](http://graphics.stanford.edu/data/3Dscanrep/) is 28 MB
+  with `f32` values at full resolution. NanoVDB takes 67 MB for the same values. With gzip, the
+  files are 14 MB and 16 MB.
+- **Shader-ready layout.** A file loads as six arrays for storage buffers. A WGSL library samples
+  values, traces rays, and computes normals.
+- **Fast ray tracing.** Rays cross empty blocks of 128³ voxels in one step. Distant parts of a model
+  use coarser levels of detail.
+- **View-dependent streaming.** The whole model appears first at a low resolution. Finer regions
+  load where the camera looks, within a fixed memory budget.
+- **Solids and fog.** Voxels store the signed distance to a surface or the density of fog. Both use
+  the same tree, file format, and shader library.
+- **Modelling and sculpting.** Solids support union, subtract, and intersect. Brushes add, carve,
+  smooth, move, and paint.
+- **Custom data.** Each voxel on the surface can store extra data, such as roughness.
+- **Browser and native.** The editor is a Zig library with bindings for TypeScript, Swift, and C.
 
 ## How it works
 
