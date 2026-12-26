@@ -481,6 +481,26 @@ To see another model, assign it:
 scene.model = (await scene.editor).create().union(sphere([0, 200, 0], 90));
 ```
 
+### Measure distances
+
+`closest` finds the place on the surface that is closest to a point. Use it for collisions, or to
+keep a camera out of a model. It reads the model directly. Nothing has to be computed first.
+
+```ts
+// Push a ball with a radius of 5 voxels out of the model. The distance is negative inside.
+const { distance, normal } = model.closest(center, { maxDistance: 50 });
+if (distance < 5) for (const axis of [0, 1, 2]) center[axis] += normal[axis] * (5 - distance);
+```
+
+Set `maxDistance` to limit the search. Near the surface a call takes microseconds. In the middle of
+a ball with a radius of 400 voxels, it takes about a second without a limit. If nothing is within
+`maxDistance`, the distance is `maxDistance`, or `-maxDistance` inside. The normal is then 0.
+
+Joined solids should overlap. Solids that only touch keep a surface between them.
+
+The distance to the surface is measured to an accuracy of 0.02 voxels. Voxels round off sharp edges.
+The surface there can be almost a voxel inside the original shape.
+
 ### Paint
 
 Every voxel on the surface can have a color. Later edits keep the colors.

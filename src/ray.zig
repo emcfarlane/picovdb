@@ -6,10 +6,10 @@ const std = @import("std");
 const testing = std.testing;
 
 pub const Hit = extern struct {
-    /// Along the ray, in voxels.
+    /// Along the ray or to the point, in voxels.
     distance: f32,
-    /// The voxel whose cell the ray meets the surface in, and its index among
-    /// the surface voxels.
+    /// The voxel whose cell the surface passes through there, and its index
+    /// among the surface voxels.
     voxel: [3]i32,
     surface: u32,
     /// Out of the surface, with a length of 1.
