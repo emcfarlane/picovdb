@@ -290,7 +290,7 @@ const Measure = struct {
     what: What,
     side: ?[3]f32,
 
-    pub fn add(self: Measure, comptime n: comptime_int, sums: *Sums, tip: *const Tip, at: [3]@Vector(n, f32), value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32)) void {
+    pub fn add(self: Measure, comptime n: comptime_int, sums: *Sums, tip: *const Tip, at: [3]@Vector(n, f32), value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), _: anytype) void {
         const one: @Vector(n, f32) = @splat(1);
         const zero: @Vector(n, f32) = @splat(0);
         // As much for each part of the surface, wherever it is between voxels.
@@ -436,12 +436,13 @@ fn Adder(comptime Total: type, comptime Which: type) type {
             var wide: Area.Wide = undefined;
             var sums: Total = .{};
             for (area.work.items[first..end]) |block| {
-                const leaf = area.leaves.items[block].leaf;
-                if (!isNear(leaf, self.tip.center, self.reach + 1)) continue;
+                const place = &area.leaves.items[block];
+                if (!isNear(place.leaf, self.tip.center, self.reach + 1)) continue;
                 area.widen(area.values.items, block, &sides, &wide);
                 for (0..64) |row| {
                     const at = Area.rowOf(row);
-                    self.measure.add(8, &sums, self.tip, Area.placesOf(leaf, @splat(0), row), wide[at..][0..8].*, &Area.neighbors(&wide, at));
+                    const under: Under = .{ .area = area, .around = &place.around, .row = row, .outside = self.surface.outside, .inside = self.surface.inside };
+                    self.measure.add(8, &sums, self.tip, Area.placesOf(place.leaf, @splat(0), row), wide[at..][0..8].*, &Area.neighbors(&wide, at), under);
                 }
             }
             // Other jobs add to them as well. Without threads there are none, and in wasm no
@@ -470,10 +471,10 @@ const Under = struct {
     outside: f32,
     inside: f32,
 
-    /// How much of its way in the surface goes, as for `melt.freeOf`.
-    pub fn freeAt(self: Under, value: Eight, normal: *const [3]Eight) Eight {
-        const foot = melt.footOf(8, @splat(0), Area.placesOf(@splat(0), @splat(0), self.row), value, normal);
-        return melt.Melt.freeAt(self.area, self.around, foot, normal, self.outside, self.inside);
+    /// How thick the solid is from this far down from the voxels on.
+    pub fn thicknessAt(self: Under, away: Eight, up: *const [3]Eight) Eight {
+        const foot = melt.footOf(8, @splat(0), Area.placesOf(@splat(0), @splat(0), self.row), away, up);
+        return melt.Melt.thicknessAt(self.area, self.around, foot, up, self.outside, self.inside);
     }
 };
 

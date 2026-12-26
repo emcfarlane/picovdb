@@ -16,6 +16,7 @@ const picovdb = @import("picovdb.zig");
 const lesser = picovdb.lesser;
 const greater = picovdb.greater;
 const clay = @import("clay.zig");
+const melt = @import("melt.zig");
 const Tip = clay.Tip;
 const Part = clay.Part;
 const Dab = @import("model.zig").Dab;
@@ -41,6 +42,9 @@ const CLOSE = 0.004;
 /// How much a plane holds against a tilt or a bend, of the weight of its surface. One
 /// on a narrow ridge could tilt either way.
 const STIFFNESS = 0.00005;
+/// How far down from a voxel it goes to find how thick the solid is there, at most. That
+/// looks THIN deeper, and the leaves around the first voxel of a leaf end 8 below it.
+const DEEPEST = 8 - melt.THIN;
 
 /// The parts of a brush that flattens.
 pub fn partsOf(dabs: []const Dab, strength: f32, outside: f32, last: ?[3]f32) clay.Parts {
@@ -54,11 +58,11 @@ pub const Plane = struct {
     parts: [4]f32,
 
     /// How high some places are over it.
-    fn below(self: *const Plane, comptime n: comptime_int, places: [3]@Vector(n, f32)) @Vector(n, f32) {
+    fn heightOf(self: *const Plane, comptime n: comptime_int, places: [3]@Vector(n, f32)) @Vector(n, f32) {
         const terms = self.axes.termsOf(n, places);
-        var over = terms[4];
-        for (terms[0..4], self.parts) |term, part| over -= term * @as(@Vector(n, f32), @splat(part));
-        return over;
+        var height = terms[4];
+        for (terms[0..4], self.parts) |term, part| height -= term * @as(@Vector(n, f32), @splat(part));
+        return height;
     }
 };
 
@@ -137,15 +141,18 @@ const Fit = struct {
 const Measure = struct {
     axes: Axes,
 
-    pub fn add(self: Measure, comptime n: comptime_int, fit: *Fit, tip: *const Tip, at: [3]@Vector(n, f32), value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32)) void {
+    pub fn add(self: Measure, comptime n: comptime_int, fit: *Fit, tip: *const Tip, at: [3]@Vector(n, f32), value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), under: anytype) void {
         const Many = @Vector(n, f32);
         const here = @as(Many, @splat(1)) - @abs(value);
         if (@reduce(.Max, here) <= 0) return;
         const normal = clay.normalOf(n, around);
         const foot = clay.footOf(n, tip, at, value, &normal);
         const faces = ramp(n, clay.dot(n, normal, clay.splat(n, self.axes.up)), .{ SAME_FACE, 1 });
-        const weight = greater(n, here, @splat(0)) * clay.falloff(n, clay.dot(n, foot, foot)) * faces * steepness(n, around);
+        var weight = greater(n, here, @splat(0)) * clay.falloff(n, clay.dot(n, foot, foot)) * faces * steepness(n, around);
         if (@reduce(.Max, weight) <= 0) return;
+        // What is too thin to move would count as rough for ever, and the plane beside it
+        // would go deeper with each stroke.
+        weight *= melt.freeOf(n, under.thicknessAt(value, &normal), under.inside);
         const terms = self.axes.termsOf(n, foot);
         for (&fit.products, terms, 0..) |*sums, a, i| {
             for (sums[i..], terms[i..]) |*sum, b| sum.* += clay.Sums.sumOf(n, weight * a * b);
@@ -187,16 +194,36 @@ pub fn moved(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane
     if (!@reduce(.Or, is_known)) return .{ value, share };
     const normal = clay.normalOf(n, around);
     var down = zero;
+    // Sums of the way up from the planes, and of how far from the voxels it is down to the
+    // surface and from there to the planes.
+    var up: [3]Many = @splat(zero);
+    var to_surface = zero;
+    var to_plane = zero;
     for (tips, planes) |*tip, found| {
         const plane = found orelse continue;
         const foot = clay.footOf(n, tip, at, value, &normal);
-        const over = plane.below(n, foot) * @as(Many, @splat(tip.radius / HIGHEST));
+        const over = plane.heightOf(n, foot) * @as(Many, @splat(tip.radius));
         const faces = clay.dot(n, normal, clay.splat(n, plane.axes.up));
-        down += @as(Many, @splat(tip.amount)) * ramp(n, over, .{ 0, 1 }) * clay.falloff(n, clay.dot(n, foot, foot)) * ramp(n, faces, OTHER_FACE) * faces;
+        const own = @as(Many, @splat(tip.amount)) * ramp(n, over, .{ 0, HIGHEST }) * clay.falloff(n, clay.dot(n, foot, foot)) * ramp(n, faces, OTHER_FACE) * faces;
+        down += own;
+        to_surface += own * value * faces;
+        to_plane += own * over;
+        for (&up, plane.axes.up) |*to, v| to.* += own * @as(Many, @splat(v));
     }
-    down = @select(f32, is_known, down * steepness(n, around), zero);
-    // What is as thin as a smooth brush leaves alone stays here too.
-    if (@reduce(.Or, down > zero)) down *= under.freeAt(value, &normal);
+    down = @select(f32, is_known, down, zero);
+    // It goes no deeper than to where the solid is as thin as a smooth brush leaves it, so
+    // that a blade keeps its edge. That goes by what is under the plane: a burr is thin as
+    // well, but there is a plate below it.
+    if (@reduce(.Or, down > zero)) {
+        const least: Many = @splat(1e-9);
+        const length = greater(n, @sqrt(clay.dot(n, up, up)), least);
+        for (&up) |*v| v.* /= length;
+        const all = greater(n, down, least);
+        const away = lesser(n, (to_surface + to_plane) / all, @splat(DEEPEST));
+        const over = away - to_surface / all;
+        const spare = over + under.thicknessAt(away, &up) - @as(Many, @splat(melt.THIN));
+        down *= steepness(n, around) * lesser(n, greater(n, spare / greater(n, over, least), zero), @splat(1));
+    }
     // Where the surface stays, the distances to it do too: more passes would only round
     // the edges of what is flat already.
     const stays = is_known & (down == zero);
@@ -357,6 +384,50 @@ test "a blade keeps its edge and its other side" {
             const from = [3]f32{ x, y, -500 };
             try testing.expectApproxEqAbs(try distanceTo(&before, from, TOP), try distanceTo(&model, from, TOP), 0.02);
         }
+    }
+}
+
+test "a burr on the border of a very rough plate goes too" {
+    const plate: Body = .{ .planes = &.{ .{ 0, 0, 1, 0 }, .{ 0, 0, -1, 20 }, .{ 1, 0, 0, 60 }, .{ -1, 0, 0, 60 }, .{ 0, 1, 0, 40 }, .{ 0, -1, 0, 40 } }, .rough = 2.5, .rough_count = 1 };
+    var model = try plate.model(.{ 60, 40, 24 });
+    defer model.deinit();
+    for (0..3) |_| for ([_]f32{ 39, -39, 34, -34, 25, -25, 12, -12, 0 }) |y| {
+        try stroke(&model, .{ .kind = .flatten }, 24, y, 59, 20);
+    };
+    try testing.expect(try rangeOf(&model, .{ 45, 39 }) < 2.2);
+    var x: f32 = -45;
+    while (x <= 45) : (x += 1.5) for ([2]f32{ -1, 1 }) |side| {
+        try testing.expectApproxEqAbs(500 - 40, try distanceTo(&model, .{ x, side * 500, -8 }, .{ 0, -side, 0 }), 0.02);
+    };
+}
+
+test "a high step goes down the same wherever the leaves lie" {
+    var first: [11]f32 = undefined;
+    for (0..8) |moved_by| {
+        const up: f32 = @floatFromInt(moved_by);
+        // A floor at 0, and next to it one at 14.
+        const step: Body = .{ .planes = &.{ .{ 0, 0, 1, up }, .{ 0, 1, 0, 0 }, .{ 0, 0, 1, 14 + up }, .{ 0, 0, -1, 20 - up }, .{ 1, 0, 0, 60 }, .{ -1, 0, 0, 60 }, .{ 0, 1, 0, 40 }, .{ 0, -1, 0, 40 } }, .has_corner = true };
+        var model = try step.model(.{ 60, 40, 40 });
+        defer model.deinit();
+        for (0..2) |_| try stroke(&model, .{ .kind = .flatten }, 24, -4, 40, 16);
+        for (&first, 0..) |*height, i| {
+            const here = try heightAt(&model, 0, -2.5 * @as(f32, @floatFromInt(i))) - up;
+            if (moved_by == 0) height.* = here else try testing.expectApproxEqAbs(height.*, here, 0.02);
+        }
+    }
+}
+
+test "a blade that is rubbed for long gets no hollow next to its edge" {
+    const long: f32 = @sqrt(37.0);
+    for ([2]f32{ 0, 2 }) |rough| {
+        const blade: Body = .{ .planes = &.{ .{ 0, 0, 1, 5 }, .{ 0, 1 / long, 6 / long, 40 / long }, .{ 0, 0, -1, 5 }, .{ 0, 1 / long, -6 / long, 40 / long }, .{ 0, -1, 0, 40 }, .{ 1, 0, 0, 60 }, .{ -1, 0, 0, 60 } }, .rough = rough, .rough_count = 2, .rough_to = 38 };
+        var model = try blade.model(.{ 60, 40, 8 });
+        defer model.deinit();
+        for (0..12) |_| for ([_]f32{ -10, 0, 10, 20, 30, 38 }) |y| try stroke(&model, .{ .kind = .flatten }, 20, y, 50, 20);
+        // It goes down all the way to the edge, or to the bumps that stay next to that.
+        const end: f32 = if (rough == 0) 36 else 24;
+        var y: f32 = -4;
+        while (y < end) : (y += 2) try testing.expect(try heightAt(&model, 0, y) > try heightAt(&model, 0, y + 2) + 0.04);
     }
 }
 

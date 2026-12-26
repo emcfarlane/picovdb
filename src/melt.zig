@@ -37,7 +37,7 @@ const MOST = 0.5;
 /// that face to the side stay, as the brush would pull them along the surface.
 const FACING = 0.5;
 /// A solid that is thinner than this many voxels doesn't get thinner.
-const THIN = 4;
+pub const THIN = 4;
 
 /// A dab, and what it does.
 pub const Side = struct {
@@ -210,13 +210,13 @@ pub fn nearness(squared: f32) f32 {
     return rest * rest;
 }
 
-/// How much of its way in the surface goes at n voxels, by the value of a voxel THIN
-/// below it and how deep that one is exactly: nothing where the solid is no thicker than
-/// THIN, and all of it from about two more on.
-pub fn freeOf(comptime n: comptime_int, below: @Vector(n, f32), depth: @Vector(n, f32), inside: f32) @Vector(n, f32) {
+/// How much of its way in the surface goes where the solid is this thick: nothing at THIN
+/// and less, and all of it from about two more on.
+pub fn freeOf(comptime n: comptime_int, thickness: @Vector(n, f32), inside: f32) @Vector(n, f32) {
     const Many = @Vector(n, f32);
-    const more = depth - below - @as(Many, @splat(THIN));
-    // A band is no deeper than its end, and the voxel may be one nearer to the surface.
+    const more = thickness - @as(Many, @splat(THIN));
+    // A band is no deeper than its end, and the voxel that tells how thick it is may be one
+    // nearer to the surface.
     const all = @max(@min(-inside, 3) - 1, 0.1);
     return lesser(n, greater(n, more / @as(Many, @splat(all)), @splat(0)), @splat(1));
 }
@@ -428,7 +428,7 @@ pub const Melt = struct {
                 }
                 const shift = shiftOf(8, here, strength, &pull, self.origin, Area.placesOf(place.leaf, @splat(0), row), value, &normals[row]);
                 const goes_in = shift < zero;
-                moves.shift[row] += if (@reduce(.Or, goes_in)) @select(f32, goes_in, shift * freeAt(area, &place.around, foot, &normals[row], outside, inside), shift) else shift;
+                moves.shift[row] += if (@reduce(.Or, goes_in)) @select(f32, goes_in, shift * freeOf(8, thicknessAt(area, &place.around, foot, &normals[row], outside, inside), inside), shift) else shift;
             }
         }
         return moves;
@@ -473,8 +473,9 @@ pub const Melt = struct {
         return is_on;
     }
 
-    /// How much of its way in the surface goes at some places.
-    pub fn freeAt(area: *const Area, around: *const [27]u32, foot: [3]Eight, normal: *const [3]Eight, outside: f32, inside: f32) Eight {
+    /// How thick the solid is under some places, up to what the band there tells: by the
+    /// value of a voxel THIN deeper, and how deep that one is exactly.
+    pub fn thicknessAt(area: *const Area, around: *const [27]u32, foot: [3]Eight, normal: *const [3]Eight, outside: f32, inside: f32) Eight {
         const at, const depth = belowOf(8, foot, normal);
         var below: [8]f32 = undefined;
         for (&below, @as([8]u32, at[0]), @as([8]u32, at[1]), @as([8]u32, at[2])) |*to, x, y, z| to.* = switch (around[(x / 8 * 3 + y / 8) * 3 + z / 8]) {
@@ -482,7 +483,7 @@ pub const Melt = struct {
             Area.INSIDE => inside,
             else => |near| area.values.items[near][(x % 8 * 8 + y % 8) * 8 + z % 8],
         };
-        return freeOf(8, below, depth, inside);
+        return depth - @as(Eight, below);
     }
 };
 
@@ -1037,7 +1038,7 @@ test "a solid gives way the more the thicker it is, and not at all if it is thin
         try testing.expectEqual([3]@Vector(1, u32){ .{11}, .{11}, .{9} }, at);
         try testing.expectApproxEqAbs(4.3, depth[0], 1e-5);
         const value = std.math.clamp(@max(-depth[0], depth[0] - thickness), -band, band);
-        const free = freeOf(1, .{value}, depth, -band)[0];
+        const free = freeOf(1, depth - @Vector(1, f32){value}, -band)[0];
         if (thickness <= THIN) try testing.expectEqual(0, free) else if (thickness >= THIN + 2) try testing.expectEqual(1, free) else try testing.expect(free > 0);
     };
 }

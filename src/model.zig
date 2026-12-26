@@ -3717,7 +3717,7 @@ const Slow = struct {
         }
         var buffer: [8]melt.Side = undefined;
         const sides = buffer[0..dabs.len];
-        for (sides, dabs) |*side, *dab| side.* = .of(dab, Surface{ .slow = self, .values = values });
+        for (sides, dabs) |*side, *dab| side.* = .of(dab, Surface{ .slow = self, .values = values, .grid = grid });
         var patches: Patches = try .init(self, sides, dabs[0].to, values);
         defer patches.deinit();
         @memcpy(out, values);
@@ -3976,15 +3976,15 @@ const Slow = struct {
             for (&pull, @as([12]f32, by_z)[0..9]) |*to, v| to.* = .{v};
             const shift = melt.shiftOf(1, weight, strength, &pull, self.origin, at, value, normal);
             if (shift[0] >= 0) return shift;
-            return shift * freeAt(self.values, leaf, foot, normal, grid);
+            return shift * melt.freeOf(1, thicknessAt(self.values, leaf, foot, normal, grid.outside), grid.inside);
         }
     };
 
-    /// How much of its way in the surface goes, at a place from the first voxel of a leaf.
-    fn freeAt(values: []const f32, leaf: usize, foot: [3]@Vector(1, f32), normal: *const [3]@Vector(1, f32), grid: *const picovdb.Grid) @Vector(1, f32) {
+    /// How thick the solid is under a place, which is from the first voxel of a leaf.
+    fn thicknessAt(values: []const f32, leaf: usize, foot: [3]@Vector(1, f32), normal: *const [3]@Vector(1, f32), outside: f32) @Vector(1, f32) {
         const below, const depth = melt.belowOf(1, foot, normal);
-        const under = if (voxelAt(leaf, below)) |there| values[there] else grid.outside;
-        return melt.freeOf(1, @splat(under), depth, grid.inside);
+        const under = if (voxelAt(leaf, below)) |there| values[there] else outside;
+        return depth - @as(@Vector(1, f32), @splat(under));
     }
 
     /// The voxel at a place counted over the leaves around one, if it is in the box.
@@ -4028,11 +4028,13 @@ const Slow = struct {
     const Surface = struct {
         slow: Slow,
         values: []const f32,
+        grid: *const picovdb.Grid,
 
         pub fn total(own: @This(), comptime Total: type, tip: *const clay.Tip, _: f32, measure: anytype) Total {
             var sums: Total = .{};
             for (own.values, 0..) |value, n| {
-                if (!isAtEnd(n)) measure.add(1, &sums, tip, pointOf(own.slow.position(n)), @splat(value), &around(own.values, n));
+                const under: Under = .{ .values = own.values, .n = n, .outside = own.grid.outside, .inside = own.grid.inside };
+                if (!isAtEnd(n)) measure.add(1, &sums, tip, pointOf(own.slow.position(n)), @splat(value), &around(own.values, n), under);
             }
             return sums;
         }
@@ -4042,10 +4044,11 @@ const Slow = struct {
     const Under = struct {
         values: []const f32,
         n: usize,
-        grid: *const picovdb.Grid,
+        outside: f32,
+        inside: f32,
 
-        pub fn freeAt(self: Under, value: @Vector(1, f32), normal: *const [3]@Vector(1, f32)) @Vector(1, f32) {
-            return Slow.freeAt(self.values, leafOf(self.n), melt.footOf(1, @splat(0), inLeaf(self.n), value, normal), normal, self.grid);
+        pub fn thicknessAt(self: Under, away: @Vector(1, f32), up: *const [3]@Vector(1, f32)) @Vector(1, f32) {
+            return Slow.thicknessAt(self.values, leafOf(self.n), melt.footOf(1, @splat(0), inLeaf(self.n), away, up), up, self.outside);
         }
     };
 
@@ -4060,10 +4063,10 @@ const Slow = struct {
         for (0..part.count) |i| {
             const tips = part.round(i);
             @memcpy(values, out);
-            const planes = brush.planesOf(tips, facing, Surface{ .slow = self, .values = values });
+            const planes = brush.planesOf(tips, facing, Surface{ .slow = self, .values = values, .grid = grid });
             for (values, out, shares, 0..) |value, *to, *share, n| {
                 if (isAtEnd(n)) continue;
-                const under: Under = .{ .values = values, .n = n, .grid = grid };
+                const under: Under = .{ .values = values, .n = n, .outside = grid.outside, .inside = grid.inside };
                 const next, const own = brush.moved(1, tips, planes[0..tips.len], pointOf(self.position(n)), @splat(value), &around(values, n), under, grid.outside, grid.inside);
                 to.* = next[0];
                 share.* = own[0];
