@@ -42,9 +42,10 @@ pub fn weights(comptime n: comptime_int, sides: []const Side, strength: f32, at:
     return most * @as(@Vector(n, f32), @splat(strength));
 }
 
-/// Four times the mean of a voxel and its neighbors on an axis. It counts twice.
+/// Four times the mean of a voxel and its neighbors on an axis. It counts twice. The
+/// neighbors come first, so that what is the same on both sides of a plane stays so.
 pub fn blend(comptime n: comptime_int, below: @Vector(n, f32), value: @Vector(n, f32), above: @Vector(n, f32)) @Vector(n, f32) {
-    return below + value + value + above;
+    return (below + above) + (value + value);
 }
 
 /// The least and the greatest of the neighbors of a voxel, which are the one

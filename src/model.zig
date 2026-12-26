@@ -3729,11 +3729,11 @@ const Slow = struct {
                 var by_y: [3]f32 = undefined;
                 for (&by_y, 0..) |*sum, y| {
                     const m = n + x * AWAY[0] + y * AWAY[1] - AWAY[0] - AWAY[1];
-                    sum.* = values[m - 1] + values[m] + values[m] + values[m + 1];
+                    sum.* = (values[m - 1] + values[m + 1]) + 2 * values[m];
                 }
-                sum_y.* = by_y[0] + by_y[1] + by_y[1] + by_y[2];
+                sum_y.* = (by_y[0] + by_y[2]) + 2 * by_y[1];
             }
-            const mean = (by_x[0] + by_x[1] + by_x[1] + by_x[2]) / 64;
+            const mean = ((by_x[0] + by_x[2]) + 2 * by_x[1]) / 64;
             var share = smooth.weights(1, sides, strength, at);
             var mild = share;
             var shift: @Vector(1, f32) = .{0};
