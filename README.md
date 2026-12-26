@@ -8,7 +8,7 @@
 
 **A compact format for sparse volumes, optimized for real-time rendering on the web with WebGPU.**
 
-[Live demo](https://emcfarlane.github.io/picovdb/viewer/) · [How it works](#how-it-works) · [Get started](#convert-a-model) · [Modelling](#modelling)
+[Live demo](https://emcfarlane.github.io/picovdb/viewer/) · [npm](https://www.npmjs.com/package/@emcfarlane/picovdb) · [How it works](#how-it-works) · [Get started](#convert-a-model) · [Modelling](#modelling)
 
 </div>
 
