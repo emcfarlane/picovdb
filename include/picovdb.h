@@ -133,6 +133,8 @@ int32_t picovdb_model_create(float half_width, uint32_t value_type,
 
 /* Another model like this one, with nothing to undo. */
 int32_t picovdb_model_copy(const picovdb_model *model, picovdb_model **out);
+/* The same for a model as it was before picovdb_combine, if that was its last step. */
+int32_t picovdb_model_copy_before(picovdb_model *model, picovdb_model **out);
 
 void picovdb_model_free(picovdb_model *model);
 
@@ -250,6 +252,14 @@ typedef struct {
  * it. A union makes the back of such a wall thicker. */
 int32_t picovdb_combine(picovdb_model *model, const picovdb_model *other,
                         const picovdb_placement *placement, uint32_t op, float blend);
+
+/* Gives the last step another blend, if that was picovdb_combine. The other model has
+ * to be the one that it had, as it was then. All is as if it had this blend at once,
+ * and it stays one step to undo, but only the leaves near the seam are made again.
+ * Steps that are undone can't be redone after it. Returns 1, or an error. It returns 0
+ * if the step would change nothing any more, and then the model is as it was before
+ * the call. */
+int32_t picovdb_blend_again(picovdb_model *model, const picovdb_model *other, float blend);
 
 typedef struct picovdb_shape picovdb_shape;
 

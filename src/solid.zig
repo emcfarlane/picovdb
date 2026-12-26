@@ -178,6 +178,7 @@ pub const Placed = struct {
     /// The index of the grid, and the grid.
     index: usize = 0,
     grid: *const picovdb.Grid,
+    placement: Placement,
     /// Has the grid at a lower resolution, if it gets much smaller.
     smaller: picovdb.File = .{},
     scale: f64,
@@ -198,7 +199,7 @@ pub const Placed = struct {
     /// It stays where it is, as it may refer to itself.
     pub fn init(self: *Placed, gpa: Allocator, jobs: Jobs, file: *const picovdb.File, placement: *const Placement) Error!void {
         const grid = &file.grids.items[0];
-        self.* = .{ .gpa = gpa, .file = file, .grid = grid, .scale = placement.scale, .axes = undefined, .move = undefined, .is_exact = placement.scale == 1, .band = @min(grid.outside, -grid.inside), .known = undefined };
+        self.* = .{ .gpa = gpa, .file = file, .grid = grid, .placement = placement.*, .scale = placement.scale, .axes = undefined, .move = undefined, .is_exact = placement.scale == 1, .band = @min(grid.outside, -grid.inside), .known = undefined };
         errdefer self.deinit();
         if (!(placement.scale > 0) or !std.math.isFinite(placement.scale)) return error.BadPlacement;
         for (&self.move, placement.move) |*to, v| {

@@ -308,6 +308,11 @@ export class Model {
     return new Model(this.ex, (out) => check(this.ex, 'copy', this.ex.picovdb_model_copy(this.ptr, out)));
   }
 
+  /** The same for this one as it was before the last step, if that was to join it with a model. */
+  copyBefore(): Model {
+    return new Model(this.ex, (out) => check(this.ex, 'copy', this.ex.picovdb_model_copy_before(this.ptr, out)));
+  }
+
   /**
    * Applies a brush along some dabs, which act as one shape together. A move
    * brush takes them one after the other: give it the way since the last call,
@@ -359,6 +364,18 @@ export class Model {
   intersect(shape: Shape, options?: { color?: Color } & Blend): this;
   intersect(other: Model | Shape, options?: Placement & { color?: Color } & Blend): this {
     return this.combine('intersect', other, options);
+  }
+
+  /**
+   * Gives the last step another blend, if that was to join it with this other model,
+   * which has to be as it was then. All is as if it had this blend at once, and it
+   * stays one step to undo, but only the leaves near the seam are made again. Steps
+   * that are undone can't be redone after it. Returns false if the step would change
+   * nothing any more. Then the model is as it was before the call.
+   */
+  blendAgain(other: Model, blend: number): boolean {
+    if (other.ex !== this.ex) throw new Error('a model of another editor');
+    return check(this.ex, 'blend', this.ex.picovdb_blend_again(this.ptr, other.ptr, blend)) === 1;
   }
 
   private combine(what: (typeof OPS)[number], other: Model | Shape, { scale = 1, rotation = [0, 0, 0, 1], move = [0, 0, 0], color, blend = 0 }: Placement & { color?: Color } & Blend = {}): this {

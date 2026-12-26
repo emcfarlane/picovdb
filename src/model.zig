@@ -363,6 +363,59 @@ pub const Model = struct {
 
     pub const CombineError = solids.Error || error{BadBlend};
 
+    /// Gives the last step another blend, if that was to combine this other model, which
+    /// has to be as it was then. All is as if it had this blend at once, and it stays one
+    /// step. Only the leaves that the seam can change are made again. Steps that are
+    /// undone are gone after it. Returns false if the step would change nothing any
+    /// more. Then, and after an error, the model is as it was before the call.
+    pub fn blendAgain(self: *Model, other: *const Model, blend: f32) (CombineError || error{NotCombined})!bool {
+        self.endStroke();
+        if (!isBlend(blend)) return error.BadBlend;
+        const last = try self.lastCombined();
+        if (blend == last.blend) return true;
+        var placed: solids.Placed = undefined;
+        try placed.init(self.gpa, self.jobs, &other.file, &last.placement);
+        defer placed.deinit();
+
+        var among: Among = .{ .tree = try self.treeBefore() };
+        defer among.deinit(self.gpa);
+        var join: Join = undefined;
+        {
+            among.tree.swap(self);
+            defer among.tree.swap(self);
+            try join.init(self, .{ .grid = &placed }, @splat(0), last.op);
+            errdefer join.deinit();
+            try join.keepTo(&among, @max(blend, last.blend));
+            if (blend > 0) try join.reshapeRound(blend) else try join.reshape(&join.solid, join.regions.keys());
+            try join.resurface();
+            try self.restore(&among);
+        }
+        defer join.deinit();
+        if (!self.changesAnything(&among)) return false;
+        try self.commitAgain();
+        self.steps.items[self.done - 1].combined.?.blend = blend;
+        self.edit.clear();
+        self.endStroke();
+        return true;
+    }
+
+    /// Another model like this one was before the last step, if that was to combine it.
+    /// It has nothing to undo.
+    pub fn copyBefore(self: *Model) (Error || error{NotCombined})!Model {
+        self.endStroke();
+        _ = try self.lastCombined();
+        var tree = try self.treeBefore();
+        defer tree.deinit(self.gpa);
+        tree.swap(self);
+        defer tree.swap(self);
+        return self.copy();
+    }
+
+    fn lastCombined(self: *const Model) error{NotCombined}!Combined {
+        if (self.done == 0) return error.NotCombined;
+        return self.steps.items[self.done - 1].combined orelse error.NotCombined;
+    }
+
     /// Moves all of the surface out by so many voxels, or in if it is below zero.
     /// Each part of it keeps its paint and what else it has. A large amount takes
     /// longer. It is a step to undo of its own. After an error the model is as it
@@ -1070,6 +1123,8 @@ pub const Model = struct {
         changed: LowerMask = .empty,
         look: LowerMask = .empty,
         write: LowerMask = .empty,
+        /// Those that go back to what they were before the last step.
+        back: LowerMask = .empty,
         /// The node to be, and the run for its leaves.
         words: [128]picovdb.MaskWord = undefined,
         run: ?room.Runs.Run = null,
@@ -1684,7 +1739,8 @@ pub const Model = struct {
     fn resurface(self: *Model, comptime f: Format, brush: Brush, dabs: []const Dab, join: ?*const Join) Error!void {
         const edit = &self.edit;
         const codec: Codec(f) = .init(self.grid());
-        for (0..edit.regions.count()) |r| {
+        const among = if (join) |own| own.among else null;
+        if (among) |own| try self.lookAmong(f, codec, own) else for (0..edit.regions.count()) |r| {
             const changed = edit.regions.values()[r].changed;
             var slots = changed.iterator(.{});
             while (slots.next()) |slot| {
@@ -1734,6 +1790,44 @@ pub const Model = struct {
                 edit.regions.values()[look.region].write.set(look.slot);
             }
             if (has_paint or has_active) self.jobs.each(looks.len, 16, MoveData{ .model = self, .looks = looks, .color = brush.color, .join = join });
+        }
+    }
+
+    /// Has some leaves look for their surface voxels. Those after them that aren't in the
+    /// edit are as they are now.
+    fn lookAmong(self: *Model, comptime f: Format, codec: Codec(f), among: *const Among) Error!void {
+        const edit = &self.edit;
+        for (among.regions.keys(), among.regions.values()) |origin, *leaves| {
+            const r = try self.editRegion(origin);
+            edit.regions.values()[r].look = leaves.*;
+            var slots = leaves.iterator(.{});
+            while (slots.next()) |slot| {
+                const leaf = picovdb.slotOrigin(origin, @intCast(slot), 3, 4);
+                for (1..8) |corner| {
+                    const next = picovdb.slotOrigin(leaf, @intCast(corner), 3, 1);
+                    const region = regionOf(next);
+                    const at = picovdb.lowerCoordToOffset(next);
+                    if (among.has(region, at)) continue;
+                    const index = try self.editedRegionOf(next, r);
+                    const cell = &edit.regions.values()[index].cells[at];
+                    if (cell.* != .unknown) continue;
+                    // The same nodes have other leaves there.
+                    const lower = &among.tree.lowers.items[
+                        edit.regions.values()[index].old.node() orelse {
+                            cell.* = if (edit.regions.values()[index].old == .inside) .inside else .outside;
+                            continue;
+                        }
+                    ];
+                    cell.* = switch (slotIn(&lower.words, lower.leaf_base, at)) {
+                        .outside => .outside,
+                        .inside => .inside,
+                        .child => |now| new: {
+                            try edit.leaves.append(self.gpa, .{ .planes = codec.planesOf(&self.file, &among.tree.leaves.items[now]), .old = null, .record = undefined });
+                            break :new .of(edit.leaves.items.len - 1);
+                        },
+                    };
+                }
+            }
         }
     }
 
@@ -2078,12 +2172,17 @@ pub const Model = struct {
     }
 
     fn combineWith(self: *Model, what: Solid.What, new_color: picovdb.Color, op: Op, blend: f32) CombineError!void {
-        if (!(blend >= 0 and blend <= blends.FURTHEST)) return error.BadBlend;
+        if (!isBlend(blend)) return error.BadBlend;
         var join: Join = undefined;
         try join.init(self, what, new_color, op);
         defer join.deinit();
+        if (what == .grid) join.combined = .{ .placement = what.grid.placement, .op = op, .blend = blend };
         if (blend > 0) try join.reshapeRound(blend) else try join.reshape(&join.solid, join.regions.keys());
         try join.finish();
+    }
+
+    fn isBlend(blend: f32) bool {
+        return blend >= 0 and blend <= blends.FURTHEST;
     }
 
     fn replace(self: *Model, grown: *const Grown) solids.Error!void {
@@ -2108,6 +2207,10 @@ pub const Model = struct {
         lanes: []solids.Lane,
         /// Makes the seam round.
         blend: ?Blend = null,
+        /// The leaves to change, if not all of them.
+        among: ?*const Among = null,
+        /// For the step.
+        combined: ?Combined = null,
 
         /// It is too large to copy.
         pub fn init(self: *Join, model: *Model, what: Solid.What, new_color: picovdb.Color, op: ?Op) solids.Error!void {
@@ -2134,14 +2237,40 @@ pub const Model = struct {
 
         /// The slots of a region that the edit can change.
         pub fn wantedIn(self: *const Join, region: [3]i32) LowerMask {
+            const all: LowerMask = if (self.among) |among| among.regions.get(region) orelse .empty else .full;
             const old = self.model.regionAt(region);
-            const index = old.node() orelse return if (self.op == null or self.op.?.wants(old)) .full else .empty;
-            const op = self.op orelse return .full;
-            var wanted: LowerMask = .empty;
+            const index = old.node() orelse return if (self.op == null or self.op.?.wants(old)) all else .empty;
+            const op = self.op orelse return all;
+            var wanted = all;
             for (&wanted.masks, &self.model.file.lowers.items[index].words) |*mask, word| {
-                mask.* = if (op == .@"union") ~(word.state & ~word.value) else word.state | word.value;
+                mask.* &= if (op == .@"union") ~(word.state & ~word.value) else word.state | word.value;
             }
             return wanted;
+        }
+
+        /// Only changes the leaves that a seam with at most this blend can change, and
+        /// those below them: the cells of their last voxels end in them.
+        fn keepTo(self: *Join, among: *Among, most: f32) solids.Error!void {
+            const model = self.model;
+            const gpa = model.gpa;
+            var seam: Blend = undefined;
+            try seam.init(gpa, self.jobs, &model.file, model.band(), self.solid.what, self.op.?, most, .nothing);
+            defer seam.deinit();
+            try seam.find();
+            for (seam.regions.keys(), seam.close) |region, *close| {
+                var slots = close.leaves.iterator(.{});
+                while (slots.next()) |slot| {
+                    const leaf = picovdb.slotOrigin(region, @intCast(slot), 3, 4);
+                    for (0..8) |corner| {
+                        const below = picovdb.slotOrigin(.{ leaf[0] - 8, leaf[1] - 8, leaf[2] - 8 }, @intCast(corner), 3, 1);
+                        const own = try among.regions.getOrPutValue(gpa, regionOf(below), .empty);
+                        own.value_ptr.set(picovdb.lowerCoordToOffset(below));
+                    }
+                }
+            }
+            self.regions.clearRetainingCapacity();
+            for (among.regions.keys()) |region| try self.regions.put(gpa, region, {});
+            self.among = among;
         }
 
         /// Gives the leaves of some regions new values. The solid is that of the
@@ -2200,18 +2329,158 @@ pub const Model = struct {
             }
         }
 
+        fn resurface(self: *Join) solids.Error!void {
+            switch (self.model.format()) {
+                _ => unreachable,
+                inline else => |f| try self.model.resurface(f, .{ .kind = .add, .color = self.new_color }, &.{}, self),
+            }
+        }
+
         /// Puts it in the tree.
         pub fn finish(self: *Join) solids.Error!void {
             const model = self.model;
-            switch (model.format()) {
-                _ => unreachable,
-                inline else => |f| try model.resurface(f, .{ .kind = .add, .color = self.new_color }, &.{}, self),
-            }
+            try self.resurface();
             try model.commit(true);
+            if (model.in_stroke) model.steps.items[model.done - 1].combined = self.combined;
             model.edit.clear();
             model.endStroke();
         }
     };
+
+    /// The leaves of some regions that an edit is for, and the nodes that have the others.
+    const Among = struct {
+        regions: std.AutoArrayHashMapUnmanaged([3]i32, LowerMask) = .empty,
+        /// Of the tree as it was before the last step, or as it is while that has its place.
+        tree: Tree,
+
+        fn deinit(self: *Among, gpa: Allocator) void {
+            self.regions.deinit(gpa);
+            self.tree.deinit(gpa);
+        }
+
+        fn has(self: *const Among, region: [3]i32, slot: u32) bool {
+            const leaves = self.regions.getPtr(region) orelse return false;
+            return leaves.isSet(slot);
+        }
+    };
+
+    /// What a step changes of the tree. The values and all other data stay where they are.
+    const Tree = struct {
+        lowers: std.ArrayList(Lower) = .empty,
+        leaves: std.ArrayList(Leaf) = .empty,
+        bounds: picovdb.Box,
+
+        fn deinit(self: *Tree, gpa: Allocator) void {
+            self.lowers.deinit(gpa);
+            self.leaves.deinit(gpa);
+        }
+
+        /// Takes the place of what the model has, and has that then.
+        fn swap(self: *Tree, model: *Model) void {
+            std.mem.swap(std.ArrayList(Lower), &self.lowers, &model.file.lowers);
+            std.mem.swap(std.ArrayList(Leaf), &self.leaves, &model.file.leaves);
+            std.mem.swap([3]i32, &self.bounds.min, &model.grid().bounds_min);
+            std.mem.swap([3]i32, &self.bounds.max, &model.grid().bounds_max);
+        }
+    };
+
+    /// The tree without the last step.
+    fn treeBefore(self: *Model) Error!Tree {
+        const gpa = self.gpa;
+        const step = &self.steps.items[self.done - 1];
+        const lowers = self.file.lowers.items[0..self.lower_count];
+        var tree: Tree = .{ .bounds = step.bounds };
+        errdefer tree.deinit(gpa);
+        try tree.lowers.appendSlice(gpa, lowers);
+        var count: usize = 0;
+        for (tree.lowers.items) |*lower| {
+            if (step.regions.getPtr(self.originOf(lower))) |kept| {
+                lower.words = kept.words;
+                _ = countSlots(&lower.words);
+            }
+            count += childCount(lower);
+        }
+        try tree.leaves.ensureTotalCapacityPrecise(gpa, count);
+        try self.edit.list.ensureTotalCapacity(gpa, LowerMask.bit_length);
+        for (tree.lowers.items, lowers, 0..) |*lower, *now, i| {
+            const leaves = if (step.regions.getPtr(self.originOf(now))) |kept| leaves: {
+                self.listLeaves(@intCast(i), &lower.words, &kept.changed, kept);
+                break :leaves self.edit.list.items;
+            } else self.file.leaves.items[now.leaf_base..][0..childCount(now)];
+            lower.leaf_base = @intCast(tree.leaves.items.len);
+            tree.leaves.appendSliceAssumeCapacity(leaves);
+        }
+        return tree;
+    }
+
+    /// Of the leaves that the last step changed, those that an edit of the tree before it
+    /// leaves as they are get back to that.
+    fn restore(self: *Model, among: *const Among) Error!void {
+        const step = &self.steps.items[self.done - 1];
+        for (among.regions.keys(), among.regions.values()) |origin, *leaves| {
+            const kept = step.regions.getPtr(origin) orelse continue;
+            const index = try self.editRegion(origin);
+            const region = &self.edit.regions.values()[index];
+            var slots = leaves.intersectWith(kept.changed).differenceWith(region.changed).differenceWith(region.write).iterator(.{});
+            while (slots.next()) |slot| {
+                region.cells[slot] = switch (self.leafIn(region.old, @intCast(slot))) {
+                    .outside => .outside,
+                    .inside => .inside,
+                    .child => |leaf| new: {
+                        try self.edit.leaves.append(self.gpa, .{ .planes = undefined, .old = leaf, .record = self.file.leaves.items[leaf] });
+                        break :new .of(self.edit.leaves.items.len - 1);
+                    },
+                };
+                region.back.set(slot);
+            }
+        }
+    }
+
+    /// If the last step still differs from what was before it with an edit of these leaves.
+    fn changesAnything(self: *const Model, among: *const Among) bool {
+        for (self.edit.regions.values()) |*region| {
+            if (region.changed.findFirstSet() != null or region.write.findFirstSet() != null) return true;
+        }
+        const step = &self.steps.items[self.done - 1];
+        for (step.regions.keys(), step.regions.values()) |origin, *kept| {
+            const lower = &self.file.lowers.items[self.regionAt(origin).node().?];
+            var slots = kept.changed.iterator(.{});
+            while (slots.next()) |slot| {
+                if (among.has(origin, @intCast(slot))) continue;
+                switch (kept.find(@intCast(slot)).?) {
+                    .outside => if (slotIn(&lower.words, 0, @intCast(slot)) != .outside) return true,
+                    .inside => if (slotIn(&lower.words, 0, @intCast(slot)) != .inside) return true,
+                    .child => |before| {
+                        const now = self.leafOf(lower, @intCast(slot)) orelse return true;
+                        // No other leaf gets the same runs, and an empty one has none.
+                        if (now.value_base != before.value_base or now.surface_base != before.surface_base or !std.meta.eql(now.words, before.words)) return true;
+                    },
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Puts an edit in the tree as a part of the last step.
+    fn commitAgain(self: *Model) Error!void {
+        for (self.edit.regions.values()) |*region| region.write.setUnion(region.back);
+        self.kept -= self.steps.items[self.done - 1].size;
+        self.in_stroke = true;
+        errdefer self.endStep();
+        try self.commit(true);
+        while (self.steps.items.len > self.done) self.forget(self.steps.items.len - 1);
+        const step = &self.steps.items[self.done - 1];
+        // What was further out may be gone.
+        var bounds: picovdb.Box = if (step.bounds.min[0] <= step.bounds.max[0]) step.bounds else .empty;
+        for (step.regions.keys(), step.regions.values()) |origin, *kept| {
+            const lower = &self.file.lowers.items[self.regionAt(origin).node().?];
+            var slots = kept.changed.iterator(.{});
+            while (slots.next()) |slot| {
+                if (self.leafOf(lower, @intCast(slot))) |leaf| bounds.addLeaf(picovdb.slotOrigin(origin, @intCast(slot), 3, 4), leaf);
+            }
+        }
+        self.setBounds(if (bounds.min[0] <= bounds.max[0]) bounds else step.bounds);
+    }
 
     /// Joins regions of the model with another solid.
     fn Reshaped(comptime f: Format) type {
@@ -2588,6 +2857,8 @@ pub const Model = struct {
         is_shape: bool = false,
         /// If it is of the same stroke as the one before it, and goes with it.
         goes_on: bool,
+        /// How it combined another model, if that is what it did.
+        combined: ?Combined = null,
         /// Bytes that only the step needs, once it has ended.
         size: usize = 0,
 
@@ -2596,6 +2867,8 @@ pub const Model = struct {
             self.regions.deinit(gpa);
         }
     };
+
+    const Combined = struct { placement: Placement, op: Op, blend: f32 };
 
     /// What a region doesn't have now: the slots that a step changed as they
     /// were before it, or as they were after it once the step is undone.
@@ -6119,6 +6392,162 @@ fn fillChannels(model: *Model, byte: u8) !void {
     const filled: Model = try .open(gpa, &file, 0, null);
     model.deinit();
     model.* = filled;
+}
+
+/// Checks that two models save the same bytes, and have the same bounds.
+fn expectSameModel(a: *const Model, b: *const Model) !void {
+    var files: [2]picovdb.File = @splat(.{});
+    defer for (&files) |*file| file.deinit(testing.allocator);
+    for (&files, [_]*const Model{ a, b }) |*file, model| try model.save(testing.allocator, file, "");
+    try @import("file.zig").expectSameFile(&files[0], &files[1]);
+    try testing.expectEqual(a.grid().bounds_min, b.grid().bounds_min);
+    try testing.expectEqual(a.grid().bounds_max, b.grid().bounds_max);
+}
+
+/// A box with two channels, and a bar through one side of it, at the corner of eight
+/// upper nodes.
+fn boxAndBar(jobs: Jobs) ![2]Model {
+    var box: Model = try .create(testing.allocator, .u16, 3);
+    errdefer box.deinit();
+    var bar: Model = try .create(testing.allocator, .u16, 3);
+    errdefer bar.deinit();
+    for ([_]*Model{ &box, &bar }, [_]u8{ 1, 2 }) |model, byte| {
+        _ = try model.channel("rough", .u8, 2, &.{ byte, 7 });
+        _ = try model.channel("heat", .u8, 1, &.{byte});
+        model.jobs = jobs;
+    }
+    try box.combineShape(&.box(.{ 4090, -20, -4093 }, .{ 26, 22, 24 }, 3), .{ 255, 0, 0, 255 }, .@"union", 0);
+    try bar.combineShape(&.capsule(.{ 0, -15, 0 }, .{ 0, 18, 4 }, 9), .{ 0, 0, 255, 255 }, .@"union", 0);
+    return .{ box, bar };
+}
+
+test "another blend is as if it had been that at once" {
+    const threads = @import("jobs.zig").threads;
+    const placements = [_]Placement{
+        .{ .move = .{ 4095, 6, -4098 } },
+        .{ .scale = 1.3, .rotation = .{ 0, 0.6, 0, 0.8 }, .move = .{ 4095.4, 6.2, -4098.1 } },
+        .{ .scale = 0.4, .rotation = .{ 0.6, 0, 0, 0.8 }, .move = .{ 4100, 1, -4090 } },
+    };
+    for (std.enums.values(Op), placements, [_]u32{ 1, 3, 2 }) |op, placement, count| {
+        const before, var other = try boxAndBar(threads(count));
+        var box = before;
+        defer box.deinit();
+        defer other.deinit();
+        var model = try box.copy();
+        defer model.deinit();
+        var mirror: Mirror = .{};
+        defer mirror.deinit();
+        try model.combine(&other, &placement, op, 6);
+        const current = model.history().current;
+        for ([_]f32{ 12, 12, 2.5, 0, 17, 0, 6 }, 0..) |blend, i| {
+            errdefer std.debug.print("{t}, number {}\n", .{ op, i });
+            // The step can have been undone in between.
+            if (i % 3 == 1) {
+                try testing.expect(try model.undo() and try model.redo());
+            }
+            try testing.expect(try model.blendAgain(&other, blend));
+            try testing.expectEqual(current, model.history().current);
+            try testing.expect(!model.in_stroke);
+            try checkModel(&model);
+            try mirror.follow(&model);
+            var fresh = try box.copy();
+            defer fresh.deinit();
+            try fresh.combine(&other, &placement, op, blend);
+            try expectSameModel(&fresh, &model);
+
+            try testing.expect(try model.undo());
+            try expectSameModel(&box, &model);
+            try testing.expect(try model.redo());
+            try expectSameModel(&fresh, &model);
+            try checkModel(&model);
+            try mirror.follow(&model);
+            var old = try model.copyBefore();
+            defer old.deinit();
+            try expectSameModel(&box, &old);
+            try testing.expectEqual(0, old.steps.items.len);
+        }
+        try checkModel(&model);
+        try model.stroke(.{ .kind = .carve }, &.{.{ .from = .{ 4096, 0, -4096 }, .to = .{ 4096, 0, -4096 }, .radius = 6 }});
+        try checkUsed(&model);
+    }
+}
+
+test "only a step that combined a model gets another blend" {
+    var box, var bar = try boxAndBar(.{});
+    defer box.deinit();
+    defer bar.deinit();
+    const at: Placement = .{ .move = .{ 4095, 6, -4098 } };
+    const dab: Dab = .{ .from = .{ 4117, 0, -4096 }, .to = .{ 4117, 0, -4096 }, .radius = 6 };
+    try testing.expectError(error.NotCombined, box.blendAgain(&bar, 3));
+    try testing.expectError(error.NotCombined, box.copyBefore());
+    try box.combine(&bar, &at, .@"union", 2);
+    for ([_]f32{ -1, std.math.nan(f32), blends.FURTHEST + 1 }) |blend| try testing.expectError(error.BadBlend, box.blendAgain(&bar, blend));
+    var joined = try box.copy();
+    defer joined.deinit();
+
+    // After it there is nothing to redo.
+    try box.stroke(.{ .kind = .add }, &.{dab});
+    try testing.expectError(error.NotCombined, box.blendAgain(&bar, 3));
+    try testing.expect(try box.undo());
+    try testing.expect(try box.blendAgain(&bar, 9));
+    try testing.expect(!try box.redo());
+    try checkModel(&box);
+    try testing.expect(try box.blendAgain(&bar, 2));
+    try expectSameModel(&joined, &box);
+    try testing.expect(try box.undo());
+    try testing.expectError(error.NotCombined, box.blendAgain(&bar, 3));
+
+    // A ball right below the surface only changes that with a blend.
+    var pearl: Model = try .create(testing.allocator, .u16, 3);
+    defer pearl.deinit();
+    try pearl.combineShape(&.sphere(@splat(0), 6), .{ 0, 0, 255, 255 }, .@"union", 0);
+    try box.combine(&pearl, &.{ .move = .{ 4090, -5.5, -4093 } }, .subtract, 9);
+    var cut = try box.copy();
+    defer cut.deinit();
+    const history = box.history();
+    try testing.expect(try box.blendAgain(&pearl, 9));
+    try expectSameModel(&cut, &box);
+    try testing.expect(try box.undo());
+    try box.combine(&pearl, &.{ .move = .{ 4090, -12, -4093 } }, .@"union", 14);
+    try testing.expectEqual(history, box.history());
+    var round = try box.copy();
+    defer round.deinit();
+    try testing.expect(!try box.blendAgain(&pearl, 0));
+    try expectSameModel(&round, &box);
+    try testing.expectEqual(history, box.history());
+    try checkModel(&box);
+}
+
+test "another blend that fails changes nothing" {
+    const gpa = testing.allocator;
+    var box, var bar = try boxAndBar(.{});
+    defer box.deinit();
+    defer bar.deinit();
+    try box.combine(&bar, &.{ .rotation = .{ 0, 0.6, 0, 0.8 }, .move = .{ 4095, 6, -4098 } }, .@"union", 5);
+    var before = try box.copy();
+    defer before.deinit();
+    const used = [_]u32{ box.values.used(), box.surface.used(), box.leaves.used() };
+    const history = box.history();
+    var failures: usize = 0;
+    var at: usize = 0;
+    while (true) : (at += 3) {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = at });
+        box.gpa = failing.allocator();
+        const result = box.blendAgain(&bar, 11);
+        box.gpa = gpa;
+        if (result) |is_there| {
+            try testing.expect(is_there);
+            break;
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+        failures += 1;
+        try testing.expectEqual(used, .{ box.values.used(), box.surface.used(), box.leaves.used() });
+        try testing.expectEqual(history, box.history());
+        if (failures % 8 == 0) try expectSameModel(&before, &box);
+    }
+    try testing.expect(failures > 20);
+    try testing.expect(try box.blendAgain(&bar, 5));
+    try expectSameModel(&before, &box);
+    try checkModel(&box);
 }
 
 test "brushes work on a round seam, and undo goes back over it" {

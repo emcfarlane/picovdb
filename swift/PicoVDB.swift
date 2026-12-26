@@ -322,6 +322,14 @@ extension PicoVDB {
             model = out!
         }
 
+        /// The same for a model as it was before it was combined with another one, if that
+        /// was its last step.
+        public init(before other: Model) throws {
+            var out: OpaquePointer?
+            try check(picovdb_model_copy_before(other.model, &out))
+            model = out!
+        }
+
         deinit {
             picovdb_model_free(model)
         }
@@ -361,6 +369,17 @@ extension PicoVDB {
             let turn = placement.rotation.vector
             var own = picovdb_placement(scale: placement.scale, rotation: (turn.x, turn.y, turn.z, turn.w), move: (placement.move.x, placement.move.y, placement.move.z))
             try withExtendedLifetime(other) { _ = try check(picovdb_combine(model, other.model, &own, op.rawValue, blend)) }
+        }
+
+        /// Gives the last step another blend, if that was to combine this other model, which
+        /// has to be as it was then. All is as if it had this blend at once, and it stays one
+        /// step to undo, but only the leaves near the seam are made again. Steps that are
+        /// undone can't be redone after it.
+        ///
+        /// Returns false if the step would change nothing any more. Then the model is as it
+        /// was before the call.
+        public func blendAgain(_ other: Model, blend: Float) throws -> Bool {
+            try withExtendedLifetime(other) { try check(picovdb_blend_again(model, other.model, blend)) == 1 }
         }
 
         /// Joins it with a shape. The surface that this makes gets the color.

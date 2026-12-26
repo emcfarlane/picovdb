@@ -309,13 +309,13 @@ fn encodeMesh(jobs: picovdb.Jobs, file: *picovdb.File, stats: picovdb.mesh_to_gr
     return 0;
 }
 
-fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadShape, BadPlacement, BadBlend, BadAmount, BadImage, BadOrder, BandTooWide, NoActiveVoxels, NonFiniteVertex, VertexOutOfRange, TriangleIndexOutOfRange, Stopped, InvalidFormat, UnsupportedPolygon, InvalidCharacter }) i32 {
+fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadShape, BadPlacement, BadBlend, NotCombined, BadAmount, BadImage, BadOrder, BandTooWide, NoActiveVoxels, NonFiniteVertex, VertexOutOfRange, TriangleIndexOutOfRange, Stopped, InvalidFormat, UnsupportedPolygon, InvalidCharacter }) i32 {
     return switch (err) {
         error.OutOfMemory => ERROR_OOM,
         error.GridTooLarge, error.FileTooLarge => ERROR_TOO_MANY_VOXELS,
         error.NotPicoVDB, error.InvalidData => ERROR_BAD_FILE,
         error.UnsupportedVersion, error.UnsupportedGrid => ERROR_UNSUPPORTED,
-        error.BadDab, error.BadBrush, error.BadChannel, error.BadRay, error.BadShape, error.BadPlacement, error.BadBlend, error.BadAmount, error.BadImage, error.BadOrder, error.BandTooWide => ERROR_BAD_OPTIONS,
+        error.BadDab, error.BadBrush, error.BadChannel, error.BadRay, error.BadShape, error.BadPlacement, error.BadBlend, error.NotCombined, error.BadAmount, error.BadImage, error.BadOrder, error.BandTooWide => ERROR_BAD_OPTIONS,
         error.NoActiveVoxels => ERROR_EMPTY_MESH,
         error.NonFiniteVertex => ERROR_NON_FINITE,
         error.VertexOutOfRange, error.TriangleIndexOutOfRange => ERROR_BAD_GEOMETRY,
@@ -346,6 +346,12 @@ export fn picovdb_model_create(half_width: f32, value_type: ValueType, out: *?*p
 export fn picovdb_model_copy(model: *const picovdb.Model, out: *?*picovdb.Model) i32 {
     out.* = null;
     return give(model.copy(), out);
+}
+
+export fn picovdb_model_copy_before(model: *picovdb.Model, out: *?*picovdb.Model) i32 {
+    out.* = null;
+    if (model.fills_open > 0) return ERROR_IN_USE;
+    return give(model.copyBefore(), out);
 }
 
 /// Hands a new model to the caller.
@@ -438,6 +444,12 @@ export fn picovdb_combine(model: *picovdb.Model, other: *const picovdb.Model, pl
     if (model.fills_open > 0) return ERROR_IN_USE;
     model.combine(other, placement orelse &.{}, std.enums.fromInt(Op, op) orelse return ERROR_BAD_OPTIONS, blend) catch |err| return mapError(err);
     return 0;
+}
+
+/// Returns 1, or 0 if the step would change nothing any more.
+export fn picovdb_blend_again(model: *picovdb.Model, other: *const picovdb.Model, blend: f32) i32 {
+    if (model.fills_open > 0) return ERROR_IN_USE;
+    return @intFromBool(model.blendAgain(other, blend) catch |err| return mapError(err));
 }
 
 export fn picovdb_combine_shape(model: *picovdb.Model, shape: *const picovdb.Shape, color: *const picovdb.Color, op: u32, blend: f32) i32 {
