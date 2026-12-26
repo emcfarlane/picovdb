@@ -40,6 +40,7 @@ pub const fill = @import("fill.zig");
 pub const Fill = fill.Fill;
 pub const Saver = @import("saver.zig").Saver;
 pub const ray = @import("ray.zig");
+pub const closest = @import("closest.zig").closest;
 pub const Jobs = @import("jobs.zig").Jobs;
 
 pub const addLevels = @import("levels.zig").addLevels;

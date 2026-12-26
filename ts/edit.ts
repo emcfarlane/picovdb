@@ -138,9 +138,9 @@ export function triplanar(image: Pixels, size: number): Paint {
   return { kind: 'image', image, size };
 }
 
-/** Where a ray meets the surface of a model. */
+/** Where a ray meets the surface of a model, or the place that is closest to a point. */
 export interface Hit {
-  /** Along the ray, in voxels. */
+  /** Along the ray or to the point, in voxels. */
   distance: number;
   /** The voxel whose cell the surface passes through there. */
   voxel: Vec3;
@@ -421,9 +421,34 @@ export class Model {
     const ray = memory.floats([...origin, ...direction]);
     const out = memory.words(new Array(8).fill(0));
     if (check(this.ex, 'trace', this.ex.picovdb_trace(this.ptr, ray, ray + 12, maxDistance, beforeStroke ? 1 : 0, out)) === 0) return null;
-    const floats = new Float32Array(this.ex.memory.buffer, out, 8);
-    const [, x, y, z, surface] = new Int32Array(this.ex.memory.buffer, out, 8);
-    return { distance: floats[0], voxel: [x, y, z], surface: surface >>> 0, normal: [...floats.subarray(5)] as Vec3 };
+    return readHit(this.ex, out);
+  }
+
+  /**
+   * Finds the place on the surface that is closest to a point, such as for
+   * collisions. The distance is negative inside. The normal has the way from that
+   * place to the point, or from the point if it is inside, so the place is at
+   * `point - normal * distance`.
+   *
+   * If nothing is as near as `maxDistance`, the distance is that, or
+   * `-maxDistance` inside. The normal is 0 then, `surface` 0xffffffff, and
+   * `voxel` the one that the point is in.
+   *
+   * The distance is the one to the surface as it is now, also during a stroke, to
+   * within 0.02 voxels. Sharp edges are rounded off there. Where solids only
+   * touch there is still a surface between them, so let them overlap.
+   *
+   * In the middle of a ball all of the surface is as near, and has to be looked
+   * at. That takes 0.4 s for a radius of 400 voxels. A smaller `maxDistance`
+   * makes it quick.
+   */
+  closest(point: Vec3, { maxDistance = Infinity }: { maxDistance?: number } = {}): Hit {
+    using memory = new Staged(this.ex);
+    const out = memory.words(new Array(8).fill(0));
+    const found = check(this.ex, 'closest', this.ex.picovdb_closest(this.ptr, memory.floats(point), maxDistance, out));
+    const hit = readHit(this.ex, out);
+    // The library rounds the limit to an f32.
+    return found ? hit : { ...hit, distance: Math.sign(hit.distance) * maxDistance };
   }
 
   /** Returns false if there is nothing to undo. */
@@ -526,6 +551,12 @@ export class Model {
       if (count < capacity) return records;
     }
   }
+}
+
+function readHit(ex: Exports, at: number): Hit {
+  const floats = new Float32Array(ex.memory.buffer, at, 8);
+  const [, x, y, z, surface] = new Int32Array(ex.memory.buffer, at, 8);
+  return { distance: floats[0], voxel: [x, y, z], surface: surface >>> 0, normal: [...floats.subarray(5)] as Vec3 };
 }
 
 function toBytes(color: Color = [0, 0, 0, 0]): Uint8Array {

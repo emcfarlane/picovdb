@@ -1,7 +1,7 @@
 // The editor: brushes, undo and files, and arrays that shaders can draw while
 // they are edited.
 import { expect, test } from 'bun:test';
-import { ARRAYS, Editor, type Dab, type Model, type Vec3 } from './edit.ts';
+import { ARRAYS, Editor, sphere, type Dab, type Hit, type Model, type Vec3 } from './edit.ts';
 import { around, ballField, capsuleField, checkField, hasWebGPU, mulberry32, requestDevice, traceFile, traceRays, wasm, type Field, type Ray } from './gpu/test_util.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
 import { decodePicoVDB, gridType } from './picovdb.ts';
@@ -108,6 +108,27 @@ test.skipIf(!gpu || !wasm)('shaders draw a model while it is edited', async () =
     expect(hits).toBeGreaterThan(1000);
   }
 }, 60_000);
+
+test.skipIf(!wasm)('the closest place is right while a stroke is open', async () => {
+  const editor = await Editor.load();
+  using model = editor.create().union(sphere([0, 0, 0], 40));
+  const place = ({ distance, normal }: Hit, point: Vec3) => point.map((v, axis) => v - normal[axis] * distance) as Vec3;
+  for (const [point, distance] of [[[0, 90, 0], 50], [[0, 41, 0], 1], [[0, 0, -39], -1], [[-25, 0, 0], -15]] as [Vec3, number][]) {
+    const hit = model.closest(point);
+    expect(hit.distance).toBeCloseTo(distance, 1);
+    expect(Math.hypot(...place(hit, point))).toBeCloseTo(40, 1);
+    // A ray that goes there meets the same voxel.
+    if (distance > 0) expect(model.trace(point, hit.normal.map((v) => -v) as Vec3)!.surface).toBe(hit.surface);
+  }
+  model.stroke({ kind: 'add' }, [{ from: [0, 60, 0], radius: 10 }]);
+  expect(model.closest([0, 90, 0]).distance).toBeCloseTo(20, 1);
+  expect(model.closest([0, 90, 0], { maxDistance: 12 })).toMatchObject({ distance: 12, normal: [0, 0, 0] });
+  expect(model.closest([0, 0, 0], { maxDistance: 5.1 })).toMatchObject({ distance: -5.1, normal: [0, 0, 0] });
+  model.endStroke();
+  model.undo();
+  expect(model.closest([0, 90, 0]).distance).toBeCloseTo(50, 1);
+  expect(() => model.closest([0, NaN, 0])).toThrow();
+});
 
 test.skipIf(!wasm)('models of one editor are saved together', async () => {
   const editor = await Editor.load();

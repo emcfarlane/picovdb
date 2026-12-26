@@ -245,9 +245,10 @@ extension PicoVDB {
         case custom(@Sendable (_ point: SIMD3<Float>, _ normal: SIMD3<Float>) -> SIMD4<UInt8>)
     }
 
-    /// Where a ray meets the surface of a model.
+    /// Where a ray meets the surface of a model, or the place that is closest to
+    /// a point.
     public struct Hit: Sendable {
-        /// Along the ray, in voxels.
+        /// Along the ray or to the point, in voxels.
         public let distance: Float
         /// The voxel whose cell the surface passes through there.
         public let voxel: SIMD3<Int32>
@@ -255,6 +256,13 @@ extension PicoVDB {
         public let surface: Int
         /// Out of the surface, with a length of 1.
         public let normal: SIMD3<Float>
+
+        fileprivate init(_ hit: picovdb_hit) {
+            distance = hit.distance
+            voxel = SIMD3(hit.voxel.0, hit.voxel.1, hit.voxel.2)
+            surface = Int(hit.surface)
+            normal = SIMD3(hit.normal.0, hit.normal.1, hit.normal.2)
+        }
     }
 
     /// Numbers of strokes, 1 for the first one that changes a model. So
@@ -284,7 +292,8 @@ extension PicoVDB {
     public typealias SurfaceLeaf = picovdb_surface_leaf
 
     /// One grid of distances that can be edited. Use it from one thread at a
-    /// time. A call that throws leaves it as it was.
+    /// time. Only `closest` can run in many at once. A call that throws leaves it
+    /// as it was.
     public final class Model {
         fileprivate let model: OpaquePointer
 
@@ -438,13 +447,34 @@ extension PicoVDB {
             var hit = picovdb_hit()
             let when = beforeStroke ? PICOVDB_BEFORE_STROKE : PICOVDB_NOW
             let found = try check(picovdb_trace(model, [origin.x, origin.y, origin.z], [direction.x, direction.y, direction.z], maxDistance, when.rawValue, &hit))
-            guard found == 1 else { return nil }
-            return Hit(
-                distance: hit.distance,
-                voxel: SIMD3(hit.voxel.0, hit.voxel.1, hit.voxel.2),
-                surface: Int(hit.surface),
-                normal: SIMD3(hit.normal.0, hit.normal.1, hit.normal.2)
-            )
+            return found == 1 ? Hit(hit) : nil
+        }
+
+        /// Finds the place on the surface that is closest to a point, such as for
+        /// collisions. The distance is negative inside. The normal has the way
+        /// from that place to the point, or from the point if it is inside, so
+        /// the place is at `point - normal * distance`.
+        ///
+        /// If nothing is as near as `maxDistance`, the distance is that, or
+        /// `-maxDistance` inside. The normal is 0 then, `surface` 0xffffffff, and
+        /// `voxel` the one that the point is in.
+        ///
+        /// The distance is the one to the surface as it is now, also during a
+        /// stroke, to within 0.02 voxels. Sharp edges are rounded off there. Where
+        /// solids only touch there is still a surface between them, so let them
+        /// overlap.
+        ///
+        /// In the middle of a ball all of the surface is as near, and has to be
+        /// looked at. That takes 0.4 s for a radius of 400 voxels. A smaller
+        /// `maxDistance` makes it quick.
+        ///
+        /// Threads can call this side by side, but only while none calls anything
+        /// else of the model, such as `makeRoom`. The compiler can't check that,
+        /// so give them `nonisolated(unsafe) let shared = model`.
+        public func closest(to point: SIMD3<Float>, maxDistance: Float = .infinity) throws -> Hit {
+            var hit = picovdb_hit()
+            try check(picovdb_closest(model, [point.x, point.y, point.z], maxDistance, &hit))
+            return Hit(hit)
         }
 
         /// Finds the channel of surface voxels with a name, or adds it, and

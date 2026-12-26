@@ -481,6 +481,27 @@ To see another model, assign it:
 scene.model = (await scene.editor).create().union(sphere([0, 200, 0], 90));
 ```
 
+### Measure distances
+
+`closest` finds the place on the surface that is closest to a point. Use it for collisions, or to
+keep a camera out of a model. It needs no preparation, not even after an edit.
+
+```ts
+import type { Vec3 } from '@emcfarlane/picovdb/edit';
+
+// Push a ball with a radius of 5 voxels out of the model.
+const { distance, normal } = model.closest(center, { maxDistance: 50 }); // negative inside
+if (distance < 5) center = center.map((v, axis) => v + normal[axis] * (5 - distance)) as Vec3;
+```
+
+If nothing is as near as `maxDistance`, the distance is `maxDistance`, or `-maxDistance` inside, and
+the normal is 0. Set a limit if you can: a point near the surface takes microseconds, but one in the
+middle of a large ball up to half a second, as all of the surface is as near.
+
+The distance is the one to the surface that is drawn, to within 0.02 voxels. Voxels round off sharp
+edges, so next to one that surface can be most of a voxel further in than the shape it was made from.
+Solids that only touch still have a surface between them, so let them overlap.
+
 ### Paint
 
 Every voxel on the surface can have a color. Later edits keep the colors.

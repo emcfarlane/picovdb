@@ -34,6 +34,9 @@ expect(body.bytes(of: PicoVDB.Arrays.grids)!.load(fromByteOffset: 12, as: UInt32
 let hit = try body.trace(origin: [20, 20, -50], direction: [0, 0, 2])
 expect(abs(hit!.distance - 50) < 0.1 && hit!.normal.z < -0.99, "the bottom is under the ray: \(hit!)")
 expect(try body.trace(origin: [20, 20, -50], direction: [0, 0, 2], maxDistance: 40) == nil, "the bottom is too far")
+let below = try body.closest(to: [40, 40, -20])
+expect(abs(below.distance - 20) < 0.1 && below.normal.z < -0.99, "the bottom is closest: \(below)")
+expect(try body.closest(to: [40, 40, 10], maxDistance: 5).distance == -5, "it is further inside")
 
 let fill = [Float16](repeating: 0.5, count: 6).withUnsafeBytes { Array($0) }
 let pigment = try body.channel("pigment", .f16, components: 6, fill: fill)

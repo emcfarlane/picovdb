@@ -6,13 +6,14 @@ const std = @import("std");
 const testing = std.testing;
 
 pub const Hit = extern struct {
-    /// Along the ray, in voxels.
+    /// Along the ray, in voxels. To the closest place it is negative inside.
     distance: f32,
-    /// The voxel whose cell the ray meets the surface in, and its index among
+    /// The voxel whose cell this place of the surface is in, and its index among
     /// the surface voxels.
     voxel: [3]i32,
     surface: u32,
-    /// Out of the surface, with a length of 1.
+    /// Out of the surface, with a length of 1. For the closest place it is the
+    /// way from there to the point, or from the point if that is inside.
     normal: [3]f32,
 };
 
