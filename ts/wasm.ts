@@ -6,7 +6,7 @@ import type { Format } from './picovdb.ts';
 // Safari before 27.3 has WebGPU, but not this symbol. Classes and `using` look for it.
 (Symbol as { dispose?: symbol }).dispose ??= Symbol.for('Symbol.dispose');
 
-const ABI_VERSION = 3;
+const ABI_VERSION = 4;
 
 /**
  * picovdb_value_type, in order.
@@ -64,6 +64,7 @@ export interface Exports {
   picovdb_paint_color(model: number, color: number): number;
   picovdb_paint_image(model: number, pixels: number, width: number, height: number, size: number): number;
   picovdb_trace(model: number, origin: number, direction: number, maxDistance: number, when: number, out: number): number;
+  picovdb_closest(model: number, point: number, maxDistance: number, out: number): number;
   picovdb_undo(model: number): number;
   picovdb_redo(model: number): number;
   picovdb_get_history(model: number, out: number): void;
