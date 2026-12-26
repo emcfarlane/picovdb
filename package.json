@@ -1,24 +1,43 @@
 {
   "name": "@emcfarlane/picovdb",
-  "version": "0.0.1",
+  "version": "0.1.0",
+  "description": "Sparse volumes for WebGPU: draw, stream, sculpt, and save them",
+  "homepage": "https://github.com/emcfarlane/picovdb#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/emcfarlane/picovdb.git"
+  },
   "license": "Apache-2.0",
   "type": "module",
+  "sideEffects": false,
   "exports": {
-    ".": "./ts/picovdb.ts",
-    "./stl": "./ts/stl.ts",
-    "./cage": "./ts/gpu/cage.ts",
-    "./edit": "./ts/edit.ts",
-    "./kernels": "./ts/gpu/fill.ts",
-    "./wasm": "./ts/wasm.ts",
-    "./shaders": "./ts/shaders.ts",
-    "./sequence": "./ts/sequence.ts",
-    "./skin": "./ts/gpu/skin.ts",
-    "./stream": "./ts/stream.ts",
-    "./textures": "./ts/gpu/textures.ts"
+    ".": "./dist/picovdb.js",
+    "./cage": "./dist/gpu/cage.js",
+    "./edit": "./dist/edit.js",
+    "./kernels": "./dist/gpu/fill.js",
+    "./sequence": "./dist/sequence.js",
+    "./shaders": "./dist/shaders.js",
+    "./skin": "./dist/gpu/skin.js",
+    "./stl": "./dist/stl.js",
+    "./stream": "./dist/stream.js",
+    "./textures": "./dist/gpu/textures.js",
+    "./wasm": "./dist/wasm.js",
+    "./picovdb.wasm": {
+      "types": "./dist/picovdb.wasm.d.ts",
+      "default": "./zig-out/wasm/picovdb.wasm"
+    }
+  },
+  "files": [
+    "dist",
+    "zig-out/wasm/picovdb.wasm"
+  ],
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "check": "tsc",
-    "build": "bun build --target browser --minify --outfile dist/picovdb.js ts/picovdb.ts",
+    "build": "scripts/build.sh",
+    "prepack": "bun run build",
     "build:viewer": "bun build --target browser --minify --outdir viewer --asset-naming [name].[ext] viewer/main.ts viewer/convert.ts",
     "watch:viewer": "bun run build:viewer --watch",
     "gen": "scripts/gen.sh",

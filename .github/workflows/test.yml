@@ -28,3 +28,7 @@ jobs:
         env:
           # Without this, the driver rounds blended texels to 8 bits. GPUs don't.
           GALLIVM_PERF: no_aos_sampling
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: scripts/test_package.sh

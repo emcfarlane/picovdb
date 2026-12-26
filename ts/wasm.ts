@@ -3,15 +3,25 @@
 
 import type { Format } from './picovdb.ts';
 
+// Safari before 27.3 has WebGPU, but not this symbol. Classes and `using` look for it.
+(Symbol as { dispose?: symbol }).dispose ??= Symbol.for('Symbol.dispose');
+
 const ABI_VERSION = 3;
 
-/** picovdb_value_type, in order. */
+/**
+ * picovdb_value_type, in order.
+ * @internal
+ */
 export const VALUE_TYPES: Format[] = ['f32', 'u8', 'u16', 'f16'];
+/** @internal */
 export const VALUE_KEEP = 0xffffffff;
 
 const STOPPED = -11;
 
-/** The functions of include/picovdb.h. Pointers are byte offsets in the memory. */
+/**
+ * The functions of include/picovdb.h. Pointers are byte offsets in the memory.
+ * @internal
+ */
 export interface Exports {
   memory: WebAssembly.Memory;
   /** The function of the program that the running call uses, for runWith. */
@@ -99,7 +109,10 @@ async function compileFromURL(url: string | URL): Promise<WebAssembly.Module> {
   return WebAssembly.compile(await response.arrayBuffer());
 }
 
-/** An instance with its own memory, which goes when nothing refers to it. */
+/**
+ * An instance with its own memory, which goes when nothing refers to it.
+ * @internal
+ */
 export async function instantiate(): Promise<Exports> {
   const caller: Exports['caller'] = { run: null, error: undefined };
   // An error can't pass through the library, which would leave its edit half done.
@@ -119,7 +132,10 @@ export async function instantiate(): Promise<Exports> {
   return ex;
 }
 
-/** Copies bytes into the memory. Free them with picovdb_free. */
+/**
+ * Copies bytes into the memory. Free them with picovdb_free.
+ * @internal
+ */
 export function stage(ex: Exports, bytes: Uint8Array | Uint8ClampedArray): number {
   const ptr = ex.picovdb_alloc(bytes.length) >>> 0;
   if (!ptr) throw new Error('wasm allocation failed');
@@ -127,14 +143,20 @@ export function stage(ex: Exports, bytes: Uint8Array | Uint8ClampedArray): numbe
   return ptr;
 }
 
-/** Throws if a call returned an error, and gives back what it returned. */
+/**
+ * Throws if a call returned an error, and gives back what it returned.
+ * @internal
+ */
 export function check(ex: Exports, what: string, code: number): number {
   if (code >= 0) return code;
   const text = new Uint8Array(ex.memory.buffer, ex.picovdb_error_string(code));
   throw new Error(`${what} failed (${code}): ${new TextDecoder().decode(text.subarray(0, text.indexOf(0)))}`);
 }
 
-/** Makes a call that uses a function of the program. What that throws comes out of here. */
+/**
+ * Makes a call that uses a function of the program. What that throws comes out of here.
+ * @internal
+ */
 export function runWith(ex: Exports, run: Callback, call: () => number): number {
   ex.caller.run = run;
   try {
@@ -147,12 +169,18 @@ export function runWith(ex: Exports, run: Callback, call: () => number): number 
   }
 }
 
-/** The functions of a shape and a paint run in the middle of an edit. */
+/**
+ * The functions of a shape and a paint run in the middle of an edit.
+ * @internal
+ */
 export function checkIdle(ex: Exports): void {
   if (ex.caller.run) throw new Error("the function of a shape or a paint can't use its editor");
 }
 
-/** What a call reads and writes in the memory of the library. */
+/**
+ * What a call reads and writes in the memory of the library.
+ * @internal
+ */
 export class Staged {
   private readonly ex: Exports;
   private readonly runs: [number, number][] = [];

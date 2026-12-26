@@ -44,9 +44,15 @@ const MAX_BRICK_ROWS = 64;
 /** The indices of fog bricks are below this. A texel of the leaps has 22 bits for them, next to a density. */
 const MAX_FOG_BRICKS = 1 << 22;
 
-/** Bytes of a page of leaps. */
+/**
+ * Bytes of a page of leaps.
+ * @internal
+ */
 export const PAGE_BYTES = 16 ** 3 * 4;
-/** Bytes of a brick. */
+/**
+ * Bytes of a brick.
+ * @internal
+ */
 export const BRICK_BYTES = 9 ** 3;
 
 /**

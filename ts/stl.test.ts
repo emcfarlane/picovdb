@@ -27,7 +27,7 @@ endloop
 endfacet`).join('\n')}
 endsolid tetrahedron`);
   await initWasm({ wasmBinary: readFileSync(wasm) });
-  const levels = async (maxLevels?: number) => (await decodePicoVDB((await importSTL(stl, { voxelsPerUnit: 300, valueType: 'u8', maxLevels })).bytes)).grids;
+  const levels = async (maxLevels?: number) => (await decodePicoVDB((await importSTL(stl, { voxelsPerUnit: 300, format: 'u8', maxLevels })).bytes)).grids;
   const all = await levels(); // 300, 150 and 75 voxels across
   expect(all.map((grid) => grid.coarser)).toEqual([1, 2, 0xffffffff]);
   for (const [k, grid] of all.entries()) expect(grid.boundsMax.map((v) => Math.round((v - 3) * 2 ** k / 10))).toEqual([30, 30, 30]);

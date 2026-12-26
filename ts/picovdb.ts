@@ -71,6 +71,7 @@ export function rootOrigin(key0: number, key1: number): [number, number, number]
   return [(key1 >>> 10) << 12, ((key0 >>> 21) | ((key1 & 0x3ff) << 11)) << 12, (key0 & 0x1fffff) << 12];
 }
 
+/** @internal */
 export function popcount(v: number): number {
   v -= (v >>> 1) & 0x55555555;
   v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
@@ -446,7 +447,10 @@ function gridOf(shape: ReturnType<typeof shapeOf>, { boundsMin, boundsMax, upper
   };
 }
 
-/** The lower node of a region that is not loaded. Its slots are all constants, and shaders look for that. */
+/**
+ * The lower node of a region that is not loaded. Its slots are all constants, and shaders look for that.
+ * @internal
+ */
 export function unloadedLower({ upper, slot }: Pick<Region, 'upper' | 'slot'>): Uint32Array<ArrayBuffer> {
   const node = new Uint32Array(LOWER_U32);
   node.set([NONE, upper, 0, slot]);
@@ -492,7 +496,7 @@ async function get(url: string, options: RequestInit): Promise<Response> {
   return response;
 }
 
-/** Reads a .pvdb file. Throws when it is not complete and valid. */
+/** Reads a .pvdb file, without the channels that `Model.channel` adds. Throws when it is not complete and valid. */
 export async function decodePicoVDB(data: ArrayBuffer | Uint8Array<ArrayBuffer>): Promise<PicoVDBFile> {
   return (await PicoVDBReader.open(memoryRange(data))).readAll();
 }
