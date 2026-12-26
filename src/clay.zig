@@ -89,6 +89,14 @@ pub const Part = struct {
     pub fn places(self: *const Part) []const Dab {
         return self.dabs[0..self.ends[self.count - 1]];
     }
+
+    /// How far from its places the voxels are that it needs. A small tip finds out which way
+    /// the surface faces by more of it than it moves.
+    pub fn reach(self: *const Part, outside: f32) f32 {
+        var most = outside;
+        for (self.tips[0..self.places().len]) |*tip| most = @max(most, tip.nextTo() + 1 - tip.radius);
+        return most;
+    }
 };
 
 /// How far a brush moves the surface while it goes as far as its radius, or down if it

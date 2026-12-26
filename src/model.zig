@@ -1376,8 +1376,8 @@ pub const Model = struct {
 
             const SPREAD: comptime_int = @ceil(clay.FURTHEST_IN_PART + smooth.REACH);
 
-            fn reach(_: @This(), outside: f32) f32 {
-                return outside;
+            fn reach(self: @This(), outside: f32) f32 {
+                return self.part.reach(outside);
             }
 
             fn apply(self: @This(), area: *Area, jobs: Jobs, outside: f32, inside: f32) Allocator.Error!void {
