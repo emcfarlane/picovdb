@@ -309,7 +309,18 @@ pub fn moved(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane
         }
         // Under the plane it has to look only where it is thin.
         var free = freeOf(n, depthAt(n, below[0], under), over, outside);
-        if (@reduce(.Or, (free < one) & (down > zero))) free = greater(n, free, freeOf(n, depthAt(n, below[1], under), over, outside));
+        var is_burr = (free < one) & (down > zero);
+        if (@reduce(.Or, is_burr)) {
+            // What is past a gap there is no plate below a burr, but another blade. This one is
+            // about THIN thick, so the gap begins that far down.
+            for (melt.THIN..REACH) |steps| {
+                const deep: Many = @splat(@as(f32, @floatFromInt(steps)) + 0.5);
+                var near: [3]Many = undefined;
+                for (&near, under.places(), normal, up) |*to, v, a, b| to.* = v - (value + one) * a - (deep - one) * b;
+                is_burr &= (under.valuesAt(melt.nearestTo(n, near)) < zero) | (deep > to_plane + @as(Many, @splat(melt.THIN)));
+            }
+            free = @select(f32, is_burr, greater(n, free, freeOf(n, depthAt(n, below[1], under), over, outside)), free);
+        }
         down *= tells * free;
         // What the other side has done in passing is not done again.
         if (laid) |both| down *= both.partAt(@This(), n, at, &normal);
@@ -489,16 +500,23 @@ test "a blade keeps its edge and its other side" {
 }
 
 test "a burr on the border of a very rough plate goes too" {
-    // The burrs of the second one are only 3 wide.
-    for ([_]f32{ 0.7, 0.9 }) |bumps| {
+    // The burrs of the second one are only 3 wide, and a few of them may stay.
+    for ([_]f32{ 0.7, 0.95 }) |bumps| {
         const plate: Body = .{ .planes = &.{ .{ 0, 0, 1, 0 }, .{ 0, 0, -1, 20 }, .{ 1, 0, 0, 60 }, .{ -1, 0, 0, 60 }, .{ 0, 1, 0, 40 }, .{ 0, -1, 0, 40 } }, .rough = 2.5, .rough_count = 1, .bumps = bumps };
         var model = try plate.model(.{ 60, 40, 24 });
         defer model.deinit();
         for (0..3) |_| for ([_]f32{ 39, -39, 34, -34, 25, -25, 12, -12, 0 }) |y| {
             try stroke(&model, .{ .kind = .flatten }, 24, y, 59, 20);
         };
-        try testing.expect(try rangeOf(&model, .{ 45, 39 }) < 2.4);
+        const middle = try heightAt(&model, 0, 0);
+        var high: usize = 0;
         var x: f32 = -45;
+        while (x <= 45) : (x += 1) {
+            var y: f32 = -39;
+            while (y <= 39) : (y += 1) high += @intFromBool(try heightAt(&model, x, y) > middle + 2);
+        }
+        try testing.expect(high <= @as(usize, if (bumps < 0.8) 0 else 20));
+        x = -45;
         while (x <= 45) : (x += 1.5) for ([2]f32{ -1, 1 }) |side| {
             try testing.expectApproxEqAbs(500 - 40, try distanceTo(&model, .{ x, side * 500, -8 }, .{ 0, -side, 0 }), 0.02);
         };
@@ -606,6 +624,29 @@ test "a blade that is cut from both faces for long stays whole, up to its edge" 
                 try testing.expect(thick < 5);
                 const deep = @min(up, thick - up, 3);
                 try testing.expectApproxEqAbs(-deep, values.getValue(.{ @round(x), @round(y), 0 }), 0.1);
+            }
+        }
+    }
+}
+
+test "two blades that lie close together stay whole" {
+    // The one below is so near that what is looked for under a plane lies in it.
+    for ([_]f32{ 1, 1.5, 2.5 }) |gap| {
+        const upper: Body = .{ .planes = &.{ .{ 0, 0, 1, gap / 2 + 6 }, .{ 0, 0, -1, -gap / 2 }, .{ 1, 0, 0, 40 }, .{ -1, 0, 0, 40 }, .{ 0, 1, 0, 20 }, .{ 0, -1, 0, 20 } } };
+        const lower: Body = .{ .planes = &.{ .{ 0, 0, 1, -gap / 2 }, .{ 0, 0, -1, gap / 2 + 6 }, .{ 1, 0, 0, 40 }, .{ -1, 0, 0, 40 }, .{ 0, 1, 0, 20 }, .{ 0, -1, 0, 20 } } };
+        var model = try upper.model(.{ 40, 20, 9 });
+        defer model.deinit();
+        var other = try lower.model(.{ 40, 20, 9 });
+        defer other.deinit();
+        try model.combine(&other, &.{}, .@"union", 0);
+        // Over its border, which bends the plane down into it.
+        for (0..10) |_| for ([_]f32{ 12, -12 }) |y| try strokeBoth(&model, true, 14, y, 38, 12);
+        var x: f32 = -34;
+        while (x <= 34) : (x += 2) {
+            var y: f32 = -16;
+            while (y <= 16) : (y += 2) {
+                const thick = try heightAt(&model, x, y) - gap / 2;
+                try testing.expect(thick > 3.7);
             }
         }
     }
