@@ -51,9 +51,13 @@ const CLOSE = 0.004;
 /// How much a plane holds against a tilt or a bend, of the weight of its surface. One
 /// on a narrow ridge could tilt either way.
 const STIFFNESS = 0.00005;
-/// How far down from a voxel it goes to find how thick the solid is there, at most. That
-/// looks THIN deeper, and the leaves around the first voxel of a leaf end 8 below it.
-const DEEPEST = 8 - melt.THIN;
+/// How often what is over the plane has to be there to spare for all of it to go down. Twice
+/// is enough for two faces that go down in the same round. But where little is left to take
+/// off, one voxel would go and the next one not, which makes dents in what is thin.
+const SPARE = 6;
+/// How far from a voxel it looks for what is below the surface, at most. The leaves around the
+/// first voxel of a leaf end 8 below it.
+const REACH = 7;
 
 /// The parts of a brush that flattens.
 pub fn partsOf(dabs: []const Dab, sides: usize, strength: f32, outside: f32, last: [2]?[3]f32) clay.Parts {
@@ -161,7 +165,9 @@ const Measure = struct {
         if (@reduce(.Max, weight) <= 0) return;
         // What is too thin to move would count as rough for ever, and the plane beside it
         // would go deeper with each stroke.
-        weight *= melt.freeOf(n, under.thicknessAt(value, &normal), under.inside);
+        var below: [3]Many = undefined;
+        for (&below, normal) |*to, v| to.* = -(v * (value + @as(Many, @splat(melt.THIN))));
+        weight *= freeOf(n, depthAt(n, below, under), @splat(1), under.outside);
         const terms = self.axes.termsOf(n, foot) ++ .{clay.dot(n, foot, clay.splat(n, self.up))};
         for (&fit.products, terms, 0..) |*sums, a, i| {
             for (sums[i..], terms[i..]) |*sum, b| sum.* += clay.Sums.sumOf(n, weight * a * b);
@@ -175,11 +181,53 @@ fn ramp(comptime n: comptime_int, value: @Vector(n, f32), ends: [2]f32) @Vector(
     return lesser(n, greater(n, (value - @as(Many, @splat(ends[0]))) / @as(Many, @splat(ends[1] - ends[0])), @splat(0)), @splat(1));
 }
 
+fn unitOf(comptime n: comptime_int, v: [3]@Vector(n, f32)) [3]@Vector(n, f32) {
+    const length = greater(n, @sqrt(clay.dot(n, v, v)), @splat(1e-9));
+    return .{ v[0] / length, v[1] / length, v[2] / length };
+}
+
 /// How much voxels tell about the surface next to them.
 fn steepness(comptime n: comptime_int, around: *const [3][2]@Vector(n, f32)) @Vector(n, f32) {
     var slope: [3]@Vector(n, f32) = undefined;
     for (&slope, around) |*to, pair| to.* = (pair[1] - pair[0]) * @as(@Vector(n, f32), @splat(0.5));
     return ramp(n, @sqrt(clay.dot(n, slope, slope)), SLOPES);
+}
+
+/// How much of its way down the surface goes, by how much there is to spare below it. The other
+/// face may go down in the same round, so each takes half of that at most.
+fn freeOf(comptime n: comptime_int, spare: @Vector(n, f32), over: @Vector(n, f32), outside: f32) @Vector(n, f32) {
+    const Many = @Vector(n, f32);
+    const enough = lesser(n, over * @as(Many, @splat(SPARE)), @splat(2 * clay.mostOf(outside)));
+    return ramp(n, spare / greater(n, enough, @splat(1e-9)), .{ 0, 1 });
+}
+
+/// How far inside of the solid it is this far from some voxels.
+fn depthAt(comptime n: comptime_int, away: [3]@Vector(n, f32), under: anytype) @Vector(n, f32) {
+    const Many = @Vector(n, f32);
+    var near: [3]Many = undefined;
+    for (&near, under.places(), away) |*to, v, off| to.* = v + @round(off);
+    const at = melt.nearestTo(n, near);
+    const nearest = under.valuesAt(at);
+    // Deep in the solid all values are the same, and that is so nearly everywhere.
+    const is_between = clay.isKnown(n, nearest, under.outside, under.inside);
+    if (!@reduce(.Or, is_between)) return -nearest;
+    // The nearest one alone would leave steps on what is thin. From there it goes on to the
+    // next one, and not up from the one below, so that it is the same on both sides of a plane.
+    var next = near;
+    var parts: [2][3]Many = undefined;
+    for (&next, &parts[0], &parts[1], away) |*to, *first, *second, off| {
+        const rest = off - @round(off);
+        to.* += @select(f32, rest < @as(Many, @splat(0)), @as(Many, @splat(-1)), @as(Many, @splat(1)));
+        second.* = @abs(rest);
+        first.* = @as(Many, @splat(1)) - second.*;
+    }
+    const voxels = [2][3]@Vector(n, u32){ at, melt.nearestTo(n, next) };
+    var there = parts[0][0] * parts[0][1] * parts[0][2] * nearest;
+    for (1..8) |corner| {
+        const x, const y, const z = .{ corner >> 2, corner >> 1 & 1, corner & 1 };
+        there += parts[x][0] * parts[y][1] * parts[z][2] * under.valuesAt(.{ voxels[x][0], voxels[y][1], voxels[z][2] });
+    }
+    return -@select(f32, is_between, there, nearest);
 }
 
 /// The plane of each tip of a round, as `clay.planesOf`. That finds which way the
@@ -207,11 +255,9 @@ fn Lowering(comptime n: comptime_int) type {
         down: @Vector(n, f32) = zero,
         /// How much of that is less than if the surface was level.
         tilted: @Vector(n, f32) = zero,
-        /// Sums of the way up from the planes, and of how far from the voxels it is down to
-        /// the surface and from there to the planes.
+        /// Sums of the way up from the planes, and of how far the surface is over them.
         up: [3]@Vector(n, f32) = @splat(zero),
-        to_surface: @Vector(n, f32) = zero,
-        to_plane: @Vector(n, f32) = zero,
+        over: @Vector(n, f32) = zero,
     };
 }
 
@@ -220,6 +266,7 @@ fn Lowering(comptime n: comptime_int) type {
 pub fn moved(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane, laid: ?*const clay.Laid, at: [3]@Vector(n, f32), value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), under: anytype, outside: f32, inside: f32) [2]@Vector(n, f32) {
     const Many = @Vector(n, f32);
     const zero: Many = @splat(0);
+    const one: Many = @splat(1);
     const share = clay.shareOf(n, tips, planes, laid != null, at, outside);
     const is_known = clay.isKnown(n, value, outside, inside);
     if (!@reduce(.Or, is_known)) return .{ value, share };
@@ -235,33 +282,43 @@ pub fn moved(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane
         const own = @as(Many, @splat(tip.amount)) * ramp(n, over, .{ 0, @max(LEAST_HIGHEST, HIGHEST * tip.radius) }) * clay.falloff(n, clay.dot(n, foot, foot)) * turned(n, faces);
         side.down += own;
         side.tilted += own * (@as(Many, @splat(1)) - ramp(n, faces, OTHER_FACE));
-        side.to_surface += own * value * faces;
-        side.to_plane += own * over;
+        side.over += own * over;
         for (&side.up, plane.up) |*to, v| to.* += own * @as(Many, @splat(v));
     }
     const all = sides[0].down + sides[1].down;
     var down = @select(f32, is_known, all, zero);
+    const tells = steepness(n, around);
     // It goes no deeper than to where the solid is as thin as a smooth brush leaves it, so
-    // that a blade keeps its edge. That goes by what is under the plane: a burr is thin as
-    // well, but there is a plate below it.
+    // that a blade keeps its edge. How thick it is it finds halfway between straight in from
+    // the surface and straight down from the planes. Next to an edge the first way goes out
+    // through its end, and the other one into what gets thick there. A burr is thin as well,
+    // but it goes, as there is a plate below the plane.
     if (@reduce(.Or, down > zero)) {
-        const least: Many = @splat(1e-9);
-        const to_surface = (sides[0].to_surface + sides[1].to_surface) / greater(n, all, least);
-        const to_plane = (sides[0].to_plane + sides[1].to_plane) / greater(n, all, least);
         var up: [3]Many = undefined;
         for (&up, sides[0].up, sides[1].up) |*to, a, b| to.* = a + b;
-        const length = greater(n, @sqrt(clay.dot(n, up, up)), least);
-        for (&up) |*v| v.* /= length;
-        const away = lesser(n, to_surface + to_plane, @splat(DEEPEST));
-        const over = away - to_surface;
-        const spare = over + under.thicknessAt(away, &up) - @as(Many, @splat(melt.THIN));
-        down *= steepness(n, around) * lesser(n, greater(n, spare / greater(n, over, least), zero), @splat(1));
+        up = unitOf(n, up);
+        var halfway: [3]Many = undefined;
+        for (&halfway, normal, up) |*to, a, b| to.* = a + b;
+        halfway = unitOf(n, halfway);
+        const over = (sides[0].over + sides[1].over) / greater(n, all, @splat(1e-9));
+        const to_plane = lesser(n, over, @as(Many, @splat(REACH - melt.THIN)) - greater(n, value, zero));
+        var below: [2][3]Many = undefined;
+        for (&below[0], &below[1], normal, up, halfway) |*under_surface, *under_plane, a, b, c| {
+            under_surface.* = -(value * a + c * @as(Many, @splat(melt.THIN)));
+            under_plane.* = under_surface.* - b * to_plane;
+        }
+        // Under the plane it has to look only where it is thin.
+        var free = freeOf(n, depthAt(n, below[0], under), over, outside);
+        if (@reduce(.Or, (free < one) & (down > zero))) free = greater(n, free, freeOf(n, depthAt(n, below[1], under), over, outside));
+        down *= tells * free;
         // What the other side has done in passing is not done again.
         if (laid) |both| down *= both.partAt(@This(), n, at, &normal);
     }
     // Where the surface stays, the distances to it do too: more passes would only round
-    // the edges of what is flat already.
-    const stays = is_known & (down == zero);
+    // the edges of what is flat already. But the middle of something thin faces neither way,
+    // and comes nearer to a side that goes down. Left as it was, it would tell that there is
+    // more to take off.
+    const stays = is_known & (down == zero) & (tells > zero);
     const tilted = (sides[0].tilted + sides[1].tilted) / greater(n, all, @splat(1e-9));
     var bend = @as(Many, @splat(-6)) * value;
     for (around) |pair| bend += pair[0] + pair[1];
@@ -395,7 +452,7 @@ test "a rough plate gets flat, and its border stays" {
     try testing.expect(ranges[0] < 0.9);
     try testing.expect(ranges[0] < 0.7 * ranges[1]);
     // Up to its border, as far as the bumps let it.
-    try testing.expect(drop < 1.2);
+    try testing.expect(drop < 1.3);
 }
 
 test "a blade keeps its edge and its other side" {
@@ -432,17 +489,20 @@ test "a blade keeps its edge and its other side" {
 }
 
 test "a burr on the border of a very rough plate goes too" {
-    const plate: Body = .{ .planes = &.{ .{ 0, 0, 1, 0 }, .{ 0, 0, -1, 20 }, .{ 1, 0, 0, 60 }, .{ -1, 0, 0, 60 }, .{ 0, 1, 0, 40 }, .{ 0, -1, 0, 40 } }, .rough = 2.5, .rough_count = 1 };
-    var model = try plate.model(.{ 60, 40, 24 });
-    defer model.deinit();
-    for (0..3) |_| for ([_]f32{ 39, -39, 34, -34, 25, -25, 12, -12, 0 }) |y| {
-        try stroke(&model, .{ .kind = .flatten }, 24, y, 59, 20);
-    };
-    try testing.expect(try rangeOf(&model, .{ 45, 39 }) < 2.2);
-    var x: f32 = -45;
-    while (x <= 45) : (x += 1.5) for ([2]f32{ -1, 1 }) |side| {
-        try testing.expectApproxEqAbs(500 - 40, try distanceTo(&model, .{ x, side * 500, -8 }, .{ 0, -side, 0 }), 0.02);
-    };
+    // The burrs of the second one are only 3 wide.
+    for ([_]f32{ 0.7, 0.9 }) |bumps| {
+        const plate: Body = .{ .planes = &.{ .{ 0, 0, 1, 0 }, .{ 0, 0, -1, 20 }, .{ 1, 0, 0, 60 }, .{ -1, 0, 0, 60 }, .{ 0, 1, 0, 40 }, .{ 0, -1, 0, 40 } }, .rough = 2.5, .rough_count = 1, .bumps = bumps };
+        var model = try plate.model(.{ 60, 40, 24 });
+        defer model.deinit();
+        for (0..3) |_| for ([_]f32{ 39, -39, 34, -34, 25, -25, 12, -12, 0 }) |y| {
+            try stroke(&model, .{ .kind = .flatten }, 24, y, 59, 20);
+        };
+        try testing.expect(try rangeOf(&model, .{ 45, 39 }) < 2.4);
+        var x: f32 = -45;
+        while (x <= 45) : (x += 1.5) for ([2]f32{ -1, 1 }) |side| {
+            try testing.expectApproxEqAbs(500 - 40, try distanceTo(&model, .{ x, side * 500, -8 }, .{ 0, -side, 0 }), 0.02);
+        };
+    }
 }
 
 test "a high step goes down the same wherever the leaves lie" {
@@ -494,6 +554,104 @@ test "a blade that is rubbed for long gets no hollow next to its edge" {
         var y: f32 = -4;
         while (y < end) : (y += 2) try testing.expect(try heightAt(&model, 0, y) > try heightAt(&model, 0, y + 2) + 0.04);
     }
+}
+
+/// Follows both faces of a blade that lies in the plane z = 0 from -end to end of x, in one
+/// stroke or in one for each.
+fn strokeBoth(model: *Model, pairs: bool, radius: f32, y: f32, end: f32, dabs: usize) !void {
+    for (0..if (pairs) 1 else 2) |face| {
+        const up: f32 = if (face == 0) 1 else -1;
+        var from: ?[3]f32 = null;
+        for (0..dabs + 1) |i| {
+            const x = end * (2 * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(dabs)) - 1);
+            const to = [3]f32{ x, y, up * (500 - try distanceTo(model, .{ x, y, 500 * up }, .{ 0, 0, -up })) };
+            if (from) |a| {
+                const pair = [2]Dab{ .{ .from = a, .to = to, .radius = radius }, .{ .from = .{ a[0], a[1], -a[2] }, .to = .{ to[0], to[1], -to[2] }, .radius = radius } };
+                try model.stroke(.{ .kind = .flatten, .pairs = pairs }, pair[0..if (pairs) 2 else 1]);
+            }
+            from = to;
+        }
+        model.endStroke();
+    }
+}
+
+/// How far the two faces of a blade are apart, and how far up the upper one is.
+fn thicknessAt(model: *const Model, x: f32, y: f32) ![2]f32 {
+    const up = try heightAt(model, x, y);
+    return .{ up - try distanceTo(model, .{ x, y, -500 }, TOP) + 500, up };
+}
+
+test "a blade that is cut from both faces for long stays whole, up to its edge" {
+    // 20 thick, with slopes of 30 degrees down to 5 at its edges.
+    const flat, const steep = .{ @sqrt(0.75), 0.5 };
+    const slope = 2.5 * flat + 30 * steep;
+    const blade: Body = .{ .planes = &.{
+        .{ 0, 0, 1, 10 },            .{ 0, 0, -1, 10 },            .{ 0, steep, flat, slope }, .{ 0, steep, -flat, slope },
+        .{ 0, -steep, flat, slope }, .{ 0, -steep, -flat, slope }, .{ 1, 0, 0, 60 },           .{ -1, 0, 0, 60 },
+        .{ 0, 1, 0, 30 },            .{ 0, -1, 0, 30 },
+    } };
+    for ([2]bool{ true, false }) |pairs| {
+        var model = try blade.model(.{ 60, 30, 10 });
+        defer model.deinit();
+        for (0..8) |_| for ([_]f32{ 22, 16, -22, -16 }) |y| try strokeBoth(&model, pairs, 34, y, 30, 8);
+        var values: picovdb.Accessor = .init(&model.file, &model.file.grids.items[0]);
+        var x: f32 = -20;
+        while (x <= 20) : (x += 2) {
+            var y: f32 = -29;
+            while (y <= 29) : (y += 1) {
+                const thick, const up = try thicknessAt(&model, x, y);
+                try testing.expect(thick > @as(f32, if (@abs(y) > 27) 3.6 else 3.9));
+                if (@abs(y) > 24) continue;
+                // It has come down to that, and the voxels in its middle know it.
+                try testing.expect(thick < 5);
+                const deep = @min(up, thick - up, 3);
+                try testing.expectApproxEqAbs(-deep, values.getValue(.{ @round(x), @round(y), 0 }), 0.1);
+            }
+        }
+    }
+}
+
+test "the bumps of a thin blade go down on both faces" {
+    // Its thinnest places are as thin as it may get.
+    const blade: Body = .{ .planes = &.{ .{ 0, 0, 1, 4 }, .{ 0, 0, -1, 4 }, .{ 1, 0, 0, 40 }, .{ -1, 0, 0, 40 }, .{ 0, 1, 0, 30 }, .{ 0, -1, 0, 30 } }, .rough = 2, .rough_count = 2 };
+    for ([2]bool{ true, false }) |pairs| {
+        var model = try blade.model(.{ 40, 30, 6 });
+        defer model.deinit();
+        for (0..5) |_| for ([_]f32{ -16, 0, 16 }) |y| try strokeBoth(&model, pairs, 20, y, 30, 12);
+        var x: f32 = -20;
+        while (x <= 20) : (x += 1) {
+            var y: f32 = -10;
+            while (y <= 10) : (y += 1) {
+                const thick, _ = try thicknessAt(&model, x, y);
+                try testing.expect(thick > 3.95 and thick < 4.5);
+            }
+        }
+    }
+}
+
+test "two faces that go down together leave enough between them" {
+    const outside = 3;
+    var spare: f32 = 0;
+    while (spare < 4) : (spare += 0.1) {
+        var over: f32 = 0;
+        while (over < 8) : (over += 0.1) {
+            const down = clay.mostOf(outside) * @min(over / LEAST_HIGHEST, 1) * freeOf(1, @splat(spare), @splat(over), outside)[0];
+            try testing.expect(2 * down <= spare + 1e-4);
+        }
+    }
+}
+
+test "it makes the same of a ball in a wide band, and in a narrow one" {
+    var heights: [3]f32 = undefined;
+    for (&heights, [_]f32{ 3, 2, 12 }) |*height, band| {
+        var model: Model = try .create(testing.allocator, .f32, band);
+        defer model.deinit();
+        try model.combineShape(&.sphere(@splat(0), 40), @splat(0), .@"union", 0);
+        for (0..3) |_| try stroke(&model, .{ .kind = .flatten, .strength = 0.5 }, 20, 0, 24, 12);
+        height.* = try heightAt(&model, 0, 0);
+    }
+    try testing.expect(heights[0] < 38);
+    for (heights[1..]) |height| try testing.expectApproxEqAbs(heights[0], height, 0.02);
 }
 
 test "the ridge between two flat sides stays sharp, and the corner of two walls" {

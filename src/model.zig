@@ -4101,8 +4101,12 @@ const Slow = struct {
         outside: f32,
         inside: f32,
 
-        pub fn thicknessAt(self: Under, away: @Vector(1, f32), up: *const [3]@Vector(1, f32)) @Vector(1, f32) {
-            return Slow.thicknessAt(self.values, leafOf(self.n), melt.footOf(1, @splat(0), inLeaf(self.n), away, up), up, self.outside);
+        pub fn places(self: Under) [3]@Vector(1, f32) {
+            return inLeaf(self.n);
+        }
+
+        pub fn valuesAt(self: Under, at: [3]@Vector(1, u32)) @Vector(1, f32) {
+            return @splat(if (voxelAt(leafOf(self.n), at)) |there| self.values[there] else self.outside);
         }
     };
 

@@ -477,13 +477,18 @@ pub const Melt = struct {
     /// value of a voxel THIN deeper, and how deep that one is exactly.
     pub fn thicknessAt(area: *const Area, around: *const [27]u32, foot: [3]Eight, normal: *const [3]Eight, outside: f32, inside: f32) Eight {
         const at, const depth = belowOf(8, foot, normal);
-        var below: [8]f32 = undefined;
-        for (&below, @as([8]u32, at[0]), @as([8]u32, at[1]), @as([8]u32, at[2])) |*to, x, y, z| to.* = switch (around[(x / 8 * 3 + y / 8) * 3 + z / 8]) {
+        return depth - valuesAt(area, around, at, outside, inside);
+    }
+
+    /// The values of some voxels, counted over a leaf and the ones around it.
+    pub fn valuesAt(area: *const Area, around: *const [27]u32, at: [3]@Vector(8, u32), outside: f32, inside: f32) Eight {
+        var values: [8]f32 = undefined;
+        for (&values, @as([8]u32, at[0]), @as([8]u32, at[1]), @as([8]u32, at[2])) |*to, x, y, z| to.* = switch (around[(x / 8 * 3 + y / 8) * 3 + z / 8]) {
             Area.OUTSIDE => outside,
             Area.INSIDE => inside,
             else => |near| area.values.items[near][(x % 8 * 8 + y % 8) * 8 + z % 8],
         };
-        return depth - @as(Eight, below);
+        return values;
     }
 };
 

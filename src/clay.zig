@@ -818,10 +818,14 @@ const Under = struct {
     outside: f32,
     inside: f32,
 
-    /// How thick the solid is from this far down from the voxels on.
-    pub fn thicknessAt(self: Under, away: Eight, up: *const [3]Eight) Eight {
-        const foot = melt.footOf(8, @splat(0), Area.placesOf(@splat(0), @splat(0), self.row), away, up);
-        return melt.Melt.thicknessAt(self.area, self.around, foot, up, self.outside, self.inside);
+    /// Where the voxels are, from the first one of their leaf.
+    pub fn places(self: Under) [3]Eight {
+        return Area.placesOf(@splat(0), @splat(0), self.row);
+    }
+
+    /// The values of some voxels, counted over the leaf and the ones around it.
+    pub fn valuesAt(self: Under, at: [3]@Vector(8, u32)) Eight {
+        return melt.Melt.valuesAt(self.area, self.around, at, self.outside, self.inside);
     }
 };
 
