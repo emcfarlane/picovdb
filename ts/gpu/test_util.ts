@@ -4,8 +4,8 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { Editor, type Model, type Vec3 } from '../edit.ts';
 import * as gpu from '../gen/gpu.ts';
-import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, gridBytes, decodePicoVDB, gridType, rootOrigin, type Format, type PicoVDBFile } from '../picovdb.ts';
-import { picovdbWgsl } from '../shaders.ts';
+import { LEAF_U32, LOWER_U32, NONE, PAGE, PAGE_COLUMNS, UPPER_U32, VALUES_START, gridBytes, decodePicoVDB, gridType, rootOrigin, tableOf, type Format, type PicoVDBFile, type PicoVDBGrid, type Region } from '../picovdb.ts';
+import { picovdbHeightsWgsl, picovdbWgsl } from '../shaders.ts';
 import { uploadBuffer } from './device.ts';
 import { PicoVDBTextures, type TextureRegion } from './textures.ts';
 import { Kernels, type Bindings } from './kernels.ts';
@@ -196,6 +196,135 @@ export function joinFiles(a: PicoVDBFile, b: PicoVDBFile): PicoVDBFile {
   };
 }
 
+/** Which heights to make a file of. Everything is in voxels. */
+export interface Ground {
+  /** How many columns along x and z, and the first one. */
+  size: [number, number];
+  first: [number, number];
+  height: (x: number, z: number) => number;
+  /** Whether a level doesn't have a tile, which is given by its place in the table. The coarsest level has all. */
+  isMissing?: (level: number, tile: number) => boolean;
+}
+
+/** Makes heights with all of their levels. The wasm module only makes those that start at 0 and have no tile missing at random. */
+export function groundFile({ size, first, height, isMissing }: Ground): PicoVDBFile {
+  const step = 1 / 128;
+  const last = first.map((v, a) => v + size[a] - 1);
+  const all = Float64Array.from({ length: size[0] * size[1] }, (_, i) => height(first[0] + (i % size[0]), first[1] + Math.floor(i / size[0])));
+  const [lowest, highest] = [all.reduce((a, b) => Math.min(a, b)), all.reduce((a, b) => Math.max(a, b))];
+  const valueMin = Math.floor(lowest);
+  const grids: PicoVDBGrid[] = [];
+  const tables: Uint32Array[] = [];
+  const pages: Uint16Array[] = [];
+  let word = VALUES_START / 4;
+  for (let level = 0, isCoarsest = false; !isCoarsest; level++) {
+    const scale = 2 ** level;
+    const [min, max] = [first.map((v) => Math.floor(v / scale)), last.map((v) => Math.floor((v - 1) / scale))];
+    isCoarsest = max.every((v, a) => v - min[a] < 128);
+    const grid: PicoVDBGrid = {
+      upperStart: word, upperCount: 0, coarser: isCoarsest ? NONE : level + 1, format: gpu.Format.cases.indexOf('u16'), kind: gpu.Kind.cases.indexOf('height'), colors: NONE, outside: 0, inside: 0, valueMin, valueScale: step,
+      boundsMin: [min[0], valueMin - 1, min[1]], boundsMax: [max[0], Math.max(Math.ceil(highest) - 1, valueMin - 1), max[1]],
+    };
+    // The nearest column of the level that the ground has.
+    const inside = (column: number, axis: number) => Math.min(Math.max(column, Math.ceil(first[axis] / scale)), Math.floor(last[axis] / scale)) * scale - first[axis];
+    const regions: Region[] = [];
+    /** Of each region, or NONE. */
+    const own: number[] = [];
+    for (let z = min[1] >> 7; z <= max[1] >> 7; z++) {
+      for (let x = min[0] >> 7; x <= max[0] >> 7; x++) {
+        const page = Uint16Array.from({ length: PAGE }, (_, i) => Math.round((all[inside(z * 128 - 1 + Math.floor(i / PAGE_COLUMNS), 1) * size[0] + inside(x * 128 - 1 + (i % PAGE_COLUMNS), 0)] - valueMin) / step));
+        const heights = page.filter((_, i) => ![0, 130].includes(i % PAGE_COLUMNS) && ![0, 130].includes(Math.floor(i / PAGE_COLUMNS)));
+        const isHere = isCoarsest || !isMissing?.(level, regions.length);
+        regions.push({ grid: level, origin: [x * 128, 0, z * 128], upper: 0, slot: 0, offset: 0, size: 0, leaves: 0, values: PAGE, surface: 0, lowest: heights.reduce((a, b) => Math.min(a, b)), highest: heights.reduce((a, b) => Math.max(a, b)) });
+        own.push(isHere ? pages.length : NONE);
+        if (isHere) pages.push(page);
+      }
+    }
+    const { words, tiles } = tableOf(grid, regions);
+    tiles.forEach((tile, i) => (words[tile] = own[i]));
+    grids.push(grid);
+    tables.push(words);
+    word += words.length;
+  }
+  const values = new Uint32Array(word);
+  tables.forEach((table, level) => values.set(table, grids[level].upperStart));
+  const heights = new Uint16Array(pages.length * PAGE);
+  pages.forEach((page, i) => heights.set(page, i * PAGE));
+  const none = () => new Uint32Array(0);
+  return { names: ['ground'], grids, roots: none(), uppers: none(), lowers: none(), leaves: none(), values: new Uint8Array(values.buffer), heights };
+}
+
+/** Where a ray meets the ground of a file. */
+export interface PlainHit { distance: number; grid: number; normal: Vec3; cell: [number, number] }
+
+/**
+ * Traces a ray through heights without a pyramid: cell by cell, with doubles, looking up the level
+ * and the tile again in each. Returns null if it hits nothing.
+ */
+export function traceGroundPlainly({ grids, values, heights }: PicoVDBFile, { origin: o, dir: d, tmin, tmax, width = 0, spread = 0 }: Ray): PlainHit | null {
+  const words = new Uint32Array(values.buffer, values.byteOffset, values.byteLength / 4);
+  const [{ boundsMin, boundsMax, valueMin, valueScale }] = grids;
+  /** How far away the side of a range is that the ray leaves it by, along one axis. */
+  const wayOut = (axis: number, from: number, to: number) => (d[axis] === 0 ? Infinity : ((d[axis] > 0 ? to : from) - o[axis]) / d[axis]);
+  let t = tmin;
+  let side = -1;
+  for (let a = 0; a < 3; a++) {
+    const [low, high] = [boundsMin[a], boundsMax[a] + 1];
+    if (d[a] === 0 && (o[a] < low || o[a] > high)) return null;
+    const near = d[a] === 0 ? -Infinity : ((d[a] > 0 ? low : high) - o[a]) / d[a];
+    if (near > t) [t, side] = [near, a];
+    tmax = Math.min(tmax, wayOut(a, low, high));
+  }
+  const entry = t;
+  while (t <= tmax) {
+    const past = t + 1e-10 * (1 + Math.abs(t)); // just past the side of the last cell
+    let level = 0;
+    while (grids[level].coarser !== NONE && 2 ** (level + 1) <= width + past * spread) level++;
+    let stop = tmax;
+    if (spread > 0 && grids[level].coarser !== NONE) stop = Math.min(stop, Math.max(past, (2 ** (level + 1) - width) / spread));
+    let page: number;
+    let x: number;
+    let z: number;
+    for (; ; level++) {
+      const { boundsMin: min, boundsMax: max, upperStart, coarser } = grids[level];
+      const scale = 2 ** level;
+      [x, z] = [0, 2].map((a) => Math.min(Math.max(Math.floor((o[a] + d[a] * past) / scale), min[a]), max[a]));
+      page = words[upperStart + (((z >> 7) - (min[2] >> 7)) * ((max[0] >> 7) - (min[0] >> 7) + 1) + (x >> 7) - (min[0] >> 7)) * 2];
+      if (page !== NONE || coarser === NONE) break;
+      // Up to the side of the missing tile, then the level of the pixel again.
+      const tile = 128 * scale;
+      stop = Math.min(stop, Math.max(past, Math.min(wayOut(0, (x >> 7) * tile, ((x >> 7) + 1) * tile), wayOut(2, (z >> 7) * tile, ((z >> 7) + 1) * tile))));
+    }
+    const scale = 2 ** level;
+    stop = Math.min(stop, Math.max(past, Math.min(wayOut(0, x * scale, (x + 1) * scale), wayOut(2, z * scale, (z + 1) * scale))));
+    const heightOf = (i: number, j: number) => valueMin + valueScale * heights[page * PAGE + ((z & 127) + j + 1) * PAGE_COLUMNS + (x & 127) + i + 1];
+    const first = heightOf(0, 0);
+    const [alongX, alongZ] = [heightOf(1, 0) - first, heightOf(0, 1) - first];
+    const twist = heightOf(1, 1) - heightOf(1, 0) - heightOf(0, 1) + first;
+    const [u, v] = [(o[0] + d[0] * t) / scale - x, (o[2] + d[2] * t) / scale - z];
+    const [du, dv] = [d[0] / scale, d[2] / scale];
+    // The ray is c + bs + as² above the patch.
+    const c = o[1] + d[1] * t - (first + u * alongX + v * alongZ + u * v * twist);
+    const b = d[1] - (du * alongX + dv * alongZ + (u * dv + v * du) * twist);
+    const a = -du * dv * twist;
+    let s = Infinity;
+    if (c <= 0) s = 0;
+    else if (a === 0) s = -c / b;
+    else if (b * b >= 4 * a * c) {
+      const q = -0.5 * (b + (b >= 0 ? 1 : -1) * Math.sqrt(b * b - 4 * a * c));
+      s = Math.min(...[q / a, c / q].filter((root) => root >= 0));
+    }
+    if (s >= 0 && s <= stop - t) {
+      const normal: Vec3 = [-(alongX + (v + s * dv) * twist) / scale, 1, -(alongZ + (u + s * du) * twist) / scale];
+      if (s === 0 && t === entry && side >= 0) normal.forEach((_, axis) => (normal[axis] = axis === side ? -Math.sign(d[axis]) : 0));
+      return { distance: t + s, grid: level, normal, cell: [x, z] };
+    }
+    if (stop >= tmax) return null;
+    t = stop;
+  }
+  return null;
+}
+
 /** Files with one grid each as the levels of one grid, the full resolution first. */
 export function joinLevels(files: PicoVDBFile[]): PicoVDBFile {
   const file = files.reduce(joinFiles);
@@ -295,6 +424,33 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
+const groundWgsl = /* wgsl */ `
+@group(0) @binding(7) var<storage, read_write> results: array<Result>;
+@group(0) @binding(12) var picovdb_heights: texture_2d_array<u32>;
+@group(0) @binding(13) var picovdb_tops: texture_2d_array<u32>;
+
+struct Result {
+    distance: f32, // of the hit, or -1
+    grid: u32, // the level that was hit
+    steps: u32,
+    normal: vec3f,
+    smooth_normal: vec3f,
+    voxel: vec3i,
+}
+
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    // Heights have no nodes, but runRays binds all arrays.
+    _ = &picovdb_roots;
+    _ = &picovdb_uppers;
+    _ = &picovdb_lowers;
+    _ = &picovdb_leaves;
+    let ray = PicoVDBRay(rays[id.x][0].xyz, rays[id.x][0].w, rays[id.x][1].xyz, rays[id.x][1].w, rays[id.x][2].y, rays[id.x][2].z);
+    let hit = picovdbTraceHeights(u32(rays[id.x][2].x), ray);
+    results[id.x] = Result(select(-1.0, hit.distance, hit.hit), hit.level.grid, hit.steps, hit.normal, picovdbHeightNormal(ray, hit), hit.voxel);
+}
+${picovdbHeightsWgsl}`;
+
 const fogWgsl = /* wgsl */ `
 @group(0) @binding(7) var<storage, read_write> results: array<Result>;
 
@@ -333,7 +489,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
 /** The arrays of a file as buffers, in the order that shaders bind them. */
 export function uploadFile(device: GPUDevice, file: PicoVDBFile): GPUBuffer[] {
-  return [gridBytes(file.grids), file.roots, file.uppers, file.lowers, file.leaves, file.values].map((array) => uploadBuffer(device, array));
+  // A file of heights has no nodes, but a binding needs room for one.
+  return ([[gridBytes(file.grids), 0], [file.roots, gpu.Root.size], [file.uppers, gpu.Upper.size], [file.lowers, gpu.Lower.size], [file.leaves, gpu.Leaf.size], [file.values, 0]] as const).map(([array, least]) => uploadBuffer(device, array, 'upload', least));
 }
 
 /** The texel of a slot, or of a lower node, in a page of the leaps. The same as picovdbPageTexel. */
@@ -413,6 +570,19 @@ export async function traceLeaves(device: GPUDevice, file: PicoVDBFile, rays: Ra
   const { bricks, sampler } = PicoVDBTextures.fromFile(device, arrays, file);
   // The leaps aren't bound, so this fails if something reads them.
   return [...new Float32Array((await runRays(device, arrays, rays.map((ray) => ({ ...ray, limit: side })), leavesWgsl, leafTracers, 1, { 10: bricks.createView(), 11: sampler }, 64)).buffer)];
+}
+
+export type GroundHit = { distance: number; grid: number; steps: number; normal: number[]; smooth: number[]; voxel: number[] };
+
+/** Traces rays through heights. */
+export async function traceGround(device: GPUDevice, arrays: GPUBuffer[], { heights, tops }: PicoVDBTextures, rays: Ray[]): Promise<GroundHit[]> {
+  const view = (texture: GPUTexture) => texture.createView({ dimension: '2d-array' });
+  const words = await runRays(device, arrays, rays, groundWgsl, groundTracers, 16, { 12: view(heights), 13: view(tops) });
+  const [floats, ints] = [new Float32Array(words.buffer), new Int32Array(words.buffer)];
+  return rays.map((_, i) => {
+    const at = i * 16;
+    return { distance: floats[at], grid: words[at + 1], steps: words[at + 2], normal: [...floats.subarray(at + 4, at + 7)], smooth: [...floats.subarray(at + 8, at + 11)], voxel: [...ints.subarray(at + 12, at + 15)] };
+  });
 }
 
 /** Adds up the fog along rays: `depth` sample by sample, and `limited` with picovdbFogDepth up to the limit. */
@@ -530,6 +700,7 @@ export async function intersectCells(device: GPUDevice, cells: { origin: Vec3; d
 /** One pipeline of each per device, since they take a while to compile. */
 const tracers = new WeakMap<GPUDevice, Kernels>();
 const leafTracers = new WeakMap<GPUDevice, Kernels>();
+const groundTracers = new WeakMap<GPUDevice, Kernels>();
 const marchers = new WeakMap<GPUDevice, Kernels>();
 const colorMarchers = new WeakMap<GPUDevice, Kernels>();
 const lookers = new WeakMap<GPUDevice, Kernels>();

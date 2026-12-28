@@ -2,7 +2,7 @@
 // shader of your own.
 
 import type { PicoVDBSequence } from '../ts/sequence.ts';
-import { picovdbWgsl } from '../ts/shaders.ts';
+import { picovdbHeightsWgsl, picovdbWgsl } from '../ts/shaders.ts';
 import fireWgsl from './fire.wgsl' with { type: 'text' };
 import type { Drawing, LayoutEntry, Renderer } from './renderer.ts';
 import sceneWgsl from './scene.wgsl' with { type: 'text' };
@@ -53,7 +53,7 @@ export async function createFire({ device, layouts }: Renderer, { grids, largest
     [{ buffer: { type: 'storage' } }, { buffer: lights }],
     [write, incomingLight.createView()],
   ];
-  const module = device.createShaderModule({ label: 'fire', code: picovdbWgsl + sceneWgsl + fireWgsl });
+  const module = device.createShaderModule({ label: 'fire', code: picovdbWgsl + picovdbHeightsWgsl + sceneWgsl + fireWgsl });
   const bind = (numbers: number[]) => {
     const layout = device.createBindGroupLayout({ entries: numbers.map((binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, ...bindings[binding][0] })) });
     const group = device.createBindGroup({ layout, entries: numbers.map((binding) => ({ binding, resource: bindings[binding][1] })) });

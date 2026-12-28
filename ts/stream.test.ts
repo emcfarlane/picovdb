@@ -180,7 +180,7 @@ test.skipIf(!gpu)('a small budget holds what is most visible', async () => {
   const read = memoryRange(bytes);
   const budget = 6 << 20;
   const stream = await PicoVDBStream.open(await requestDevice(), (offset, size) => (reads++, read(offset, size)), { budget });
-  expect(stream.buffers.leaves.size + stream.buffers.values.size + stream.textures.size).toBeLessThan(budget * 1.01);
+  expect(stream.buffers.leaves.size + stream.buffers.values.size + stream.textures.size).toBeLessThan(budget * 1.02); // one page of heights is there too
   const loaded = async () => {
     const lowers = await readBackU32(stream.device, stream.buffers.lowers, stream.buffers.lowers.size / 4);
     return Array.from({ length: lowers.length / LOWER_U32 }, (_, i) => lowers[i * LOWER_U32] !== NONE);

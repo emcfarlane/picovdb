@@ -225,7 +225,7 @@ function pickedGrids(): { grids: [number, number]; colors?: number } {
   const isColored = colors > 0 && ['.r', '.g', '.b'].every((end, i) => names[colors + i].endsWith(end));
   return isColored ? { grids: [0, colors], colors } : { grids: [0, names.length] };
 }
-const has = (kind: 'distance' | 'density') => (grid.value === '' ? scene!.grids : [scene!.grids[Number(grid.value)]]).some((grid) => Kind.cases[grid.kind] === kind);
+const has = (...kinds: Kind[]) => (grid.value === '' ? scene!.grids : [scene!.grids[Number(grid.value)]]).some((grid) => kinds.includes(Kind.cases[grid.kind]));
 
 function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
   /** Sets up a picture with some pixels for each pixel of the page. */
@@ -260,7 +260,7 @@ function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
       return scene!.figure ? 1 : 0.25;
     },
     get sections(): Section[] {
-      return [...(has('distance') ? ['surface' as const] : []), ...(has('density') ? ['fog' as const] : []), 'light'];
+      return [...(has('distance', 'height') ? ['surface' as const] : []), ...(has('density') ? ['fog' as const] : []), 'light'];
     },
     drawMoving(ratio, last = 'light') {
       look(ratio);

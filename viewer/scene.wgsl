@@ -1,4 +1,4 @@
-// Draws solids, paint and fog. Each run adds one sample of light to each pixel.
+// Draws solids, paint, fog and the ground. Each run adds one sample of light to each pixel.
 // All positions are in voxels of the file, so nothing here has a transform.
 
 struct View {
@@ -42,6 +42,8 @@ const SECTION_LIGHT = 2u; // the whole frame
 @group(1) @binding(6) var picovdb_leaps: texture_3d<u32>;
 @group(1) @binding(7) var picovdb_bricks: texture_3d<f32>;
 @group(1) @binding(8) var picovdb_sampler: sampler;
+@group(1) @binding(9) var picovdb_heights: texture_2d_array<u32>;
+@group(1) @binding(10) var picovdb_tops: texture_2d_array<u32>;
 
 // While something moves, a frame is one sample without noise: sharp shadows, and no light that
 // needs random rays. A still picture is the mean of many samples.
@@ -54,6 +56,9 @@ const KEY = vec3f(2.6, 2.3, 1.95);
 const KEY_RADIUS = 0.15; // at a distance of 1
 const SKY = vec3f(0.5, 0.55, 0.65);
 const FOG = 1.5; // Its albedo. Over 1, for the light of all further bounces.
+const GRASS = vec3f(0.153, 0.191, 0.065); // #6d7948
+const ROCK = vec3f(0.254, 0.231, 0.205); // #8a847d
+const SNOW = vec3f(0.799, 0.839, 0.896); // #e7ecf3
 
 const FAR = 1e7; // also the depth behind a solid
 const PI = 3.14159265;
@@ -87,15 +92,26 @@ fn light_around(position: vec3f, direction: vec3f) -> vec3f {
     return mix(below, SKY, smoothstep(-0.05, 0.05, direction.y));
 }
 
+// Whether the grids are heights. A file with those has nothing else.
+fn is_ground() -> bool {
+    return picovdb_grids[view.grids.x].kind == PICOVDB_KIND_HEIGHT;
+}
+
+// The first surface that a ray meets in a grid that isn't fog.
+fn trace(grid: u32, ray: PicoVDBRay) -> PicoVDBHit {
+    if (is_ground()) { return picovdbTraceHeights(grid, ray); }
+    return picovdbTrace(grid, ray);
+}
+
 // How much is in the way: exp(-depth) of the light passes.
 fn depth_along(position: vec3f, direction: vec3f, width: f32, limit: f32) -> f32 {
     var depth = 0.0;
     for (var grid = view.grids.x; grid < view.grids.y && depth < limit; grid++) {
-        if (picovdb_grids[grid].kind == PICOVDB_KIND_DISTANCE) {
-            if (picovdbTrace(grid, PicoVDBRay(position, 0.0, direction, FAR, width, 0.0)).hit) { return FAR; }
-        } else {
+        if (picovdb_grids[grid].kind == PICOVDB_KIND_DENSITY) {
             // Shadows in fog are soft, so they can read a coarser level.
             depth += view.extinction * picovdbFogDepth(grid, PicoVDBRay(position, 0.0, direction, FAR, max(width, 4.0), 0.0), (limit - depth) / view.extinction);
+        } else if (trace(grid, PicoVDBRay(position, 0.0, direction, FAR, width, 0.0)).hit) {
+            return FAR;
         }
     }
     return depth;
@@ -122,22 +138,40 @@ struct Surface { distance: f32, normal: vec3f, color: vec3f }
 fn first_surface(ray: PicoVDBRay) -> Surface {
     var found = Surface(FAR, vec3f(0.0), vec3f(0.0));
     for (var grid = view.grids.x; grid < view.grids.y; grid++) {
-        if (picovdb_grids[grid].kind != PICOVDB_KIND_DISTANCE) { continue; }
-        let hit = picovdbTrace(grid, ray);
+        if (picovdb_grids[grid].kind == PICOVDB_KIND_DENSITY) { continue; }
+        let hit = trace(grid, ray);
         steps += hit.steps;
         if (!hit.hit || hit.distance >= found.distance) { continue; }
         found.distance = hit.distance;
-        // Towards the camera, also when it is inside of the solid.
-        let normal = normalize(picovdbHitNormal(ray, hit));
-        found.normal = faceForward(normal, ray.direction, normal);
+        if (is_ground()) {
+            // On a ridge, a smooth normal can turn a little away from the camera. Mirror it back. If it
+            // were turned around, it would point into the ground and get no light.
+            let normal = normalize(picovdbHeightNormal(ray, hit));
+            found.normal = select(normal, reflect(normal, ray.direction), dot(normal, ray.direction) > 0.0);
+        } else {
+            // Towards the camera, also when it is inside of the solid.
+            let normal = normalize(picovdbHitNormal(ray, hit));
+            found.normal = faceForward(normal, ray.direction, normal);
+        }
         if (view.show == SHOW_LEVELS) {
             found.color = level_color(ray, hit, found.normal);
+        } else if (is_ground()) {
+            found.color = ground_color(grid, ray.origin.y + ray.direction.y * hit.distance, found.normal);
         } else {
             let paint = picovdbHitColor(ray, hit);
             found.color = mix(BASE, paint.rgb, paint.a);
         }
     }
     return found;
+}
+
+// Rock where it is steep, or else grass, and snow on the highest parts. A file doesn't say how large a
+// voxel is, so how high that is depends on the rest of the ground.
+fn ground_color(grid: u32, y: f32, normal: vec3f) -> vec3f {
+    let low = picovdb_grids[grid].valueMin;
+    let height = (y - low) / (f32(picovdb_grids[grid].boundsMax.y + 1) - low);
+    let flat = mix(GRASS, SNOW, smoothstep(0.57, 0.63, height));
+    return mix(ROCK, flat, smoothstep(0.73, 0.80, normal.y)); // from 43 to 37 degrees
 }
 
 const LEVEL_COLORS = array(vec3f(0.95, 0.35, 0.25), vec3f(0.98, 0.7, 0.25), vec3f(0.45, 0.78, 0.4), vec3f(0.25, 0.6, 0.9), vec3f(0.55, 0.4, 0.85), vec3f(0.8, 0.45, 0.7));
@@ -150,8 +184,8 @@ fn level_color(ray: PicoVDBRay, hit: PicoVDBHit, normal: vec3f) -> vec3f {
     let size = 128.0 * hit.level.scale;
     let place = (ray.origin + ray.direction * hit.distance) / size;
     let from_side = abs(place - round(place)) * size; // in voxels
-    // No line where the surface runs along the side of the region.
-    let is_line = (from_side < vec3f(1.2 * hit.distance * ray.spread)) & (abs(normal) < vec3f(0.9));
+    // No line where the surface runs along the side of the region. A tile of heights has no sides along y.
+    let is_line = (from_side < vec3f(1.2 * hit.distance * ray.spread)) & (abs(normal) < vec3f(0.9)) & vec3<bool>(true, !is_ground(), true);
     return select(color_of_scale(hit.level.scale), vec3f(0.02), any(is_line));
 }
 
@@ -171,7 +205,7 @@ fn fog_before(ray: PicoVDBRay, distance: f32) -> Fog {
     var mean = 0.0;
     var most = 0.0;
     for (var grid = view.grids.x; grid < view.grids.y; grid++) {
-        if (picovdb_grids[grid].kind == PICOVDB_KIND_DISTANCE) { continue; }
+        if (picovdb_grids[grid].kind != PICOVDB_KIND_DENSITY) { continue; }
         // The ray ends once only this much light is left: 1%, or a random share if it turns.
         let turns = !IS_MOVING && view.show != SHOW_STEPS;
         let least = select(0.01, mix(0.01, 1.0, random(16u + grid).x), turns);
@@ -237,7 +271,10 @@ fn surface_light(ray: PicoVDBRay, surface: Surface, to_floor: f32, to_key: vec3f
 
     let width = distance * ray.spread;
     let normal = select(surface.normal, vec3f(0.0, 1.0, 0.0), is_floor);
-    let start = ray.origin + ray.direction * distance + normal * max(0.01, width);
+    var start = ray.origin + ray.direction * distance + normal * max(0.01, width);
+    // Where two levels of the ground meet is a step. The normal alone could lead into it, but the way
+    // back to the camera is free. A ray that starts below the ground hits at once.
+    if (is_ground()) { start = ray.origin + ray.direction * distance + (normal - ray.direction) * max(0.05, width); }
     let any_way = on_ball(random(2u));
     let to_sky = normalize(normal + any_way * 0.999); // more of them near the normal
     var key = KEY / PI * max(dot(normal, to_key), 0.0);
@@ -248,14 +285,17 @@ fn surface_light(ray: PicoVDBRay, surface: Surface, to_floor: f32, to_key: vec3f
         if (!IS_MOVING) { sky = exp(-depth_along(start, to_sky, width, 5.0)); }
         return BACKGROUND * (key + SKY * sky) / (KEY / PI * view.to_key.y + SKY);
     }
+    // Grass and rock don't shine.
+    let gloss = select(1.0, 0.0, is_ground());
     let half_way = normalize(to_key - ray.direction);
-    let light = key * (surface.color + 0.5 * pow(max(dot(normal, half_way), 0.0), 90.0));
+    let light = key * (surface.color + gloss * 0.5 * pow(max(dot(normal, half_way), 0.0), 90.0));
     if (IS_MOVING) { return light + surface.color * mix(BACKGROUND * 0.4, SKY * 0.8, 0.5 + 0.5 * normal.y); }
     // Some of the light is a reflection, more of it at a flat angle. A quarter of the samples look for it.
-    let shine = 0.04 + 0.6 * pow(1.0 - max(dot(normal, -ray.direction), 0.0), 5.0);
-    let is_reflection = random(3u).x < 0.25;
+    let shine = gloss * (0.04 + 0.6 * pow(1.0 - max(dot(normal, -ray.direction), 0.0), 5.0));
+    let share = gloss * 0.25;
+    let is_reflection = random(3u).x < share;
     let way = select(to_sky, normalize(reflect(ray.direction, normal) + 0.15 * any_way), is_reflection);
-    let color = select(surface.color * (1.0 - shine) / 0.75, vec3f(shine / 0.25), is_reflection);
+    let color = select(surface.color * (1.0 - shine) / (1.0 - share), vec3f(shine / 0.25), is_reflection);
     // Other parts of the model send back some light too.
     return light + color * mix(surface.color * 0.15, light_around(start, way), exp(-depth_along(start, way, width, 5.0)));
 }

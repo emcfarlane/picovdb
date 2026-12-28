@@ -85,8 +85,7 @@ In a file, each tile is a region. So levels and range requests work as they do f
 finer level can leave out tiles, for a map that has more detail in some places. A grid of heights is
 the only grid of its file.
 
-The converter and the libraries write and read such files. The shaders, the stream, and the viewer
-can't draw them yet.
+[Draw heights](#draw-heights) shows how to trace them.
 
 ### Levels of detail
 
@@ -309,6 +308,39 @@ fn sunlight(position: vec3f, to_sun: vec3f) -> f32 {
 ```
 
 [`viewer/scene.wgsl`](viewer/scene.wgsl) draws solids and fog with soft shadows.
+
+### Draw heights
+
+Heights are in two textures of their own, which `PicoVDBTextures` makes too. They take 45 KB for each
+tile. The views need the dimension, also if there is only one layer:
+
+```ts
+const { heights, tops } = PicoVDBTextures.fromFile(device, buffers, file);
+const views = [heights, tops].map((texture) => texture.createView({ dimension: '2d-array' }));
+```
+
+Put `picovdbHeightsWgsl` after `picovdbWgsl`, both from `@emcfarlane/picovdb/shaders`:
+
+```wgsl
+@group(0) @binding(11) var picovdb_heights: texture_2d_array<u32>;
+@group(0) @binding(12) var picovdb_tops: texture_2d_array<u32>;
+
+fn ground_light(eye: vec3f, direction: vec3f, spread: f32, to_sun: vec3f) -> vec3f {
+	let ray = PicoVDBRay(eye, 0.0, direction, 1e5, 0.0, spread);
+	let hit = picovdbTraceHeights(0u, ray);
+	if (!hit.hit) { return vec3f(0.0); }
+	let normal = normalize(picovdbHeightNormal(ray, hit));
+
+	// Also a bit back to the eye. Two levels don't meet exactly, and the normal alone leaves dark lines.
+	let width = hit.distance * spread;
+	let start = eye + direction * hit.distance + (normal - direction) * max(0.05 * hit.level.scale, width);
+	let shadow = picovdbTraceHeights(0u, PicoVDBRay(start, 0.0, to_sun, 1e5, width, 0.0));
+	return select(vec3f(0.8) * max(dot(normal, to_sun), 0.0), vec3f(0.0), shadow.hit);
+}
+```
+
+The ground is solid down to the bottom of its box. A ray that starts in it hits at once, so keep the
+camera above it.
 
 ### Color the fog
 

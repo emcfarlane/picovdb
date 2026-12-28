@@ -8,13 +8,13 @@
 //
 // The coarsest level of every grid is always there. A ray that comes to a
 // region that isn't loaded crosses it in the next coarser level, so there is
-// something to draw at any time. picovdbTrace does that, and it picks a level by the
-// same rule as this file.
+// something to draw at any time. picovdbTrace and picovdbTraceHeights do that, and they
+// pick a level by the same rule as this file. A tile of heights is a region too.
 
-import { Kind } from './gen/gpu.ts';
-import { BRICK_BYTES, PAGE_BYTES, PicoVDBTextures, sidesOf } from './gpu/textures.ts';
+import { Kind, Leaf, Lower, Root, Upper } from './gen/gpu.ts';
+import { BRICK_BYTES, HEIGHTS_BYTES, LAYER_PAGES, PAGE_BYTES, PicoVDBTextures, sidesOf } from './gpu/textures.ts';
 import { createStorage, uploadBuffer } from './gpu/device.ts';
-import { LEAF_U32, LOWER_U32, NONE, PicoVDBReader, UPPER_U32, VALUES_START, gridBytes, rootKey, unloadedLower, urlRange, type PicoVDBGrid, type ReadRange } from './picovdb.ts';
+import { LEAF_U32, LOWER_U32, NONE, NOTHING, NOWHERE, PAGE, PicoVDBReader, UPPER_U32, VALUES_START, gridBytes, isHeights, rootKey, tableOf, unloadedLower, urlRange, type Place, type PicoVDBGrid, type ReadRange, type RegionArrays } from './picovdb.ts';
 
 /** What a camera needs of a grid. Positions are in voxels of its full resolution. */
 export interface View {
@@ -106,25 +106,28 @@ export class Pool {
 
 /**
  * What a region needs room for, and the bytes of each. A leaf includes its brick, words hold values
- * and colors, and a page holds the leaps of a region. See gpu/textures.ts for leaps and bricks.
+ * and colors, and a page holds the leaps of a region. A tile of heights needs only a tile. See
+ * gpu/textures.ts for leaps, bricks, and heights.
  */
-const ITEM_BYTES = { leaves: LEAF_U32 * 4 + BRICK_BYTES, words: 4, pages: PAGE_BYTES };
+const ITEM_BYTES = { leaves: LEAF_U32 * 4 + BRICK_BYTES, words: 4, pages: PAGE_BYTES, tiles: HEIGHTS_BYTES };
 type PoolName = keyof typeof ITEM_BYTES;
 const POOLS = Object.keys(ITEM_BYTES) as PoolName[];
 
-/** A cube of a grid that views may see. */
-interface Cube {
+/** A box in a grid that views may see. */
+interface Box {
   /** The full resolution grid that it belongs to, and how many of its voxels are along one of its own. */
   grid: number;
   scale: number;
-  /** Its first voxel and its width, in voxels of the full resolution. */
+  /** Its first voxel and how far it goes along each axis, in voxels of the full resolution. */
   origin: number[];
-  size: number;
+  size: number[];
 }
 
 /** A region of the file and what is known of it here. */
-interface Entry extends Cube {
+interface Entry extends Box {
   index: number;
+  /** For a tile of heights, the word of the values that has its page. */
+  table?: number;
   /** How many items it needs from each pool. */
   needs: Record<PoolName, number>;
   /** Where they are, or null when it has no room. */
@@ -143,8 +146,11 @@ interface Entry extends Cube {
   retryAt: number;
 }
 
+/** Writes a region that was read to its place in some arrays. */
+type Put = (place: Place, out: RegionArrays) => void;
+
 /** An upper node and its regions. */
-interface Node extends Cube {
+interface Node extends Box {
   entries: Entry[];
 }
 
@@ -175,7 +181,6 @@ export class PicoVDBStream {
   /** Opens a file, and loads the coarsest level of each grid. */
   static async open(device: GPUDevice, source: string | ReadRange, options: StreamOptions = {}): Promise<PicoVDBStream> {
     const reader = await PicoVDBReader.open(typeof source === 'string' ? urlRange(source, options.request) : source);
-    if (Kind.cases[reader.grids[0]?.kind] === 'height') throw new Error("PicoVDBStream can't draw heights");
     const stream = new PicoVDBStream(device, reader, options);
     try {
       const coarsest = stream.entries.filter(({ score }) => score === Infinity);
@@ -204,17 +209,25 @@ export class PicoVDBStream {
     });
     this.entries = reader.regions.map((region, index) => {
       const { grid, scale } = place[region.grid];
+      const { valueMin, valueScale } = this.grids[region.grid];
+      const isTile = isHeights(this.grids[region.grid]);
+      const [x, y, z] = region.origin.map((v) => v * scale);
+      const width = 128 * scale;
       return {
         index,
         grid,
         scale,
-        origin: region.origin.map((v) => v * scale),
-        size: 128 * scale,
-        needs: {
-          leaves: region.leaves,
-          words: Math.ceil((region.values * reader.valueSize(region.grid)) / 4) + (reader.isPainted(region.grid) ? region.surface : 0),
-          pages: 1,
-        },
+        // Heights are in voxels of the full resolution in every level.
+        origin: [x, isTile ? valueMin + region.lowest * valueScale : y, z],
+        size: [width, isTile ? (region.highest - region.lowest) * valueScale : width, width],
+        needs: isTile
+          ? { leaves: 0, words: 0, pages: 0, tiles: 1 }
+          : {
+              leaves: region.leaves,
+              words: Math.ceil((region.values * reader.valueSize(region.grid)) / 4) + (reader.isPainted(region.grid) ? region.surface : 0),
+              pages: 1,
+              tiles: 0,
+            },
         state: 'absent',
         room: null,
         score: this.grids[region.grid].coarser === NONE ? Infinity : -Infinity,
@@ -223,26 +236,37 @@ export class PicoVDBStream {
         retryAt: 0,
       };
     });
-    this.nodes = reader.uppers.filter(({ grid }) => this.grids[grid].coarser !== NONE).map(({ grid, origin, firstRegion, block }) => ({
-      ...place[grid],
-      origin: origin.map((v) => v * place[grid].scale),
-      size: 4096 * place[grid].scale,
-      entries: this.entries.slice(firstRegion, firstRegion + block.regions.length),
-    }));
+    this.nodes = reader.uppers.filter(({ grid }) => this.grids[grid].coarser !== NONE).map(({ grid, firstRegion, block }) => {
+      const entries = this.entries.slice(firstRegion, firstRegion + block.regions.length);
+      return { ...place[grid], ...boxAround(entries), entries };
+    });
 
-    // The upper nodes and their values stay loaded. Every lower node has its place, but no leaves yet.
-    const uppers = new Uint32Array(reader.uppers.length * UPPER_U32);
-    const constants = reader.uppers.map((upper) => new Uint8Array(Math.ceil((upper.constants * reader.valueSize(upper.grid)) / 4) * 4));
     let words = VALUES_START / 4;
-    const starts = reader.uppers.map((upper, i) => {
+    // Heights have a table for each level instead of nodes. No tile has a page yet.
+    const tables: { start: number; words: Uint32Array<ArrayBuffer> }[] = [];
+    this.grids.forEach((grid, g) => {
+      if (!isHeights(grid)) return;
+      const regions = reader.regions.flatMap((region, index) => (region.grid === g ? [index] : []));
+      const table = tableOf(grid, regions.map((index) => reader.regions[index]));
+      regions.forEach((index, i) => (this.entries[index].table = words + table.tiles[i]));
+      Object.assign(grid, { upperStart: words, upperCount: 0 });
+      tables.push({ start: words, words: table.words });
+      words += table.words.length;
+    });
+    // The upper nodes and their values stay loaded. Every lower node has its place, but no leaves yet.
+    const nodes = reader.uppers.filter(({ grid }) => !isHeights(this.grids[grid]));
+    const uppers = new Uint32Array(nodes.length * UPPER_U32);
+    const constants = nodes.map((upper) => new Uint8Array(Math.ceil((upper.constants * reader.valueSize(upper.grid)) / 4) * 4));
+    const starts = nodes.map((upper, i) => {
       const start = words;
       const size = reader.valueSize(upper.grid);
       reader.putUpper(i, { lower: upper.firstRegion, value: (start * 4) / size }, uppers.subarray(i * UPPER_U32, (i + 1) * UPPER_U32), constants[i].subarray(0, upper.constants * size));
       words += constants[i].length / 4;
       return start;
     });
-    const lowers = new Uint32Array(reader.regions.length * LOWER_U32);
-    reader.regions.forEach((region, i) => lowers.set(unloadedLower(region), i * LOWER_U32));
+    const regions = reader.regions.filter(({ grid }) => !isHeights(this.grids[grid]));
+    const lowers = new Uint32Array(regions.length * LOWER_U32);
+    regions.forEach((region, i) => lowers.set(unloadedLower(region), i * LOWER_U32));
 
     // Split the budget level by level, the coarsest first, as it loads first. One split for the
     // whole file would run out of pages, as a region takes one even for a few leaves. The first
@@ -259,18 +283,26 @@ export class PicoVDBStream {
     const limit = device.limits.maxStorageBufferBindingSize;
     capacity.leaves = Math.min(capacity.leaves, Math.floor(limit / (LEAF_U32 * 4)));
     capacity.words = Math.min(capacity.words, Math.floor(limit / 4) - words);
+    // More than one layer of tiles means whole layers, and the last one could be mostly empty.
+    if (capacity.tiles > LAYER_PAGES && capacity.tiles < this.entries.length) {
+      const coarsest = this.entries.filter(({ score }) => score === Infinity).length;
+      capacity.tiles = Math.max(coarsest, capacity.tiles - (capacity.tiles % LAYER_PAGES));
+    }
+    capacity.tiles = Math.min(capacity.tiles, LAYER_PAGES * device.limits.maxTextureArrayLayers);
     this.pools = mapPools((name) => new Pool(name === 'words' ? words : 0, capacity[name]));
 
     this.buffers = {
       grids: uploadBuffer(device, gridBytes(this.grids), 'picovdb grids'),
-      roots: uploadBuffer(device, new Uint32Array(reader.uppers.flatMap(({ origin }) => rootKey(origin))), 'picovdb roots'),
-      uppers: uploadBuffer(device, uppers, 'picovdb uppers'),
-      lowers: uploadBuffer(device, lowers, 'picovdb lowers'),
-      leaves: createStorage(device, Math.max(capacity.leaves, 1) * LEAF_U32 * 4, 'picovdb leaves'), // a binding needs room for one
+      // A binding needs room for one element. Heights have no nodes.
+      roots: uploadBuffer(device, new Uint32Array(nodes.flatMap(({ origin }) => rootKey(origin))), 'picovdb roots', Root.size),
+      uppers: uploadBuffer(device, uppers, 'picovdb uppers', Upper.size),
+      lowers: uploadBuffer(device, lowers, 'picovdb lowers', Lower.size),
+      leaves: createStorage(device, Math.max(capacity.leaves, 1) * Leaf.size, 'picovdb leaves'),
       values: createStorage(device, (words + capacity.words) * 4, 'picovdb values'),
     };
+    for (const { start, words } of tables) device.queue.writeBuffer(this.buffers.values, start * 4, words);
     constants.forEach((bytes, i) => device.queue.writeBuffer(this.buffers.values, starts[i] * 4, bytes));
-    this.textures = new PicoVDBTextures(device, Object.values(this.buffers), capacity.pages);
+    this.textures = new PicoVDBTextures(device, Object.values(this.buffers), capacity.pages, capacity.tiles);
   }
 
   /** How many regions are in view and not loaded yet. */
@@ -387,6 +419,11 @@ export class PicoVDBStream {
   }
 
   private unload(entry: Entry): void {
+    if (entry.table !== undefined) {
+      this.device.queue.writeBuffer(this.buffers.values, entry.table * 4, Uint32Array.of(NONE));
+      this.freeRoom(entry);
+      return;
+    }
     this.device.queue.writeBuffer(this.buffers.lowers, entry.index * LOWER_U32 * 4, unloadedLower(this.reader.regions[entry.index]));
     this.freeRoom(entry);
     this.updateTextures(entry);
@@ -406,63 +443,87 @@ export class PicoVDBStream {
       const put = await read;
       if (this.isDestroyed) return;
       const entry = batch[i];
-      const { leaves, words } = entry.room!;
-      const { grid, upper, values, surface } = this.reader.regions[entry.index];
-      const size = this.reader.valueSize(grid);
-      const lower = new Uint32Array(LOWER_U32);
-      const nodes = new Uint32Array(leaves.size * LEAF_U32);
-      const bytes = new Uint8Array(words.size * 4);
-      const colors = words.size * 4 - (this.reader.isPainted(grid) ? surface * 4 : 0);
-      put(
-        { upper, lower: entry.index, leaf: leaves.start, value: (words.start * 4) / size, surface: words.start + colors / 4 },
-        { lower, leaves: nodes, values: bytes.subarray(0, values * size), colors: bytes.subarray(colors), heights: new Uint16Array(0) },
-      );
-      const { queue } = this.device;
-      queue.writeBuffer(this.buffers.leaves, leaves.start * LEAF_U32 * 4, nodes);
-      queue.writeBuffer(this.buffers.values, words.start * 4, bytes);
-      queue.writeBuffer(this.buffers.lowers, entry.index * LOWER_U32 * 4, lower);
+      if (entry.table === undefined) this.putNodes(entry, put);
+      else this.putTile(entry, entry.table, put);
       entry.state = 'loaded';
       this.loaded.add(entry);
-      this.updateTextures(entry, nodes);
       entry.failures = 0;
     });
   }
+
+  /** Writes a tile of heights to its page, and then the page to the table. */
+  private putTile({ room }: Entry, table: number, put: Put): void {
+    const heights = new Uint16Array(PAGE);
+    put(NOWHERE, { ...NOTHING, heights });
+    const page = room!.tiles.start;
+    this.textures.writePage(page, heights);
+    this.device.queue.writeBuffer(this.buffers.values, table * 4, Uint32Array.of(page));
+  }
+
+  /** Writes a lower node, its leaves and its values, and makes the textures of them. */
+  private putNodes(entry: Entry, put: Put): void {
+    const { leaves, words } = entry.room!;
+    const { grid, upper, values, surface } = this.reader.regions[entry.index];
+    const size = this.reader.valueSize(grid);
+    const lower = new Uint32Array(LOWER_U32);
+    const nodes = new Uint32Array(leaves.size * LEAF_U32);
+    const bytes = new Uint8Array(words.size * 4);
+    const colors = words.size * 4 - (this.reader.isPainted(grid) ? surface * 4 : 0);
+    put(
+      { upper, lower: entry.index, leaf: leaves.start, value: (words.start * 4) / size, surface: words.start + colors / 4 },
+      { lower, leaves: nodes, values: bytes.subarray(0, values * size), colors: bytes.subarray(colors), heights: new Uint16Array(0) },
+    );
+    const { queue } = this.device;
+    queue.writeBuffer(this.buffers.leaves, leaves.start * LEAF_U32 * 4, nodes);
+    queue.writeBuffer(this.buffers.values, words.start * 4, bytes);
+    queue.writeBuffer(this.buffers.lowers, entry.index * LOWER_U32 * 4, lower);
+    this.updateTextures(entry, nodes);
+  }
+}
+
+/** The box around some others. */
+function boxAround(boxes: Box[]): Pick<Box, 'origin' | 'size'> {
+  const origin = [0, 1, 2].map((a) => boxes.reduce((low, box) => Math.min(low, box.origin[a]), Infinity));
+  return { origin, size: origin.map((low, a) => boxes.reduce((high, box) => Math.max(high, box.origin[a] + box.size[a]), -Infinity) - low) };
 }
 
 /** A record with a value for each pool. */
 function mapPools<T>(of: (name: PoolName) => T): Record<PoolName, T> {
-  return { leaves: of('leaves'), words: of('words'), pages: of('pages') };
+  return { leaves: of('leaves'), words: of('words'), pages: of('pages'), tiles: of('tiles') };
 }
 
-/** The highest score of a cube in the views of its grid. */
-function bestScore(cube: Cube, views: View[]): number {
+/** The highest score of a box in the views of its grid. */
+function bestScore(box: Box, views: View[]): number {
   let score = 0;
   for (const view of views) {
-    if ((view.grid ?? 0) === cube.grid) score = Math.max(score, viewScore(cube, view));
+    if ((view.grid ?? 0) === box.grid) score = Math.max(score, viewScore(box, view));
   }
   return score;
 }
 
 /**
- * The score of a cube in a view: how many pixels wide the voxels of the next
+ * The score of a box in a view: how many pixels wide the voxels of the next
  * coarser level are, or 0 out of view. This runs for many regions on each
  * update, so it makes no arrays.
  */
-function viewScore({ origin, scale, size }: Cube, { eye, width = 0, spread, planes }: View): number {
+function viewScore({ origin, scale, size }: Box, { eye, width = 0, spread, planes }: View): number {
   const x = origin[0];
   const y = origin[1];
   const z = origin[2];
+  const sx = size[0];
+  const sy = size[1];
+  const sz = size[2];
   if (planes) {
     for (let i = 0; i < planes.length; i++) {
       const plane = planes[i];
       // The corner furthest along the normal is behind the plane only when all of the box is.
-      const furthest = plane[0] * (plane[0] > 0 ? x + size : x) + plane[1] * (plane[1] > 0 ? y + size : y) + plane[2] * (plane[2] > 0 ? z + size : z);
+      const furthest = plane[0] * (plane[0] > 0 ? x + sx : x) + plane[1] * (plane[1] > 0 ? y + sy : y) + plane[2] * (plane[2] > 0 ? z + sz : z);
       if (furthest + plane[3] < 0) return 0;
     }
   }
-  const dx = Math.max(x - eye[0], 0, eye[0] - x - size);
-  const dy = Math.max(y - eye[1], 0, eye[1] - y - size);
-  const dz = Math.max(z - eye[2], 0, eye[2] - z - size);
+  const dx = Math.max(x - eye[0], 0, eye[0] - x - sx);
+  const dy = Math.max(y - eye[1], 0, eye[1] - y - sy);
+  const dz = Math.max(z - eye[2], 0, eye[2] - z - sz);
   const pixel = width + Math.sqrt(dx * dx + dy * dy + dz * dz) * spread;
   return Math.min((scale * 2) / pixel, Number.MAX_SAFE_INTEGER);
 }

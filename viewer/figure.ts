@@ -5,7 +5,7 @@ import { PicoVDBCage } from '../ts/gpu/cage.ts';
 import { PicoVDBSkin, type SkinVertices } from '../ts/gpu/skin.ts';
 import type { PicoVDBTextures } from '../ts/gpu/textures.ts';
 import type { PicoVDBFile } from '../ts/picovdb.ts';
-import { picovdbCageWgsl, picovdbWgsl } from '../ts/shaders.ts';
+import { picovdbCageWgsl, picovdbHeightsWgsl, picovdbWgsl } from '../ts/shaders.ts';
 import figureWgsl from './figure.wgsl' with { type: 'text' };
 import type { Clip, Figure } from './glb.ts';
 import type { Drawing, LayoutEntry, Preparation, Renderer, View } from './renderer.ts';
@@ -86,7 +86,7 @@ export interface FigureDrawing extends Drawing {
 
 /** Prepares to draw a file that moves, from its arrays and textures on the GPU. The result is for Renderer.setGrids. Throws if the model has no surface. */
 export async function createFigure({ device, layouts }: Renderer, file: PicoVDBFile, buffers: GPUBuffer[], { bricks, sampler }: PicoVDBTextures, { box, vertices }: Motions): Promise<FigureDrawing> {
-  const module = device.createShaderModule({ label: 'figure', code: picovdbWgsl + picovdbCageWgsl + sceneWgsl + figureWgsl });
+  const module = device.createShaderModule({ label: 'figure', code: picovdbWgsl + picovdbHeightsWgsl + picovdbCageWgsl + sceneWgsl + figureWgsl });
   /** The bindings of draw_figure in group 2: all but `lens`. */
   const entries: LayoutEntry[] = [
     { buffer: {} },

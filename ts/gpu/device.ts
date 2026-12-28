@@ -11,9 +11,9 @@ export function createStorage(device: GPUDevice, bytes: number, label: string): 
   });
 }
 
-/** The same with these bytes in it. */
-export function uploadBuffer(device: GPUDevice, data: Uint8Array<ArrayBuffer> | Uint32Array<ArrayBuffer> | Float32Array<ArrayBuffer>, label = 'upload'): GPUBuffer {
-  const buffer = createStorage(device, data.byteLength, label);
+/** The same with these bytes in it, and room for at least so many. A binding needs room for one element, even if there is none. */
+export function uploadBuffer(device: GPUDevice, data: Uint8Array<ArrayBuffer> | Uint32Array<ArrayBuffer> | Float32Array<ArrayBuffer>, label = 'upload', least = 0): GPUBuffer {
+  const buffer = createStorage(device, Math.max(data.byteLength, least), label);
   device.queue.writeBuffer(buffer, 0, data);
   return buffer;
 }

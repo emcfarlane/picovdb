@@ -2,6 +2,7 @@
 
 import structsWgsl from '../wgsl/gen/gpu.wgsl' with { type: 'text' };
 import cageWgsl from '../wgsl/cage.wgsl' with { type: 'text' };
+import heightsWgsl from '../wgsl/heights.wgsl' with { type: 'text' };
 import libraryWgsl from '../wgsl/picovdb.wgsl' with { type: 'text' };
 
 /**
@@ -16,3 +17,9 @@ export const picovdbWgsl = structsWgsl + libraryWgsl;
  * wgsl/cage.wgsl.
  */
 export const picovdbCageWgsl = cageWgsl;
+
+/**
+ * The functions that draw heights. Put it after `picovdbWgsl`. The shader that includes it also
+ * declares `picovdb_heights` and `picovdb_tops`, as at the start of wgsl/heights.wgsl.
+ */
+export const picovdbHeightsWgsl = heightsWgsl;

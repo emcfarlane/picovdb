@@ -1,15 +1,22 @@
-// The two 3D textures in which picovdbTrace and picovdbFogNext find surfaces and fog. The GPU
-// makes them from the arrays of a file.
+// The textures that shaders need besides the arrays of a file. Two are 3D, and picovdbTrace and
+// picovdbFogNext find surfaces and fog there. The GPU makes them from the arrays:
 //
 // - Leaps say how far a ray can jump over empty space. Each region of 128³ voxels has a
 //   page of 16³ texels, one for each slot of 8³ voxels.
 // - Bricks have the distances around a surface, or the densities of fog: 9³ samples for each
 //   leaf. The texture filter blends them between the voxels.
 //
+// Two are for picovdbTraceHeights, with a page for each tile of 128² cells. The CPU writes them:
+//
+// - Heights have the 131² stored heights of a page.
+// - Tops have the highest height of each block of 2² cells, and with each mip of blocks that are
+//   twice as wide. A ray passes over a block if it stays above that.
+//
 // A PicoVDBStream has the textures of what it loads. For a file in buffers of your own:
 //
 //   const textures = PicoVDBTextures.fromFile(device, buffers, file);
-//   // Bind textures.leaps, textures.bricks and textures.sampler after the buffers.
+//   // Bind textures.leaps, textures.bricks and textures.sampler after the buffers. For heights,
+//   // bind textures.heights and textures.tops instead, as views with the dimension 2d-array.
 //
 // For a Model, whose edits they follow:
 //
@@ -18,7 +25,7 @@
 //   textures.updateModel(model, model.takeChangedRegions());
 
 import type { Model, Vec3 } from '../edit.ts';
-import { LEAF_U32, LOWER_U32, NONE, popcount, rootOrigin, type PicoVDBFile } from '../picovdb.ts';
+import { LEAF_U32, LOWER_U32, NONE, PAGE, PAGE_COLUMNS, popcount, rootOrigin, type PicoVDBFile } from '../picovdb.ts';
 import { Kind } from '../gen/gpu.ts';
 import { picovdbWgsl } from '../shaders.ts';
 import texturesWgsl from '../../wgsl/textures.wgsl' with { type: 'text' };
@@ -55,6 +62,21 @@ export const PAGE_BYTES = 16 ** 3 * 4;
  */
 export const BRICK_BYTES = 9 ** 3;
 
+/** How many pages of heights are in a row of their textures, and rows in a layer. */
+const PAGES_ACROSS = 16;
+/**
+ * How many pages of heights are in a layer.
+ * @internal
+ */
+export const LAYER_PAGES = PAGES_ACROSS ** 2;
+/** How many blocks of the tops a page has along each side, for each mip. A whole tile isn't there, as its table has that. */
+const TOP_SIDES = [64, 32, 16, 8, 4, 2];
+/**
+ * Bytes of a page of heights and its tops.
+ * @internal
+ */
+export const HEIGHTS_BYTES = TOP_SIDES.reduce((n, side) => n + side ** 2, PAGE) * 2;
+
 /**
  * A region, which is a lower node and its leaves, and where it is in the buffers and textures.
  * @internal
@@ -79,7 +101,7 @@ export interface TextureRegion {
 /** A bit of `sides`: the leaf has a surface or fog. The lower bits are 4, 2 and 1 for the last leaves along x, y and z. */
 const NEEDS_BRICK = 8;
 
-/** The textures that picovdbTrace and picovdbFogNext need besides the arrays. */
+/** The textures that picovdbTrace, picovdbFogNext and picovdbTraceHeights need besides the arrays. */
 export class PicoVDBTextures {
   readonly device: GPUDevice;
   /** Binds as `picovdb_leaps`, a `texture_3d<u32>`. */
@@ -88,6 +110,10 @@ export class PicoVDBTextures {
   readonly bricks: GPUTexture;
   /** Binds as `picovdb_sampler`. It blends the samples of the bricks. */
   readonly sampler: GPUSampler;
+  /** Binds as `picovdb_heights`, a `texture_2d_array<u32>`. The view needs the dimension `2d-array`. */
+  readonly heights: GPUTexture;
+  /** Binds as `picovdb_tops`, in the same way. */
+  readonly tops: GPUTexture;
   private readonly buffers: GPUBuffer[];
   private readonly kernels: Kernels;
   private readonly samples: GPUBuffer;
@@ -102,7 +128,7 @@ export class PicoVDBTextures {
    * the usage `STORAGE` and room for at least one element, even if the file has none.
    */
   static fromFile(device: GPUDevice, buffers: GPUBuffer[], file: PicoVDBFile): PicoVDBTextures {
-    const textures = new PicoVDBTextures(device, buffers);
+    const textures = new PicoVDBTextures(device, buffers, undefined, file.heights.length / PAGE);
     textures.updateFile(file);
     return textures;
   }
@@ -113,11 +139,12 @@ export class PicoVDBTextures {
    * the buffers again, so make new textures if you replace a buffer.
    *
    * There is a brick for each leaf that the buffers have room for, and a page for each lower
-   * node. Leave out `pages`. It is for PicoVDBStream, which loads only some of the regions.
+   * node. Leave out `pages`. It is for PicoVDBStream, which loads only some of the regions. No
+   * buffer has the heights, so `tiles` says for how many tiles of them to make room.
    * Throws if a texture is too large for the device. The default limit of 3D textures allows 3.7
-   * million bricks and 2 million pages.
+   * million bricks and 2 million pages, and that of layers 65,536 tiles of heights.
    */
-  constructor(device: GPUDevice, buffers: GPUBuffer[], pages?: number) {
+  constructor(device: GPUDevice, buffers: GPUBuffer[], pages?: number, tiles = 0) {
     this.device = device;
     this.buffers = buffers.slice(0, 6); // up to the values
     this.kernels = new Kernels(device, 'picovdb textures', picovdbWgsl.replaceAll('//@group', '@group') + texturesWgsl);
@@ -136,6 +163,15 @@ export class PicoVDBTextures {
     this.leaps = texture('picovdb leaps', 'r32uint', this.directoryPages + (pages ?? lowers), 16, GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_DST);
     this.bricks = texture('picovdb bricks', 'r8unorm', bricks, 9, GPUTextureUsage.COPY_DST);
     this.sampler = device.createSampler({ label: 'picovdb sampler', magFilter: 'linear', minFilter: 'linear' });
+    const layers = Math.max(1, Math.ceil(tiles / LAYER_PAGES));
+    const down = layers > 1 ? PAGES_ACROSS : Math.max(1, Math.ceil(tiles / PAGES_ACROSS));
+    const across = down > 1 ? PAGES_ACROSS : Math.max(1, tiles);
+    if (layers > device.limits.maxTextureArrayLayers) throw new Error(`the model has ${tiles} tiles, too many for the picovdb heights`);
+    // With one layer, a view has the dimension 2d if nothing says otherwise. Compatibility mode needs to know here.
+    const paged = (label: string, side: number, mipLevelCount: number) =>
+      device.createTexture({ label, format: 'r16uint', size: [across * side, down * side, layers], mipLevelCount, textureBindingViewDimension: '2d-array', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT });
+    this.heights = paged('picovdb heights', PAGE_COLUMNS, 1);
+    this.tops = paged('picovdb tops', TOP_SIDES[0], TOP_SIDES.length);
     const rows = Math.min(MAX_BRICK_ROWS, Math.ceil(bricks / SIDE));
     this.samples = device.createBuffer({ label: 'picovdb samples', size: Math.max(1, rows) * BRICK_ROW_BYTES, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
   }
@@ -143,7 +179,7 @@ export class PicoVDBTextures {
   /** Bytes of GPU memory that the textures take. */
   get size(): number {
     const texels = ({ width, height, depthOrArrayLayers }: GPUTexture) => width * height * depthOrArrayLayers;
-    return texels(this.leaps) * 4 + texels(this.bricks);
+    return texels(this.leaps) * 4 + texels(this.bricks) + (texels(this.heights) / PAGE) * HEIGHTS_BYTES;
   }
 
   /**
@@ -166,6 +202,20 @@ export class PicoVDBTextures {
   updateFile(file: PicoVDBFile): void {
     this.regions.clear();
     this.update(regionsOf(file).map((region) => ({ ...region, sides: sidesOf(file.leaves, region) })));
+    for (let page = 0; page * PAGE < file.heights.length; page++) this.writePage(page, file.heights.subarray(page * PAGE, (page + 1) * PAGE));
+  }
+
+  /**
+   * Writes a page of stored heights, and works out its tops.
+   * @internal
+   */
+  writePage(page: number, heights: Uint16Array<ArrayBuffer>): void {
+    const place = [page % PAGES_ACROSS, Math.floor(page / PAGES_ACROSS) % PAGES_ACROSS];
+    const layer = Math.floor(page / LAYER_PAGES);
+    const write = (texture: GPUTexture, mipLevel: number, side: number, data: Uint16Array<ArrayBuffer>) =>
+      this.device.queue.writeTexture({ texture, mipLevel, origin: [place[0] * side, place[1] * side, layer] }, data, { bytesPerRow: side * 2 }, [side, side]);
+    write(this.heights, 0, PAGE_COLUMNS, heights);
+    topsOf(heights).forEach((tops, mip) => write(this.tops, mip, TOP_SIDES[mip], tops));
   }
 
   /**
@@ -272,8 +322,7 @@ export class PicoVDBTextures {
 
   /** Frees the textures. The buffers stay. */
   destroy(): void {
-    this.leaps.destroy();
-    this.bricks.destroy();
+    for (const texture of [this.leaps, this.bricks, this.heights, this.tops]) texture.destroy();
     this.samples.destroy();
   }
 
@@ -293,6 +342,35 @@ export class PicoVDBTextures {
 
 /** Where a page or a brick is in its texture, counted in pages or bricks. The same as picovdbAtlasCoord. */
 const atlasCoord = (index: number) => [index % SIDE, Math.floor(index / SIDE) % SIDE, Math.floor(index / (SIDE * SIDE))];
+
+/** The mips of the tops for a page: the highest height of each block of cells, with the columns on all of its sides. */
+function topsOf(page: Uint16Array): Uint16Array<ArrayBuffer>[] {
+  const [side] = TOP_SIDES;
+  const first = new Uint16Array(side * side);
+  for (let z = 0; z < side; z++) {
+    for (let x = 0; x < side; x++) {
+      // The page starts at column -1.
+      let highest = 0;
+      for (let row = z * 2 + 1; row <= z * 2 + 3; row++) {
+        for (let i = row * PAGE_COLUMNS + x * 2 + 1, end = i + 3; i < end; i++) if (page[i] > highest) highest = page[i];
+      }
+      first[z * side + x] = highest;
+    }
+  }
+  const mips = [first];
+  for (const side of TOP_SIDES.slice(1)) {
+    const finer = mips.at(-1)!;
+    const mip = new Uint16Array(side * side);
+    for (let z = 0; z < side; z++) {
+      for (let x = 0; x < side; x++) {
+        const i = z * 4 * side + x * 2;
+        mip[z * side + x] = Math.max(finer[i], finer[i + 1], finer[i + side * 2], finer[i + side * 2 + 1]);
+      }
+    }
+    mips.push(mip);
+  }
+  return mips;
+}
 
 const regionKey = (grid: number, origin: ArrayLike<number>) => `${grid} ${origin[0]} ${origin[1]} ${origin[2]}`;
 

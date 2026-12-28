@@ -1,12 +1,17 @@
-// Grids of heights: what the library writes reads back as the heights that went in, and broken
-// files are rejected.
+// Grids of heights: what the library writes reads back as the heights that went in, broken files are
+// rejected, and rays find the ground, in a whole file and in one that a stream loads.
 import { expect, test } from 'bun:test';
+import { mat4 } from 'wgpu-matrix';
 import * as pvdb from './gen/file.ts';
 import { NONE, PAGE, PAGE_COLUMNS, PicoVDBReader, decodePicoVDB, encodePicoVDB, memoryRange, readHead, type PicoVDBFile } from './picovdb.ts';
 import { read, write, type Type } from './laze.ts';
+import { groundFile, hasWebGPU, mulberry32, readBackU32, requestDevice, traceGround, traceGroundPlainly, uploadFile, type Ground, type GroundHit, type Ray } from './gpu/test_util.ts';
+import { PicoVDBTextures } from './gpu/textures.ts';
 import { importHeights, type HeightsImportOptions } from './heights.ts';
 import { PicoVDBSequence } from './sequence.ts';
-import { PicoVDBStream } from './stream.ts';
+import { PicoVDBStream, frustumPlanes, type View } from './stream.ts';
+
+const gpu = await hasWebGPU();
 
 const hill = (x: number, z: number) => 20 * Math.sin(x * 0.05) * Math.cos(z * 0.031) + ((x * 7919 + z * 104729) % 1024) / 1024;
 
@@ -98,9 +103,8 @@ test('options say what is stored', async () => {
   await expect(grid({ width: 3 })).rejects.toThrow('3 x 2 heights are 6, not 4');
 });
 
-test('heights are not drawn or written yet', async () => {
+test('heights have no sequence, and only the library writes them', async () => {
   const { bytes } = await makeHills(20, 20);
-  await expect(PicoVDBStream.open(null!, memoryRange(bytes))).rejects.toThrow("can't draw heights");
   await expect(PicoVDBSequence.open(null!, memoryRange(bytes))).rejects.toThrow("can't draw heights");
   await expect(encodePicoVDB(await decodePicoVDB(bytes))).rejects.toThrow("can't write heights");
 });
@@ -211,4 +215,298 @@ test('broken files of heights are rejected', async () => {
     for (const { uppers, regions } of levels) for (const block of [...uppers, ...regions.flat()]) block.channels.push(new Uint8Array(5));
   });
   expect((await decodePicoVDB(more)).heights).toEqual((await decodePicoVDB(bytes)).heights);
+});
+
+// Rays
+
+type P = [number, number, number];
+const unit = (v: number[]) => v.map((x) => x / Math.hypot(...v)) as P;
+
+async function traceFile(device: GPUDevice, file: PicoVDBFile, rays: Ray[]): Promise<GroundHit[]> {
+  const arrays = uploadFile(device, file);
+  const textures = PicoVDBTextures.fromFile(device, arrays, file);
+  const hits = await traceGround(device, arrays, textures, rays);
+  textures.destroy();
+  return hits;
+}
+
+/** Ways that rays can go through a box of ground. Each makes the origin and the direction of one, from two points in the box and random numbers. */
+const WAYS: Record<string, (random: () => number, from: P, to: P, span: number, top: number) => [number[], number[]]> = {
+  steep: (random, _, to, span) => {
+    const dir = unit([random() - 0.5, -0.5 - random(), random() - 0.5]);
+    const far = random() * span;
+    return [to.map((v, a) => v - dir[a] * far), dir];
+  },
+  'low over the ground': (random, [x, , z], _, span, top) => {
+    const turn = random() * 7;
+    const dir = unit([Math.cos(turn), (random() - 0.6) * 0.1 ** (1 + 3 * random()), Math.sin(turn)]);
+    const back = random() < 0.5 ? random() * span : 0;
+    return [[x, top + 0.01 + random() * 3, z].map((v, a) => v - dir[a] * back), dir];
+  },
+  'along an axis': (random, from, _, span) => {
+    const axis = Math.floor(random() * 3);
+    const dir = [0, 0, 0];
+    dir[axis] = random() < 0.5 ? -1 : 1;
+    return [from.map((v, a) => v - dir[a] * random() * span), dir];
+  },
+  'from the side': (random, [, y], to, span) => {
+    const turn = random() * 7;
+    const from = [to[0] + Math.cos(turn) * span, y, to[2] + Math.sin(turn) * span];
+    return [from, to.map((v, a) => v - from[a])];
+  },
+  'from below': (random, [x, y, z], to, span) => {
+    const from = [x, y - span * (0.2 + random()), z];
+    return [from, to.map((v, a) => v - from[a])];
+  },
+  'between two points': (_, from, to) => [from, to.map((v, a) => v - from[a])],
+  'as a shadow': (random, [x, , z], _, __, top) => [[x, top + 0.05, z], [random() - 0.5, random() * 0.5, random() - 0.5]],
+  'on whole columns': (random, from, _, __, top) => {
+    const sign = () => (random() < 0.5 ? -1 : 1);
+    const dirs = [[sign(), 0, sign()], [sign(), -1, sign()], [sign(), 0, 0], [sign(), -random(), 0]];
+    return [[Math.floor(from[0]), Math.ceil(top) + Math.floor(random() * 3), Math.floor(from[2])], dirs[Math.floor(random() * 4)]];
+  },
+};
+
+function randomRays({ size, first, height }: Ground, { grids: [{ boundsMin, boundsMax }] }: PicoVDBFile, way: (typeof WAYS)[string], count: number, random: () => number): Ray[] {
+  const box = [size[0] - 1, boundsMax[1] + 1 - boundsMin[1], size[1] - 1];
+  const point = () => [first[0], boundsMin[1], first[1]].map((v, a) => v + random() * box[a]) as P;
+  return Array.from({ length: count }, () => {
+    const from = point();
+    const [x, z] = [Math.floor(from[0]), Math.floor(from[2])];
+    const top = Math.max(...[[0, 0], [1, 0], [0, 1], [1, 1]].map(([i, j]) => height(x + i, z + j)));
+    const [origin, dir] = way(random, from, point(), Math.hypot(...box), top);
+    const tmin = random() < 0.1 ? random() * 20 : 0;
+    // A third reads the full resolution, a third is as wide all the way, and a third spreads.
+    const kind = Math.floor(random() * 3);
+    // In 32 bits, as the shader gets them.
+    return { origin: origin.map(Math.fround) as P, dir: unit(dir).map(Math.fround) as P, tmin: Math.fround(tmin), tmax: random() < 0.1 ? Math.fround(tmin + random() * 300) : 1e5, width: kind === 1 ? Math.fround(2 ** (random() * 5)) : 0, spread: kind === 2 ? Math.fround(10 ** (-4 + 3 * random())) : 0 };
+  });
+}
+
+/** A number from 0 to 1 for each column, always the same. */
+const noise = (x: number, z: number) => mulberry32(Math.imul(x, 73856093) ^ Math.imul(z, 19349663))();
+
+const GROUNDS: Record<string, Ground> = {
+  'hills at negative and odd bounds': { size: [700, 500], first: [-301, -77], height: (x, z) => 60 * Math.sin(x * 0.02) * Math.cos(z * 0.031) + noise(x, z) },
+  'a far away place': { size: [500, 430], first: [12345, -4321], height: (x, z) => 40 * Math.sin(x * 0.03 + z * 0.01) + 30 * noise(x >> 4, z >> 4) },
+  noise: { size: [301, 260], first: [-5, -131], height: (x, z) => 60 * noise(x, z) },
+  spikes: { size: [400, 300], first: [-129, 1], height: (x, z) => (noise(x, z) < 0.01 ? 100 * noise(z, x) : 0) },
+  'a cliff': { size: [400, 400], first: [77, -300], height: (x, z) => (x + z * 0.37 > 200 ? 90 : 0) + ((x * 7 + z * 13) & 3) * 0.1 },
+  'a flat place at a whole height': { size: [258, 258], first: [-128, -128], height: () => 5 },
+  'a strip': { size: [45, 900], first: [-21, 5], height: (x, z) => 20 * Math.sin(z * 0.05) + x * 0.3 },
+  'one cell': { size: [2, 2], first: [-1, -1], height: (x, z) => x * 3 + z },
+};
+
+/** The same file with empty pages before the others, so that those are in two layers of the textures. */
+function movePages(file: PicoVDBFile, by: number): PicoVDBFile {
+  const words = new Uint32Array(file.values.slice().buffer);
+  file.grids.forEach(({ upperStart }, level) => tableOf(file, level).tiles.forEach(({ page }, i) => (words[upperStart + i * 2] = page === NONE ? NONE : page + by)));
+  const heights = new Uint16Array(file.heights.length + by * PAGE);
+  heights.set(file.heights, by * PAGE);
+  return { ...file, values: new Uint8Array(words.buffer), heights };
+}
+
+test.skipIf(!gpu).each(Object.keys(GROUNDS))('rays through %s hit what a plain tracer finds', async (name) => {
+  const device = await requestDevice();
+  const random = mulberry32(name.length);
+  for (const share of [0, 0.3]) {
+    const ground = { ...GROUNDS[name], isMissing: () => random() < share };
+    const file = movePages(groundFile(ground), share === 0 ? 0 : 250);
+    const rays = Object.values(WAYS).flatMap((way) => randomRays(ground, file, way, 600, random));
+    const hits = await traceFile(device, file, rays);
+    let compared = 0;
+    rays.forEach((ray, i) => {
+      const hit = hits[i];
+      const plain = traceGroundPlainly(file, ray);
+      const fail = (what: string) => { throw new Error(`${what}: ray ${JSON.stringify(ray)}, ${JSON.stringify(hit)} instead of ${JSON.stringify(plain)}`); };
+      const distance = plain?.distance ?? -1;
+      // 1e-6 of a number is what 32 bits leave.
+      const tolerance = 0.01 + 2e-6 * Math.max(distance, ...ray.origin.map(Math.abs));
+      if (hit.steps > 5000) fail('too many steps');
+      if ((hit.distance < 0) === (distance < 0) && Math.abs(hit.distance - distance) <= tolerance) {
+        if (!plain || hit.grid !== plain.grid || hit.voxel[0] !== plain.cell[0] || hit.voxel[2] !== plain.cell[1]) return; // the cell next to it
+        compared++;
+        if (Math.hypot(...hit.normal.map((v, a) => v - plain.normal[a])) > 0.02 * Math.hypot(...plain.normal)) fail('another normal');
+        return;
+      }
+      // It can just touch a ridge. Then a ray a little higher or lower goes on.
+      const others = [-0.001, 0.001].map((by) => traceGroundPlainly(file, { ...ray, origin: [ray.origin[0], ray.origin[1] + by, ray.origin[2]] })?.distance ?? Infinity);
+      const found = hit.distance < 0 ? Infinity : hit.distance;
+      const all = [...others, distance < 0 ? Infinity : distance];
+      if (found < Math.min(...all) - tolerance || found > Math.max(...all) + tolerance) fail('another place');
+    });
+    // Or the test would say nothing about normals.
+    expect(compared).toBeGreaterThan(rays.length / 4);
+  }
+  device.destroy();
+});
+
+test.skipIf(!gpu)('rays that are broken end soon', async () => {
+  const device = await requestDevice();
+  const file = groundFile({ ...GROUNDS.spikes, isMissing: (_, tile) => tile % 3 === 1 });
+  const numbers = [NaN, Infinity, -Infinity, 0, -0, 1e-30, 1e30, 3e38, 1, -1];
+  const random = mulberry32(1);
+  const pick = () => numbers[Math.floor(random() * numbers.length)];
+  const good = randomRays(GROUNDS.spikes, file, WAYS['between two points'], 4000, random);
+  const rays = good.map((ray): Ray => {
+    const broken = { ...ray, origin: [...ray.origin] as P, dir: [...ray.dir] as P };
+    const at = Math.floor(random() * 10);
+    if (at < 3) broken.origin[at] = pick();
+    else if (at < 6) broken.dir[at - 3] = pick();
+    else if (at < 7) broken.dir = [0, 0, 0];
+    else broken[(['tmin', 'width', 'spread'] as const)[at - 7]] = pick();
+    return broken;
+  });
+  const steps = (await traceFile(device, file, rays)).map((hit) => hit.steps);
+  const most = Math.max(...(await traceFile(device, file, good)).map((hit) => hit.steps));
+  // Some of these are still good rays, only longer.
+  expect(Math.max(...steps)).toBeLessThan(most * 2);
+  rays.forEach((ray, i) => {
+    // One whose tmin is NaN can start where it enters the box: GPUs may take the other number of a max.
+    if ([...ray.origin, ...ray.dir].some(Number.isNaN) || ray.dir.every((v) => v === 0)) expect(steps[i]).toBeLessThan(100);
+  });
+  device.destroy();
+});
+
+test.skipIf(!gpu)('the ground has four sides and a bottom', async () => {
+  const device = await requestDevice();
+  const ground: Ground = { size: [300, 200], first: [-37, 11], height: (x, z) => 20 + 5 * Math.sin(x * 0.1) * Math.cos(z * 0.1) };
+  const file = groundFile(ground);
+  const [{ boundsMin, boundsMax }] = file.grids;
+  const random = mulberry32(3);
+  const rays: Ray[] = [];
+  const sides: P[] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 0, -1], [0, 0, 1]];
+  for (const side of sides) {
+    for (let i = 0; i < 100; i++) {
+      // A place on the side, and an eye outside of it. A ray that spreads meets coarser levels there.
+      const at = boundsMin.map((low, a) => (side[a] < 0 ? low : side[a] > 0 ? boundsMax[a] + 1 : low + (0.05 + 0.9 * random()) * (a === 1 ? 1 : boundsMax[a] + 1 - low))); // the ground is over a voxel thick
+      const eye = at.map((v, a) => v + side[a] * 50 + (side[a] === 0 ? (random() - 0.5) * 60 : 0)) as P;
+      rays.push({ origin: eye, dir: unit(at.map((v, a) => v - eye[a])), tmin: 0, tmax: 1e4, spread: i % 2 ? 0 : 0.05 });
+    }
+  }
+  const hits = await traceFile(device, file, rays);
+  hits.forEach(({ distance, normal, smooth }, i) => {
+    const side = sides[Math.floor(i / 100)];
+    const a = side.findIndex((v) => v !== 0);
+    const at = rays[i].origin[a] + rays[i].dir[a] * distance;
+    expect(Math.abs(at - (side[a] < 0 ? boundsMin[a] : boundsMax[a] + 1))).toBeLessThan(0.001);
+    for (const v of [normal, smooth]) expect(v.map((x) => x + 0)).toEqual(side);
+  });
+  // Next to the ground there is nothing, and a ray that starts inside of it stops at once.
+  const [outside, inside] = await traceFile(device, file, [
+    { origin: [boundsMin[0] - 0.01, 100, 50], dir: [0, -1, 0], tmin: 0, tmax: 1e4 },
+    { origin: [0, boundsMin[1] + 0.5, 50], dir: [0, 1, 0], tmin: 0, tmax: 1e4 },
+  ]);
+  expect([outside.distance, inside.distance]).toEqual([-1, 0]);
+  device.destroy();
+});
+
+test.skipIf(!gpu)('the light has no lines between tiles and levels', async () => {
+  const device = await requestDevice();
+  const slope = (x: number, z: number) => unit([-0.6 * Math.cos(x * 0.03), 1, 0.45 * Math.sin(z * 0.03)]);
+  const ground: Ground = { size: [700, 600], first: [-333, -140], height: (x, z) => 20 * Math.sin(x * 0.03) + 15 * Math.cos(z * 0.03) };
+  const random = mulberry32(5);
+  const file = groundFile({ ...ground, isMissing: (level) => level === 0 && random() < 0.4 });
+  // From above, next to the sides of tiles and across all of it.
+  const rays = Array.from({ length: 4000 }, (_, i): Ray => {
+    const [x, z] = [0, 1].map((a) => ground.first[a] + 6 + random() * (ground.size[a] - 13));
+    const near = (v: number) => (v < -64 ? -128 : v < 64 ? 0 : 128) + (random() - 0.5) * 0.1;
+    return { origin: [i % 2 ? x : near(x), 200, i % 3 ? z : near(z)], dir: [0, -1, 0], tmin: 0, tmax: 1e4 };
+  });
+  const hits = await traceFile(device, file, rays);
+  let [worst, flat] = [0, 0];
+  hits.forEach(({ smooth, normal }, i) => {
+    const right = slope(rays[i].origin[0], rays[i].origin[2]);
+    const off = (v: number[]) => Math.acos(Math.min(1, unit(v).reduce((n, x, a) => n + x * right[a], 0)));
+    worst = Math.max(worst, off(smooth));
+    flat = Math.max(flat, off(normal));
+  });
+  // In radians. Heights are rounded to 1/128, which turns a slope over 2 voxels by up to 0.0055.
+  expect(worst).toBeLessThan(0.006);
+  expect(flat).toBeGreaterThan(worst * 3);
+  expect(new Set(hits.map(({ grid }) => grid))).toEqual(new Set([0, 1]));
+  device.destroy();
+});
+
+// Streams
+
+/** Rays through each pixel of a picture, and its view for a stream. */
+function lookAt(eye: P, at: P, pixels: number): { view: View; rays: Ray[] } {
+  const angle = 0.8;
+  const clip = mat4.multiply(mat4.perspective(angle, 1, 0.1, 10000), mat4.lookAt(eye, at, [0, 1, 0]));
+  const unproject = mat4.inverse(clip);
+  const spread = (2 * Math.tan(angle / 2)) / pixels;
+  const rays = Array.from({ length: pixels * pixels }, (_, i): Ray => {
+    const [x, y] = [i % pixels, Math.floor(i / pixels)].map((v) => ((v + 0.5) / pixels) * 2 - 1);
+    const [px, py, pz, pw] = [0, 1, 2, 3].map((row) => unproject[row] * x + unproject[4 + row] * y + unproject[8 + row] * 0.5 + unproject[12 + row]);
+    return { origin: eye, dir: unit([px / pw - eye[0], py / pw - eye[1], pz / pw - eye[2]]), tmin: 0, tmax: 1e4, spread };
+  });
+  return { view: { eye, spread, planes: frustumPlanes(clip) }, rays };
+}
+
+test.skipIf(!gpu)('a stream has the picture of the whole file in a small budget, and no holes on the way', async () => {
+  const device = await requestDevice();
+  const [width, depth] = [1400, 1100];
+  // Mountains, so that a tile is far from y = 0.
+  const heights = Float32Array.from({ length: width * depth }, (_, i) => 400 + 6 * hill((i % width) / 3, Math.floor(i / width) / 3));
+  heights[700 * width + 900] = NaN;
+  const { bytes } = await importHeights(heights, { width, depth, voxelsPerUnit: 1 });
+  const file = await decodePicoVDB(bytes);
+  const read = memoryRange(bytes);
+  /** Requests wait here until the test lets them go. */
+  const waiting: (() => void)[] = [];
+  let isSlow = false;
+  let onload = () => {};
+  const budget = 800_000; // room for 17 tiles
+  const stream = await PicoVDBStream.open(device, async (offset, size) => {
+    if (isSlow) await new Promise<void>((go) => waiting.push(go));
+    return read(offset, size);
+  }, { budget, onload: () => onload() });
+  isSlow = true;
+  expect(stream.status).toMatchObject({ loaded: 1 });
+  expect(stream.textures.size).toBeLessThan(budget + (1 << 20));
+  expect(file.heights.length / PAGE).toBe(stream.status.total);
+  expect(stream.status.total * 45_242).toBeGreaterThan(budget * 7);
+
+  const arrays = Object.values(stream.buffers);
+  const levels = new Set<number>();
+  let checked = 0;
+  for (const [eye, at] of [[[200, 560, 200], [700, 400, 600]], [[1300, 540, 1000], [900, 400, 600]], [[700, 2500, 550], [700, 400, 551]], [[60, 700, 1000], [500, 380, 700]], [[200, 560, 200], [700, 400, 600]]] as [P, P][]) {
+    const { view, rays } = lookAt(eye, at, 48);
+    const whole = await traceFile(device, file, rays);
+    /** Rays that go well into the ground, for which the levels can't differ. */
+    const deep = whole.map(({ distance }, i) => distance >= 0 && rays[i].origin[1] + rays[i].dir[1] * (distance + 60) < 300);
+    const checkHoles = async () => {
+      const hits = await traceGround(device, arrays, stream.textures, rays);
+      expect(hits.filter(({ distance }, i) => deep[i] && distance < 0)).toEqual([]);
+      return hits;
+    };
+    const checks: Promise<unknown>[] = [];
+    onload = () => void (checks.length < 8 && checks.push(checkHoles()));
+    stream.update([view]);
+    await checkHoles();
+    // Answers come one by one, the last request first.
+    const isDone = stream.settled().then(() => true);
+    while (!(await Promise.race([isDone, new Promise<false>((next) => setTimeout(() => next(false), 1))]))) waiting.pop()?.();
+    await Promise.all(checks);
+    checked += checks.length;
+    // The table has the pages of what is loaded, and no others.
+    const words = await readBackU32(device, stream.buffers.values, stream.buffers.values.size / 4);
+    const pages = stream['entries'].map(({ table }) => words[table!]);
+    expect(pages).toEqual(stream['entries'].map(({ state, room }) => (state === 'loaded' ? room!.tiles.start : NONE)));
+    expect(stream.pending).toBe(0);
+    const settled = await checkHoles();
+    settled.forEach(({ steps, ...hit }, i) => {
+      const { steps: _, ...right } = whole[i];
+      if (hit.distance !== right.distance) throw new Error(`ray ${i}: ${JSON.stringify(hit)} instead of ${JSON.stringify(right)}`);
+      expect(hit).toEqual(right);
+      if (hit.distance >= 0) levels.add(hit.grid);
+    });
+  }
+  expect(checked).toBeGreaterThan(10);
+  expect(levels.size).toBeGreaterThan(2);
+  expect(stream.status.loaded).toBeLessThan(18);
+  stream.destroy();
+  await expect(PicoVDBStream.open(device, read, { budget: 40_000 })).rejects.toThrow('over the budget');
+  device.destroy();
 });

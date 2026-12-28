@@ -3,7 +3,7 @@
 // does.
 
 import type { PicoVDBTextures } from '../ts/gpu/textures.ts';
-import { picovdbWgsl } from '../ts/shaders.ts';
+import { picovdbHeightsWgsl, picovdbWgsl } from '../ts/shaders.ts';
 import sceneWgsl from './scene.wgsl' with { type: 'text' };
 
 /** What a picture can show, in the order of the constants of the shader. */
@@ -95,13 +95,14 @@ export class Renderer {
 
   /** Makes the pipelines. The pictures are for textures with this format. */
   static async create(device: GPUDevice, format: GPUTextureFormat): Promise<Renderer> {
-    const module = device.createShaderModule({ label: 'scene', code: picovdbWgsl + sceneWgsl });
+    const module = device.createShaderModule({ label: 'scene', code: picovdbWgsl + picovdbHeightsWgsl + sceneWgsl });
     const { COMPUTE, FRAGMENT } = GPUShaderStage;
     const read = { buffer: { type: 'read-only-storage' } } as const;
     const layoutOf = (visibility: number, entries: LayoutEntry[]) =>
       device.createBindGroupLayout({ entries: entries.map((entry, binding) => ({ ...entry, binding, visibility })) });
     const picture = layoutOf(COMPUTE | FRAGMENT, [{ buffer: {} }, { buffer: { type: 'storage' } }]);
-    const layouts = [picture, layoutOf(COMPUTE, [read, read, read, read, read, read, { texture: { sampleType: 'uint', viewDimension: '3d' } }, { texture: { viewDimension: '3d' } }, { sampler: {} }])];
+    const paged = { texture: { sampleType: 'uint', viewDimension: '2d-array' } } as const;
+    const layouts = [picture, layoutOf(COMPUTE, [read, read, read, read, read, read, { texture: { sampleType: 'uint', viewDimension: '3d' } }, { texture: { viewDimension: '3d' } }, { sampler: {} }, paged, paged])];
     const draw = (constants?: Record<string, number>) =>
       device.createComputePipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: layouts }), compute: { module, entryPoint: 'draw', constants } });
     const [moving, still, shown] = await Promise.all([
@@ -121,8 +122,8 @@ export class Renderer {
   }
 
   /** Draws these grids from now on, with scene.wgsl by default. The buffers are in the order of their bindings. */
-  setGrids(buffers: GPUBuffer[], { leaps, bricks, sampler }: PicoVDBTextures, drawing = this.scene): void {
-    const resources = [...buffers.map((buffer) => ({ buffer })), leaps.createView(), bricks.createView(), sampler];
+  setGrids(buffers: GPUBuffer[], { leaps, bricks, sampler, heights, tops }: PicoVDBTextures, drawing = this.scene): void {
+    const resources = [...buffers.map((buffer) => ({ buffer })), leaps.createView(), bricks.createView(), sampler, ...[heights, tops].map((texture) => texture.createView({ dimension: '2d-array' }))];
     this.grids = this.device.createBindGroup({ layout: this.layouts[1], entries: resources.map((resource, binding) => ({ binding, resource })) });
     this.drawing = drawing;
   }

@@ -70,12 +70,39 @@ export function gridType(grid: PicoVDBGrid): { format: gpu.Format; kind: gpu.Kin
   return { format: gpu.Format.cases[grid.format], kind: gpu.Kind.cases[grid.kind] };
 }
 
-const isHeights = (grid: PicoVDBGrid): boolean => gpu.Kind.cases[grid.kind] === 'height';
+/** @internal */
+export const isHeights = (grid: PicoVDBGrid): boolean => gpu.Kind.cases[grid.kind] === 'height';
 
 /** The tiles in the bounds of a level of heights: the first one along x and z, and how many along each. */
 function tilesOf({ boundsMin, boundsMax }: Pick<PicoVDBGrid, 'boundsMin' | 'boundsMax'>): { x: number; z: number; width: number; depth: number } {
   const [x, z] = [boundsMin[0] >> 7, boundsMin[2] >> 7];
   return { x, z, width: (boundsMax[0] >> 7) - x + 1, depth: (boundsMax[2] >> 7) - z + 1 };
+}
+
+/**
+ * How many words the table of a level of heights has.
+ * @internal
+ */
+export function tableWords(grid: PicoVDBGrid): number {
+  const { width, depth } = tilesOf(grid);
+  return width * depth * TILE_U32;
+}
+
+/**
+ * The words of the table of a level of heights, if none of its tiles are loaded, and where each of
+ * these regions of the level has its own there. The first word of a tile is for its page.
+ * @internal
+ */
+export function tableOf(grid: PicoVDBGrid, regions: Region[]): { words: Uint32Array<ArrayBuffer>; tiles: number[] } {
+  const { x, z, width } = tilesOf(grid);
+  const words = new Uint32Array(tableWords(grid));
+  for (let tile = 0; tile < words.length; tile += TILE_U32) words[tile] = NONE;
+  const tiles = regions.map(({ origin, lowest, highest }) => {
+    const tile = (((origin[2] >> 7) - z) * width + (origin[0] >> 7) - x) * TILE_U32;
+    words[tile + 1] = lowest | (highest << 16);
+    return tile;
+  });
+  return { words, tiles };
 }
 
 /** The grids as the bytes of their array. */
@@ -250,6 +277,14 @@ export interface RegionArrays {
   /** A page of them. Empty for voxels. */
   heights: Uint16Array;
 }
+
+/**
+ * What a tile of heights is given for the arrays that it isn't written to.
+ * @internal
+ */
+export const NOTHING: RegionArrays = { lower: new Uint32Array(0), leaves: new Uint32Array(0), values: new Uint8Array(0), colors: new Uint8Array(0), heights: new Uint16Array(0) };
+/** @internal */
+export const NOWHERE: Place = { upper: 0, lower: 0, leaf: 0, value: 0, surface: 0 };
 
 /** An upper node of a file. */
 interface Upper {
@@ -440,24 +475,19 @@ export class PicoVDBReader {
     const grids = indices.map((index) => (index < 0 ? { ...this.grids[0], ...EMPTY } : { ...this.grids[index], coarser: indices.indexOf(this.grids[index].coarser) >>> 0 }));
     const uppers: { index: number; lower: number; value: number }[] = [];
     const lowers: (Place & { index: number })[] = [];
-    /** The regions with pages, and the word of the values where each has its tile. */
-    const pages: { index: number; tile: number }[] = [];
+    /** The regions with pages. */
+    const pages: number[] = [];
     let end = VALUES_START;
     let leaf = 0;
     grids.forEach((grid, g) => {
       if (indices[g] < 0) return;
       if (isHeights(grid)) {
-        const { x, z, width, depth } = tilesOf(grid);
-        const table = alignTo(end, 4) / 4;
         for (const { firstRegion, block } of this.uppers.slice(grid.upperStart, grid.upperStart + grid.upperCount)) {
-          for (let index = firstRegion; index < firstRegion + block.regions.length; index++) {
-            const { origin } = this.regions[index];
-            pages.push({ index, tile: table + (((origin[2] >> 7) - z) * width + (origin[0] >> 7) - x) * TILE_U32 });
-          }
+          for (let index = firstRegion; index < firstRegion + block.regions.length; index++) pages.push(index);
         }
-        grid.upperStart = table;
+        grid.upperStart = alignTo(end, 4) / 4;
         grid.upperCount = 0;
-        end = (table + width * depth * TILE_U32) * 4;
+        end = (grid.upperStart + tableWords(grid)) * 4;
         return;
       }
       const size = this.valueSize(indices[g]);
@@ -509,32 +539,29 @@ export class PicoVDBReader {
     const words = new Uint32Array(file.values.buffer);
     grids.forEach((grid, g) => {
       if (indices[g] < 0 || !isHeights(grid)) return;
-      const { width, depth } = tilesOf(grid);
-      for (let tile = 0; tile < width * depth; tile++) words[grid.upperStart + tile * TILE_U32] = NONE;
-    });
-    pages.forEach(({ index, tile }, page) => {
-      const { lowest, highest } = this.regions[index];
-      words.set([page, lowest | (highest << 16)], tile);
+      // The pages of a level are next to each other.
+      const first = pages.findIndex((index) => this.regions[index].grid === indices[g]);
+      const table = tableOf(grid, this.regions.filter((region) => region.grid === indices[g]));
+      table.tiles.forEach((tile, i) => (table.words[tile] = first + i));
+      words.set(table.words, grid.upperStart);
     });
 
-    const nothing = { lower: new Uint32Array(0), leaves: new Uint32Array(0), values: new Uint8Array(0), colors: new Uint8Array(0), heights: new Uint16Array(0) };
-    const nowhere = { upper: 0, lower: 0, leaf: 0, value: 0, surface: 0 };
     const part = <T extends Uint8Array | Uint16Array | Uint32Array>(array: T, first: number, count: number, size: number) => array.subarray(first * size, (first + count) * size) as T;
     uppers.forEach((place, i) => {
       const { grid, constants } = this.uppers[place.index];
       this.putUpper(place.index, place, part(file.uppers, i, 1, UPPER_U32), part(file.values, place.value, constants, this.valueSize(grid)));
     });
-    await Promise.all(this.readRegions([...lowers, ...pages].map(({ index }) => index)).map(async (read, i) => {
+    await Promise.all(this.readRegions([...lowers.map(({ index }) => index), ...pages]).map(async (read, i) => {
       const put = await read;
-      if (i >= lowers.length) return put(nowhere, { ...nothing, heights: part(file.heights, i - lowers.length, 1, PAGE) });
+      if (i >= lowers.length) return put(NOWHERE, { ...NOTHING, heights: part(file.heights, i - lowers.length, 1, PAGE) });
       const place = lowers[i];
       const { grid, leaves, values, surface } = this.regions[place.index];
       put(place, {
         lower: part(file.lowers, i, 1, LOWER_U32),
         leaves: part(file.leaves, place.leaf, leaves, LEAF_U32),
         values: part(file.values, place.value, values, this.valueSize(grid)),
-        colors: this.isPainted(grid) ? part(file.values, grids[indices.indexOf(grid)].colors + place.surface, surface, 4) : nothing.colors,
-        heights: nothing.heights,
+        colors: this.isPainted(grid) ? part(file.values, grids[indices.indexOf(grid)].colors + place.surface, surface, 4) : NOTHING.colors,
+        heights: NOTHING.heights,
       });
     }));
     return file;

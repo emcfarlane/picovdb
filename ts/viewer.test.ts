@@ -10,7 +10,7 @@ import { Player } from '../viewer/player.ts';
 import { Renderer, type View } from '../viewer/renderer.ts';
 import { wobble } from '../viewer/wobble.ts';
 import { box, capsule, sphere, type Model } from './edit.ts';
-import { asFog, hasWebGPU, joinFiles, makeFile, readTexture, requestDevice, uploadFile, wasm } from './gpu/test_util.ts';
+import { asFog, groundFile, hasWebGPU, joinFiles, makeFile, readTexture, requestDevice, uploadFile, wasm } from './gpu/test_util.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
 import { encodePicoVDB, memoryRange } from './picovdb.ts';
 import { PicoVDBSequence } from './sequence.ts';
@@ -347,6 +347,41 @@ test.skipIf(!wasm || !(await hasWebGPU()))('a painted ball on the floor, while i
   renderer.drawMoving();
   const below = (await pixelsOf(device, renderer))(32, 32);
   expect(below[2]).toBeGreaterThan(1.5 * below[0]);
+});
+
+test.skipIf(!(await hasWebGPU()))('a mountain in a plain, on a device that has only compatibility mode', async () => {
+  const adapter = await navigator.gpu.requestAdapter({ featureLevel: 'compatibility' });
+  const device = await adapter!.requestDevice();
+  // Its top is flat, and its sides have 50 degrees. The plain goes over 9 tiles.
+  const file = groundFile({ size: [330, 330], first: [-165, -165], height: (x, z) => Math.min(Math.max(72 - 1.2 * Math.hypot(x, z), 0), 60) });
+  const buffers = uploadFile(device, file);
+  const renderer = await Renderer.create(device, 'rgba8unorm');
+  renderer.setGrids(buffers, PicoVDBTextures.fromFile(device, buffers, file));
+  // From above, 150 voxels to each side of the middle. The light comes from the left, and is 32 degrees high.
+  const view: View = { eye: [0, 500, 0], spread: 0.6 / SIZE, right: [0.3, 0, 0], up: [0, 0, -0.3], forward: [0, -1, 0], radius: 200, floor: -1000, extinction: 1, toKey: [-0.85, 0.53, 0], show: 'light', grids: [0, 1] };
+  for (const isMoving of [true, false]) {
+    renderer.setView(SIZE, SIZE, view);
+    if (isMoving) renderer.drawMoving();
+    else {
+      renderer.clear();
+      renderer.addSamples(0, 64 * renderer.rows);
+    }
+    const at = await pixelsOf(device, renderer);
+    const [snow, rock, grass, shade] = [at(32, 32), at(25, 32), at(8, 32), at(47, 32)];
+    expect(Math.min(...snow)).toBeGreaterThan(170);
+    expect(snow[2]).toBeGreaterThanOrEqual(snow[0] - 10);
+    expect(rock[0]).toBeGreaterThan(rock[1]);
+    expect(grass[1]).toBeGreaterThan(grass[0]);
+    expect(grass[1]).toBeGreaterThan(1.3 * grass[2]);
+    expect(shade[1]).toBeLessThan(grass[1] - 15);
+    // The plain has the same light all over, also next to other tiles, and none of it is in its own shade.
+    for (let y = 1; y < SIZE - 1; y++) for (let x = 1; x < 12; x++) at(x, y).forEach((v, i) => expect(Math.abs(v - grass[i])).toBeLessThanOrEqual(isMoving ? 1 : 6));
+  }
+  for (const show of ['levels', 'steps'] as const) {
+    renderer.setView(SIZE, SIZE, { ...view, show });
+    renderer.drawMoving();
+    expect(Math.max(...(await pixelsOf(device, renderer))(8, 20))).toBeGreaterThan(20);
+  }
 });
 
 test.skipIf(!wasm || !(await hasWebGPU()))('one grid of a file, or all of them', async () => {

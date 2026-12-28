@@ -6,7 +6,7 @@ import { PicoVDBCage } from '@emcfarlane/picovdb/cage';
 import { Editor, sphere, type Vec3 } from '@emcfarlane/picovdb/edit';
 import { FillKernels } from '@emcfarlane/picovdb/kernels';
 import { PicoVDBSequence, framesOf } from '@emcfarlane/picovdb/sequence';
-import { picovdbCageWgsl, picovdbWgsl } from '@emcfarlane/picovdb/shaders';
+import { picovdbCageWgsl, picovdbHeightsWgsl, picovdbWgsl } from '@emcfarlane/picovdb/shaders';
 import { PicoVDBSkin } from '@emcfarlane/picovdb/skin';
 import { importSTL } from '@emcfarlane/picovdb/stl';
 import { PicoVDBStream } from '@emcfarlane/picovdb/stream';
@@ -17,6 +17,7 @@ import type wasmURL from '@emcfarlane/picovdb/picovdb.wasm'; // only bundlers ca
 for (const value of [FillKernels, importSTL, PicoVDBCage, PicoVDBSequence, PicoVDBSkin, PicoVDBStream, PicoVDBTextures]) assert.equal(typeof value, 'function');
 assert.match(picovdbWgsl, /fn picovdbTrace\(/);
 assert.match(picovdbCageWgsl, /fn picovdbCageFind\(/);
+assert.match(picovdbHeightsWgsl, /fn picovdbTraceHeights\(/);
 
 const url: typeof wasmURL = import.meta.resolve('@emcfarlane/picovdb/picovdb.wasm');
 await initWasm({ wasmBinary: await readFile(new URL(url)) });
