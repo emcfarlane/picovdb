@@ -6,7 +6,7 @@ import type { Format } from './picovdb.ts';
 // Safari before 27.3 has WebGPU, but not this symbol. Classes and `using` look for it.
 (Symbol as { dispose?: symbol }).dispose ??= Symbol.for('Symbol.dispose');
 
-const ABI_VERSION = 4;
+const ABI_VERSION = 5;
 
 /**
  * picovdb_value_type, in order.
@@ -35,6 +35,7 @@ export interface Exports {
   picovdb_model_open(file: number, len: number, name: number, valueType: number, out: number): number;
   picovdb_model_create(halfWidth: number, valueType: number, out: number): number;
   picovdb_model_copy(model: number, out: number): number;
+  picovdb_model_copy_before_combine(model: number, out: number): number;
   picovdb_model_free(model: number): void;
   picovdb_saver_create(out: number): number;
   picovdb_saver_free(saver: number): void;
@@ -42,8 +43,9 @@ export interface Exports {
   picovdb_saver_write(saver: number, out: number, outLen: number): number;
   picovdb_stroke(model: number, brush: number, dabs: number, count: number): number;
   picovdb_stroke_end(model: number): void;
-  picovdb_combine(model: number, other: number, placement: number, op: number): number;
-  picovdb_combine_shape(model: number, shape: number, color: number, op: number): number;
+  picovdb_combine(model: number, other: number, placement: number, op: number, blend: number): number;
+  picovdb_reblend(model: number, other: number, blend: number): number;
+  picovdb_combine_shape(model: number, shape: number, color: number, op: number, blend: number): number;
   picovdb_offset(model: number, amount: number): number;
   picovdb_fill_offset(model: number, amount: number, out: number): number;
   picovdb_fill_combine(model: number, other: number, placement: number, op: number, out: number): number;

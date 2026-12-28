@@ -30,8 +30,9 @@ PicoVDB stores only active voxels near a surface or inside fog. The rest takes a
   load where the camera looks, within a fixed memory budget.
 - **Solids and fog.** Voxels store the signed distance to a surface or the density of fog. Both use
   the same tree, file format, and shader library.
-- **Modelling and sculpting.** Solids support union, subtract, and intersect. Brushes add, carve,
-  smooth, move, and paint.
+- **Modelling and sculpting.** Solids support union, subtract, and intersect, with sharp edges or
+  round seams. Brushes add, carve, build up clay, flatten, smooth, move, and paint. Each can work on
+  two mirrored sides at once.
 - **Custom data.** Each voxel on the surface can store extra data, such as roughness.
 - **Browser and native.** The editor is a Zig library with bindings for TypeScript, Swift, and C.
 
@@ -133,10 +134,10 @@ holes do no harm. In your own app, use `importSTL` from `@emcfarlane/picovdb/stl
 
 For NanoVDB files, use the command `picovdb`. It reads uncompressed files with `float` values or
 colors, and STL meshes too. Each [release](https://github.com/emcfarlane/picovdb/releases/latest)
-has it for macOS, Linux, and Windows:
+has it for macOS, Linux, and Windows. On a Mac, it needs macOS 27 and Apple silicon:
 
 ```bash
-# For other systems, put x86_64-macos, aarch64-linux, x86_64-linux, or x86_64-windows.
+# For other systems, put aarch64-linux, x86_64-linux, or x86_64-windows.
 curl -LO https://github.com/emcfarlane/picovdb/releases/latest/download/picovdb-aarch64-macos.tar.gz
 tar -xzf picovdb-aarch64-macos.tar.gz
 ```
@@ -467,11 +468,20 @@ using core = model.copy().offset(-2); // 2 voxels smaller on every side
 model.subtract(core); // leaves a shell
 model.undo(); // takes back the last call. The model is solid again
 
+using knob = editor.create().union(sphere([0, 60, 0], 15));
+model.union(knob, { blend: 8 }); // rounds the seam with a radius of 8 voxels
+model.reblend(knob, 4); // changes that radius to 4. One undo takes back both calls
+
 const file = editor.save({ model, bolt }); // one file with two grids and their coarser levels
 ```
 
-If a call throws, the model stays as it was. Undo keeps up to 64 MiB of steps. Change that with
-`model.setUndoLimit(bytes)`.
+`blend` also works with a shape, but `reblend` works only with a model.
+
+If a call throws, the model stays as it was. The exception is a `clay` or `flatten` call that fails
+partway, such as when memory runs out. It can leave a part of its changes, and `undo` then takes back
+the whole stroke.
+
+Undo keeps up to 64 MiB of steps. Change that with `model.setUndoLimit(bytes)`.
 
 The editor and the STL import run in a WebAssembly module, which is in the package. Vite 8 and
 webpack find it by themselves. For the dev server of an older Vite, add
@@ -622,14 +632,45 @@ canvas.onpointerup = () => {
 These are the other brushes. `dabs` is a list like the one above:
 
 ```ts
-model.stroke({ kind: 'carve', color: [0.8, 0.1, 0.1, 1] }, dabs); // cuts into the surface and paints the cut
+model.stroke({ kind: 'carve', color: [0.8, 0.1, 0.1, 1] }, dabs); // cuts into the solid and paints the cut
 model.stroke({ kind: 'paint', color: [0.8, 0.1, 0.1, 1] }, dabs);
+model.stroke({ kind: 'clay', strength: 0.5 }, dabs); // adds a layer to the surface
+model.stroke({ kind: 'clay', strength: -0.5 }, dabs); // digs a layer off
+model.stroke({ kind: 'flatten', strength: 0.5 }, dabs); // lowers what stands out, and keeps edges sharp
 model.stroke({ kind: 'smooth', strength: event.pressure }, dabs); // smooths a little more with each call
-model.stroke({ kind: 'move', strength: event.pressure }, dabs); // moves the surface from `from` to `to`
+model.stroke({ kind: 'move', strength: event.pressure }, dabs); // drags the surface from `from` to `to`
 ```
 
+Use `add` and `carve` for exact shapes, such as a tube or a hole. Use `clay` to sculpt: it follows the
+surface, fills hollows first, and adds another layer each time it passes.
+
+Where to place the dabs depends on the brush. For `add` and `carve`, use the code above. For `clay`,
+`flatten`, `smooth`, and `paint`, trace the surface as it is now, without `beforeStroke`. For `move`,
+trace only when the stroke starts, and keep that distance from the eye until it ends. The surface then
+follows the pointer.
+
+To mirror a stroke, set `pairs: true` and pass the dabs two at a time, one for each side. Work out the
+mirrored dabs yourself. This mirrors a stroke across the plane x = 0, with `last` and `at` from the code
+above:
+
+```ts
+const mirrored = ([x, y, z]: Vec3): Vec3 => [-x, y, z];
+const from = last ?? at;
+model.stroke({ kind: 'clay', pairs: true }, [
+	{ from, to: at, radius: 12 },
+	{ from: mirrored(from), to: mirrored(at), radius: 12 },
+]);
+```
+
+Where both sides overlap and go the same way, they lay one layer together and leave no crease. Where
+they cross, each side lays its own layer.
+
+Set `curve` to change how the strength of a `clay`, `flatten`, or `move` brush falls from its middle to
+its edge. `[0, 0]` gives a narrow brush that acts mostly in its middle. `[1, 1]` gives a wide one that
+stays strong until close to its edge.
+
 Sculpt with `u16` values, the default for new models. In the bunny, `u8` values are 0.02 voxels
-apart. That is too coarse for a gentle smooth brush. To sculpt a `u8` file, open it with
+apart. That is too coarse for a gentle smooth or clay brush. To sculpt a `u8` file, open it with
 `editor.open(bytes, { format: 'u16' })`.
 
 ### Draw a model while it changes
@@ -655,6 +696,8 @@ textures.updateModel(model, model.takeChangedRegions());
 
 Mesh imports and edits of a whole model can take seconds. `FillKernels` does most of the work on the
 GPU for mesh imports, `offset`, and edits with another model. The results differ only by rounding.
+Its `union`, `subtract`, and `intersect` have no `blend`, so they leave sharp edges, and `reblend` can't
+change them.
 
 ```ts
 import { FillKernels } from '@emcfarlane/picovdb/kernels';
@@ -677,8 +720,8 @@ const file = saver.save({ model }); // after each stroke, for example
 
 ### Use it from Swift and C
 
-Build the library for Apple platforms with `zig build xcframework`. Add it to your app together
-with [`swift/PicoVDB.swift`](swift/PicoVDB.swift):
+Build the library for Apple platforms with `zig build xcframework`. It needs iOS 27, or macOS 27 on
+Apple silicon. Add it to your app together with [`swift/PicoVDB.swift`](swift/PicoVDB.swift):
 
 ```swift
 let model = try PicoVDB.Model(opening: Data(contentsOf: url), valueType: .u16)

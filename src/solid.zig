@@ -313,8 +313,9 @@ pub const Placed = struct {
         return self.boxHere(own, margin);
     }
 
-    /// How far a voxel in the band of the model can be from one of the grid that
-    /// has a value.
+    /// Returns how far a voxel of the model can be from the nearest voxel of the grid
+    /// with a value, if it is within `limit` of the surface. The result and `limit` are
+    /// in voxels of the model.
     fn around(self: *const Placed, limit: f32) f64 {
         if (self.is_exact) return if (self.band >= limit) 0 else limit - self.band + 2 * HALF_VOXEL;
         return @max(limit - (self.band - HALF_VOXEL) * self.scale, 0) + HALF_VOXEL * self.scale;
@@ -348,7 +349,7 @@ pub const Placed = struct {
         }
     }
 
-    /// Marks the leaves of the lane that may have voxels in the band.
+    /// Marks the leaves of the lane that may have voxels within `limit` of the surface.
     fn findLeaves(self: *const Placed, lane: *Lane, limit: f32) void {
         const accessor = &lane.leaves.accessor;
         const reach = self.around(limit);
@@ -585,6 +586,8 @@ pub const Lane = struct {
     first: [3]i32,
     side: usize,
     states: std.ArrayList(State),
+    /// For `Solid.findLeast`: the square of how far each leaf is from the surface.
+    squares: std.ArrayList(f32),
     leaves: windows.Leaves,
     window: windows.Window(Placed.SIDE),
 
@@ -597,6 +600,7 @@ pub const Lane = struct {
         self.disks = .empty;
         self.marks = .empty;
         self.states = .empty;
+        self.squares = .empty;
         self.window.init();
         if (solid.what.source()) |source| self.leaves.init(source.file, source.grid());
     }
@@ -607,6 +611,7 @@ pub const Lane = struct {
         self.disks.deinit(gpa);
         self.marks.deinit(gpa);
         self.states.deinit(gpa);
+        self.squares.deinit(gpa);
     }
 
     fn leafAt(self: *const Lane, i: usize) [3]i32 {
@@ -645,7 +650,8 @@ pub const Lane = struct {
 /// A solid that is ready to be joined with a model.
 pub const Solid = struct {
     what: What,
-    /// The end of the model's band.
+    /// How far from the surface distances matter, in voxels: to the end of the
+    /// model's band, or further for a round seam.
     limit: f32,
     /// If the lanes have to say where the surface is.
     has_surface: bool,
@@ -683,7 +689,7 @@ pub const Solid = struct {
         } };
     }
 
-    /// The box in the model that has all voxels in the band.
+    /// The box in the model that has all voxels within the limit.
     fn box(self: *const Solid) [2][3]f64 {
         switch (self.what) {
             .grown => unreachable, // it takes the place of the model
@@ -699,7 +705,7 @@ pub const Solid = struct {
         }
     }
 
-    /// If a region can have voxels inside of it or in its band.
+    /// Returns true if a region can have voxels inside the solid or within the limit.
     pub fn reaches(self: *const Solid, region: [3]i32) bool {
         const low, const high = self.box();
         for (low, high, region) |a, b, v| if (@as(f64, @floatFromInt(v)) + 127 < a or @as(f64, @floatFromInt(v)) > b) return false;
@@ -786,7 +792,7 @@ pub const Solid = struct {
             .shape => |shape| for (area.leaves.items, area.values.items) |*place, *values| try shape.fill(floatsOf(place.leaf, 0), 1, values),
             .grid => |grid| {
                 for (area.leaves.items, area.values.items, area.rest.items) |*place, *values, *is_known| grid.fill(lane, place.leaf, self.limit, values, is_known);
-                if (self.margin > 0) try bands.widen(gpa, area, self.limit, self.margin);
+                if (self.margin > 0) try bands.widen(gpa, .{}, area, self.limit, self.margin);
             },
             .grown => |grown| try grown.fill(gpa, lane, region, self.limit),
         }
@@ -795,9 +801,91 @@ pub const Solid = struct {
         for (lane.planes.items, area.values.items) |*planes, *values| planes.* = .of(values);
     }
 
+    /// Fills `values` with the distances of a leaf from the surface. A grid gives
+    /// `-limit` or `limit` for those that it doesn't know or that are further out.
+    /// A shape can give distances past the limit. The solid can't be `grown`.
+    pub fn measure(self: *const Solid, lane: *Lane, leaf: [3]i32, values: *Block) Error!void {
+        switch (self.what) {
+            .shape => |shape| {
+                if (!isIn(leaf, self.box())) values.* = @splat(self.limit) else try shape.fill(floatsOf(leaf, 0), 1, values);
+            },
+            .grid => |grid| {
+                var is_known: Block = undefined;
+                grid.fill(lane, leaf, self.limit, values, &is_known);
+            },
+            .grown => unreachable, // it takes the place of the model
+        }
+    }
+
+    /// Finds a lower bound for how far each leaf of a region is from the surface,
+    /// in voxels. It is infinite only if all voxels of the leaf are further away
+    /// than the limit. The solid can't be `grown`.
+    pub fn findLeast(self: *const Solid, gpa: Allocator, lane: *Lane, region: [3]i32, least: *[16 * 16 * 16]f32) Error!void {
+        const inf = std.math.inf(f32);
+        const grid = switch (self.what) {
+            .grown => unreachable,
+            .grid => |grid| grid,
+            .shape => |shape| {
+                const corners = self.box();
+                var parts: picovdb.Walk = .init(region, .{ region[0] + 127, region[1] + 127, region[2] + 127 }, null, 0, 64);
+                while (parts.next()) |first| {
+                    var values: Block = undefined;
+                    try shape.fill(floatsOf(first, 3.5), 8, &values);
+                    for (values, 0..) |distance, n| {
+                        const leaf = picovdb.slotOrigin(first, @intCast(n), 3, 3);
+                        least[picovdb.lowerCoordToOffset(leaf)] = if (isIn(leaf, corners)) @max(@abs(distance) - HALF_LEAF, 0) else inf;
+                    }
+                }
+                return;
+            },
+        };
+        // First find the leaves that may have voxels within 1 voxel of the surface.
+        const around: usize = @intFromFloat(@ceil(self.limit / 8));
+        const side = 16 + 2 * around;
+        lane.side = side;
+        for (&lane.first, region) |*to, v| to.* = v - 8 * @as(i32, @intCast(around));
+        try lane.states.resize(gpa, side * side * side);
+        @memset(lane.states.items, .unknown);
+        grid.findLeaves(lane, 1);
+        least.* = @splat(inf);
+        if (std.mem.findScalar(Lane.State, lane.states.items, .near) == null) return;
+        // Then find how far each leaf of the region is from the nearest of those.
+        // The square of a distance is a sum over the axes, so each pass adds one
+        // axis. After it, only the leaves of the region are left along that axis.
+        try lane.squares.resize(gpa, 2 * side * side * side);
+        var from = lane.squares.items[0 .. side * side * side];
+        var to = lane.squares.items[side * side * side ..];
+        for (from, lane.states.items) |*square, state| square.* = if (state == .near) 0 else inf;
+        var rows = side * side;
+        for (0..3) |axis| {
+            // A pass reads along the first axis and writes that axis as the last
+            // one. After three passes the order is the same again.
+            @memset(to, inf);
+            for (0..2 * around + 1) |j| {
+                const away: f32 = @floatFromInt(@max(8 * (@max(j, around) - @min(j, around)), 7) - 7);
+                for (0..rows) |row| for (0..16) |i| {
+                    const own = &to[row * 16 + i];
+                    own.* = @min(own.*, from[(i + j) * rows + row] + away * away);
+                };
+            }
+            std.mem.swap([]f32, &from, &to);
+            rows = if (axis == 0) side * 16 else 16 * 16;
+        }
+        for (least, from[0..least.len]) |*distance, square| {
+            const away = @max(@sqrt(square) - 1, 0);
+            if (away <= self.limit) distance.* = away;
+        }
+    }
+
+    /// Returns true if a leaf has voxels in a box.
+    fn isIn(leaf: [3]i32, corners: [2][3]f64) bool {
+        for (leaf, corners[0], corners[1]) |v, low, high| if (@as(f64, @floatFromInt(v)) + 7 < low or @as(f64, @floatFromInt(v)) > high) return false;
+        return true;
+    }
+
     /// Asks a shape about the middle of each leaf.
     fn findLeaves(self: *const Solid, shape: *const Shape, lane: *Lane) Error!void {
-        const low, const high = self.box();
+        const corners = self.box();
         var walk: picovdb.Walk = .init(@splat(0), @splat(@intCast(lane.side - 1)), null, 0, 8);
         while (walk.next()) |part| {
             var values: Block = undefined;
@@ -806,10 +894,7 @@ pub const Solid = struct {
             for (values, 0..) |distance, n| {
                 const leaf = picovdb.slotOrigin(first, @intCast(n), 3, 3);
                 if (!lane.has(leaf)) continue;
-                const is_near = for (leaf, low, high) |v, a, b| {
-                    if (@as(f64, @floatFromInt(v)) + 7 < a or @as(f64, @floatFromInt(v)) > b) break false;
-                } else true;
-                lane.stateAt(leaf).* = if (!is_near) .outside else if (@abs(distance) < self.limit + HALF_LEAF) .near else if (distance < 0) .inside else .outside;
+                lane.stateAt(leaf).* = if (!isIn(leaf, corners)) .outside else if (@abs(distance) < self.limit + HALF_LEAF) .near else if (distance < 0) .inside else .outside;
             }
         }
     }

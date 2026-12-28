@@ -55,7 +55,11 @@ export class FillKernels {
     await this.edit([model], 'offset', (ex, out) => ex.picovdb_fill_offset(model.ptr, amount, out));
   }
 
-  /** Adds another model. */
+  /**
+   * Adds another model. This and the two below have no `blend`, so they leave
+   * sharp edges. `Model.reblend` and `Model.copyBeforeCombine` don't work after
+   * them.
+   */
   async union(model: Model, other: Model, placement?: Placement): Promise<void> {
     await this.combine('union', model, other, placement);
   }

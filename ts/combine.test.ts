@@ -76,6 +76,55 @@ test.skipIf(!wasm)('models and shapes join and cut one after the other', async (
   }
 });
 
+test.skipIf(!wasm)('a blend makes the seam round, and leaves the rest as it is', async () => {
+  const editor = await Editor.load();
+  const blend = 6;
+  // The middle of the ball is level with the top of the box, so the surfaces meet at a right angle.
+  const [center, half]: Vec3[] = [[0, -9.7, 0], [30, 20, 30]];
+  const middle: Vec3 = [0.4, 10.3, -0.3];
+  const ball = sphere(middle, 12);
+  const [a, b] = [boxField(center, half), ballField(middle, 12)];
+  using base = editor.create({ format: 'f32' }).union(box(center, half));
+  using other = editor.create({ format: 'f32' }).union(ball);
+  for (const [what, sign] of [['union', 1], ['subtract', -1]] as const) {
+    using plain = base.copy()[what](ball);
+    using round = base.copy()[what](ball, { blend });
+    using same = base.copy()[what](other, { blend, move: [0, 0, 0] });
+    const before = await readModel(editor, plain);
+    const after = await readModel(editor, round);
+    const again = await readModel(editor, same);
+    let changed = 0;
+    for (const [key, { value }] of after) {
+      const at = key.split(',').map(Number) as Vec3;
+      // How far the voxel is from both surfaces. A subtraction joins the ball with the outside of the box.
+      const [x, y] = [sign * a(at), b(at)];
+      expect(Math.abs((again.get(key)?.value ?? 3 * Math.sign(value)) - value)).toBeLessThan(0.1);
+      if (Math.max(x, y) > blend + 0.1) {
+        expect(before.get(key)?.value).toBe(value);
+      } else if (Math.abs(value) < 1) {
+        const arc = Math.max(blend, Math.min(x, y)) - Math.hypot(Math.max(blend - x, 0), Math.max(blend - y, 0));
+        expect(Math.abs(value - sign * arc)).toBeLessThan(0.2);
+        if (before.get(key)?.value !== value) changed++;
+      }
+    }
+    expect(changed).toBeGreaterThan(500);
+    expect(round.undo()).toBe(true);
+    expect(editor.save({ round })).toEqual(editor.save({ round: base }));
+    using none = base.copy()[what](ball, { blend: 0 });
+    expect(editor.save({ none })).toEqual(editor.save({ none: plain }));
+    // Each new blend gives the same model as a new union or subtraction with that blend.
+    for (const next of [2, 0, blend]) {
+      expect(same.reblend(other, next)).toBe(true);
+      using fresh = base.copy()[what](other, { blend: next });
+      expect(editor.save({ same })).toEqual(editor.save({ same: fresh }));
+    }
+    using old = same.copyBeforeCombine();
+    expect(editor.save({ old })).toEqual(editor.save({ old: base }));
+    expect(() => round.reblend(other, 3)).toThrow();
+  }
+  for (const bad of [-1, NaN, Infinity, 65]) expect(() => base.union(other, { blend: bad })).toThrow();
+});
+
 test.skipIf(!wasm)('empty models and shapes without a length are fine', async () => {
   const editor = await Editor.load();
   const c: Vec3 = [100.3, 97.2, 88.9];

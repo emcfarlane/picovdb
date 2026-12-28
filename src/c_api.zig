@@ -23,7 +23,9 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
-pub const ABI_VERSION: u32 = 4;
+/// The version of this interface, which goes up when a change breaks older
+/// callers. It has to be the same as in include/picovdb.h and ts/wasm.ts.
+pub const ABI_VERSION: u32 = 5;
 
 /// For savers and imports. They take and give back many large blocks. The malloc
 /// of macOS keeps those, so a program would grow by 50 MB with each save of a
@@ -111,14 +113,21 @@ pub const Buffer = extern struct {
     stats: GridStats,
 };
 
+/// `picovdb.model.Brush` for C.
 pub const Brush = extern struct {
     kind: u32,
     color: picovdb.Color,
     strength: f32,
+    /// Whether the dabs come in pairs. Any value but 0 means yes.
+    pairs: u32 = 0,
+    /// Whether `curve` counts. Any value but 0 means yes. With 0 the brush has
+    /// the default curve of its kind.
+    has_curve: u32 = 0,
+    curve: [2]f32 = @splat(0),
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Brush) == 12);
+    std.debug.assert(@sizeOf(Brush) == 28);
     std.debug.assert(@sizeOf(picovdb.model.Dab) == 28);
     std.debug.assert(@sizeOf(picovdb.ray.Hit) == 32);
     std.debug.assert(@sizeOf(picovdb.Placement) == 32);
@@ -309,13 +318,14 @@ fn encodeMesh(jobs: picovdb.Jobs, file: *picovdb.File, stats: picovdb.mesh_to_gr
     return 0;
 }
 
-fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadPoint, BadShape, BadPlacement, BadAmount, BadImage, BadOrder, BandTooWide, NoActiveVoxels, NonFiniteVertex, VertexOutOfRange, TriangleIndexOutOfRange, Stopped, InvalidFormat, UnsupportedPolygon, InvalidCharacter }) i32 {
+/// Returns the error code for an error of the library.
+fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadPoint, BadShape, BadPlacement, BadBlend, NotCombined, BadAmount, BadImage, BadOrder, BandTooWide, NoActiveVoxels, NonFiniteVertex, VertexOutOfRange, TriangleIndexOutOfRange, Stopped, InvalidFormat, UnsupportedPolygon, InvalidCharacter }) i32 {
     return switch (err) {
         error.OutOfMemory => ERROR_OOM,
         error.GridTooLarge, error.FileTooLarge => ERROR_TOO_MANY_VOXELS,
         error.NotPicoVDB, error.InvalidData => ERROR_BAD_FILE,
         error.UnsupportedVersion, error.UnsupportedGrid => ERROR_UNSUPPORTED,
-        error.BadDab, error.BadBrush, error.BadChannel, error.BadRay, error.BadPoint, error.BadShape, error.BadPlacement, error.BadAmount, error.BadImage, error.BadOrder, error.BandTooWide => ERROR_BAD_OPTIONS,
+        error.BadDab, error.BadBrush, error.BadChannel, error.BadRay, error.BadPoint, error.BadShape, error.BadPlacement, error.BadBlend, error.NotCombined, error.BadAmount, error.BadImage, error.BadOrder, error.BandTooWide => ERROR_BAD_OPTIONS,
         error.NoActiveVoxels => ERROR_EMPTY_MESH,
         error.NonFiniteVertex => ERROR_NON_FINITE,
         error.VertexOutOfRange, error.TriangleIndexOutOfRange => ERROR_BAD_GEOMETRY,
@@ -346,6 +356,13 @@ export fn picovdb_model_create(half_width: f32, value_type: ValueType, out: *?*p
 export fn picovdb_model_copy(model: *const picovdb.Model, out: *?*picovdb.Model) i32 {
     out.* = null;
     return give(model.copy(), out);
+}
+
+/// Fails while a fill is open, as this changes the tree for a moment.
+export fn picovdb_model_copy_before_combine(model: *picovdb.Model, out: *?*picovdb.Model) i32 {
+    out.* = null;
+    if (model.fills_open > 0) return ERROR_IN_USE;
+    return give(model.copyBeforeCombine(), out);
 }
 
 /// Hands a new model to the caller.
@@ -425,7 +442,7 @@ export fn picovdb_saver_write(saver: *picovdb.Saver, out: *?[*]const u8, out_len
 export fn picovdb_stroke(model: *picovdb.Model, brush: *const Brush, dabs: [*]const picovdb.model.Dab, count: u32) i32 {
     if (model.fills_open > 0) return ERROR_IN_USE;
     const kind = std.enums.fromInt(picovdb.model.Brush.Kind, brush.kind) orelse return ERROR_BAD_OPTIONS;
-    model.stroke(.{ .kind = kind, .color = brush.color, .strength = brush.strength }, dabs[0..count]) catch |err| return mapError(err);
+    model.stroke(.{ .kind = kind, .color = brush.color, .strength = brush.strength, .pairs = brush.pairs != 0, .curve = if (brush.has_curve != 0) brush.curve else null }, dabs[0..count]) catch |err| return mapError(err);
     return 0;
 }
 
@@ -434,15 +451,23 @@ export fn picovdb_stroke_end(model: *picovdb.Model) void {
 }
 
 /// Leaves the other model where it is if there is no placement.
-export fn picovdb_combine(model: *picovdb.Model, other: *const picovdb.Model, placement: ?*const picovdb.Placement, op: u32) i32 {
+export fn picovdb_combine(model: *picovdb.Model, other: *const picovdb.Model, placement: ?*const picovdb.Placement, op: u32, blend: f32) i32 {
     if (model.fills_open > 0) return ERROR_IN_USE;
-    model.combine(other, placement orelse &.{}, std.enums.fromInt(Op, op) orelse return ERROR_BAD_OPTIONS) catch |err| return mapError(err);
+    model.combine(other, placement orelse &.{}, std.enums.fromInt(Op, op) orelse return ERROR_BAD_OPTIONS, blend) catch |err| return mapError(err);
     return 0;
 }
 
-export fn picovdb_combine_shape(model: *picovdb.Model, shape: *const picovdb.Shape, color: *const picovdb.Color, op: u32) i32 {
+/// Returns 1 if the step has the new blend, 0 if it would change nothing with
+/// it, or an error code.
+export fn picovdb_reblend(model: *picovdb.Model, other: *const picovdb.Model, blend: f32) i32 {
     if (model.fills_open > 0) return ERROR_IN_USE;
-    model.combineShape(shape, color.*, std.enums.fromInt(Op, op) orelse return ERROR_BAD_OPTIONS) catch |err| return mapError(err);
+    return @intFromBool(model.reblend(other, blend) catch |err| return mapError(err));
+}
+
+/// Like `picovdb_combine`, with a shape. Surface that it makes gets `color`.
+export fn picovdb_combine_shape(model: *picovdb.Model, shape: *const picovdb.Shape, color: *const picovdb.Color, op: u32, blend: f32) i32 {
+    if (model.fills_open > 0) return ERROR_IN_USE;
+    model.combineShape(shape, color.*, std.enums.fromInt(Op, op) orelse return ERROR_BAD_OPTIONS, blend) catch |err| return mapError(err);
     return 0;
 }
 
@@ -940,10 +965,10 @@ test "whole models are joined, copied and painted through C" {
     defer picovdb_model_free(body);
     const red: picovdb.Color = .{ 255, 0, 0, 255 };
     const bare: picovdb.Color = @splat(0);
-    try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_box(&.{ 0, 0, 0 }, &.{ 20, 4, 9 }, 1), &bare, join));
-    try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_sphere(&.{ 20, 0, 0 }, 9), &red, join));
-    try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_cylinder(&.{ 0, -9, 0 }, &.{ 0, 9, 0 }, 3), &red, cut));
-    try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_capsule(&.{ -9, 0, 0 }, &.{ 30, 0, 0 }, 12), &bare, both));
+    try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_box(&.{ 0, 0, 0 }, &.{ 20, 4, 9 }, 1), &bare, join, 0));
+    try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_sphere(&.{ 20, 0, 0 }, 9), &red, join, 0));
+    try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_cylinder(&.{ 0, -9, 0 }, &.{ 0, 9, 0 }, 3), &red, cut, 0));
+    try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_capsule(&.{ -9, 0, 0 }, &.{ 30, 0, 0 }, 12), &bare, both, 0));
     var hit: picovdb.ray.Hit = undefined;
     try std.testing.expectEqual(1, picovdb_trace(body.?, &.{ 20, 50, 0 }, &.{ 0, -1, 0 }, 100, 0, &hit));
     try std.testing.expectApproxEqAbs(41, hit.distance, 0.01);
@@ -954,10 +979,10 @@ test "whole models are joined, copied and painted through C" {
     defer picovdb_model_free(other);
     // Half as large, turned about z so that x is up, and off to the side.
     const placement: picovdb.Placement = .{ .scale = 0.5, .rotation = .{ 0, 0, 0.70710678, 0.70710678 }, .move = .{ 0, 0, 100 } };
-    try std.testing.expectEqual(0, picovdb_combine(body.?, other.?, &placement, join));
+    try std.testing.expectEqual(0, picovdb_combine(body.?, other.?, &placement, join, 0));
     try std.testing.expectEqual(1, picovdb_trace(body.?, &.{ 0, 50, 100 }, &.{ 0, -1, 0 }, 100, 0, &hit));
     try std.testing.expectApproxEqAbs(50 - 14.5, hit.distance, 0.05);
-    try std.testing.expectEqual(0, picovdb_combine(body.?, other.?, null, cut));
+    try std.testing.expectEqual(0, picovdb_combine(body.?, other.?, null, cut, 0));
     try std.testing.expectEqual(0, picovdb_trace(body.?, &.{ 20, 50, 0 }, &.{ 0, -1, 0 }, 100, 0, &hit));
 
     const Halves = struct {
@@ -988,9 +1013,34 @@ test "whole models are joined, copied and painted through C" {
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_offset(other.?, std.math.inf(f32)));
     try std.testing.expectEqual(ERROR_TOO_MANY_VOXELS, picovdb_offset(other.?, 1e9));
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_paint_image(other.?, &.{red}, 1, 1, 0));
-    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine(body.?, other.?, null, 3));
-    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine(body.?, other.?, &.{ .scale = 0 }, join));
-    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine_shape(body.?, &picovdb_sphere(&.{ 0, 0, 0 }, std.math.nan(f32)), &red, join));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine(body.?, other.?, null, 3, 0));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine(body.?, other.?, &.{ .scale = 0 }, join, 0));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine_shape(body.?, &picovdb_sphere(&.{ 0, 0, 0 }, std.math.nan(f32)), &red, join, 0));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine(body.?, other.?, null, join, -1));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine_shape(body.?, &picovdb_sphere(&.{ 0, 0, 0 }, 9), &red, join, 65));
+}
+
+test "a blend makes a round seam through C" {
+    const post = picovdb_cylinder(&.{ 0, 0, 0 }, &.{ 0, 30, 0 }, 8);
+    const red: picovdb.Color = .{ 255, 0, 0, 255 };
+    var tool: ?*picovdb.Model = null;
+    try std.testing.expectEqual(0, picovdb_model_create(0, .u16, &tool));
+    defer picovdb_model_free(tool);
+    try std.testing.expectEqual(0, picovdb_combine_shape(tool.?, &post, &red, @backingInt(Op.@"union"), 0));
+    // The seam is an arc with a radius of 6. At x = 11 it is this far above the
+    // top of the plate, or below it if the post is cut out of the plate.
+    const above = 6 - @sqrt(@as(f32, 36 - 9));
+    for ([_]Op{ .@"union", .subtract }, [_]f32{ above, -above }) |op, height| for ([_]bool{ false, true }) |is_model| {
+        var plate: ?*picovdb.Model = null;
+        try std.testing.expectEqual(0, picovdb_model_create(0, .u16, &plate));
+        defer picovdb_model_free(plate);
+        try std.testing.expectEqual(0, picovdb_combine_shape(plate.?, &picovdb_box(&.{ 0, -10, 0 }, &.{ 30, 20, 30 }, 0), &@splat(0), @backingInt(Op.@"union"), 0));
+        const code = if (is_model) picovdb_combine(plate.?, tool.?, null, @backingInt(op), 6) else picovdb_combine_shape(plate.?, &post, &red, @backingInt(op), 6);
+        try std.testing.expectEqual(0, code);
+        var hit: picovdb.ray.Hit = undefined;
+        try std.testing.expectEqual(1, picovdb_trace(plate.?, &.{ 11, 50, 0 }, &.{ 0, -1, 0 }, 100, 0, &hit));
+        try std.testing.expectApproxEqAbs(40 - height, hit.distance, 0.05);
+    };
 }
 
 test "distances of a kernel go in through C" {
@@ -1002,8 +1052,8 @@ test "distances of a kernel go in through C" {
     var ball: ?*picovdb.Model = null;
     try std.testing.expectEqual(0, picovdb_model_create(0, .u16, &ball));
     defer picovdb_model_free(ball);
-    try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_box(&.{ 0, 0, 0 }, &.{ 20, 4, 9 }, 1), &@splat(0), join));
-    try std.testing.expectEqual(0, picovdb_combine_shape(ball.?, &picovdb_sphere(&.{ 0, 0, 0 }, 10), &red, join));
+    try std.testing.expectEqual(0, picovdb_combine_shape(body.?, &picovdb_box(&.{ 0, 0, 0 }, &.{ 20, 4, 9 }, 1), &@splat(0), join, 0));
+    try std.testing.expectEqual(0, picovdb_combine_shape(ball.?, &picovdb_sphere(&.{ 0, 0, 0 }, 10), &red, join, 0));
 
     var values: [64][512]f32 = undefined;
     var hit: picovdb.ray.Hit = undefined;
@@ -1033,8 +1083,8 @@ test "distances of a kernel go in through C" {
             var other: ?*picovdb.Fill = null;
             const dab: picovdb.model.Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 4 };
             try std.testing.expectEqual(ERROR_IN_USE, picovdb_stroke(model, &.{ .kind = @backingInt(picovdb.model.Brush.Kind.add), .color = red, .strength = 1 }, @ptrCast(&dab), 1));
-            try std.testing.expectEqual(ERROR_IN_USE, picovdb_combine(model, ball.?, null, cut));
-            try std.testing.expectEqual(ERROR_IN_USE, picovdb_combine_shape(model, &picovdb_sphere(&.{ 0, 0, 0 }, 4), &red, join));
+            try std.testing.expectEqual(ERROR_IN_USE, picovdb_combine(model, ball.?, null, cut, 0));
+            try std.testing.expectEqual(ERROR_IN_USE, picovdb_combine_shape(model, &picovdb_sphere(&.{ 0, 0, 0 }, 4), &red, join, 0));
             try std.testing.expectEqual(ERROR_IN_USE, picovdb_offset(model, 1));
             try std.testing.expectEqual(ERROR_IN_USE, picovdb_paint_color(model, &red));
             try std.testing.expectEqual(ERROR_IN_USE, picovdb_channel(model, "gloss", .u8, 1, &.{0}, &array));

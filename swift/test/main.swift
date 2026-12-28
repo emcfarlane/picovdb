@@ -71,10 +71,22 @@ follow()
 let threaded = try PicoVDB.Model(opening: PicoVDB.Model.save([("", body)]))
 let alone = try PicoVDB.Model(opening: PicoVDB.Model.save([("", body)]))
 threaded.setThreads()
-for kind in [PicoVDB.Brush.Kind.move, .smooth, .move] {
+for kind in [PicoVDB.Brush.Kind.move, .smooth, .clay, .flatten, .move] {
     for model in [threaded, alone] { try model.stroke(.init(kind, strength: 0.8), [.init(from: [20, 20, 0], to: [24, 26, -3], radius: 25)]) }
 }
 for array in 0 ... pigment { expect(threaded.bytes(of: array)!.elementsEqual(alone.bytes(of: array)!), "threads change array \(array)") }
+
+// A pair with nothing on one side does the same as a single dab.
+let dab = PicoVDB.Dab(from: [24, 26, -3], to: [30, 24, -4], radius: 14)
+try threaded.stroke(.init(.clay, strength: 0.5, pairs: true), [dab, .init(from: .zero, radius: 0)])
+try alone.stroke(.init(.clay, strength: 0.5), [dab])
+expect(threaded.bytes(of: 5)!.elementsEqual(alone.bytes(of: 5)!), "a pair with nothing on one side")
+
+// A curve changes what a brush does.
+let sharp = try PicoVDB.Model(opening: PicoVDB.Model.save([("", alone)]))
+try sharp.stroke(.init(.clay, strength: 0.5, curve: [0, 0]), [dab])
+try alone.stroke(.init(.clay, strength: 0.5), [dab])
+expect(!sharp.bytes(of: 5)!.elementsEqual(alone.bytes(of: 5)!), "a sharper brush")
 
 // Whole models.
 let peg = try PicoVDB.Model()
@@ -123,6 +135,28 @@ let inner = try shell.trace(origin: [24, 0, 0], direction: [0, 1, 0])!
 expect(abs(inner.distance - Float(28).squareRoot()) < 0.1, "there is room inside of it: \(inner)")
 expect(shell.history.newest == 2, "an offset is one step: \(shell.history)")
 
+// A post on a flat floor, with a round seam. The ray goes down 3 voxels away from
+// the post, where the seam is `above` voxels higher than the floor.
+let blended = try PicoVDB.Model()
+try blended.combine(.union, .box(center: [0, -30, 0], half: [60, 30, 60]))
+try blended.combine(.union, .cylinder(from: .zero, to: [0, 40, 0], radius: 20), color: red, blend: 10)
+let arc = try blended.trace(origin: [23, 50, 0], direction: [0, -1, 0])!
+let above = 10 - Float(100 - 7 * 7).squareRoot()
+expect(abs(arc.distance - (50 - above)) < 0.1, "the seam is round: \(arc), not \(above) above")
+try blended.combine(.subtract, blended, at: .init(move: [0, 40, 0]), blend: 4)
+expect(blended.history.newest == 3, "each one is a step: \(blended.history)")
+
+let ball = try PicoVDB.Model()
+try ball.combine(.union, .sphere(center: .zero, radius: 20))
+let place = PicoVDB.Placement(move: [40, 0, 0])
+let block = try PicoVDB.Model(copying: blended)
+try blended.combine(.union, ball, at: place, blend: 3)
+expect(try blended.reblend(ball, blend: 8), "the seam gets another blend")
+expect(blended.history.newest == 4, "it stays one step: \(blended.history)")
+try block.combine(.union, ball, at: place, blend: 8)
+expect(try PicoVDB.Model.save([("", blended)]) == PicoVDB.Model.save([("", block)]), "as if it had that at once")
+expect(try block.undo() && PicoVDB.Model.save([("", PicoVDB.Model(beforeCombineOf: blended))]) == PicoVDB.Model.save([("", block)]), "a copy without the step")
+
 while try body.makeRoom() {}
 follow()
 
@@ -149,10 +183,14 @@ follow()
 expectError(-9, "no such grid") { _ = try PicoVDB.Model(opening: file, name: "leg") }
 expectError(-8, "no file") { _ = try PicoVDB.Model(opening: Data()) }
 expectError(-5, "a bad dab") { try body.stroke(.init(.add), [.init(from: .zero, radius: .nan)]) }
+expectError(-5, "a bad curve") { try body.stroke(.init(.clay, curve: [0, 2]), [.init(from: .zero, radius: 9)]) }
+expectError(-5, "half a pair") { try body.stroke(.init(.clay, pairs: true), [.init(from: .zero, radius: 9)]) }
 expectError(-5, "a bad fill") { _ = try body.channel("gloss", .u8, components: 2, fill: [1]) }
 expectError(-5, "a bad offset") { try peg.offset(.nan) }
 expectError(-6, "an offset that is too large") { try peg.offset(1e9) }
 expectError(-5, "a bad placement") { try peg.combine(.union, pair, at: .init(scale: 0)) }
 expectError(-5, "a union without an end") { try peg.combine(.union, .custom(min: .init(repeating: -.infinity), max: .zero) { $0.x }) }
+expectError(-5, "a bad blend") { try peg.combine(.union, .sphere(center: .zero, radius: 5), blend: 65) }
+expectError(-5, "no step to blend again") { _ = try peg.reblend(ball, blend: 3) }
 expectError(-5, "an image with too few pixels") { try peg.paint(.image(pixels: Data(count: 20), width: 2, height: 3, size: 9)) }
 print("The Swift wrapper works.")

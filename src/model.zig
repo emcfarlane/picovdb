@@ -12,9 +12,14 @@ const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const picovdb = @import("picovdb.zig");
+const blends = @import("blend.zig");
 const color = @import("color.zig");
 const room = @import("room.zig");
 const smooth = @import("smooth.zig");
+const melt = @import("melt.zig");
+const clay = @import("clay.zig");
+const Curve = @import("curve.zig").Curve;
+const flatten = @import("flatten.zig");
 const move = @import("move.zig");
 const ray = @import("ray.zig");
 const nearby = @import("closest.zig");
@@ -87,23 +92,129 @@ pub const Dab = extern struct {
     }
 };
 
+/// What a stroke does to the surface.
 pub const Brush = struct {
     kind: Kind,
-    /// The paint of a paint brush, and of new surface that the others make.
+    /// The paint of a `paint` brush, and of the new surface that `add` and
+    /// `carve` make. The other brushes keep the paint that is there, and `move`
+    /// takes it along.
     color: picovdb.Color = @splat(0),
-    /// How much a smooth brush does in one call, from 0 to 1. For a move brush
-    /// it is how far the surface in its middle moves: at 1 it keeps up with the
-    /// brush. Both keep the paint, and have no use for a color.
+    /// How strong the brush is. What it means depends on `kind`:
+    /// - `smooth`: how much one call smooths, from 0 to 1.
+    /// - `move`: how far the surface follows the brush, from 0 to 1.
+    /// - `clay`: how thick the layer is, from -1 to 1. At 1, each pass over a
+    ///   flat surface adds about 0.3 of the radius along its middle. Below 0,
+    ///   the brush digs.
+    /// - `flatten`: how fast the surface gets flat, from 0 to 1.
+    ///
+    /// The other brushes ignore it. The strength and the radius can change from
+    /// call to call, for example with the pressure of a pen. The `clay` and
+    /// `flatten` brushes work as they move. If you hold one still, it soon
+    /// stops changing the surface.
     strength: f32 = 1,
+    /// Whether the dabs come in pairs, as for a mirrored stroke. The first dab
+    /// of each pair is for one side, and the second is for the other. Work out
+    /// the mirrored dabs yourself. The plane between the sides can be anywhere.
+    /// If one side has nothing to do, give its dab a radius of 0.
+    ///
+    /// Where both sides overlap and go the same way, they do about as much as
+    /// one side alone, and leave no crease. Where the sides of a `clay` or
+    /// `flatten` brush cross, each does its own part, so a `clay` stroke
+    /// straight across the middle lays about twice as much. For the `add`,
+    /// `carve`, `paint`, and `smooth` brushes, the result is the same as
+    /// without pairs.
+    ///
+    /// If the solid and the dabs are mirror images across the plane x = 0, so
+    /// is the result. Across another plane, the sides can differ by a small
+    /// part of a voxel. A `smooth` brush with a radius over 12 voxels is an
+    /// exception: next to small detail, its sides can differ by about a voxel
+    /// after one call, and by more after many.
+    pairs: bool = false,
+    /// How the strength of a `move`, `clay`, or `flatten` brush falls from its
+    /// middle to its edge. The two numbers, each from 0 to 1, raise it in
+    /// between: the first mostly at about half the radius, and the second
+    /// mostly at about 0.7 of it. Zeros give a narrow brush that acts mostly in
+    /// its middle. Ones give a wide brush that stays strong until close to its
+    /// edge. The other brushes ignore the curve.
+    ///
+    /// To draw the curve, let s be the square of the distance from the middle,
+    /// in radii, and a and b the two numbers. The part of the strength that is
+    /// left there is `(1 - s)^4 + 4 a s (1 - s)^3 + 6 b s^2 (1 - s)^2`.
+    ///
+    /// If it is null, `clay` and `flatten` use 1 and 2/3, and `move` uses 1/2
+    /// and 1/6.
+    curve: ?[2]f32 = null,
 
-    /// A move brush takes the surface along from one end of a dab to the other,
-    /// one dab after the other.
-    pub const Kind = enum { add, carve, paint, smooth, move };
+    pub const Kind = enum {
+        /// Fills the dabs with solid, also in empty space. Use it to start a
+        /// solid or to draw a tube.
+        add,
+        /// Empties the dabs. Use it to cut a hole. As with `add`, the dabs give
+        /// the exact shape.
+        carve,
+        /// Paints the surface inside the dabs.
+        paint,
+        /// Removes ridges and fills dents that are narrower than about half its
+        /// radius, a little more with each call. With a radius of 12 voxels or
+        /// less, it only evens out detail that is a few voxels wide.
+        smooth,
+        /// Drags the surface from one end of a dab to the other.
+        move,
+        /// Adds a layer to the surface, or digs one off if `strength` is
+        /// negative. It fills hollows before it raises what is already high,
+        /// and adds another layer each time it passes. Use it to sculpt.
+        clay,
+        /// Lowers what stands out from the surface under the brush, and never
+        /// fills a hollow. A stroke leaves a strip that is flat across its
+        /// width and follows the surface along its length. On a ball, the strip
+        /// is still round from end to end. Clear edges stay sharp. Next to a
+        /// step or a high ridge, the brush flattens only one of the two levels,
+        /// so a stroke along the top of the ridge leaves it as it is. To take
+        /// it down, stroke across it with a radius of at least twice its width
+        /// and twice its height.
+        flatten,
+    };
 
     fn keepsPaint(self: *const Brush) bool {
-        return self.kind == .smooth or self.kind == .move;
+        return switch (self.kind) {
+            .add, .carve, .paint => false,
+            .smooth, .move, .clay, .flatten => true,
+        };
+    }
+
+    /// Returns the number of sides, which is also how many dabs belong together.
+    fn sides(self: *const Brush) usize {
+        return if (self.pairs) 2 else 1;
+    }
+
+    /// Returns the curve of the brush, or the default of its kind.
+    fn curveOf(self: *const Brush) Curve {
+        return if (self.curve) |points| .init(points) else if (self.kind == .move) .round else .wide;
+    }
+
+    /// Returns whether the strength and the curve are in range. A value that the
+    /// kind of brush doesn't read can be anything.
+    fn isValid(self: *const Brush) bool {
+        if (self.curve) |points| switch (self.kind) {
+            .move, .clay, .flatten => for (points) |v| {
+                if (!(v >= 0 and v <= 1)) return false;
+            },
+            .add, .carve, .paint, .smooth => {},
+        };
+        const least: f32 = if (self.kind == .clay) -1 else 0;
+        return !self.keepsPaint() or (self.strength >= least and self.strength <= 1);
     }
 };
+
+/// Returns the file that implements a clay or flatten brush. These two turn dabs
+/// into tips. A tip is the brush at one place.
+fn TipBrush(comptime kind: Brush.Kind) type {
+    return switch (kind) {
+        .clay => clay,
+        .flatten => flatten,
+        else => unreachable,
+    };
+}
 
 /// What becomes of a model and another solid.
 pub const Op = enum(u32) {
@@ -191,12 +302,16 @@ pub const Model = struct {
     /// before the path.
     path: move.Path = .{},
     past: Area = .{},
+    /// The end of a clay or flatten stroke so far, for each side of the brush.
+    /// A dab that starts there continues the stroke. Null for a side that the
+    /// stroke isn't on.
+    tip_ends: [2]?clay.End = @splat(null),
     /// Bytes that only the steps need, and how many they may.
     kept: usize = 0,
     undo_limit: usize = UNDO_LIMIT,
 
-    /// What smooth and move share their work with. The bytes that come out are the
-    /// same however many jobs run side by side.
+    /// Shares the work of brushes, and of edits of the whole model, between
+    /// threads. The bytes of the model are the same with any number of jobs.
     jobs: Jobs = .{},
     /// How many fills need the tree to stay as it is.
     fills_open: u32 = 0,
@@ -269,18 +384,58 @@ pub const Model = struct {
         try picovdb.copyGrid(gpa, file, &self.file, 0, name, null);
     }
 
-    /// Applies a brush along some dabs, which act as one shape together. All
-    /// strokes until endStroke are one step to undo. After an error the model
-    /// is as it was before the call.
-    pub fn stroke(self: *Model, with: Brush, dabs: []const Dab) (Error || error{ BadDab, BadBrush })!void {
-        for (dabs) |*dab| if (!dab.isValid()) return error.BadDab;
+    /// Applies a brush along some dabs. Call it each time the pointer moves,
+    /// and call `endStroke` when it lifts. All calls until then are one step to
+    /// undo.
+    ///
+    /// The `add`, `carve`, `paint`, and `smooth` brushes treat the dabs of a
+    /// call as one shape. The `move`, `clay`, and `flatten` brushes take them
+    /// in order and go on from the last call. So pass the path since then, and
+    /// start it exactly where the last dab ended. If you trace that point
+    /// again, a `clay` brush that is held still adds another layer with each
+    /// call.
+    ///
+    /// The number of dabs that a path is cut into makes little difference. A
+    /// dab of a `clay` or `flatten` brush can be at most 256 times as long as
+    /// its radius, and so can the whole path of a call with a `move` brush.
+    ///
+    /// Where to place the dabs depends on the brush:
+    /// - `clay`, `flatten`, `smooth`, and `paint`: on the surface as it is now.
+    /// - `add` and `carve`: on the surface from before the stroke
+    ///   (`.before_stroke`). Otherwise `add` climbs up what it adds, and
+    ///   `carve` digs deeper with each call.
+    /// - `move`: on the surface when the stroke starts. After that, keep the
+    ///   same distance from the camera, and the surface follows the pointer. If
+    ///   you trace again for each call, the brush slides along the surface
+    ///   instead.
+    ///
+    /// Returns `error.BadBrush` if the strength or the curve is out of its
+    /// range, and `error.BadDab` if a dab is too long or has no radius. With
+    /// `pairs`, the number of dabs must be even, or this returns `error.BadDab`
+    /// too. Only one dab of each pair needs a radius.
+    ///
+    /// After an error the model is as it was before the call, with one
+    /// exception. A `clay` or `flatten` call that fails partway, such as when
+    /// memory runs out, can leave a part of its changes. They belong to the
+    /// stroke, so `undo` takes back the whole stroke. If the stroke has changed
+    /// nothing yet, `undo` takes back the step before it.
+    pub fn stroke(self: *Model, with: Brush, given: []const Dab) (Error || error{ BadDab, BadBrush })!void {
         var brush = with;
         if (brush.color[3] == 0 or brush.keepsPaint()) brush.color = @splat(0); // bare
-        if (brush.keepsPaint() and !(brush.strength >= 0 and brush.strength <= 1)) return error.BadBrush;
-        if (brush.kind != .move or self.path.isLong()) self.endPath();
+        if (!brush.isValid()) return error.BadBrush;
+        const sides = brush.sides();
+        if (given.len % sides != 0) return error.BadDab;
+        const has_tips = brush.kind == .clay or brush.kind == .flatten;
+        for (given, 0..) |*dab, i| {
+            if (sides == 2 and dab.radius == 0 and given[i ^ 1].radius > 0) continue; // nothing on this side
+            if (!dab.isValid()) return error.BadDab;
+            if (has_tips and !(move.lengthOf(dab) <= clay.LONGEST_DAB * dab.radius)) return error.BadDab;
+        }
+        if (brush.kind != .move or self.path.isOver(sides, brush.curveOf())) self.endPath();
         errdefer self.endPath();
         defer self.edit.clear();
         errdefer self.abandon();
+        const dabs = if (sides == 1 or has_tips) given else try self.edit.withBothSides(self.gpa, given);
         switch (self.format()) {
             _ => unreachable,
             inline else => |f| switch (brush.kind) {
@@ -289,19 +444,38 @@ pub const Model = struct {
                     try self.resurface(f, brush, dabs, null);
                 },
                 .smooth => {
-                    try self.smoothSurface(f, brush.strength, dabs);
+                    try self.changeSurface(f, dabs, Smoothing{ .model = self, .dabs = dabs, .strength = brush.strength });
                     try self.resurface(f, brush, dabs, null);
                 },
+                inline .clay, .flatten => |kind| {
+                    const tips = TipBrush(kind);
+                    var facing: [2]?[3]f32 = @splat(null);
+                    var parts = tips.partsOf(dabs, sides, brush.curveOf(), brush.strength, self.band(), self.tip_ends);
+                    while (parts.next()) |*part| {
+                        const places = part.places();
+                        try self.changeSurface(f, places, Tipping(tips){ .model = self, .part = part, .facing = &facing });
+                        try self.resurface(f, brush, places, null);
+                        // The next part starts from the surface of this one.
+                        try self.commit(true);
+                        self.edit.clear();
+                    }
+                    self.tip_ends = parts.last;
+                },
                 .move => {
-                    if (self.path.legs.items.len == 0) self.splitStroke();
+                    if (self.path.legs.items.len == 0) {
+                        self.splitStroke();
+                        self.path.curve = brush.curveOf();
+                    }
+                    const swept = &self.edit.swept;
                     var length: f32 = 0;
-                    for (dabs) |*dab| {
-                        if (!try self.path.add(self.gpa, dab, brush.strength)) return error.BadDab;
-                        length += move.lengthOf(dab);
+                    for (0..dabs.len / sides) |i| {
+                        const step = dabs[i * sides ..][0..sides];
+                        if (!try self.path.add(self.gpa, step, brush.strength, swept)) return error.BadDab;
+                        length += move.longestOf(step);
                     }
                     if (length == 0 or brush.strength == 0) return;
-                    try self.moveSurface(f, dabs, length);
-                    try self.resurface(f, brush, dabs, null);
+                    try self.moveSurface(f, swept.items, length);
+                    try self.resurface(f, brush, swept.items, null);
                 },
                 .paint => try self.eachLeaf(dabs, 1, PaintDabs{ .color = brush.color }),
             },
@@ -309,22 +483,119 @@ pub const Model = struct {
         try self.commit(brush.kind != .paint);
     }
 
-    /// Joins the model with another one, cuts it off, or keeps only what is in
-    /// both. New surface has the paint and the channels of the one that made it.
-    /// Channels that only the other model has are left out. It is a step to undo
-    /// of its own. After an error the model is as it was before the call.
-    pub fn combine(self: *Model, other: *const Model, placement: *const Placement, op: Op) solids.Error!void {
+    /// Joins the model with another one, cuts the other one off, or keeps only
+    /// what is in both. New surface has the paint and the channels of the solid
+    /// that made it. A channel that only the other model has is left out. The
+    /// call ends the stroke, and is one step to undo. After an error the model
+    /// is as it was before the call.
+    ///
+    /// `blend` is the radius of the round seam between the two solids, in
+    /// voxels. It can be up to 64, and 0 leaves a sharp edge. A union fills the
+    /// corner where the surfaces meet. A cut or an intersection rounds off the
+    /// edge there. The seam has exactly this radius where the surfaces meet at
+    /// a right angle, and it reaches at most this far from each of them. A
+    /// voxel on the seam takes the paint and the channels of the nearer
+    /// surface, or those of the model if both are equally near.
+    ///
+    /// In a union, the solids don't have to touch. Where the gap between them
+    /// is smaller than the blend, their surfaces bulge toward each other. Where
+    /// it is less than about 0.6 of the blend, they join.
+    ///
+    /// Thin walls change too. A cut or an intersection thins a wall that it
+    /// would leave thinner than the blend, and removes one that it would leave
+    /// thinner than about 0.6 of the blend. A wall that the other solid only
+    /// comes near can also get thinner or go away. A union thickens the back of
+    /// a wall that is thinner than the blend.
+    pub fn combine(self: *Model, other: *const Model, placement: *const Placement, op: Op, blend: f32) CombineError!void {
         self.endStroke();
         var placed: solids.Placed = undefined;
         try placed.init(self.gpa, self.jobs, &other.file, placement);
         defer placed.deinit();
-        try self.combineWith(.{ .grid = &placed }, @splat(0), op);
+        try self.combineWith(.{ .grid = &placed }, @splat(0), op, blend, .{ .placement = placement.*, .op = op, .blend = blend, .other = other.extent() });
     }
 
-    /// The same with a shape. The surface that it makes gets one color.
-    pub fn combineShape(self: *Model, shape: *const Shape, with: picovdb.Color, op: Op) solids.Error!void {
+    /// Does the same as `combine` with a shape. The surface that it makes gets
+    /// one color. `reblend` can't change the blend of such a step.
+    pub fn combineShape(self: *Model, shape: *const Shape, with: picovdb.Color, op: Op, blend: f32) CombineError!void {
         self.endStroke();
-        try self.combineWith(.{ .shape = shape }, if (with[3] == 0) @splat(0) else with, op);
+        try self.combineWith(.{ .shape = shape }, if (with[3] == 0) @splat(0) else with, op, blend, null);
+    }
+
+    /// `BadBlend` is for a blend that isn't from 0 to 64.
+    pub const CombineError = solids.Error || error{BadBlend};
+
+    /// Changes the blend of the last step, for example while the user drags a
+    /// slider. The result is the same as if that `combine` had used this blend,
+    /// and it stays one step to undo. Only the seam is computed again, so this
+    /// is faster than an undo and a new join if the solids are large.
+    ///
+    /// The last step must be a `combine`, and undo must still have it. Pass the
+    /// same model as `other`, unchanged since then. This returns
+    /// `error.NotCombined` if there is no such step, or if the bounds or the
+    /// number of surface voxels of `other` changed. It doesn't notice other
+    /// changes, and the result can then be wrong. After an error the model is
+    /// as it was before the call.
+    ///
+    /// A `combine` that changes nothing makes no step, so the last step is then
+    /// an earlier one. To find out, compare `history().current` before and
+    /// after the `combine`. If it is the same, call `combine` again with the
+    /// new blend instead of this.
+    ///
+    /// Returns true if the step now has this blend. Returns false if the step
+    /// would change nothing with it, and keeps the old blend. After a change,
+    /// steps that were undone can't be redone.
+    pub fn reblend(self: *Model, other: *const Model, blend: f32) (CombineError || error{NotCombined})!bool {
+        self.endStroke();
+        if (!isBlend(blend)) return error.BadBlend;
+        const last = try self.lastCombined();
+        if (!std.meta.eql(last.other, other.extent())) return error.NotCombined;
+        if (blend == last.blend) return true;
+        var placed: solids.Placed = undefined;
+        try placed.init(self.gpa, self.jobs, &other.file, &last.placement);
+        defer placed.deinit();
+
+        var subset: Subset = .{ .tree = try self.treeBefore() };
+        defer subset.deinit(self.gpa);
+        var join: Join = undefined;
+        {
+            // Work out the edit on the tree from before the step.
+            subset.tree.swap(self);
+            defer subset.tree.swap(self);
+            try join.init(self, .{ .grid = &placed }, @splat(0), last.op);
+            errdefer join.deinit();
+            // The larger of both seams reaches all leaves that change.
+            try join.keepTo(&subset, @max(blend, last.blend));
+            if (blend > 0) try join.reshapeRound(blend) else try join.reshape(&join.solid, join.regions.keys());
+            try join.resurface();
+            try self.restore(&subset);
+        }
+        defer join.deinit();
+        if (!self.changesAnything(&subset)) return false;
+        try self.commitAgain();
+        self.steps.items[self.done - 1].combined.?.blend = blend;
+        self.edit.clear();
+        self.endStroke();
+        return true;
+    }
+
+    /// Returns a copy of the model from before its last step, with nothing to
+    /// undo. That step must be a `combine`, and undo must still have it.
+    /// Otherwise this returns `error.NotCombined`. The call ends the stroke.
+    pub fn copyBeforeCombine(self: *Model) (Error || error{NotCombined})!Model {
+        self.endStroke();
+        _ = try self.lastCombined();
+        var tree = try self.treeBefore();
+        defer tree.deinit(self.gpa);
+        tree.swap(self);
+        defer tree.swap(self);
+        return self.copy();
+    }
+
+    /// Returns what the last step kept for `reblend`. Fails if that step isn't
+    /// from `combine`.
+    fn lastCombined(self: *const Model) error{NotCombined}!Combined {
+        if (self.done == 0) return error.NotCombined;
+        return self.steps.items[self.done - 1].combined orelse error.NotCombined;
     }
 
     /// Moves all of the surface out by so many voxels, or in if it is below zero.
@@ -335,7 +606,7 @@ pub const Model = struct {
         self.endStroke();
         var rounds: Rounds = try .init(self, amount);
         defer rounds.deinit();
-        while (try rounds.next()) |round| try round.model.combineWith(.{ .grown = &round.grown }, @splat(0), null);
+        while (try rounds.next()) |round| try round.model.replace(&round.grown);
     }
 
     /// Large offsets go a part of the way at a time. All rounds but the last are for
@@ -398,6 +669,7 @@ pub const Model = struct {
         const is_open = self.in_stroke or self.splits;
         self.endPath();
         self.endStep();
+        self.tip_ends = @splat(null);
         self.splits = false;
         self.edit.release(self.gpa);
         if (self.past.leaves.capacity >= 2048) self.past.clearAndFree(self.gpa);
@@ -974,16 +1246,23 @@ pub const Model = struct {
     const Edit = struct {
         regions: std.AutoArrayHashMapUnmanaged([3]i32, Region) = .empty,
         leaves: std.ArrayList(NewLeaf) = .empty,
+        /// The dabs that `withBothSides` returns.
+        pairs: std.ArrayList(Dab) = .empty,
         /// Dabs near to a region or a leaf.
         near: std.ArrayList(Dab) = .empty,
         /// Regions without a lower node.
         missing: std.ArrayList([3]i32) = .empty,
-        /// The leaves to smooth or to move with their values, and what they become.
+        /// The leaves that a smooth, move, clay, or flatten brush changes, and
+        /// those next to them.
         area: Area = .{},
+        /// What a smooth brush finds out about the surface under it.
+        melt: melt.Melt = .{},
+        /// What the leaves of `area.work` become, in the same order.
         results: std.ArrayList(Result) = .empty,
         /// The leaves that the surface may move to.
         close: std.AutoArrayHashMapUnmanaged([3]i32, LowerMask) = .empty,
-        /// The dabs of a move brush, and the new legs of its path.
+        /// The dabs of a move brush. Short ones that its path joins to one leg
+        /// are one dab here.
         swept: std.ArrayList(Dab) = .empty,
         /// The leaves that look for their surface voxels, and where those had
         /// their data. If active voxels have data too, a second part has theirs.
@@ -1005,6 +1284,16 @@ pub const Model = struct {
             if (@max(self.area.leaves.capacity, self.sources.capacity) < 2048) return;
             self.deinit(gpa);
             self.* = .{};
+        }
+
+        /// Returns a copy of the dabs, with the other dab of the pair in place of
+        /// each one that has a radius of 0. Two equal dabs do as much as one.
+        fn withBothSides(self: *Edit, gpa: Allocator, dabs: []const Dab) Allocator.Error![]const Dab {
+            try self.pairs.appendSlice(gpa, dabs);
+            for (self.pairs.items, 0..) |*dab, i| if (dab.radius == 0) {
+                dab.* = dabs[i ^ 1];
+            };
+            return self.pairs.items;
         }
 
         /// Marks the leaves at most so many from this one.
@@ -1041,6 +1330,9 @@ pub const Model = struct {
         changed: LowerMask = .empty,
         look: LowerMask = .empty,
         write: LowerMask = .empty,
+        /// The leaves that `reblend` takes back to what they were before the last
+        /// step.
+        back: LowerMask = .empty,
         /// The node to be, and the run for its leaves.
         words: [128]picovdb.MaskWord = undefined,
         run: ?room.Runs.Run = null,
@@ -1075,6 +1367,9 @@ pub const Model = struct {
         /// The voxels whose cell the surface of another solid passes through.
         crossed: [8]u64 = @splat(0),
         old: ?u32,
+        /// The number of the round seam in this leaf, for `Blend.seamAt`. NONE if
+        /// there is no seam, or if its voxels need no data.
+        seam: u32 = NONE,
         /// If the values, and what the surface voxels have, are in new runs.
         has_values: bool = false,
         has_surface: bool = false,
@@ -1251,8 +1546,54 @@ pub const Model = struct {
         return self.leafAt(ijk) == .inside;
     }
 
-    /// Smooths the leaves near the dabs.
-    fn smoothSurface(self: *Model, comptime f: Format, strength: f32, dabs: []const Dab) Error!void {
+    /// A smooth brush, for `changeSurface`.
+    const Smoothing = struct {
+        model: *Model,
+        dabs: []const Dab,
+        strength: f32,
+
+        /// How far values can spread from the voxels that have one, in voxels.
+        const SPREAD = smooth.PASSES;
+
+        /// Returns how far from the dabs voxels can change, in voxels.
+        fn reach(_: Smoothing, _: f32) f32 {
+            return smooth.REACH;
+        }
+
+        fn apply(self: Smoothing, area: *Area, jobs: Jobs, outside: f32, inside: f32) Allocator.Error!void {
+            try smooth.apply(self.model.gpa, area, &self.model.edit.melt, jobs, self.dabs, self.strength, outside, inside);
+        }
+    };
+
+    /// One part of a clay or flatten brush, for `changeSurface`. A part is a few
+    /// rounds of tips, as in clay.zig. `tips` is the file of the brush, from
+    /// `TipBrush`.
+    fn Tipping(comptime tips: type) type {
+        return struct {
+            model: *Model,
+            part: *const clay.Part,
+            /// The direction that the surface faces at the last tip of each side,
+            /// or null before the first one. All parts of a call share it.
+            facing: *[2]?[3]f32,
+
+            /// As in `Smoothing`, but the tips also move the surface.
+            const SPREAD: comptime_int = @ceil(clay.FURTHEST_IN_PART + smooth.REACH);
+
+            /// Returns how far from the tips the part needs voxels, in voxels.
+            fn reach(self: @This(), outside: f32) f32 {
+                return self.part.reach(outside);
+            }
+
+            fn apply(self: @This(), area: *Area, jobs: Jobs, outside: f32, inside: f32) Allocator.Error!void {
+                clay.apply(tips, area, jobs, self.part, self.facing, outside, inside);
+            }
+        };
+    }
+
+    /// Gives the leaves near the dabs new values. `with` is a `Smoothing` or a
+    /// `Tipping`. This finds the leaves that its `reach` and `SPREAD` ask for,
+    /// reads their values into the area, and has its `apply` change them.
+    fn changeSurface(self: *Model, comptime f: Format, dabs: []const Dab, with: anytype) Error!void {
         const Read = struct {
             model: *Model,
             codec: Codec(f),
@@ -1269,25 +1610,34 @@ pub const Model = struct {
         const gpa = self.gpa;
         const area = &self.edit.area;
         const codec: Codec(f) = .init(self.grid());
-        try self.findLeaves(dabs, smooth.REACH, true);
-        // The surface may come into a leaf that is on one side so far.
-        var region: ?u32 = null;
-        for (0..area.leaves.items.len) |i| {
-            const place = area.leaves.items[i]; // a copy, as there may be more
-            if (place.region != region) {
-                region = place.region;
-                try self.findNear(area.regions.keys()[place.region], dabs, smooth.REACH + 16);
+        const reach = with.reach(codec.outside);
+        try self.findLeaves(dabs, reach, true);
+        // The surface can move into a leaf that has no values yet. Add each such
+        // leaf that is within SPREAD of voxels with values.
+        const SPREAD = @TypeOf(with).SPREAD;
+        var first: usize = 0;
+        for (0..(SPREAD + 7) / 8) |_| {
+            var region: ?u32 = null;
+            const end = area.leaves.items.len;
+            for (first..end) |i| {
+                const place = area.leaves.items[i]; // a copy, as the list can move
+                if (place.region != region) {
+                    region = place.region;
+                    try self.findNear(area.regions.keys()[place.region], dabs, reach + 16);
+                }
+                const box = if (self.leafAt(place.leaf).node()) |leaf| boxOf(&storedOf(&self.file.leaves.items[leaf])) else [2][3]usize{ @splat(0), @splat(7) };
+                for (area.around(&place), 0..) |block, n| {
+                    if (block < Area.INSIDE or !isNextTo(box, n, SPREAD)) continue;
+                    const leaf = Area.nextTo(place.leaf, n);
+                    if (nearest(1, self.edit.near.items, middleOf(leaf, 8))[0] < reach + LEAF_RADIUS) try area.add(gpa, leaf, true);
+                }
             }
-            for (area.around(&place), 0..) |block, n| {
-                if (block < Area.INSIDE) continue;
-                const leaf = Area.nextTo(place.leaf, n);
-                if (nearest(1, self.edit.near.items, middleOf(leaf, 8))[0] < smooth.REACH + LEAF_RADIUS) try area.add(gpa, leaf, true);
-            }
+            first = end;
         }
         try area.reserve(gpa);
         try area.listWork(gpa);
         self.jobs.each(area.leaves.items.len, Area.PART, Read{ .model = self, .codec = codec });
-        smooth.apply(area, self.jobs, dabs, strength, codec.outside, codec.inside);
+        try with.apply(area, self.jobs, codec.outside, codec.inside);
         try self.setLeaves(f, codec, false);
     }
 
@@ -1351,7 +1701,7 @@ pub const Model = struct {
         self.jobs.each(area.leaves.items.len, 4, Sample{ .model = self, .codec = codec, .dabs = dabs });
         self.jobs.each(area.leaves.items.len, 64, Border{ .model = self });
         try area.listWork(gpa);
-        smooth.passes(area, self.jobs, move.step, codec.outside, codec.inside);
+        smooth.passes(area, self.jobs, move.step, codec.outside, codec.inside, 1);
         const has_data = self.hasPaint() or self.hasChannel(.active);
         try self.setLeaves(f, codec, has_data);
     }
@@ -1385,8 +1735,8 @@ pub const Model = struct {
         }
     }
 
-    /// Unpacks what was near the new legs of the path before it. No voxel under
-    /// the dabs has its value from anywhere else.
+    /// Adds the leaves near the dabs to `past`, with their values from before the
+    /// path. All voxels under the dabs get their new values from these.
     fn findPast(self: *Model, comptime f: Format, codec: Codec(f), dabs: []const Dab) Error!void {
         const Unpack = struct {
             model: *Model,
@@ -1402,18 +1752,15 @@ pub const Model = struct {
         };
         const gpa = self.gpa;
         const past = &self.past;
-        const swept = &self.edit.swept;
         const known = past.leaves.items.len;
-        try swept.appendSlice(gpa, dabs);
-        try self.path.takeNew(gpa, swept);
-        const first, const last = nodesNear(swept.items, move.STENCIL, 3) orelse return;
-        var regions = self.regionsNear(swept.items, move.STENCIL, false);
+        const first, const last = nodesNear(dabs, move.STENCIL, 3) orelse return;
+        var regions = self.regionsNear(dabs, move.STENCIL, false);
         while (regions.next()) |region| {
             // Without leaves there are none to add: those that the path took away
             // were under its earlier dabs. A wide brush has many such regions.
             const lower = self.regionAt(region).node() orelse continue;
             if (childCount(&self.file.lowers.items[lower]) == 0) continue;
-            try self.findNear(region, swept.items, move.STENCIL);
+            try self.findNear(region, dabs, move.STENCIL);
             if (self.edit.near.items.len == 0) continue;
             const index = try past.regionOf(gpa, region);
             var leaves: Walk = .init(first, last, region, 16, 8);
@@ -1435,7 +1782,7 @@ pub const Model = struct {
     /// Returns false if there are none.
     fn moveLeaf(self: *const Model, comptime f: Format, source: *PastValues(f), leaf: [3]i32, dabs: []const Dab, values: *Block, shares: *Block) bool {
         var buffer: [16]Dab = undefined;
-        const near = smooth.dabsNear(dabs, leaf, 0, &buffer);
+        const near = smooth.dabsNear(Dab, dabs, leaf, 0, &buffer);
         const none: [8]bool = @splat(false);
         var under: [64][8]bool = @splat(none);
         var points: [64][3][8]f32 = undefined;
@@ -1539,6 +1886,11 @@ pub const Model = struct {
                 const edit = &own.model.edit;
                 for (edit.area.work.items[first..end], edit.results.items[first..end]) |block, *result| {
                     const old = own.model.leafAt(edit.area.leaves.items[block].leaf);
+                    // Many leaves have no surface before or after the edit.
+                    if (old.node() == null and std.mem.allEqual(f32, &edit.area.values.items[block], if (old == .inside) own.codec.inside else own.codec.outside)) {
+                        result.is = .same;
+                        continue;
+                    }
                     var before: [512]f32 = undefined;
                     own.model.unpackSlot(f, own.codec, old, &before);
                     result.* = packLeaf(f, own.codec, old, &before, &edit.area.values.items[block], own.always and old.node() != null, storedIn(f, &edit.area, block));
@@ -1601,11 +1953,13 @@ pub const Model = struct {
     }
 
     /// Finds the surface voxels of the changed leaves. A voxel looks at its
-    /// neighbors one up on each axis, so the leaves below look again too.
-    fn resurface(self: *Model, comptime f: Format, brush: Brush, dabs: []const Dab, other: ?*const Solid) Error!void {
+    /// neighbors one up on each axis, so the leaves below look again too. If
+    /// `join` has a `subset`, only the leaves in it look.
+    fn resurface(self: *Model, comptime f: Format, brush: Brush, dabs: []const Dab, join: ?*const Join) Error!void {
         const edit = &self.edit;
         const codec: Codec(f) = .init(self.grid());
-        for (0..edit.regions.count()) |r| {
+        const subset = if (join) |own| own.subset else null;
+        if (subset) |own| try self.lookInSubset(f, codec, own) else for (0..edit.regions.count()) |r| {
             const changed = edit.regions.values()[r].changed;
             var slots = changed.iterator(.{});
             while (slots.next()) |slot| {
@@ -1632,7 +1986,7 @@ pub const Model = struct {
             }
         }
         if (edit.looks.items.len == 0) return;
-        const has_color = brush.color[3] > 0 or if (other) |from| from.what.source().?.grid().colors != NONE else false;
+        const has_color = brush.color[3] > 0 or if (join) |own| if (own.solid.what.source()) |from| from.grid().colors != NONE else false else false;
         if (has_color and self.grid().colors == NONE) try self.layOut(self.values.len, self.surface.len, true);
 
         const has_paint = self.hasPaint();
@@ -1642,7 +1996,7 @@ pub const Model = struct {
         while (first < edit.looks.items.len) : (first += MOST_LOOKS) {
             const looks = edit.looks.items[first..@min(first + MOST_LOOKS, edit.looks.items.len)];
             try edit.sources.resize(self.gpa, looks.len * (1 + @as(usize, @intFromBool(has_active))));
-            self.jobs.each(looks.len, 8, NewRecords(f){ .model = self, .codec = codec, .looks = looks, .brush = brush, .dabs = dabs, .has_paint = has_paint, .has_active = has_active });
+            self.jobs.each(looks.len, 8, NewRecords(f){ .model = self, .codec = codec, .looks = looks, .brush = brush, .dabs = dabs, .join = join, .has_paint = has_paint, .has_active = has_active });
             for (looks) |*look| {
                 if (!look.is_new) continue;
                 const new = &edit.leaves.items[look.leaf];
@@ -1654,7 +2008,48 @@ pub const Model = struct {
                 if (new.has_values) self.markData(.active, new.record.value_base, look.counts.values);
                 edit.regions.values()[look.region].write.set(look.slot);
             }
-            if (has_paint or has_active) self.jobs.each(looks.len, 16, MoveData{ .model = self, .looks = looks, .color = brush.color, .other = other });
+            if (has_paint or has_active) self.jobs.each(looks.len, 16, MoveData{ .model = self, .looks = looks, .color = brush.color, .join = join });
+        }
+    }
+
+    /// Makes the leaves of `subset` look for their surface voxels. The cells of
+    /// these voxels can end in leaves that aren't in `subset`. `reblend` keeps
+    /// those as they are after the last step, so this takes them from
+    /// `subset.tree`.
+    fn lookInSubset(self: *Model, comptime f: Format, codec: Codec(f), subset: *const Subset) Error!void {
+        const edit = &self.edit;
+        for (subset.regions.keys(), subset.regions.values()) |origin, *leaves| {
+            const r = try self.editRegion(origin);
+            edit.regions.values()[r].look = leaves.*;
+            var slots = leaves.iterator(.{});
+            while (slots.next()) |slot| {
+                const leaf = picovdb.slotOrigin(origin, @intCast(slot), 3, 4);
+                for (1..8) |corner| {
+                    const next = picovdb.slotOrigin(leaf, @intCast(corner), 3, 1);
+                    const region = regionOf(next);
+                    const at = picovdb.lowerCoordToOffset(next);
+                    if (subset.has(region, at)) continue;
+                    const index = try self.editedRegionOf(next, r);
+                    const cell = &edit.regions.values()[index].cells[at];
+                    if (cell.* != .unknown) continue;
+                    // A region has the same lower node in both trees, but its
+                    // leaves can differ.
+                    const lower = &subset.tree.lowers.items[
+                        edit.regions.values()[index].old.node() orelse {
+                            cell.* = if (edit.regions.values()[index].old == .inside) .inside else .outside;
+                            continue;
+                        }
+                    ];
+                    cell.* = switch (slotIn(&lower.words, lower.leaf_base, at)) {
+                        .outside => .outside,
+                        .inside => .inside,
+                        .child => |now| new: {
+                            try edit.leaves.append(self.gpa, .{ .planes = codec.planesOf(&self.file, &subset.tree.leaves.items[now]), .old = null, .record = undefined });
+                            break :new .of(edit.leaves.items.len - 1);
+                        },
+                    };
+                }
+            }
         }
     }
 
@@ -1663,7 +2058,7 @@ pub const Model = struct {
         model: *Model,
         looks: []const Look,
         color: picovdb.Color,
-        other: ?*const Solid,
+        join: ?*const Join,
 
         pub fn run(self: MoveData, _: usize, first: usize, end: usize) void {
             const edit = &self.model.edit;
@@ -1677,7 +2072,7 @@ pub const Model = struct {
 
         fn copy(self: MoveData, look: *const Look, on: picovdb.Voxels, from: []const u32, to: u32) void {
             self.model.copyData(on, from, to, self.color);
-            if (self.other) |other| self.model.copyOther(other, look, on, from, to);
+            if (self.join) |join| if (join.solid.what.source() != null) self.model.copyOther(join, look, on, from, to);
         }
     };
 
@@ -1712,6 +2107,7 @@ pub const Model = struct {
             looks: []Look,
             brush: Brush,
             dabs: []const Dab,
+            join: ?*const Join,
             has_paint: bool,
             has_active: bool,
 
@@ -1742,11 +2138,16 @@ pub const Model = struct {
                 // and their surface passes through its cell.
                 var painted: [8]u64 = undefined;
                 for (&painted, surface, was) |*plane, now, before| plane.* = now & ~before;
+                // On a round seam a voxel has the paint of the nearer surface.
+                const seam: ?Seam = if (new.seam != NONE) self.join.?.blend.?.seamAt(new.seam) else null;
+                if (seam) |own| for (&painted, surface, own.others) |*plane, now, others| {
+                    plane.* = now & others;
+                };
                 // A leaf under a move brush always has new values.
                 const is_moved = self.brush.kind == .move and new.has_values;
                 var buffer: [16]Dab = undefined;
-                const near = smooth.dabsNear(self.dabs, origin, 2, &buffer);
-                if (!self.brush.keepsPaint() and self.has_paint) {
+                const near = smooth.dabsNear(Dab, self.dabs, origin, 2, &buffer);
+                if (seam == null and !self.brush.keepsPaint() and self.has_paint) {
                     for (&painted, surface, was, new.moved, new.crossed, 0..) |*plane, now, before, moved, crossed, x| {
                         plane.* |= now & before & moved & crossed;
                         var bits = if (near.len == 0) 0 else now & before & moved;
@@ -1769,12 +2170,14 @@ pub const Model = struct {
                     findSources(of_surface, &surface, &was, &painted, record.surface_base);
                     if (is_moved) model.findMovedSources(of_surface, &surface, near, origin, &values, .surface);
                     if (self.brush.keepsPaint()) model.findNearSources(of_surface, &surface, origin, .surface);
+                    if (seam) |*own| self.join.?.blend.?.findSources(own, of_surface, &surface, origin, .surface);
                 }
                 if (new.has_values) if (of_active) |from| {
                     const had: [8]u64 = if (old) |leaf| storedOf(leaf) else @splat(0);
-                    findSources(from, &new.planes.stored, &had, &@as([8]u64, @splat(0)), if (old) |leaf| leaf.value_base else 0);
+                    findSources(from, &new.planes.stored, &had, if (seam) |*own| &own.others else &@splat(0), if (old) |leaf| leaf.value_base else 0);
                     if (is_moved) model.findMovedSources(from, &new.planes.stored, near, origin, &values, .active);
                     if (self.brush.keepsPaint()) model.findNearSources(from, &new.planes.stored, origin, .active);
+                    if (seam) |*own| self.join.?.blend.?.findSources(own, from, &new.planes.stored, origin, .active);
                 };
             }
         };
@@ -1815,12 +2218,15 @@ pub const Model = struct {
     /// Finds a source for the voxels of a leaf that have none.
     fn findNearSources(self: *const Model, from: *[512]u32, now: *const [8]u64, origin: [3]i32, on: picovdb.Voxels) void {
         var accessor: picovdb.Accessor = .init(&self.file, self.grid());
+        var had: ?DataMask = null;
         var count: usize = 0;
         for (now, 0..) |plane, x| {
             var bits = plane;
             while (bits != 0) : (bits &= bits - 1) {
-                if (from[count] == NONE) from[count] = nearestSource(&accessor, picovdb.slotOrigin(origin, @intCast(x * 64 + @ctz(bits)), 0, 3), on);
-                count += 1;
+                defer count += 1;
+                if (from[count] != NONE) continue;
+                if (had == null) had = .init(&accessor, origin, on);
+                from[count] = had.?.nearestSource(&accessor, @intCast(x * 64 + @ctz(bits)));
             }
         }
     }
@@ -1848,15 +2254,18 @@ pub const Model = struct {
     }
 
     /// Gives the new voxels of a run what the grid that they came from has.
-    fn copyOther(self: *Model, other: *const Solid, look: *const Look, on: picovdb.Voxels, from: []const u32, to: u32) void {
+    fn copyOther(self: *Model, join: *const Join, look: *const Look, on: picovdb.Voxels, from: []const u32, to: u32) void {
         if (std.mem.findScalar(u32, from, NONE) == null) return;
-        const source = other.what.source().?;
+        const what = join.solid.what;
+        const source = what.source().?;
         var accessor: picovdb.Accessor = .init(source.file, source.grid());
-        const words = &self.edit.leaves.items[look.leaf].record.words;
+        const new = &self.edit.leaves.items[look.leaf];
+        const words = &new.record.words;
+        const seam: ?Seam = if (new.seam != NONE) join.blend.?.seamAt(new.seam) else null;
         const origin = picovdb.slotOrigin(self.edit.regions.keys()[look.region], look.slot, 3, 4);
         // The surface as it is now tells the way back to where it was.
         var window: windows.Window(9) = undefined;
-        if (other.what == .grown) {
+        if (what == .grown) {
             var values: NewValues = .{ .model = self, .look = look, .origin = origin };
             window.init();
             if (window.fill(origin, .{ origin[0] + 8, origin[1] + 8, origin[2] + 8 }, &values)) |value| window.values = @splat(value);
@@ -1869,9 +2278,9 @@ pub const Model = struct {
                 next += 1;
                 if (from[i] != NONE) continue;
                 const ijk = picovdb.slotOrigin(origin, @intCast(w * 32 + @ctz(bits)), 0, 3);
-                const found = switch (other.what) {
+                const found = switch (what) {
                     .shape => unreachable,
-                    .grid => |grid_| grid_.sourceOf(&accessor, ijk, on),
+                    .grid => |grid_| grid_.sourceOf(&accessor, if (seam) |*own| own.foot(ijk) else ijk, on),
                     .grown => |grown| grown.sourceOf(&accessor, ijk, paints.surfaceAt(&window, ijk), on),
                 } orelse continue;
                 const index: u32 = to + @as(u32, @intCast(i));
@@ -1984,9 +2393,26 @@ pub const Model = struct {
         }
     }
 
-    fn combineWith(self: *Model, what: Solid.What, new_color: picovdb.Color, op: ?Op) solids.Error!void {
+    /// Combines the model with another solid, as one step to undo. `combined` is
+    /// what the step keeps for `reblend`, or null if it can't get another blend.
+    fn combineWith(self: *Model, what: Solid.What, new_color: picovdb.Color, op: Op, blend: f32, combined: ?Combined) CombineError!void {
+        if (!isBlend(blend)) return error.BadBlend;
         var join: Join = undefined;
         try join.init(self, what, new_color, op);
+        defer join.deinit();
+        join.combined = combined;
+        if (blend > 0) try join.reshapeRound(blend) else try join.reshape(&join.solid, join.regions.keys());
+        try join.finish();
+    }
+
+    fn isBlend(blend: f32) bool {
+        return blend >= 0 and blend <= blends.FURTHEST;
+    }
+
+    /// Puts a grown grid in the place of the model, as one step to undo.
+    fn replace(self: *Model, grown: *const Grown) solids.Error!void {
+        var join: Join = undefined;
+        try join.init(self, .{ .grown = grown }, @splat(0), null);
         defer join.deinit();
         try join.reshape(&join.solid, join.regions.keys());
         try join.finish();
@@ -2004,6 +2430,12 @@ pub const Model = struct {
         /// Those with something to change.
         regions: solids.Regions,
         lanes: []solids.Lane,
+        /// Makes the seam round. Null if the edit has no blend.
+        blend: ?Blend = null,
+        /// The leaves that the edit is limited to, or null for all.
+        subset: ?*const Subset = null,
+        /// What the step keeps for `reblend`, or null if that can't change it.
+        combined: ?Combined = null,
 
         /// It is too large to copy.
         pub fn init(self: *Join, model: *Model, what: Solid.What, new_color: picovdb.Color, op: ?Op) solids.Error!void {
@@ -2024,19 +2456,47 @@ pub const Model = struct {
             self.model.edit.clear();
             for (self.lanes) |*lane| lane.deinit(gpa);
             gpa.free(self.lanes);
+            if (self.blend) |*blend| blend.deinit();
             self.regions.deinit(gpa);
         }
 
         /// The slots of a region that the edit can change.
         pub fn wantedIn(self: *const Join, region: [3]i32) LowerMask {
+            const all: LowerMask = if (self.subset) |subset| subset.regions.get(region) orelse .empty else .full;
             const old = self.model.regionAt(region);
-            const index = old.node() orelse return if (self.op == null or self.op.?.wants(old)) .full else .empty;
-            const op = self.op orelse return .full;
-            var wanted: LowerMask = .empty;
+            const index = old.node() orelse return if (self.op == null or self.op.?.wants(old)) all else .empty;
+            const op = self.op orelse return all;
+            var wanted = all;
             for (&wanted.masks, &self.model.file.lowers.items[index].words) |*mask, word| {
-                mask.* = if (op == .@"union") ~(word.state & ~word.value) else word.state | word.value;
+                mask.* &= if (op == .@"union") ~(word.state & ~word.value) else word.state | word.value;
             }
             return wanted;
+        }
+
+        /// Limits the edit to the leaves that a seam with a blend of up to `most`
+        /// can change, and puts them in `subset`. This includes the leaves below
+        /// each such leaf, as the cells of their last voxels end in it.
+        fn keepTo(self: *Join, subset: *Subset, most: f32) solids.Error!void {
+            const model = self.model;
+            const gpa = model.gpa;
+            var seam: Blend = undefined;
+            try seam.init(gpa, self.jobs, &model.file, model.band(), self.solid.what, self.op.?, most, .nothing);
+            defer seam.deinit();
+            try seam.find();
+            for (seam.regions.keys(), seam.near) |region, *near| {
+                var slots = near.leaves.iterator(.{});
+                while (slots.next()) |slot| {
+                    const leaf = picovdb.slotOrigin(region, @intCast(slot), 3, 4);
+                    for (0..8) |corner| {
+                        const below = picovdb.slotOrigin(.{ leaf[0] - 8, leaf[1] - 8, leaf[2] - 8 }, @intCast(corner), 3, 1);
+                        const own = try subset.regions.getOrPutValue(gpa, regionOf(below), .empty);
+                        own.value_ptr.set(picovdb.lowerCoordToOffset(below));
+                    }
+                }
+            }
+            self.regions.clearRetainingCapacity();
+            for (subset.regions.keys()) |region| try self.regions.put(gpa, region, {});
+            self.subset = subset;
         }
 
         /// Gives the leaves of some regions new values. The solid is that of the
@@ -2046,6 +2506,39 @@ pub const Model = struct {
                 _ => unreachable,
                 inline else => |f| try self.reshapeAs(f, solid, regions),
             }
+        }
+
+        /// Gives the leaves of all regions new values, with a round seam.
+        /// `radius` is the blend, in voxels.
+        fn reshapeRound(self: *Join, radius: f32) solids.Error!void {
+            const model = self.model;
+            const has_paint = self.solid.has_surface;
+            self.blend = @as(Blend, undefined);
+            const blend = &self.blend.?;
+            blend.init(model.gpa, self.jobs, &model.file, model.band(), self.solid.what, self.op.?, radius, if (model.hasChannel(.active)) .all else if (has_paint) .surface else .nothing) catch |err| {
+                self.blend = null;
+                return err;
+            };
+            try blend.find();
+            // The regions with a seam come first, in the order of
+            // `blend.regions`, so that the numbers that `blend.make` takes and
+            // returns count for both lists. Some regions aren't in `self.regions`
+            // yet, as a seam can be further out than the bands of both solids.
+            var all = try blend.regions.clone(model.gpa);
+            for (self.regions.keys()) |region| all.put(model.gpa, region, {}) catch |err| {
+                all.deinit(model.gpa);
+                return err;
+            };
+            self.regions.deinit(model.gpa);
+            self.regions = all;
+            const seams = blend.regions.count();
+            var first: usize = 0;
+            while (first < seams) {
+                const end = try blend.make(first);
+                try self.reshape(&self.solid, self.regions.keys()[first..end]);
+                first = end;
+            }
+            try self.reshape(&self.solid, self.regions.keys()[seams..]);
         }
 
         fn reshapeAs(self: *Join, comptime f: Format, solid: *const Solid, regions: []const [3]i32) solids.Error!void {
@@ -2066,18 +2559,173 @@ pub const Model = struct {
             }
         }
 
+        /// Finds the surface voxels of the leaves that have new values, and gives
+        /// them their data.
+        fn resurface(self: *Join) solids.Error!void {
+            switch (self.model.format()) {
+                _ => unreachable,
+                inline else => |f| try self.model.resurface(f, .{ .kind = .add, .color = self.new_color }, &.{}, self),
+            }
+        }
+
         /// Puts it in the tree.
         pub fn finish(self: *Join) solids.Error!void {
             const model = self.model;
-            switch (model.format()) {
-                _ => unreachable,
-                inline else => |f| try model.resurface(f, .{ .kind = .add, .color = self.new_color }, &.{}, if (self.solid.what.source() != null) &self.solid else null),
-            }
+            try self.resurface();
             try model.commit(true);
+            // If the edit changed nothing, there is no step.
+            if (model.in_stroke) model.steps.items[model.done - 1].combined = self.combined;
             model.edit.clear();
             model.endStroke();
         }
     };
+
+    /// The leaves that `reblend` works out again, and the tree that it
+    /// exchanges with that of the model to do so.
+    const Subset = struct {
+        /// The leaves of each region, by its first voxel.
+        regions: std.AutoArrayHashMapUnmanaged([3]i32, LowerMask) = .empty,
+        /// The tree from before the last step. `reblend` exchanges it with that
+        /// of the model while it works out the edit. Then this is the tree from
+        /// after the step.
+        tree: Tree,
+
+        fn deinit(self: *Subset, gpa: Allocator) void {
+            self.regions.deinit(gpa);
+            self.tree.deinit(gpa);
+        }
+
+        fn has(self: *const Subset, region: [3]i32, slot: u32) bool {
+            const leaves = self.regions.getPtr(region) orelse return false;
+            return leaves.isSet(slot);
+        }
+    };
+
+    /// The lower nodes, leaves, and bounds of a model before or after a step. The
+    /// upper nodes are the same in both, and the data of the voxels stays in the
+    /// model.
+    const Tree = struct {
+        lowers: std.ArrayList(Lower) = .empty,
+        leaves: std.ArrayList(Leaf) = .empty,
+        bounds: picovdb.Box,
+
+        fn deinit(self: *Tree, gpa: Allocator) void {
+            self.lowers.deinit(gpa);
+            self.leaves.deinit(gpa);
+        }
+
+        /// Exchanges this tree with that of the model.
+        fn swap(self: *Tree, model: *Model) void {
+            std.mem.swap(std.ArrayList(Lower), &self.lowers, &model.file.lowers);
+            std.mem.swap(std.ArrayList(Leaf), &self.leaves, &model.file.leaves);
+            std.mem.swap([3]i32, &self.bounds.min, &model.grid().bounds_min);
+            std.mem.swap([3]i32, &self.bounds.max, &model.grid().bounds_max);
+        }
+    };
+
+    /// Returns a copy of the tree as it was before the last step.
+    fn treeBefore(self: *Model) Error!Tree {
+        const gpa = self.gpa;
+        const step = &self.steps.items[self.done - 1];
+        const lowers = self.file.lowers.items[0..self.lower_count];
+        var tree: Tree = .{ .bounds = step.bounds };
+        errdefer tree.deinit(gpa);
+        try tree.lowers.appendSlice(gpa, lowers);
+        var count: usize = 0;
+        for (tree.lowers.items) |*lower| {
+            if (step.regions.getPtr(self.originOf(lower))) |kept| {
+                lower.words = kept.words;
+                _ = countSlots(&lower.words);
+            }
+            count += childCount(lower);
+        }
+        try tree.leaves.ensureTotalCapacityPrecise(gpa, count);
+        try self.edit.list.ensureTotalCapacity(gpa, LowerMask.bit_length);
+        for (tree.lowers.items, lowers, 0..) |*lower, *now, i| {
+            const leaves = if (step.regions.getPtr(self.originOf(now))) |kept| leaves: {
+                self.listLeaves(@intCast(i), &lower.words, &kept.changed, kept);
+                break :leaves self.edit.list.items;
+            } else self.file.leaves.items[now.leaf_base..][0..childCount(now)];
+            lower.leaf_base = @intCast(tree.leaves.items.len);
+            tree.leaves.appendSliceAssumeCapacity(leaves);
+        }
+        return tree;
+    }
+
+    /// Makes the edit undo what the last step did to the leaves of `subset` that
+    /// the edit itself doesn't change. The model has to have the tree from before
+    /// the step.
+    fn restore(self: *Model, subset: *const Subset) Error!void {
+        const step = &self.steps.items[self.done - 1];
+        for (subset.regions.keys(), subset.regions.values()) |origin, *leaves| {
+            const kept = step.regions.getPtr(origin) orelse continue;
+            const index = try self.editRegion(origin);
+            const region = &self.edit.regions.values()[index];
+            var slots = leaves.intersectWith(kept.changed).differenceWith(region.changed).differenceWith(region.write).iterator(.{});
+            while (slots.next()) |slot| {
+                region.cells[slot] = switch (self.leafIn(region.old, @intCast(slot))) {
+                    .outside => .outside,
+                    .inside => .inside,
+                    .child => |leaf| new: {
+                        try self.edit.leaves.append(self.gpa, .{ .planes = undefined, .old = leaf, .record = self.file.leaves.items[leaf] });
+                        break :new .of(self.edit.leaves.items.len - 1);
+                    },
+                };
+                region.back.set(slot);
+            }
+        }
+    }
+
+    /// Returns whether the last step and the edit together change the model.
+    fn changesAnything(self: *const Model, subset: *const Subset) bool {
+        for (self.edit.regions.values()) |*region| {
+            if (region.changed.findFirstSet() != null or region.write.findFirstSet() != null) return true;
+        }
+        const step = &self.steps.items[self.done - 1];
+        for (step.regions.keys(), step.regions.values()) |origin, *kept| {
+            const lower = &self.file.lowers.items[self.regionAt(origin).node().?];
+            var slots = kept.changed.iterator(.{});
+            while (slots.next()) |slot| {
+                if (subset.has(origin, @intCast(slot))) continue;
+                switch (kept.find(@intCast(slot)).?) {
+                    .outside => if (slotIn(&lower.words, 0, @intCast(slot)) != .outside) return true,
+                    .inside => if (slotIn(&lower.words, 0, @intCast(slot)) != .inside) return true,
+                    .child => |before| {
+                        const now = self.leafOf(lower, @intCast(slot)) orelse return true;
+                        // Leaves with the same base have the same data, as no
+                        // other leaf gets what a step keeps. A base without data
+                        // says nothing, so compare the words too.
+                        if (now.value_base != before.value_base or now.surface_base != before.surface_base or !std.meta.eql(now.words, before.words)) return true;
+                    },
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Puts the edit in the tree as a part of the last step, and drops the steps
+    /// that were undone.
+    fn commitAgain(self: *Model) Error!void {
+        for (self.edit.regions.values()) |*region| region.write.setUnion(region.back);
+        // Open the last step again. Its size is measured again when it ends.
+        self.kept -= self.steps.items[self.done - 1].size;
+        self.in_stroke = true;
+        errdefer self.endStep();
+        try self.commit(true);
+        while (self.steps.items.len > self.done) self.forget(self.steps.items.len - 1);
+        const step = &self.steps.items[self.done - 1];
+        // `commit` only makes the bounds larger. They can get smaller here, as
+        // the edit can take away what was furthest out.
+        var bounds: picovdb.Box = if (step.bounds.min[0] <= step.bounds.max[0]) step.bounds else .empty;
+        for (step.regions.keys(), step.regions.values()) |origin, *kept| {
+            const lower = &self.file.lowers.items[self.regionAt(origin).node().?];
+            var slots = kept.changed.iterator(.{});
+            while (slots.next()) |slot| {
+                if (self.leafOf(lower, @intCast(slot))) |leaf| bounds.addLeaf(picovdb.slotOrigin(origin, @intCast(slot), 3, 4), leaf);
+            }
+        }
+        self.setBounds(if (bounds.min[0] <= bounds.max[0]) bounds else step.bounds);
+    }
 
     /// Joins regions of the model with another solid.
     fn Reshaped(comptime f: Format) type {
@@ -2114,6 +2762,13 @@ pub const Model = struct {
                     }
                     var next: usize = 0;
                     for (self.leaves.items) |*leaf| {
+                        if (leaf.result.is == .same) {
+                            // The leaf keeps its values, but it can get new surface
+                            // voxels. The seam says where those get their data from.
+                            const cell = try model.cellAt(f, .init(model.grid()), try model.editRegion(origin), leaf.slot);
+                            model.edit.leaves.items[cell.leaf().?].seam = leaf.result.new.seam;
+                            continue;
+                        }
                         const count = leaf.result.count;
                         try model.setLeaf(f, origin, leaf.slot, &leaf.result, self.values.items[next..][0..count]);
                         next += count;
@@ -2141,8 +2796,11 @@ pub const Model = struct {
                 const wanted = self.join.wantedIn(origin);
                 try self.solid.fill(gpa, lane, origin, &wanted);
 
-                const outside = wanted.differenceWith(lane.inside).differenceWith(lane.near);
-                for ([_]*const LowerMask{ &outside, &lane.inside }, 0..) |there, side| {
+                // Leaves on a seam get values, even far from the other solid.
+                const seams: LowerMask = if (self.join.blend) |*blend| blend.leavesIn(origin) else .empty;
+                const outside = wanted.differenceWith(lane.inside).differenceWith(lane.near).differenceWith(seams);
+                const inside = lane.inside.differenceWith(seams);
+                for ([_]*const LowerMask{ &outside, &inside }, 0..) |there, side| {
                     const is_inside = side == 1;
                     const to: Side = if (self.join.op) |op| op.sideOf(is_inside) orelse continue else if (is_inside) .inside else .outside;
                     const slots = if (to == .inside) &part.inside else &part.outside;
@@ -2152,10 +2810,13 @@ pub const Model = struct {
                     var each = there.iterator(.{});
                     while (each.next()) |slot| if (model.leafIn(old, @intCast(slot)) == to) slots.unset(slot);
                 }
-                var near = lane.near.iterator(.{});
+                const mixed = lane.near.unionWith(seams);
+                var near = mixed.iterator(.{});
                 while (near.next()) |slot| {
-                    const block = lane.area.blockAt(picovdb.slotOrigin(origin, @intCast(slot), 3, 4));
-                    const values = &lane.area.values.items[block];
+                    const leaf = picovdb.slotOrigin(origin, @intCast(slot), 3, 4);
+                    const is_near = lane.near.isSet(slot);
+                    const block = if (is_near) lane.area.blockAt(leaf) else undefined;
+                    const values: *const Block = if (is_near) &lane.area.values.items[block] else if (lane.inside.isSet(slot)) &@splat(-self.solid.limit) else &@splat(self.solid.limit);
                     const old_leaf = model.leafIn(old, @intCast(slot));
                     var before: Block = undefined;
                     var after: Block = undefined;
@@ -2163,14 +2824,18 @@ pub const Model = struct {
                     if (self.join.op) |op| {
                         for (0..64) |row| after[row * 8 ..][0..8].* = op.apply(before[row * 8 ..][0..8].*, values[row * 8 ..][0..8].*);
                     } else after = values.*;
+                    if (seams.isSet(slot)) self.join.blend.?.apply(leaf, &after);
                     var stored: [512]Stored(f) = undefined;
                     var result = packLeaf(f, self.codec, old_leaf, &before, &after, false, &stored);
+                    if (seams.isSet(slot)) result.new.seam = self.join.blend.?.numberOf(leaf);
                     switch (result.is) {
-                        .same => {},
+                        // The leaf can still get surface voxels, as the cells of
+                        // its last voxels end in other leaves.
+                        .same => if (result.new.seam != NONE and result.new.old != null) try part.leaves.append(gpa, .{ .slot = @intCast(slot), .result = result }),
                         .outside => part.outside.set(slot),
                         .inside => part.inside.set(slot),
                         .mixed => {
-                            if (self.solid.has_surface) result.new.crossed = @import("regions.zig").surfaceOf(&lane.area, lane.planes.items, block);
+                            if (!seams.isSet(slot) and self.solid.has_surface) result.new.crossed = @import("regions.zig").surfaceOf(&lane.area, lane.planes.items, block);
                             try part.leaves.append(gpa, .{ .slot = @intCast(slot), .result = result });
                             try part.values.appendSlice(gpa, stored[0..result.count]);
                         },
@@ -2440,6 +3105,8 @@ pub const Model = struct {
         is_shape: bool = false,
         /// If it is of the same stroke as the one before it, and goes with it.
         goes_on: bool,
+        /// What `combine` did, for `reblend`. Null for all other steps.
+        combined: ?Combined = null,
         /// Bytes that only the step needs, once it has ended.
         size: usize = 0,
 
@@ -2448,6 +3115,29 @@ pub const Model = struct {
             self.regions.deinit(gpa);
         }
     };
+
+    /// The arguments of a `combine`. `other` is the extent of the other model.
+    const Combined = struct { placement: Placement, op: Op, blend: f32, other: Extent };
+
+    /// The box around the voxels of a model, and how many leaves and surface
+    /// voxels it has. `reblend` compares it to check that it gets the same model
+    /// as `combine` did. Two models can have the same extent, and paint makes no
+    /// difference to it.
+    const Extent = struct { bounds: picovdb.Box, leaves: usize = 0, surface: usize = 0 };
+
+    /// Measures the extent of the model.
+    fn extent(self: *const Model) Extent {
+        const own = &self.file.grids.items[0];
+        var found: Extent = .{ .bounds = .{ .min = own.bounds_min, .max = own.bounds_max } };
+        for (self.file.lowers.items[0..self.lower_count]) |*lower| {
+            const leaves = self.file.leaves.items[lower.leaf_base..][0..childCount(lower)];
+            found.leaves += leaves.len;
+            for (leaves) |*leaf| for (codecs.surfaceOf(leaf)) |plane| {
+                found.surface += @popCount(plane);
+            };
+        }
+        return found;
+    }
 
     /// What a region doesn't have now: the slots that a step changed as they
     /// were before it, or as they were after it once the step is undone.
@@ -2650,6 +3340,8 @@ fn SlotOf(comptime Child: type) type {
 const Slot = SlotOf(u32);
 const Side = std.meta.Tag(Slot);
 const Solid = solids.Solid;
+const Blend = blends.Blend;
+const Seam = blends.Seam;
 
 fn slotIn(words: []const picovdb.MaskWord, base: u32, slot: u32) Slot {
     const word = words[slot >> 5];
@@ -2695,38 +3387,93 @@ fn countSlots(words: []picovdb.MaskWord) u32 {
     return children;
 }
 
-/// The neighbor that a voxel gets its data from as the surface moves to it: the
-/// one most along the slope, so that paint doesn't creep along the surface.
-fn nearestSource(accessor: *picovdb.Accessor, ijk: [3]i32, on: picovdb.Voxels) u32 {
-    var slope: [3]f32 = undefined;
-    for (&slope, 0..) |*to, axis| {
-        var at = ijk;
-        at[axis] += 1;
-        const above = accessor.getValue(at);
-        at[axis] -= 2;
-        to.* = above - accessor.getValue(at);
-    }
-    const steepness = slope[0] * slope[0] + slope[1] * slope[1] + slope[2] * slope[2];
-    var source: u32 = NONE;
-    var least = std.math.inf(f32);
-    for (0..27) |n| {
-        const at = picovdb.slotOrigin(.{ ijk[0] - 1, ijk[1] - 1, ijk[2] - 1 }, @intCast(n / 9 * 16 + n / 3 % 3 * 4 + n % 3), 0, 2);
-        const own = solids.dataAt(accessor, at, on) orelse continue;
-        var length: f32 = 0;
-        var along: f32 = 0;
-        for (at, ijk, slope) |v, from, rise| {
-            const away: f32 = @floatFromInt(v - from);
-            length += away * away;
-            along += away * rise;
+/// Which voxels of a leaf and of the leaves around it had data before the edit.
+const DataMask = struct {
+    /// The first voxel of the leaf.
+    origin: [3]i32,
+    /// The kind of data: that of surface voxels or that of active voxels.
+    on: picovdb.Voxels,
+    /// The masks of 24 voxels on each axis, starting 8 below `origin`.
+    /// `rows[x][y]` has a bit for each z.
+    rows: [24][24]u32,
+
+    /// Reads the masks from the tree, which has nothing of the edit yet.
+    fn init(accessor: *picovdb.Accessor, origin: [3]i32, on: picovdb.Voxels) DataMask {
+        var self: DataMask = .{ .origin = origin, .on = on, .rows = @splat(@splat(0)) };
+        var leaves: Walk = .init(@splat(0), @splat(16), null, 0, 8);
+        while (leaves.next()) |at| {
+            _ = accessor.get(.{ origin[0] + at[0] - 8, origin[1] + at[1] - 8, origin[2] + at[2] - 8 });
+            if (accessor.leaf == NONE) continue;
+            const leaf = &accessor.file.leaves.items[accessor.leaf];
+            const planes = if (on == .surface) surfaceOf(leaf) else storedOf(leaf);
+            for (planes, self.rows[@intCast(at[0])..][0..8]) |plane, *rows| {
+                for (rows[@intCast(at[1])..][0..8], 0..) |*row, y| row.* |= @as(u32, @as(u8, @truncate(plane >> @intCast(y * 8)))) << @intCast(at[2]);
+            }
         }
-        // Squared, how far it is off the slope. Of two on it the nearer one counts.
-        const off = length * (1.01 * steepness + 0.01) - along * along;
-        if (off < least) {
-            least = off;
-            source = own;
-        }
+        return self;
     }
-    return source;
+
+    /// Returns the index of the data that a voxel of the leaf gets when the
+    /// surface moves to it. `voxel` is its number in the leaf. The data comes
+    /// from a neighbor that had some. Of several, it is the one closest to the
+    /// line along the slope of the distances, so that paint doesn't move sideways
+    /// on the surface. If no neighbor had data, this looks further, up to
+    /// FURTHEST_SOURCE. Returns NONE if it finds nothing.
+    fn nearestSource(self: *const DataMask, accessor: *picovdb.Accessor, voxel: u32) u32 {
+        const ijk = picovdb.slotOrigin(self.origin, voxel, 0, 3);
+        var slope: [3]f32 = undefined;
+        for (&slope, 0..) |*to, axis| {
+            var at = ijk;
+            at[axis] += 1;
+            const above = accessor.getValue(at);
+            at[axis] -= 2;
+            to.* = above - accessor.getValue(at);
+        }
+        const steepness = slope[0] * slope[0] + slope[1] * slope[1] + slope[2] * slope[2];
+        const middle = picovdb.slotOrigin(@splat(8), voxel, 0, 3);
+        var source: ?[3]i32 = null;
+        var least = std.math.inf(f32);
+        for (1..FURTHEST_SOURCE + 1) |reach| {
+            const r: i32 = @intCast(reach);
+            const near = (@as(u32, 2) << @intCast(2 * reach)) - 1;
+            var x = -r;
+            while (x <= r) : (x += 1) {
+                var y = -r;
+                while (y <= r) : (y += 1) {
+                    var bits = self.rows[@intCast(middle[0] + x)][@intCast(middle[1] + y)] >> @intCast(middle[2] - r) & near;
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const away = [3]i32{ x, y, @as(i32, @ctz(bits)) - r };
+                        var length: f32 = 0;
+                        var along: f32 = 0;
+                        for (away, slope) |v, rise| {
+                            const far: f32 = @floatFromInt(v);
+                            length += far * far;
+                            along += far * rise;
+                        }
+                        // The square of the distance from the line along the slope,
+                        // times `steepness`. The small numbers let the nearer of two
+                        // voxels on the line win.
+                        const off = length * (1.01 * steepness + 0.01) - along * along;
+                        if (off < least) {
+                            least = off;
+                            source = away;
+                        }
+                    }
+                }
+            }
+            if (source) |away| return solids.dataAt(accessor, .{ ijk[0] + away[0], ijk[1] + away[1], ijk[2] + away[2] }, self.on).?;
+        }
+        return NONE;
+    }
+};
+
+/// How far from a voxel `nearestSource` looks for data, in voxels on each axis.
+/// It can't be more than 8, as `DataMask` only has a leaf and those next to it.
+/// If one edit of a smooth, clay, or flatten brush moves the surface further,
+/// paint gets lost.
+const FURTHEST_SOURCE = 8;
+comptime {
+    std.debug.assert(clay.FURTHEST_IN_PART <= FURTHEST_SOURCE);
 }
 
 /// Where each voxel of `now` had its data: from `base` on for those of `was`
@@ -2743,6 +3490,40 @@ fn findSources(out: *[512]u32, now: *const [8]u64, was: *const [8]u64, new: *con
         }
         before += @popCount(old);
     }
+}
+
+/// Returns the least and the greatest x, y, and z of the voxels in `planes`, the
+/// mask of a leaf.
+fn boxOf(planes: *const [8]u64) [2][3]usize {
+    // A bit for each x, y, and z that has a voxel.
+    var on: [3]u8 = @splat(0);
+    var all: u64 = 0;
+    for (planes, 0..) |plane, x| {
+        on[0] |= @as(u8, @intFromBool(plane != 0)) << @intCast(x);
+        all |= plane;
+    }
+    for (0..8) |y| {
+        const row: u8 = @truncate(all >> @intCast(y * 8));
+        on[1] |= @as(u8, @intFromBool(row != 0)) << @intCast(y);
+        on[2] |= row;
+    }
+    var box: [2][3]usize = undefined;
+    for (&box[0], &box[1], on) |*first, *last, bits| {
+        first.* = @ctz(bits);
+        last.* = 7 - @as(usize, @min(@clz(bits), 7));
+    }
+    return box;
+}
+
+/// Returns whether leaf number `n` around another one (see `Area.nextTo`) can have
+/// voxels within `reach` voxels of a box in that other leaf.
+fn isNextTo(box: [2][3]usize, n: usize, reach: usize) bool {
+    for (box[0], box[1], [3]usize{ n / 9, n / 3 % 3, n % 3 }) |first, last, side| switch (side) {
+        0 => if (first >= reach) return false,
+        2 => if (last + reach < 8) return false,
+        else => {},
+    };
+    return true;
 }
 
 fn pointOf(ijk: [3]i32) [3]@Vector(1, f32) {
@@ -2806,14 +3587,20 @@ const Slow = struct {
     /// The corner of eight regions of one upper node.
     const REGIONS = [3]i32{ 256, 384, -128 };
 
-    /// The path of a move brush, and the box before it.
+    /// What a move, clay, or flatten brush keeps from one call of a stroke to the
+    /// next. `before` and `middle` are the box as it was before `path`.
     const Way = struct {
         path: move.Path = .{},
+        /// The dabs of the last call, as `move.Path.add` joins them.
+        swept: std.ArrayList(Dab) = .empty,
         before: []Voxel = &.{},
         middle: [3]i32 = undefined,
+        /// How far a clay or flatten brush has got on each side, as in `Model`.
+        tip_ends: [2]?clay.End = @splat(null),
 
         fn deinit(self: *Way) void {
             self.path.deinit(testing.allocator);
+            self.swept.deinit(testing.allocator);
             testing.allocator.free(self.before);
         }
 
@@ -2913,17 +3700,12 @@ const Slow = struct {
             for (&unit, direction) |*to, v| to.* = v / ray.lengthOf(.{ direction[0], direction[1], direction[2] });
             var expected: f64 = std.math.inf(f64);
             for (cells.items) |n| {
-                const voxel = self.position(n);
-                var first: f64 = 0;
-                var last: f64 = @min(furthest, expected);
-                for (voxel, origin, unit) |v, from, along| {
-                    const low = @as(f64, @floatFromInt(v)) - from;
-                    if (along != 0) {
-                        first = @max(first, @min(low / along, (low + 1) / along));
-                        last = @min(last, @max(low / along, (low + 1) / along));
-                    } else if (low > 0 or low <= -1) last = -1;
-                }
-                if (first > last) continue;
+                const first, const in_cell = self.cellSpan(n, origin, unit);
+                const last = @min(in_cell, furthest, expected);
+                // A ray from inside the solid may only touch an edge of a cell. Then
+                // rounding decides if the model finds a hit there, and both results
+                // are right.
+                if (last - first < 1e-9) continue;
                 for (0..33) |i| {
                     const t = first + (last - first) * @as(f64, @floatFromInt(i)) / 32;
                     if (self.distanceAt(n, origin, unit, t) >= 0) continue;
@@ -2946,10 +3728,24 @@ const Slow = struct {
             const value = self.distanceAt(n, origin, unit, hit.distance);
             // Behind the surface it is where the ray comes into the cell.
             if (value < -1e-3) {
-                try testing.expectApproxEqAbs(expected, hit.distance, 1e-3);
+                try testing.expectApproxEqAbs(self.cellSpan(n, origin, unit)[0], hit.distance, 1e-3);
             } else try testing.expect(value < 1e-3);
             try testing.expectApproxEqAbs(1, ray.lengthOf(.{ hit.normal[0], hit.normal[1], hit.normal[2] }), 1e-5);
         }
+    }
+
+    /// Returns how far along a ray the cell of a voxel starts and ends. If the ray
+    /// misses the cell, the end is less than the start.
+    fn cellSpan(self: Slow, n: usize, origin: [3]f32, direction: [3]f64) [2]f64 {
+        var ends = [2]f64{ 0, std.math.inf(f64) };
+        for (self.position(n), origin, direction) |v, from, along| {
+            const low = @as(f64, @floatFromInt(v)) - from;
+            if (along != 0) {
+                ends[0] = @max(ends[0], @min(low / along, (low + 1) / along));
+                ends[1] = @min(ends[1], @max(low / along, (low + 1) / along));
+            } else if (low > 0 or low <= -1) ends[1] = -1;
+        }
+        return ends;
     }
 
     /// The distance at a point of a ray, between the voxels of a cell.
@@ -2973,27 +3769,56 @@ const Slow = struct {
         return ijk;
     }
 
+    /// Applies a brush to the voxels, as `Model.stroke` does to a model. `fill` is
+    /// the fill of the `rough` channel, as for `Model.channel`.
     fn stroke(self: Slow, grid: *const picovdb.Grid, brush: Brush, dabs: []const Dab, fill: [2]u8) !void {
+        var once: Way = .{};
+        defer once.deinit();
+        const way = self.way orelse &once;
+        var facing: [2]?[3]f32 = @splat(null);
+        var parts = switch (brush.kind) {
+            inline .clay, .flatten => |kind| TipBrush(kind).partsOf(dabs, brush.sides(), brush.curveOf(), brush.strength, grid.outside, way.tip_ends),
+            else => {
+                // The other dab of the pair takes the place of one with a radius
+                // of 0, as in `Edit.withBothSides`.
+                var both: [3]Dab = undefined;
+                for (dabs, both[0..dabs.len], 0..) |dab, *to, i| to.* = if (dab.radius > 0) dab else dabs[i ^ 1];
+                return self.strokeWith(grid, brush, both[0..dabs.len], fill, null);
+            },
+        };
+        while (parts.next()) |*part| try self.strokeWith(grid, brush, part.places(), fill, .{ .part = part, .facing = &facing });
+        way.tip_ends = parts.last;
+    }
+
+    /// A part of a clay or flatten brush. `facing` is as for `clay.planesOf`.
+    const Tipping = struct { part: *const clay.Part, facing: *[2]?[3]f32 };
+
+    /// Does the work of `stroke`. For a clay or flatten brush it does one part, and
+    /// `tipping` says which.
+    fn strokeWith(self: Slow, grid: *const picovdb.Grid, brush: Brush, dabs: []const Dab, fill: [2]u8, tipping: ?Tipping) !void {
         const before = try testing.allocator.dupe(Voxel, self.voxels);
         defer testing.allocator.free(before);
         const smoothed = try testing.allocator.alloc(f32, self.voxels.len);
         defer testing.allocator.free(smoothed);
         if (brush.kind == .smooth) try self.smoothInto(grid, brush.strength, dabs, smoothed);
+        switch (brush.kind) {
+            inline .clay, .flatten => |kind| try self.tipsInto(TipBrush(kind), grid, tipping.?, smoothed),
+            else => {},
+        }
         if (brush.kind == .move) {
-            if (!try self.moveInto(grid, brush.strength, dabs, smoothed)) return;
+            if (!try self.moveInto(grid, &brush, dabs, smoothed)) return;
         } else if (self.way) |way| way.path.clear();
         if (brush.kind != .paint) {
             for (self.voxels, 0..) |*voxel, n| {
-                const d = nearest(1, dabs, pointOf(self.position(n)))[0];
                 const after = std.math.clamp(switch (brush.kind) {
-                    .add => @min(voxel.value, d),
-                    .carve => @max(voxel.value, -d),
-                    .smooth, .move => smoothed[n],
+                    .add => @min(voxel.value, nearest(1, dabs, pointOf(self.position(n)))[0]),
+                    .carve => @max(voxel.value, -nearest(1, dabs, pointOf(self.position(n)))[0]),
+                    .smooth, .move, .clay, .flatten => smoothed[n],
                     .paint => unreachable,
                 }, grid.inside, grid.outside);
                 setValue(voxel, grid, after);
                 if (voxel.stored and brush.keepsPaint()) {
-                    if (self.movedFrom(brush, dabs, n, .active)) |from| {
+                    if (self.movedFrom(brush, n, .active)) |from| {
                         voxel.heat = self.way.?.before[from].heat;
                     } else if (!before[n].stored) {
                         if (nextTo(before, n, .active)) |from| voxel.heat = before[from].heat;
@@ -3003,7 +3828,7 @@ const Slow = struct {
             for (self.voxels, before, 0..) |*voxel, *was, n| {
                 if (!isAtEnd(n)) voxel.surface = voxel.stored and self.isCrossed(n);
                 if (brush.keepsPaint()) {
-                    if (if (voxel.surface) self.movedFrom(brush, dabs, n, .surface) else null) |from| {
+                    if (if (voxel.surface) self.movedFrom(brush, n, .surface) else null) |from| {
                         voxel.color = self.way.?.before[from].color;
                         voxel.rough = self.way.?.before[from].rough;
                     } else if (voxel.surface and !was.surface) {
@@ -3183,22 +4008,39 @@ const Slow = struct {
                 };
             }
         }
+        var buffer: [8]melt.FacingDab = undefined;
+        const facing = buffer[0..dabs.len];
+        for (facing, dabs) |*to, *dab| to.* = .of(dab, Surface{ .slow = self, .values = values, .grid = grid });
+        var patches: Patches = try .init(self, facing, dabs[0].to, values);
+        defer patches.deinit();
         @memcpy(out, values);
         for (values, out, rest, 0..) |value, *to, *left, n| {
             if (from_band[n] == 255 or isAtEnd(n)) continue;
-            const weight = smooth.weights(1, dabs, strength, pointOf(self.position(n)));
+            const at = pointOf(self.position(n));
             var by_x: [3]f32 = undefined;
             for (&by_x, 0..) |*sum_y, x| {
                 var by_y: [3]f32 = undefined;
                 for (&by_y, 0..) |*sum, y| {
-                    const at = n + x * AWAY[0] + y * AWAY[1] - AWAY[0] - AWAY[1];
-                    sum.* = values[at - 1] + values[at] + values[at] + values[at + 1];
+                    const m = n + x * AWAY[0] + y * AWAY[1] - AWAY[0] - AWAY[1];
+                    sum.* = (values[m - 1] + values[m + 1]) + 2 * values[m];
                 }
-                sum_y.* = by_y[0] + by_y[1] + by_y[1] + by_y[2];
+                sum_y.* = (by_y[0] + by_y[2]) + 2 * by_y[1];
             }
-            const mean = (by_x[0] + by_x[1] + by_x[1] + by_x[2]) / 64;
-            to.* = smooth.smoothed(1, @splat(value), @splat(mean), &around(values, n), weight)[0];
-            left.* = smooth.restOf(1, @splat(value), smooth.pull(1, @splat(value), &around(values, n)), weight, grid.outside, grid.inside)[0];
+            const mean = ((by_x[0] + by_x[2]) + 2 * by_x[1]) / 64;
+            var share = smooth.weights(1, facing, strength, at);
+            var mild = share;
+            var shift: @Vector(1, f32) = .{0};
+            if (patches.isWide()) {
+                const normal = clay.normalOf(1, &around(values, n));
+                const all, const own = melt.weights(1, facing, at, &normal);
+                const wide: @Vector(1, f32) = if (value < grid.outside and value > grid.inside) own else .{0};
+                share = all * @as(@Vector(1, f32), @splat(strength));
+                mild = (all - wide / @as(@Vector(1, f32), @splat(2))) * @as(@Vector(1, f32), @splat(strength));
+                shift = try patches.shiftAt(n, wide, strength, &normal, grid);
+            }
+            const after = smooth.smoothed(1, @splat(value), @splat(mean), &around(values, n), mild);
+            to.* = (if (patches.isWide()) smooth.moved(1, @splat(value), after, shift, grid.outside, grid.inside) else after)[0];
+            left.* = smooth.restOf(1, @splat(value), smooth.pull(1, @splat(value), &around(values, n)), share, grid.outside, grid.inside)[0];
         }
         for (0..smooth.PASSES) |_| {
             @memcpy(values, out);
@@ -3208,26 +4050,390 @@ const Slow = struct {
         }
     }
 
-    /// The values that a move brush gives all voxels. Returns false if it goes nowhere.
-    fn moveInto(self: Slow, grid: *const picovdb.Grid, strength: f32, dabs: []const Dab, out: []f32) !bool {
+    /// How many leaves the box has along each axis.
+    const LEAVES = SIDE / 8;
+
+    /// The patches of the surface that a wide smooth brush moves. A patch is a
+    /// connected part of the surface in one leaf. This finds the same as `melt.Melt`,
+    /// but compares each patch with every other one. The box has to start at the first
+    /// voxel of a leaf.
+    const Patches = struct {
+        slow: Slow,
+        dabs: []const melt.FacingDab,
+        /// The places in the sums are measured from here.
+        origin: [3]f32,
+        values: []const f32,
+        /// The patch of each voxel, or NONE.
+        of: []u32,
+        list: std.ArrayList(Patch) = .empty,
+        /// The item at `a * list.items.len + b` says if patches a and b are
+        /// connected. `meet` fills it in.
+        is_near: []bool = &.{},
+
+        /// `means` are the means of the surface around the patch, and `next` is what a
+        /// pass writes.
+        const Patch = struct { leaf: usize, sums: melt.PatchSums = @splat(0), means: melt.PatchSums = undefined, next: melt.PatchSums = undefined, pull: melt.Pull = undefined };
+
+        fn init(slow: Slow, dabs: []const melt.FacingDab, origin: [3]f32, values: []const f32) !Patches {
+            const gpa = testing.allocator;
+            var self: Patches = .{ .slow = slow, .dabs = dabs, .origin = origin, .values = values, .of = try gpa.alloc(u32, values.len) };
+            errdefer self.deinit();
+            @memset(self.of, NONE);
+            if (!self.isWide()) return self;
+            for (0..LEAVES * LEAVES * LEAVES) |leaf| try self.find(leaf);
+            try self.meet();
+            try self.spread();
+            return self;
+        }
+
+        fn deinit(self: *Patches) void {
+            self.list.deinit(testing.allocator);
+            testing.allocator.free(self.is_near);
+            testing.allocator.free(self.of);
+        }
+
+        fn isWide(self: *const Patches) bool {
+            for (self.dabs) |*dab| if (dab.melting > 0) return true;
+            return false;
+        }
+
+        /// Adds the patches of a leaf to the list, with their sums.
+        fn find(self: *Patches, leaf: usize) !void {
+            var sums: [512][8]f32 = undefined;
+            for (&sums, 0..) |*to, voxel| {
+                const n = voxelOf(leaf, voxel);
+                to.* = @splat(0);
+                if (isAtEnd(n)) continue;
+                const own = melt.patchSumsOf(1, self.dabs, self.origin, pointOf(self.slow.position(n)), @splat(self.values[n]), &clay.normalOf(1, &around(self.values, n)));
+                if (own[0][0] > 1e-6) for (to, own) |*sum, v| {
+                    sum.* = v[0];
+                };
+            }
+            for (0..melt.Patches.MOST_PATCHES) |i| {
+                const patch: u32 = @intCast(self.list.items.len);
+                var lanes: [8][8]f32 = @splat(@splat(0));
+                var has_more = true;
+                while (has_more) {
+                    has_more = false;
+                    for (&sums, 0..) |*own, voxel| {
+                        const n = voxelOf(leaf, voxel);
+                        if (own[0] == 0 or self.of[n] != NONE) continue;
+                        // A patch starts with the first voxel that is in no patch
+                        // yet, and takes the voxels next to its own. The last patch
+                        // takes all that are left.
+                        var is_in = patch == self.list.items.len or i == melt.Patches.MOST_PATCHES - 1;
+                        for (AWAY) |away| for ([2]usize{ n - away, n + away }) |next| {
+                            is_in = is_in or (leafOf(next) == leaf and self.of[next] == patch);
+                        };
+                        if (!is_in) continue;
+                        if (patch == self.list.items.len) try self.list.append(testing.allocator, .{ .leaf = leaf });
+                        self.of[n] = patch;
+                        has_more = true;
+                    }
+                }
+                if (patch == self.list.items.len) break;
+                // Adds up the voxels of each z first, and then these eight sums.
+                // Rounding depends on the order, so it has to be that of melt.zig.
+                for (&sums, 0..) |*own, voxel| if (self.of[voxelOf(leaf, voxel)] == patch) for (&lanes, own) |*lane, v| {
+                    lane[voxel % 8] += v;
+                };
+                var all: [8]f32 = @splat(0);
+                for (&all, lanes) |*to, lane| for (lane) |v| {
+                    to.* += v;
+                };
+                self.list.items[patch].sums = all;
+            }
+        }
+
+        /// Finds which patches are connected: those with a chain of patches from one
+        /// to the other in which each touches the next. Along each axis the chain
+        /// goes to another leaf at most once.
+        fn meet(self: *Patches) !void {
+            const gpa = testing.allocator;
+            const count = self.list.items.len;
+            const touches = try gpa.alloc(bool, count * count);
+            defer gpa.free(touches);
+            @memset(touches, false);
+            for (self.of, 0..) |a, n| if (a != NONE) for (AWAY) |away| {
+                const b = self.of[n + away];
+                if (b == NONE) continue;
+                touches[a * count + b] = true;
+                touches[b * count + a] = true;
+            };
+            self.is_near = try gpa.alloc(bool, count * count);
+            for (0..count) |a| for (0..count) |b| {
+                self.is_near[a * count + b] = self.hasChain(touches, a, b);
+            };
+        }
+
+        /// Returns whether a chain as in `meet` leads from one patch to another. Each
+        /// patch of the chain is in a leaf that differs from the leaf of `to` along
+        /// fewer axes than the leaf before.
+        fn hasChain(self: *const Patches, touches: []const bool, from: usize, to: usize) bool {
+            if (from == to) return true;
+            const target = self.list.items[to].leaf;
+            const away = apart(self.list.items[from].leaf, target) orelse return false;
+            for (self.list.items, 0..) |*other, i| {
+                if (!touches[from * self.list.items.len + i]) continue;
+                if ((apart(other.leaf, target) orelse continue) < away and self.hasChain(touches, i, to)) return true;
+            }
+            return false;
+        }
+
+        /// Returns along how many axes two leaves differ, from 0 for the same leaf to
+        /// 3 for leaves that share only a corner. Null if they don't touch.
+        fn apart(a: usize, b: usize) ?usize {
+            var count: usize = 0;
+            for ([3]usize{ LEAVES * LEAVES, LEAVES, 1 }) |step| {
+                const from = a / step % LEAVES;
+                const to = b / step % LEAVES;
+                if (@max(from, to) - @min(from, to) > 1) return null;
+                count += @intFromBool(from != to);
+            }
+            return count;
+        }
+
+        /// Spreads the means from patch to patch in passes, and works out the pull of
+        /// each patch.
+        fn spread(self: *Patches) !void {
+            const gpa = testing.allocator;
+            const patches = self.list.items;
+            const shares = try gpa.alloc(f32, patches.len * patches.len);
+            defer gpa.free(shares);
+            @memset(shares, 0);
+            const passes: melt.SpreadPasses = .of(self.dabs);
+            for (patches) |*patch| patch.means = patch.sums / @as(melt.PatchSums, @splat(patch.sums[0]));
+            for (patches, 0..) |*patch, i| {
+                const own = shares[i * patches.len ..][0..patches.len];
+                var all: f32 = 0;
+                for (0..27) |away| for (patches, own, 0..) |*other, *share, j| {
+                    if (nextLeaf(patch.leaf, away) != other.leaf or !self.is_near[i * patches.len + j]) continue;
+                    var squared: f32 = 0;
+                    for (@as([8]f32, patch.means)[1..4], @as([8]f32, other.means)[1..4]) |a, b| squared += (a - b) * (a - b);
+                    share.* = melt.nearness(squared) * other.sums[0];
+                    all += share.*;
+                };
+                for (own) |*share| share.* *= passes.share / all;
+                own[i] += 1 - passes.share;
+            }
+            for (0..passes.count) |_| {
+                for (patches, 0..) |*patch, i| {
+                    patch.next = @splat(0);
+                    for (0..27) |away| for (patches, 0..) |*other, j| {
+                        if (nextLeaf(patch.leaf, away) != other.leaf or !self.is_near[i * patches.len + j]) continue;
+                        patch.next += other.means * @as(melt.PatchSums, @splat(shares[i * patches.len + j]));
+                    };
+                }
+                for (patches) |*patch| patch.means = patch.next;
+            }
+            for (patches) |*patch| patch.pull = melt.pullOf(patch.sums, patch.means);
+        }
+
+        /// Returns how far a voxel moves out, in voxels. Only the patches of one
+        /// sheet move it: the one that the surface next to the voxel is on. A sheet
+        /// is all patches in a leaf and the 26 around it that are connected to each
+        /// other.
+        fn shiftAt(self: *const Patches, n: usize, weight: @Vector(1, f32), strength: f32, normal: *const [3]@Vector(1, f32), grid: *const picovdb.Grid) !@Vector(1, f32) {
+            if (weight[0] == 0) return .{0};
+            const gpa = testing.allocator;
+            const patches = self.list.items;
+            const leaf = leafOf(n);
+            const at = pointOf(self.slow.position(n));
+            const value: @Vector(1, f32) = @splat(self.values[n]);
+            const foot = melt.footOf(1, @splat(0), inLeaf(n), value, normal);
+            // The sheet of each patch in these leaves, as the number of the first
+            // patch in the sheet.
+            const sheets = try gpa.alloc(?usize, patches.len);
+            defer gpa.free(sheets);
+            for (sheets, patches, 0..) |*sheet, *patch, i| sheet.* = if (apart(leaf, patch.leaf) != null) i else null;
+            var has_more = true;
+            while (has_more) {
+                has_more = false;
+                for (sheets, 0..) |*a, i| for (sheets, 0..) |b, j| {
+                    if (a.* == null or b == null or b.? >= a.*.? or !self.is_near[i * patches.len + j]) continue;
+                    a.* = b;
+                    has_more = true;
+                };
+            }
+            const first = for (sheets) |sheet| {
+                if (sheet) |i| break i;
+            } else return .{0};
+            const is_one = for (sheets) |sheet| {
+                if (sheet) |i| if (i != first) break false;
+            } else true;
+            const wanted = if (is_one) first else wanted: {
+                const there = voxelAt(leaf, melt.nearestTo(1, foot)) orelse return .{0};
+                if (self.of[there] == NONE) return .{0};
+                break :wanted sheets[self.of[there]].?;
+            };
+            // Adds up along x first, then y, then z, as melt.zig does.
+            var by_z: melt.Pull = @splat(0);
+            for (0..3) |z| {
+                var by_y: melt.Pull = @splat(0);
+                for (0..3) |y| {
+                    var by_x: melt.Pull = @splat(0);
+                    for (0..3) |x| {
+                        var pull: melt.Pull = @splat(0);
+                        for (patches, sheets) |*patch, sheet| if (sheet == wanted and patch.leaf == nextLeaf(leaf, (x * 3 + y) * 3 + z)) {
+                            pull += patch.pull;
+                        };
+                        by_x += pull * @as(melt.Pull, @splat(melt.BLEND[x][n / SIDE / SIDE % 8]));
+                    }
+                    by_y += by_x * @as(melt.Pull, @splat(melt.BLEND[y][n / SIDE % 8]));
+                }
+                by_z += by_y * @as(melt.Pull, @splat(melt.BLEND[z][n % 8]));
+            }
+            var pull: [9]@Vector(1, f32) = undefined;
+            for (&pull, @as([12]f32, by_z)[0..9]) |*to, v| to.* = .{v};
+            const shift = melt.shiftOf(1, weight, strength, &pull, self.origin, at, value, normal);
+            if (shift[0] >= 0) return shift;
+            return shift * melt.freeOf(1, thicknessAt(self.values, leaf, foot, normal, grid.outside), grid.inside);
+        }
+    };
+
+    /// Returns how thick the solid is under `foot`, as `melt.Melt.thicknessAt` does.
+    /// `foot` is measured from the first voxel of the leaf.
+    fn thicknessAt(values: []const f32, leaf: usize, foot: [3]@Vector(1, f32), normal: *const [3]@Vector(1, f32), outside: f32) @Vector(1, f32) {
+        const below, const depth = melt.belowOf(1, foot, normal);
+        const under = if (voxelAt(leaf, below)) |there| values[there] else outside;
+        return depth - @as(@Vector(1, f32), @splat(under));
+    }
+
+    /// Returns the index of the voxel at a place that is counted as in
+    /// `melt.nearestTo`, or null if it isn't in the box.
+    fn voxelAt(leaf: usize, at: [3]@Vector(1, u32)) ?usize {
+        var n: usize = 0;
+        for (at) |v| n = n * 3 + v[0] / 8;
+        const near = nextLeaf(leaf, n) orelse return null;
+        return voxelOf(near, (at[0][0] % 8 * 8 + at[1][0] % 8) * 8 + at[2][0] % 8);
+    }
+
+    /// Returns the place of a voxel, measured from the first voxel of its leaf.
+    fn inLeaf(n: usize) [3]@Vector(1, f32) {
+        return pointOf(.{ @intCast(n / SIDE / SIDE % 8), @intCast(n / SIDE % SIDE % 8), @intCast(n % SIDE % 8) });
+    }
+
+    /// Returns the number of the leaf that a voxel is in. The leaves of the box are
+    /// numbered like its voxels: z counts fastest, then y, then x.
+    fn leafOf(n: usize) usize {
+        return (n / SIDE / SIDE / 8 * LEAVES + n / SIDE % SIDE / 8) * LEAVES + n % SIDE / 8;
+    }
+
+    /// Returns the index of the first voxel of a leaf.
+    fn firstOf(leaf: usize) usize {
+        return ((leaf / LEAVES / LEAVES * SIDE + leaf / LEAVES % LEAVES) * SIDE + leaf % LEAVES) * 8;
+    }
+
+    /// Returns the index in the box of the voxel that has the index `voxel` in its
+    /// leaf.
+    fn voxelOf(leaf: usize, voxel: usize) usize {
+        return firstOf(leaf) + (voxel / 64 * SIDE + voxel / 8 % 8) * SIDE + voxel % 8;
+    }
+
+    /// Returns the leaf that is number `away` of those around another one, as
+    /// `Area.nextTo` counts them, or null if it isn't in the box.
+    fn nextLeaf(leaf: usize, away: usize) ?usize {
+        var near: usize = 0;
+        for ([3]usize{ leaf / LEAVES / LEAVES, leaf / LEAVES % LEAVES, leaf % LEAVES }, [3]usize{ away / 9, away / 3 % 3, away % 3 }) |at, step| {
+            if (at + step < 1 or at + step > LEAVES) return null;
+            near = near * LEAVES + at + step - 1;
+        }
+        return near;
+    }
+
+    /// The voxels of the box, for `clay.planesOf` and `melt.FacingDab`. This takes the
+    /// place of `clay.Surface`.
+    const Surface = struct {
+        slow: Slow,
+        values: []const f32,
+        grid: *const picovdb.Grid,
+
+        /// Adds up all voxels of the box. It has no use for the reach, as
+        /// `measure.add` leaves out the voxels that are further away.
+        pub fn total(own: @This(), comptime Total: type, tip: *const clay.Tip, _: f32, measure: anytype) Total {
+            var sums: Total = .{};
+            for (own.values, 0..) |value, n| {
+                // No measure counts voxels that aren't next to the surface.
+                if (@abs(value) >= 1 or isAtEnd(n)) continue;
+                const under: Under = .{ .values = own.values, .n = n, .outside = own.grid.outside, .inside = own.grid.inside };
+                measure.add(1, &sums, tip, pointOf(own.slow.position(n)), @splat(value), &around(own.values, n), under);
+            }
+            return sums;
+        }
+    };
+
+    /// The values around a voxel, for `moved` and `Measure` of flatten.zig. They tell
+    /// the flatten brush how thick the solid is there.
+    const Under = struct {
+        values: []const f32,
+        n: usize,
+        outside: f32,
+        inside: f32,
+
+        pub fn places(self: Under) [3]@Vector(1, f32) {
+            return inLeaf(self.n);
+        }
+
+        pub fn valuesAt(self: Under, at: [3]@Vector(1, u32)) @Vector(1, f32) {
+            return @splat(if (voxelAt(leafOf(self.n), at)) |there| self.values[there] else self.outside);
+        }
+    };
+
+    /// Writes to `out` the values that a part of a clay or flatten brush gives all
+    /// voxels.
+    fn tipsInto(self: Slow, comptime brush: type, grid: *const picovdb.Grid, with: Tipping, out: []f32) !void {
+        const gpa = testing.allocator;
+        const part = with.part;
+        const values = try gpa.alloc(f32, out.len);
+        defer gpa.free(values);
+        const shares = try gpa.alloc(f32, out.len);
+        defer gpa.free(shares);
+        for (out, self.voxels) |*to, voxel| to.* = voxel.value;
+        for (0..part.count) |i| {
+            const tips = part.round(i);
+            @memcpy(values, out);
+            const planes = brush.planesOf(tips, part.sides, with.facing, Surface{ .slow = self, .values = values, .grid = grid });
+            for (values, out, shares, 0..) |value, *to, *share, n| {
+                if (isAtEnd(n)) continue;
+                const under: Under = .{ .values = values, .n = n, .outside = grid.outside, .inside = grid.inside };
+                const next, const own = brush.moved(1, part, tips, planes[0..tips.len], pointOf(self.position(n)), @splat(value), &around(values, n), under, grid.outside, grid.inside);
+                to.* = next[0];
+                share.* = own[0];
+            }
+            for (0..smooth.PASSES) |_| {
+                @memcpy(values, out);
+                for (values, out, shares, 0..) |value, *to, share, n| {
+                    if (share > 0 and !isAtEnd(n)) to.* = clay.step(1, @splat(value), &around(values, n), @splat(share), grid.outside, grid.inside)[0];
+                }
+            }
+        }
+    }
+
+    /// Writes to `out` the values that a move brush gives all voxels. Returns false
+    /// if the brush moves nothing, and then writes nothing.
+    fn moveInto(self: Slow, grid: *const picovdb.Grid, brush: *const Brush, dabs: []const Dab, out: []f32) !bool {
         const gpa = testing.allocator;
         const way = self.way.?;
-        if (way.path.isLong()) way.path.clear();
+        const sides = brush.sides();
+        if (way.path.isOver(sides, brush.curveOf())) way.path.clear();
         if (way.path.legs.items.len == 0) {
+            way.path.curve = brush.curveOf();
             gpa.free(way.before);
             way.before = &.{};
             way.before = try gpa.dupe(Voxel, self.voxels);
             way.middle = self.middle;
         }
+        way.swept.clearRetainingCapacity();
         var length: f32 = 0;
-        for (dabs) |*dab| {
-            try testing.expect(try way.path.add(gpa, dab, strength));
-            length += move.lengthOf(dab);
+        for (0..dabs.len / sides) |i| {
+            const step = dabs[i * sides ..][0..sides];
+            try testing.expect(try way.path.add(gpa, step, brush.strength, &way.swept));
+            length += move.longestOf(step);
         }
-        if (length == 0 or strength == 0) return false;
+        if (length == 0 or brush.strength == 0) return false;
 
-        // Only leaves that are close to one with a surface change.
-        const LEAVES = SIDE / 8;
+        // Only leaves close to one with values can change. A leaf has values if it is
+        // neither all outside nor all inside.
         var has_leaf: [LEAVES][LEAVES][LEAVES][2]bool = @splat(@splat(@splat(@splat(false))));
         for (self.voxels, 0..) |voxel, n| {
             const own = &has_leaf[n / SIDE / SIDE / 8][n / SIDE % SIDE / 8][n % SIDE / 8];
@@ -3242,7 +4448,7 @@ const Slow = struct {
         for (self.voxels, out, shares, 0..) |voxel, *to, *share, n| {
             to.* = voxel.value;
             share.* = 0;
-            if (!self.isUnder(dabs, n)) continue;
+            if (!self.isUnder(way.swept.items, n)) continue;
             var is_close = steps > 2;
             for (&has_leaf, 0..) |*plane, x| for (plane, 0..) |*row, y| for (row, 0..) |own, z| {
                 const away = @max(@abs(@as(i64, @intCast(x)) - @as(i64, @intCast(n / SIDE / SIDE / 8))), @abs(@as(i64, @intCast(y)) - @as(i64, @intCast(n / SIDE % SIDE / 8))), @abs(@as(i64, @intCast(z)) - @as(i64, @intCast(n % SIDE / 8))));
@@ -3267,8 +4473,8 @@ const Slow = struct {
     }
 
     /// The voxel that one under a move brush had its data from before the path.
-    fn movedFrom(self: Slow, brush: Brush, dabs: []const Dab, n: usize, on: picovdb.Voxels) ?usize {
-        if (brush.kind != .move or !self.isUnder(dabs, n)) return null;
+    fn movedFrom(self: Slow, brush: Brush, n: usize, on: picovdb.Voxels) ?usize {
+        if (brush.kind != .move or !self.isUnder(self.way.?.swept.items, n)) return null;
         const at = [3]usize{ n / SIDE / SIDE, n / SIDE % SIDE, n % SIDE };
         var offset: [3]f32 = @splat(0);
         if (on == .surface) {
@@ -3288,32 +4494,50 @@ const Slow = struct {
         return pairs;
     }
 
-    /// The neighbor that new surface has its paint from: of those that have
-    /// some, the one most along the slope.
+    /// Returns the voxel that voxel `n` gets its data from when the surface moves to it,
+    /// by the same rule as `DataMask.nearestSource`. Of the neighbors with data, it is
+    /// the one closest to the line along the slope. If no neighbor has data, this looks
+    /// further, up to `FURTHEST_SOURCE`. Returns null if it finds nothing.
     fn nextTo(voxels: []const Voxel, n: usize, on: picovdb.Voxels) ?usize {
         var slope: [3]f32 = undefined;
         for (&slope, AWAY) |*to, away| to.* = voxels[n + away].value - voxels[n - away].value;
         const steepness = slope[0] * slope[0] + slope[1] * slope[1] + slope[2] * slope[2];
         var best: ?usize = null;
         var least = std.math.inf(f32);
-        var x: f32 = -1;
-        while (x <= 1) : (x += 1) {
-            var y: f32 = -1;
-            while (y <= 1) : (y += 1) {
-                var z: f32 = -1;
-                while (z <= 1) : (z += 1) {
-                    const at: usize = @intCast(@as(i64, @intCast(n)) + @as(i64, @intFromFloat((x * SIDE + y) * SIDE + z)));
-                    if (!(if (on == .surface) voxels[at].surface else voxels[at].stored)) continue;
-                    const along = x * slope[0] + y * slope[1] + z * slope[2];
-                    const off = (x * x + y * y + z * z) * (1.01 * steepness + 0.01) - along * along;
-                    if (off < least) {
-                        least = off;
-                        best = at;
+        for (1..FURTHEST_SOURCE + 1) |reach| {
+            const r: f32 = @floatFromInt(reach);
+            var x = -r;
+            while (x <= r) : (x += 1) {
+                var y = -r;
+                while (y <= r) : (y += 1) {
+                    var z = -r;
+                    while (z <= r) : (z += 1) {
+                        const at = neighborOf(n, .{ x, y, z }) orelse continue;
+                        if (!(if (on == .surface) voxels[at].surface else voxels[at].stored)) continue;
+                        const along = x * slope[0] + y * slope[1] + z * slope[2];
+                        const off = (x * x + y * y + z * z) * (1.01 * steepness + 0.01) - along * along;
+                        if (off < least) {
+                            least = off;
+                            best = at;
+                        }
                     }
                 }
             }
+            if (best != null) break;
         }
         return best;
+    }
+
+    /// Returns the index of the voxel that is `by` away from another one, or null if
+    /// it isn't in the box.
+    fn neighborOf(n: usize, by: [3]f32) ?usize {
+        var to: usize = 0;
+        for ([3]usize{ n / SIDE / SIDE, n / SIDE % SIDE, n % SIDE }, by) |at, v| {
+            const own = @as(f32, @floatFromInt(at)) + v;
+            if (own < 0 or own >= SIDE) return null;
+            to = to * SIDE + @as(usize, @intFromFloat(own));
+        }
+        return to;
     }
 
     fn isCrossed(self: Slow, n: usize) bool {
@@ -3541,9 +4765,11 @@ fn randomDabs(random: std.Random, around: [3]i32, out: *[3]Dab) []Dab {
 }
 
 fn randomBrush(random: std.Random) Brush {
-    const kinds = [_]Brush.Kind{ .add, .add, .carve, .carve, .paint, .smooth, .move, .move, .move };
+    const kinds = [_]Brush.Kind{ .add, .add, .carve, .carve, .paint, .smooth, .move, .move, .move, .clay, .clay, .flatten, .flatten };
     var brush: Brush = .{ .kind = kinds[random.uintLessThan(usize, kinds.len)] };
     if (random.boolean()) brush.strength = random.float(f32);
+    if (brush.kind == .clay and random.boolean()) brush.strength = -brush.strength;
+    if (random.boolean()) brush.curve = .{ random.float(f32), random.float(f32) };
     if (random.boolean()) {
         random.bytes(&brush.color);
         brush.color[3] |= 1;
@@ -3582,7 +4808,11 @@ fn testEdits(format: Format, seed: u64) !void {
     for (0..24) |_| {
         const before = actual;
         const action = random.uintLessThan(u32, 13);
-        if (action < 3) way.path.clear();
+        // Undo, redo, and endStroke all end the stroke.
+        if (action < 3) {
+            way.path.clear();
+            way.tip_ends = @splat(null);
+        }
         switch (action) {
             0 => {
                 const could = try model.undo();
@@ -3609,6 +4839,14 @@ fn testEdits(format: Format, seed: u64) !void {
                 var brush = randomBrush(random);
                 if (states.items.len == 1) brush.kind = .add; // nothing else does anything yet
                 const dabs = randomDabs(random, middle, &dabs_buffer);
+                brush.pairs = dabs.len == 2 and random.boolean();
+                // Some dabs go on from where the last one on their side ended.
+                for (way.tip_ends[0..brush.sides()], dabs[0..brush.sides()]) |last, *dab| if (last) |end| {
+                    var is_inside = random.boolean();
+                    for (end.at, middle) |v, m| is_inside = is_inside and @abs(v - @as(f32, @floatFromInt(m))) <= Slow.SIDE / 2 - 5 - dab.radius;
+                    if (is_inside) dab.from = end.at;
+                };
+                if (brush.pairs and random.uintLessThan(u32, 4) == 0) dabs[random.uintLessThan(usize, 2)].radius = 0;
                 random.bytes(&fill);
                 if (has_channel) _ = try model.channel("rough", .u8, 2, &fill);
                 const next: Slow = .{ .voxels = try gpa.dupe(Slow.Voxel, before.voxels), .middle = middle, .way = &way };
@@ -3687,6 +4925,68 @@ test "edits of f32 values match the same edits one voxel at a time" {
     for (12..16) |seed| try testEdits(.f32, seed);
 }
 
+test "a pair of mirrored dabs keeps a symmetric model symmetric" {
+    const Brushed = struct { kind: Brush.Kind, strength: f32, radius: f32 };
+    var prng: std.Random.DefaultPrng = .init(9);
+    const random = prng.random();
+    var model: Model = try .create(testing.allocator, .u16, 3);
+    defer model.deinit();
+    try model.combineShape(&.sphere(@splat(0), 40), @splat(0), .@"union", 0);
+    for ([_]Brushed{
+        .{ .kind = .clay, .strength = 0.6, .radius = 14 },
+        .{ .kind = .smooth, .strength = 0.7, .radius = 10 },
+        .{ .kind = .move, .strength = 1, .radius = 18 },
+        .{ .kind = .clay, .strength = -0.6, .radius = 9 },
+        .{ .kind = .flatten, .strength = 0.5, .radius = 14 },
+        .{ .kind = .smooth, .strength = 1, .radius = 12 },
+    }) |brushed| for ([_][2]f32{ .{ 25, 28 }, .{ 5, 6 }, .{ -12, 12 }, .{ 0, 0 } }) |x| {
+        var dab: Dab = .{ .from = undefined, .to = .{ x[0], -6, 38 }, .radius = brushed.radius };
+        for (1..9) |i| {
+            dab.from = dab.to;
+            dab.to = .{ x[0] + (x[1] - x[0]) * @as(f32, @floatFromInt(i)) / 8, dab.to[1] + 2 * random.float(f32), dab.to[2] + random.float(f32) - 0.3 };
+            var other = dab;
+            other.from[0] = -dab.from[0];
+            other.to[0] = -dab.to[0];
+            try model.stroke(.{ .kind = brushed.kind, .strength = brushed.strength, .pairs = true }, &.{ dab, other });
+        }
+        model.endStroke();
+        var here: picovdb.Accessor = .init(&model.file, model.grid());
+        var there: picovdb.Accessor = .init(&model.file, model.grid());
+        var count: usize = 0;
+        var at: [3]i32 = undefined;
+        for (0..60) |a| for (0..100) |b| for (0..60) |c| {
+            at = .{ @intCast(a), @as(i32, @intCast(b)) - 50, @as(i32, @intCast(c)) + 10 };
+            const value = here.getValue(at);
+            count += @intFromBool(@abs(value) < 3);
+            try testing.expectEqual(value, there.getValue(.{ -at[0], at[1], at[2] }));
+        };
+        try testing.expect(count > 1000);
+    };
+    // If one dab of a pair has a radius of 0, the brush does the same as with only
+    // the other dab.
+    var once: Model = try model.copy();
+    defer once.deinit();
+    var twice: Model = try model.copy();
+    defer twice.deinit();
+    const none: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 0 };
+    for ([_]Brush.Kind{ .add, .smooth, .move, .clay, .flatten, .carve }) |kind| {
+        const dabs = [_]Dab{ .{ .from = .{ 5, 3, 40 }, .to = .{ 7, 9, 41 }, .radius = 15 }, .{ .from = .{ 7, 9, 41 }, .to = .{ 8, 20, 42 }, .radius = 15 } };
+        try once.stroke(.{ .kind = kind }, &dabs);
+        try twice.stroke(.{ .kind = kind, .pairs = true }, if (kind == .clay) &.{ none, dabs[0], none, dabs[1] } else &.{ dabs[0], none, dabs[1], none });
+        var a: picovdb.Accessor = .init(&once.file, once.grid());
+        var b: picovdb.Accessor = .init(&twice.file, twice.grid());
+        for (0..50) |x| for (0..60) |y| for (0..40) |z| {
+            const at = [3]i32{ @as(i32, @intCast(x)) - 15, @as(i32, @intCast(y)) - 20, @as(i32, @intCast(z)) + 20 };
+            try testing.expectEqual(a.getValue(at), b.getValue(at));
+        };
+    }
+    // A pair needs two dabs, and at least one of them needs a radius above 0.
+    // Without pairs, every dab needs one.
+    const dab: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 5 };
+    for ([_][]const Dab{ &.{dab}, &.{ none, none } }) |dabs| try testing.expectError(error.BadDab, model.stroke(.{ .kind = .clay, .pairs = true }, dabs));
+    try testing.expectError(error.BadDab, model.stroke(.{ .kind = .clay }, &.{ dab, none }));
+}
+
 /// Near the corner of eight upper nodes.
 fn ball(offset: f32, radius: f32) Dab {
     var dab: Dab = .{ .from = undefined, .to = undefined, .radius = radius };
@@ -3708,19 +5008,50 @@ fn fileWithChannels() !picovdb.File {
         try model.stroke(.{ .kind = .add, .color = .{ 1, 2, 3, 255 } }, &.{ball(-4, 9)});
         try model.save(testing.allocator, &file, "");
     }
+    try addChannels(&file);
+    for (file.channels.items) |*own| random.bytes(own.data.items);
+    return file;
+}
+
+/// Adds two channels to a file with one grid: `heat` for the voxels with a value,
+/// and `rough` for those of the surface. Their data is undefined.
+fn addChannels(file: *picovdb.File) !void {
+    const gpa = testing.allocator;
     const last = file.leaves.getLast();
     for ([_]picovdb.Channel{
         .{ .grid = 0, .name = "heat", .on = .active, .format = .f16, .components = 1 },
         .{ .grid = 0, .name = "rough", .on = .surface, .format = .u8, .components = 2 },
     }) |like| {
-        var own = try like.like(gpa, 0, picovdb.VALUES_START / 2);
+        var own = try like.like(gpa, 0, file.leaves.items[0].value_base);
         errdefer own.deinit(gpa);
         const counts = picovdb.countWords(&last.words);
         const count = if (own.on == .active) last.value_base + counts.values - own.first else last.surface_base + counts.children;
-        random.bytes(try own.data.addManyAsSlice(gpa, count * own.size()));
+        _ = try own.data.addManyAsSlice(gpa, count * own.size());
         try file.channels.append(gpa, own);
     }
-    return file;
+}
+
+test "a smooth brush wider than the solid matches the same edit one voxel at a time" {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(5);
+    const random = prng.random();
+    for ([_]Format{ .u16, .f32, .u8 }, [_]f32{ 25, 60, 200 }) |format, widest| {
+        var model: Model = try .create(gpa, format, 3);
+        defer model.deinit();
+        var buffer: [3]Dab = undefined;
+        for ([_]Brush.Kind{ .add, .add, .carve, .clay }) |kind| try model.stroke(.{ .kind = kind }, randomDabs(random, Slow.UPPERS, &buffer));
+        var slow: Slow = try .read(&model, Slow.UPPERS);
+        defer slow.deinit();
+        for (0..3) |i| {
+            // One dab is wide, and the others keep their radius.
+            const dabs = randomDabs(random, Slow.UPPERS, &buffer);
+            dabs[i % dabs.len].radius = widest;
+            const brush: Brush = .{ .kind = .smooth, .strength = 1 - 0.3 * @as(f32, @floatFromInt(i)) };
+            try slow.stroke(model.grid(), brush, dabs, @splat(0));
+            try model.stroke(brush, dabs);
+            try slow.expectModel(&model);
+        }
+    }
 }
 
 test "channels of a file stay with their voxels" {
@@ -3734,7 +5065,7 @@ test "channels of a file stay with their voxels" {
     var way: Slow.Way = .{};
     defer way.deinit();
     slow.way = &way;
-    for ([_]Brush.Kind{ .carve, .add, .move, .move, .paint, .move, .move, .move, .smooth, .move, .carve, .smooth }, [_]f32{ 3, 5, -2, 0, 0, 3, -4, -9, -1, -4, -9, -3 }) |kind, offset| {
+    for ([_]Brush.Kind{ .carve, .add, .move, .move, .paint, .move, .move, .move, .smooth, .move, .carve, .smooth, .clay, .flatten }, [_]f32{ 3, 5, -2, 0, 0, 3, -4, -9, -1, -4, -9, -3, 2, 1 }) |kind, offset| {
         const brush: Brush = .{ .kind = kind, .color = .{ 9, 8, 7, 100 } };
         var dabs = [_]Dab{ball(offset, 7)};
         if (kind == .move) dabs[0].to[1] += 4;
@@ -3819,7 +5150,7 @@ test "edits give the same bytes however many jobs share them" {
         // Across the corner of eight regions.
         var dabs: [3]Dab = undefined;
         for (&dabs) |*dab| {
-            dab.* = ball(0, 6 + 14 * random.float(f32));
+            dab.* = ball(0, 6 + 24 * random.float(f32));
             for (&dab.from, &dab.to) |*from, *to| {
                 from.* += 40 * random.float(f32) - 20;
                 to.* = from.* + 12 * random.float(f32) - 6;
@@ -3842,9 +5173,12 @@ test "an edit that runs out of memory changes nothing" {
     // The first grows every array, and is the first one with paint.
     try testFailures(.{ .kind = .add, .color = .{ 9, 8, 7, 255 } }, ball(1, 14));
     try testFailures(.{ .kind = .smooth }, ball(5, 5));
+    try testFailures(.{ .kind = .smooth }, ball(5, 20));
     var dab = ball(5, 5);
     dab.to[2] += 6;
     try testFailures(.{ .kind = .move }, dab);
+    try testFailures(.{ .kind = .clay }, dab);
+    try testFailures(.{ .kind = .flatten }, dab);
 }
 
 fn testFailures(brush: Brush, dab: Dab) !void {
@@ -4224,6 +5558,50 @@ test "a surface goes across a whole leaf in one call" {
     }
 }
 
+test "a leaf goes from outside to inside, or back, in one call" {
+    for ([_]f32{ 30, -30 }) |way| {
+        var model: Model = try .create(testing.allocator, .u16, 3);
+        defer model.deinit();
+        try model.combineShape(&.box(.{ 0, 0, -40 }, .{ 80, 80, 40 }, 0), @splat(0), .@"union", 0);
+        const leaf = [3]i32{ 0, 0, if (way > 0) 8 else -16 };
+        const before: Slot, const after: Slot = if (way > 0) .{ .outside, .inside } else .{ .inside, .outside };
+        try testing.expectEqual(before, model.leafAt(leaf));
+        try model.stroke(.{ .kind = .move }, &.{.{ .from = .{ 4, 4, 0 }, .to = .{ 4, 4, way }, .radius = 60 }});
+        try testing.expectEqual(after, model.leafAt(leaf));
+    }
+}
+
+test "isNextTo finds the leaves that have voxels near a box" {
+    var prng: std.Random.DefaultPrng = .init(6);
+    const random = prng.random();
+    for (0..200) |i| {
+        var planes: [8]u64 = @splat(0);
+        var least: [3]usize = @splat(7);
+        var most: [3]usize = @splat(0);
+        for (0..1 + i % 3) |_| {
+            const voxel = [3]usize{ random.uintLessThan(usize, 8), random.uintLessThan(usize, 8), random.uintLessThan(usize, 8) };
+            planes[voxel[0]] |= @as(u64, 1) << @intCast(voxel[1] * 8 + voxel[2]);
+            for (&least, &most, voxel) |*low, *high, v| {
+                low.* = @min(low.*, v);
+                high.* = @max(high.*, v);
+            }
+        }
+        const box = boxOf(&planes);
+        try testing.expectEqual([2][3]usize{ least, most }, box);
+        for (0..27) |n| for ([_]usize{ 1, 3, 5 }) |reach| {
+            var is_near = true;
+            const to = Area.nextTo(@splat(0), n);
+            for (to, least, most) |first, low, high| {
+                // The distance along this axis from the box to the nearest voxel of
+                // the other leaf.
+                if (first < 0 and @as(i32, @intCast(low)) - (first + 7) > reach) is_near = false;
+                if (first > 0 and first - @as(i32, @intCast(high)) > reach) is_near = false;
+            }
+            try testing.expectEqual(is_near, isNextTo(box, n, reach));
+        };
+    }
+}
+
 test "smoothing takes the surface into a region that was inside all through" {
     const gpa = testing.allocator;
     var file: picovdb.File = .{};
@@ -4248,7 +5626,7 @@ test "smoothing takes the surface into a region that was inside all through" {
     defer model.deinit();
     try testing.expectEqual(Slot.inside, model.regionAt(corner));
     // At the corner, then at a face with leaves behind it that are inside.
-    for ([_]i32{ 0, 30 }, [_]f32{ 17, 14 }) |along, radius| {
+    for ([_]i32{ 0, 32 }, [_]f32{ 17, 14 }) |along, radius| {
         const middle = [3]i32{ corner[0], corner[1] + along, corner[2] + along };
         var slow: Slow = try .read(&model, middle);
         defer slow.deinit();
@@ -4361,7 +5739,7 @@ test "paint changes no shape, and a wide brush stays with the model" {
     defer model.deinit();
     var regions: [20][3]i32 = undefined;
     const wide: Dab = .{ .from = @splat(0), .to = .{ 0, 1, 0 }, .radius = 1 << 21 };
-    for ([_]Brush.Kind{ .carve, .paint, .smooth, .move }) |kind| {
+    for ([_]Brush.Kind{ .carve, .paint, .smooth, .move, .clay, .flatten }) |kind| {
         try model.stroke(.{ .kind = kind, .color = .{ 1, 2, 3, 255 } }, &.{wide});
         try testing.expectEqual(0, model.steps.items.len);
     }
@@ -4426,11 +5804,26 @@ test "bad dabs, brushes and grids are refused" {
         try testing.expectError(error.BadDab, model.stroke(.{ .kind = .add }, &.{ good, dab }));
     }
     for ([_]f32{ -0.1, 1.1, std.math.nan(f32) }) |bad| {
-        for ([_]Brush.Kind{ .smooth, .move }) |kind| try testing.expectError(error.BadBrush, model.stroke(.{ .kind = kind, .strength = bad }, &.{good}));
+        for ([_]Brush.Kind{ .smooth, .move, .flatten }) |kind| try testing.expectError(error.BadBrush, model.stroke(.{ .kind = kind, .strength = bad }, &.{good}));
+        try testing.expectError(error.BadBrush, model.stroke(.{ .kind = .clay, .strength = bad * 11 }, &.{good}));
+    }
+    for ([_][2]f32{ .{ -0.1, 0 }, .{ 0, 1.1 }, .{ std.math.nan(f32), 0 }, .{ 0, std.math.inf(f32) } }) |bad| {
+        for ([_]Brush.Kind{ .move, .clay, .flatten }) |kind| try testing.expectError(error.BadBrush, model.stroke(.{ .kind = kind, .curve = bad }, &.{good}));
+        // The other brushes don't read the curve.
+        try model.stroke(.{ .kind = .paint, .curve = bad }, &.{good});
     }
     var far = good;
     far.to[0] += 257 * far.radius;
-    try testing.expectError(error.BadDab, model.stroke(.{ .kind = .move }, &.{ good, far }));
+    for ([_]Brush.Kind{ .move, .clay, .flatten }) |kind| {
+        try testing.expectError(error.BadDab, model.stroke(.{ .kind = kind }, &.{ good, far }));
+        try testing.expectError(error.BadDab, model.stroke(.{ .kind = kind, .pairs = true }, &.{ good, far }));
+    }
+    // Each side of a pair can go as far as a single dab.
+    far.to[0] -= 2 * far.radius;
+    for ([_]Brush.Kind{ .move, .clay, .flatten }) |kind| {
+        try model.stroke(.{ .kind = kind }, &.{far});
+        try model.stroke(.{ .kind = kind, .pairs = true }, &.{ far, far });
+    }
     try testing.expectEqual(0, model.steps.items.len);
     try model.stroke(.{ .kind = .add }, &.{});
     try testing.expect(!try model.undo());
@@ -4572,7 +5965,7 @@ test "models join as their voxels do, at any quarter turn" {
         if (!has_channel) for (expected.voxels) |*voxel| {
             voxel.rough = @splat(0);
         };
-        try model.combine(&other, &.{ .rotation = rotation, .move = .{ @floatFromInt(by[0]), @floatFromInt(by[1]), @floatFromInt(by[2]) } }, op);
+        try model.combine(&other, &.{ .rotation = rotation, .move = .{ @floatFromInt(by[0]), @floatFromInt(by[1]), @floatFromInt(by[2]) } }, op, 0);
         checkEdit(&model, before, expected, &mirror) catch |err| {
             std.debug.print("number {}\n", .{i});
             return err;
@@ -4623,7 +6016,7 @@ test "shapes join as their distances at each voxel do" {
         const expected: Slow = try .read(&model, middle);
         defer expected.deinit();
         try expected.combine(model.grid(), op, &Slow.Stamp{ .shape = &shape, .color = paint, .fill = if (has_channel) model.fills.items[0][0..2].* else @splat(0) });
-        try model.combineShape(&shape, paint, op);
+        try model.combineShape(&shape, paint, op, 0);
         checkEdit(&model, before, expected, &mirror) catch |err| {
             std.debug.print("number {}\n", .{i});
             return err;
@@ -4646,7 +6039,7 @@ test "a capsule gives the same bytes as a dab" {
         defer for (&models) |*model| model.deinit();
         try models[0].stroke(.{ .kind = if (op == .@"union") .add else .carve, .color = .{ 5, 6, 7, 255 } }, &.{dab});
         models[0].endStroke();
-        try models[1].combineShape(&.capsule(dab.from, dab.to, dab.radius), .{ 5, 6, 7, 255 }, op);
+        try models[1].combineShape(&.capsule(dab.from, dab.to, dab.radius), .{ 5, 6, 7, 255 }, op, 0);
         try expectSameBytes(&models[0], &models[1]);
     }
 }
@@ -4691,7 +6084,7 @@ test "a model that is turned and scaled keeps its shape and its paint" {
 
         var model: Model = try .create(gpa, .f32, case.band);
         defer model.deinit();
-        try model.combine(&other, &placement, .@"union");
+        try model.combine(&other, &placement, .@"union", 0);
         try checkModel(&model);
         var accessor: picovdb.Accessor = .init(&model.file, model.grid());
         const margin: i32 = @intFromFloat(case.band + 3);
@@ -4727,12 +6120,12 @@ test "a wall thinner than a voxel keeps its paint when it is turned" {
     const red: picovdb.Color = .{ 255, 0, 0, 255 };
     var wall: Model = try .create(testing.allocator, .u16, 3);
     defer wall.deinit();
-    try wall.combineShape(&.sphere(@splat(0), 17), red, .@"union");
-    try wall.combineShape(&.sphere(@splat(0), 16.3), red, .subtract);
+    try wall.combineShape(&.sphere(@splat(0), 17), red, .@"union", 0);
+    try wall.combineShape(&.sphere(@splat(0), 16.3), red, .subtract, 0);
     for ([_]f32{ 0.7, 1, 1.4 }) |scale| {
         var turned: Model = try .create(testing.allocator, .u16, 3);
         defer turned.deinit();
-        try turned.combine(&wall, &.{ .scale = scale, .rotation = .{ 0.1, 0.7, 0.1, 0.7 } }, .@"union");
+        try turned.combine(&wall, &.{ .scale = scale, .rotation = .{ 0.1, 0.7, 0.1, 0.7 } }, .@"union", 0);
         var count: usize = 0;
         for (turned.file.leaves.items) |*leaf| {
             const own = picovdb.countWords(&leaf.words).children;
@@ -4765,8 +6158,8 @@ test "a model joins with itself, and with a copy of itself" {
             v.* = @floatFromInt(middle - there + 3);
         }
         const op: Op = @fromBackingInt(@intCast(i));
-        try other.combine(&model, &placement, op);
-        try first.combine(&first, &placement, op);
+        try other.combine(&model, &placement, op, 0);
+        try first.combine(&first, &placement, op, 0);
         try expectSameBytes(&other, &first);
         try start.expectModel(&model);
         try testing.expect(other.history().newest == 1);
@@ -4786,13 +6179,929 @@ test "a whole model joins with the same bytes however many jobs share it" {
         defer model.deinit();
         model.jobs = @import("jobs.zig").threads(count);
         const placement: Placement = .{ .scale = 1.2, .rotation = .{ 0, 0.6, 0, 0.8 }, .move = .{ 10, 20.5, 30 } };
-        try model.combine(&other, &.{}, .@"union");
-        try model.combine(&other, &placement, .subtract);
-        try model.combineShape(&.box(.{ 30, 20, -20 }, .{ 60, 70, 30 }, 5), .{ 1, 2, 3, 255 }, .intersect);
+        try model.combine(&other, &.{}, .@"union", 0);
+        try model.combine(&other, &placement, .subtract, 0);
+        try model.combineShape(&.box(.{ 30, 20, -20 }, .{ 60, 70, 30 }, 5), .{ 1, 2, 3, 255 }, .intersect, 0);
         try model.paint(&.{ .colors = halves });
         for ([_]f32{ 2.5, -10 }) |amount| try model.offset(amount);
         try checkModel(&model);
         if (count == 1) std.mem.swap(Model, &one, &model) else try expectSameBytes(&one, &model);
+    }
+}
+
+/// A box with a flat top and a ball at that top, to test the round seam between them.
+/// All lengths are in voxels.
+const Sunk = struct {
+    op: Op,
+    blend: f32,
+    /// How far the middle of the ball is above the top of the box.
+    height: f32,
+    radius: f32 = 14,
+    what: What = .shape,
+
+    /// What the ball is: one of our own shapes, a model, or a shape of a caller.
+    /// `short` and `low` are shapes of a caller, with distances that are right only
+    /// near the surface. Further away, those of `short` stop at 4 voxels, and those
+    /// of `low` are too close to zero.
+    const What = enum { shape, model, short, low };
+
+    /// The top of the box, along y.
+    const TOP = 4100.3;
+
+    fn ball(self: Sunk) Shape {
+        return .sphere(.{ 0.4, TOP + self.height, -4096.2 }, self.radius);
+    }
+
+    /// Returns the box. Its other sides are too far from the ball to matter.
+    fn box(self: Sunk) Shape {
+        const half = self.radius + self.blend + 8;
+        const depth = @max(self.radius - self.height, self.blend + 8);
+        return .box(.{ 0.4, TOP - depth, -4096.2 }, .{ half + 8, depth, half + 8 }, 0);
+    }
+
+    /// Returns a model that has only the box.
+    fn model(self: Sunk, jobs: Jobs) !Model {
+        var own: Model = try .create(testing.allocator, .f32, 3);
+        errdefer own.deinit();
+        try own.combineShape(&self.box(), .{ 255, 0, 0, 255 }, .@"union", 0);
+        own.jobs = jobs;
+        return own;
+    }
+
+    /// Combines a model of the box with the ball.
+    fn join(self: Sunk, own: *Model) !void {
+        var shape = self.ball();
+        switch (self.what) {
+            .shape => {},
+            .model => {
+                var other: Model = try .create(testing.allocator, .u16, 3);
+                defer other.deinit();
+                try other.combineShape(&shape, @splat(0), .@"union", 0);
+                return own.combine(&other, &.{}, self.op, self.blend);
+            },
+            .short => shape.distances = shortDistance,
+            .low => shape.distances = lowDistance,
+        }
+        try own.combineShape(&shape, @splat(0), self.op, self.blend);
+    }
+
+    fn shortDistance(shape: *const Shape, origin: *const [3]f32, step: f32, out: *Block) callconv(.c) i32 {
+        const result = solids.capsuleDistance(shape, origin, step, out);
+        for (out) |*v| v.* = std.math.clamp(v.*, -4, 4);
+        return result;
+    }
+
+    fn lowDistance(shape: *const Shape, origin: *const [3]f32, step: f32, out: *Block) callconv(.c) i32 {
+        const result = solids.capsuleDistance(shape, origin, step, out);
+        for (out) |*v| v.* = std.math.clamp(v.*, v.* / 2 - 1.5, v.* / 2 + 1.5);
+        return result;
+    }
+
+    const Distances = struct {
+        /// How far a point is from the top of the box and from the ball. Both are
+        /// negative inside what is joined. As in blend.zig, a subtraction joins the
+        /// ball with the outside of the box, and an intersection joins the outsides
+        /// of both.
+        box: f32,
+        ball: f32,
+        /// The two distances joined to one value, which is zero on the arc, and the
+        /// length of the gradient of that value.
+        round: f32,
+        steepness: f32,
+    };
+
+    /// Works out the exact distances at a point.
+    fn distances(self: Sunk, at: [3]f32) Distances {
+        const center = self.ball().args[0..3];
+        const away = [3]f32{ at[0] - center[0], at[1] - center[1], at[2] - center[2] };
+        const length = @sqrt(away[0] * away[0] + away[1] * away[1] + away[2] * away[2]);
+        const sign: [2]f32 = .{ if (self.op == .@"union") 1 else -1, if (self.op == .intersect) -1 else 1 };
+        const a = sign[0] * (at[1] - TOP);
+        const b = sign[1] * (length - self.radius);
+        const p = @max(self.blend - a, 0);
+        const q = @max(self.blend - b, 0);
+        const round = @max(self.blend, @min(a, b)) - @sqrt(p * p + q * q);
+        const steepness = if (p * q > 0) @sqrt(1 + 2 * sign[0] * sign[1] * away[1] / length * p * q / (p * p + q * q)) else 1;
+        return .{ .box = a, .ball = b, .round = round, .steepness = steepness };
+    }
+
+    const Off = struct {
+        /// The furthest that the surface is from where it should be.
+        most: f32,
+        /// The largest difference between the errors of two voxels next to each
+        /// other. Even a small one shows when the surface is lit.
+        step: f32,
+        /// How many places of the surface were measured.
+        count: usize,
+    };
+
+    /// Measures how far the surface of a joined model is from the exact one.
+    fn offFromArc(self: Sunk, own: *const Model) Off {
+        var accessor: picovdb.Accessor = .init(&own.file, own.grid());
+        const sign: f32 = if (self.op == .@"union") 1 else -1;
+        var off: Off = .{ .most = 0, .step = 0, .count = 0 };
+        var voxels = self.walk();
+        while (voxels.next()) |ijk| {
+            const value = accessor.getValue(ijk);
+            if (@abs(value) >= 1) continue;
+            const at = solids.floatsOf(ijk, 0);
+            const here = self.distances(at);
+            for (0..3) |axis| {
+                var next = ijk;
+                next[axis] += 1;
+                const other = accessor.getValue(next);
+                if ((value < 0) == (other < 0)) continue;
+                const there = self.distances(solids.floatsOf(next, 0));
+                off.step = @max(off.step, @abs(sign * (value - other) - here.round / here.steepness + there.round / there.steepness));
+                var between = at;
+                between[axis] += value / (value - other);
+                const surface = self.distances(between);
+                off.most = @max(off.most, @abs(surface.round) / surface.steepness);
+                off.count += 1;
+            }
+        }
+        return off;
+    }
+
+    /// Returns the voxels around the ball, up to a little past the end of the blend.
+    fn walk(self: Sunk) Walk {
+        const reach = self.radius + self.blend + 4;
+        var low: [3]i32 = undefined;
+        var high: [3]i32 = undefined;
+        for (&low, &high, self.ball().args[0..3]) |*from, *to, v| {
+            from.* = floorOf(v - reach);
+            to.* = floorOf(v + reach);
+        }
+        return .init(low, high, null, 0, 1);
+    }
+};
+
+test "a round seam is an arc between both surfaces at any angle" {
+    for ([_]Sunk{
+        // The surfaces meet at a right angle.
+        .{ .op = .@"union", .blend = 4, .height = 0 },
+        .{ .op = .@"union", .blend = 10, .height = 0 },
+        .{ .op = .@"union", .blend = 16, .height = 0 },
+        .{ .op = .@"union", .blend = 32, .height = 0, .radius = 9 },
+        .{ .op = .subtract, .blend = 4, .height = 0 },
+        .{ .op = .subtract, .blend = 10, .height = 0 },
+        .{ .op = .subtract, .blend = 16, .height = 0 },
+        .{ .op = .subtract, .blend = 32, .height = 0, .radius = 9 },
+        .{ .op = .intersect, .blend = 4, .height = 0 },
+        .{ .op = .intersect, .blend = 10, .height = 0, .radius = 20 },
+        // Only a little of the ball is above the top, or only a little is below it.
+        .{ .op = .@"union", .blend = 4, .height = -11 },
+        .{ .op = .@"union", .blend = 16, .height = -11 },
+        .{ .op = .@"union", .blend = 32, .height = -11 },
+        .{ .op = .@"union", .blend = 4, .height = 11 },
+        .{ .op = .@"union", .blend = 16, .height = 11 },
+        .{ .op = .@"union", .blend = 32, .height = 22, .radius = 24 },
+        .{ .op = .subtract, .blend = 4, .height = 11 },
+        .{ .op = .subtract, .blend = 16, .height = 11 },
+        .{ .op = .subtract, .blend = 4, .height = -11 },
+        .{ .op = .subtract, .blend = 16, .height = -11 },
+    }) |case| {
+        var model = try case.model(.{});
+        defer model.deinit();
+        try case.join(&model);
+        try checkModel(&model);
+        const off = case.offFromArc(&model);
+        errdefer std.debug.print("{}: {}\n", .{ case, off });
+        try testing.expect(off.count > 500 and off.most < 0.1);
+    }
+}
+
+test "a round seam between models is as smooth as one between shapes" {
+    // A grid has distances only in its band. Further out, each voxel searches for
+    // the nearest point of the surface, and may find one a little beside it.
+    for ([_]Sunk{
+        .{ .what = .model, .op = .@"union", .blend = 4, .height = 0 },
+        .{ .what = .model, .op = .@"union", .blend = 12, .height = 11 },
+        .{ .what = .model, .op = .subtract, .blend = 12, .height = 0 },
+        .{ .what = .model, .op = .intersect, .blend = 12, .height = 0, .radius = 20 },
+        // These blends are so large that the search goes through other regions.
+        .{ .what = .model, .op = .@"union", .blend = 40, .height = 11 },
+        .{ .what = .model, .op = .subtract, .blend = 40, .height = 0 },
+        .{ .what = .model, .op = .@"union", .blend = 64, .height = 0, .radius = 9 },
+    }) |case| {
+        var model = try case.model(.{});
+        defer model.deinit();
+        try case.join(&model);
+        try checkModel(&model);
+        const off = case.offFromArc(&model);
+        errdefer std.debug.print("{}: {}\n", .{ case, off });
+        try testing.expect(off.count > 500 and off.most < 0.03 and off.step < 0.01);
+    }
+}
+
+test "a round seam around a model matches the one around the same shape" {
+    const c = [3]f32{ 4096.3, 0.2, -4095.6 };
+    const floor: Shape = .box(.{ c[0], c[1] - 30, c[2] }, .{ 50, 30, 50 }, 0);
+    const post: Shape = .box(.{ c[0], c[1] + 10, c[2] }, .{ 14, 30, 11 }, 0);
+    for (std.enums.values(Op)[0..2]) |op| {
+        var models: [2]Model = undefined;
+        for (&models) |*model| model.* = try .create(testing.allocator, .f32, 3);
+        defer for (&models) |*model| model.deinit();
+        for (&models) |*model| try model.combineShape(&floor, @splat(0), .@"union", 0);
+        var other: Model = try .create(testing.allocator, .f32, 3);
+        defer other.deinit();
+        try other.combineShape(&post, @splat(0), .@"union", 0);
+        try models[0].combineShape(&post, @splat(0), op, 12);
+        try models[1].combine(&other, &.{}, op, 12);
+        var accessors: [2]picovdb.Accessor = undefined;
+        for (&accessors, &models) |*accessor, *model| accessor.* = .init(&model.file, model.grid());
+        var count: usize = 0;
+        var off: f32 = 0;
+        var walk: Walk = .init(.{ 4096 - 30, -30, -4096 - 30 }, .{ 4096 + 30, 30, -4096 + 30 }, null, 0, 1);
+        while (walk.next()) |ijk| {
+            const value = accessors[0].getValue(ijk);
+            if (@abs(value) >= 1) continue;
+            off = @max(off, @abs(value - accessors[1].getValue(ijk)));
+            count += 1;
+        }
+        errdefer std.debug.print("{t}: off by {d}\n", .{ op, off });
+        try testing.expect(count > 5000 and off < 0.1);
+    }
+}
+
+test "a round seam goes around a sharp edge of a model" {
+    // The intersection of two balls is a lens with a sharp edge. The distances near
+    // the edge look as if the surface went on past it.
+    const top = 0.3;
+    const radius = 20;
+    const aside = 19;
+    const blend = 24;
+    const c = [3]f32{ 0.4, top + 7, 0.2 };
+    const axis = [3]f32{ 0.8, 0.6, 0 };
+    var lens: Model = try .create(testing.allocator, .f32, 3);
+    defer lens.deinit();
+    try lens.combineShape(&.sphere(.{ c[0] - aside * axis[0], c[1] - aside * axis[1], c[2] }, radius), @splat(0), .@"union", 0);
+    try lens.combineShape(&.sphere(.{ c[0] + aside * axis[0], c[1] + aside * axis[1], c[2] }, radius), @splat(0), .intersect, 0);
+    var model: Model = try .create(testing.allocator, .f32, 3);
+    defer model.deinit();
+    try model.combineShape(&.box(.{ 0, top - 40, 0 }, .{ 70, 40, 70 }, 0), @splat(0), .@"union", 0);
+    try model.combine(&lens, &.{}, .@"union", blend);
+    var accessor: picovdb.Accessor = .init(&model.file, model.grid());
+    const edge = @sqrt(@as(f32, radius * radius - aside * aside));
+    var walk: Walk = .init(@splat(-40), @splat(40), null, 0, 1);
+    while (walk.next()) |ijk| {
+        const at = solids.floatsOf(ijk, 0);
+        const away = [3]f32{ at[0] - c[0], at[1] - c[1], at[2] - c[2] };
+        const along = @abs(away[0] * axis[0] + away[1] * axis[1]);
+        const out = @sqrt(@max(away[0] * away[0] + away[1] * away[1] + away[2] * away[2] - along * along, 0));
+        const is_past = (out - edge) * aside > along * edge;
+        const distance = if (is_past) std.math.hypot(along, out - edge) else std.math.hypot(along + aside, out) - radius;
+        const p = @max(blend - distance, 0);
+        const q = @max(blend - (at[1] - top), 0);
+        const round = @max(blend, @min(distance, at[1] - top)) - @sqrt(p * p + q * q);
+        if (@abs(round) > 0.5) try testing.expectEqual(round < 0, accessor.getValue(ijk) < 0);
+    }
+}
+
+test "a round seam doesn't depend on where it is in its leaves" {
+    var models: [2]Model = undefined;
+    for (&models) |*model| model.* = try .create(testing.allocator, .f32, 3);
+    defer for (&models) |*model| model.deinit();
+    const places = [2][3]i32{ .{ 0, 0, 0 }, .{ 67, 5, -58 } };
+    for (&models, places) |*model, place| {
+        const c = solids.floatsOf(place, 0);
+        try model.combineShape(&.box(.{ c[0], c[1] - 10, c[2] }, .{ 50, 10, 50 }, 0), @splat(0), .@"union", 0);
+        var post: Model = try .create(testing.allocator, .f32, 3);
+        defer post.deinit();
+        try post.combineShape(&.cylinder(.{ c[0] + 0.5, c[1] - 5, c[2] + 0.25 }, .{ c[0] + 0.5, c[1] + 40, c[2] + 0.25 }, 12), @splat(0), .@"union", 0);
+        try model.combine(&post, &.{}, .subtract, 9);
+    }
+    var accessors: [2]picovdb.Accessor = undefined;
+    for (&accessors, &models) |*accessor, *model| accessor.* = .init(&model.file, model.grid());
+    var walk: Walk = .init(.{ -30, -20, -30 }, .{ 30, 5, 30 }, null, 0, 1);
+    while (walk.next()) |ijk| {
+        var values: [2]f32 = undefined;
+        for (&values, &accessors, places) |*value, *accessor, place| value.* = accessor.getValue(.{ ijk[0] + place[0], ijk[1] + place[1], ijk[2] + place[2] });
+        if (@abs(values[0]) < 1) try testing.expectApproxEqAbs(values[0], values[1], 0.1);
+    }
+}
+
+test "a round seam needs exact distances of a shape only near its surface" {
+    for ([_]Sunk.What{ .short, .low }) |what| for (std.enums.values(Op)[0..2]) |op| {
+        const case: Sunk = .{ .what = what, .op = op, .blend = 12, .height = 0 };
+        var model = try case.model(.{});
+        defer model.deinit();
+        try case.join(&model);
+        try checkModel(&model);
+        const off = case.offFromArc(&model);
+        errdefer std.debug.print("{}: {}\n", .{ case, off });
+        try testing.expect(off.count > 500 and off.most < 0.03);
+    };
+}
+
+test "a round seam goes into a region that neither solid is near to" {
+    // A floor and a wall end `gap` voxels before the regions that start at
+    // x = y = 4096. Their seam fills the corner between them, and reaches into these
+    // regions. With a gap of 12, the solids don't reach the leaves next to these
+    // regions either.
+    for ([_]bool{ false, true }) |is_model| for ([_][2]f32{ .{ 5, 20 }, .{ 12, 40 } }) |case| {
+        const gap, const blend = case;
+        const floor: Shape = .box(.{ 4096, 4096 - gap - 30, -4096 }, .{ 60, 30, 40 }, 0);
+        const wall: Shape = .box(.{ 4096 - gap - 30, 4096, -4096 }, .{ 30, 60, 40 }, 0);
+        var model: Model = try .create(testing.allocator, .f32, 3);
+        defer model.deinit();
+        try model.combineShape(&floor, @splat(0), .@"union", 0);
+        if (is_model) {
+            var other: Model = try .create(testing.allocator, .f32, 3);
+            defer other.deinit();
+            try other.combineShape(&wall, @splat(0), .@"union", 0);
+            try model.combine(&other, &.{}, .@"union", blend);
+        } else try model.combineShape(&wall, @splat(0), .@"union", blend);
+        try checkModel(&model);
+        var accessor: picovdb.Accessor = .init(&model.file, model.grid());
+        var count: usize = 0;
+        // The center of the arc is `blend` voxels from both surfaces.
+        const from: i32 = @intFromFloat(gap);
+        const to: i32 = @intFromFloat(blend - gap);
+        var walk: Walk = .init(.{ 4096 - from, 4096 - from, -4096 - 8 }, .{ 4096 + to, 4096 + to, -4096 + 8 }, null, 0, 1);
+        while (walk.next()) |ijk| {
+            const away = [2]f32{ @floatFromInt(4096 + to - ijk[0]), @floatFromInt(4096 + to - ijk[1]) };
+            const value = accessor.getValue(ijk);
+            if (@abs(value) < 1 and @min(away[0], away[1]) > 1) {
+                try testing.expectApproxEqAbs(std.math.hypot(away[0], away[1]) - blend, -value, 0.02);
+                count += 1;
+            }
+        }
+        try testing.expect(count > 500);
+    };
+}
+
+test "a round seam ignores the small distances that a removed solid leaves" {
+    // This adds a ball and cuts all of it off again. That leaves small distances
+    // where the ball was, right above the seam.
+    const case: Sunk = .{ .op = .@"union", .blend = 16, .height = 0 };
+    var models: [2]Model = undefined;
+    for (&models) |*model| model.* = try case.model(.{});
+    defer for (&models) |*model| model.deinit();
+    const gone = [3]f32{ case.radius + 14, Sunk.TOP + 14, -4096.2 };
+    try models[1].combineShape(&.sphere(gone, 6), @splat(0), .@"union", 0);
+    try models[1].combineShape(&.sphere(gone, 6.4), @splat(0), .subtract, 0);
+    var accessors: [2]picovdb.Accessor = undefined;
+    for (&accessors, &models) |*accessor, *model| accessor.* = .init(&model.file, model.grid());
+    var left: usize = 0;
+    var walk = case.walk();
+    while (walk.next()) |ijk| {
+        const value = accessors[1].getValue(ijk);
+        left += @intFromBool(value > 0 and value < 0.5 and accessors[0].getValue(ijk) == 3);
+    }
+    try testing.expect(left > 50);
+    for (&models) |*model| try case.join(model);
+    for (&accessors, &models) |*accessor, *model| accessor.* = .init(&model.file, model.grid());
+    walk = case.walk();
+    while (walk.next()) |ijk| {
+        const value = accessors[0].getValue(ijk);
+        if (value < 1) try testing.expectApproxEqAbs(value, accessors[1].getValue(ijk), 0.01);
+    }
+}
+
+test "a round seam changes nothing further away than the blend" {
+    for (std.enums.values(Op)) |op| {
+        const case: Sunk = .{ .op = op, .blend = 7, .height = 3 };
+        var first = try case.model(.{});
+        defer first.deinit();
+        // The copies have their leaves and values at the same places in the arrays.
+        var before = try first.copy();
+        defer before.deinit();
+        var plain = try first.copy();
+        defer plain.deinit();
+        try plain.combineShape(&case.ball(), .{ 0, 0, 255, 255 }, op, 0);
+        var round = try first.copy();
+        defer round.deinit();
+        try round.combineShape(&case.ball(), .{ 0, 0, 255, 255 }, op, case.blend);
+
+        var a: picovdb.Accessor = .init(&plain.file, plain.grid());
+        var b: picovdb.Accessor = .init(&round.file, round.grid());
+        var changed: usize = 0;
+        var filled: usize = 0;
+        var walk: Walk = .init(before.grid().bounds_min, before.grid().bounds_max, null, 0, 1);
+        while (walk.next()) |ijk| {
+            const value = a.getValue(ijk);
+            const new = b.getValue(ijk);
+            const at = case.distances(solids.floatsOf(ijk, 0));
+            if (@max(at.box, at.ball) > case.blend + 0.1) {
+                try testing.expectEqual(value, new);
+                const from = a.surfaceIndex();
+                const to = b.surfaceIndex();
+                // The cell of a voxel can have new surface in it even if the voxel
+                // keeps its value.
+                if (@max(at.box, at.ball) < case.blend + 2) continue;
+                try testing.expectEqual(from == null, to == null);
+                if (from) |index| try testing.expectEqual(plain.file.colorsOf(plain.grid(), index, 1)[0], round.file.colorsOf(round.grid(), to.?, 1)[0]);
+                continue;
+            }
+            if (value == new) continue;
+            changed += 1;
+            // The blend only adds to what is joined, and only between the two
+            // surfaces.
+            const sign: f32 = if (op == .@"union") 1 else -1;
+            if ((value < 0) == (new < 0)) continue;
+            try testing.expect(sign * new < 0 and at.box + at.ball < case.blend + 0.1);
+            filled += 1;
+        }
+        try testing.expect(changed > 1000 and filled > 300);
+
+        // The records of leaves further away stay the same, so their values are
+        // still in the same place.
+        var kept: usize = 0;
+        if (op != .intersect) for (before.file.lowers.items[0..before.lower_count]) |*lower| {
+            const region = before.originOf(lower);
+            for (0..4096) |slot| {
+                const origin = picovdb.slotOrigin(region, @intCast(slot), 3, 4);
+                const own = before.leafAt(origin).node() orelse continue;
+                if (case.distances(solids.floatsOf(origin, 3.5)).ball < case.blend + 3 + LEAF_RADIUS) continue;
+                const now = round.leafAt(origin).node().?;
+                try testing.expectEqual(before.file.leaves.items[own], round.file.leaves.items[now]);
+                kept += 1;
+            }
+        };
+        try testing.expect(kept > 50 or op == .intersect);
+        try testing.expect(try round.undo());
+        try expectSameValues(&before, &round);
+    }
+}
+
+/// Checks that two models have the same bounds, voxels, and colors. These can be at
+/// different places in the arrays.
+fn expectSameValues(a: *const Model, b: *const Model) !void {
+    try testing.expectEqual(a.grid().bounds_min, b.grid().bounds_min);
+    try testing.expectEqual(a.grid().bounds_max, b.grid().bounds_max);
+    var one: picovdb.Accessor = .init(&a.file, a.grid());
+    var two: picovdb.Accessor = .init(&b.file, b.grid());
+    var walk: Walk = .init(a.grid().bounds_min, a.grid().bounds_max, null, 0, 1);
+    while (walk.next()) |ijk| {
+        try testing.expectEqual(one.getValue(ijk), two.getValue(ijk));
+        const first = one.surfaceIndex();
+        const second = two.surfaceIndex();
+        try testing.expectEqual(first == null, second == null);
+        if (first) |index| if (a.grid().colors != NONE) try testing.expectEqual(a.file.colorsOf(a.grid(), index, 1)[0], b.file.colorsOf(b.grid(), second.?, 1)[0]);
+    }
+}
+
+test "solids that are further apart than the blend stay as they are" {
+    const gpa = testing.allocator;
+    const case: Sunk = .{ .op = .@"union", .blend = 9, .height = 14 + 9.1 };
+    for (std.enums.values(Op)) |op| for ([_]bool{ false, true }) |is_model| {
+        var plain = try case.model(.{});
+        defer plain.deinit();
+        // For a subtraction and an intersection the ball is inside the box, and
+        // further from its top than the blend.
+        var other = case.ball();
+        if (op != .@"union") other = .sphere(.{ 0.4, Sunk.TOP - 9.1 - 5, -4096.2 }, 5);
+        var round = try plain.copy();
+        defer round.deinit();
+        for ([_]*Model{ &plain, &round }, [_]f32{ 0, case.blend }) |model, blend| {
+            if (is_model) {
+                var solid: Model = try .create(gpa, .f32, 3);
+                defer solid.deinit();
+                try solid.combineShape(&other, .{ 0, 0, 255, 255 }, .@"union", 0);
+                try model.combine(&solid, &.{}, op, blend);
+            } else try model.combineShape(&other, .{ 0, 0, 255, 255 }, op, blend);
+        }
+        try expectSameValues(&plain, &round);
+    };
+    // A ball inside a slightly larger one. Their surfaces are further apart than the
+    // blend everywhere.
+    var outer: Model = try .create(gpa, .f32, 3);
+    defer outer.deinit();
+    try outer.combineShape(&.sphere(.{ 0.311, 0.264, 0.53 }, 8.402), @splat(0), .@"union", 0);
+    var inner: Model = try .create(gpa, .f32, 3);
+    defer inner.deinit();
+    try inner.combineShape(&.sphere(.{ 0.312, 0.276, 0.545 }, 8.083), @splat(0), .@"union", 0);
+    var both: [2]Model = undefined;
+    for (&both) |*model| model.* = try outer.copy();
+    defer for (&both) |*model| model.deinit();
+    for (&both, [2]f32{ 0, 0.295 }) |*model, blend| try model.combine(&inner, &.{}, .@"union", blend);
+    try expectSameValues(&both[0], &both[1]);
+    // An intersection with a ball that is outside of the box leaves nothing.
+    var none = try case.model(.{});
+    defer none.deinit();
+    try none.combineShape(&case.ball(), @splat(0), .intersect, case.blend);
+    try testing.expectEqual(0, none.leaves.used());
+    // A union with an empty model has no seam.
+    var alone: [2]Model = undefined;
+    for (&alone, [2]f32{ 0, 20 }) |*model, blend| {
+        model.* = try .create(gpa, .u16, 3);
+        try model.combineShape(&case.ball(), @splat(0), .@"union", blend);
+    }
+    defer for (&alone) |*model| model.deinit();
+    try expectSameBytes(&alone[0], &alone[1]);
+}
+
+test "a round seam has the same bytes however many jobs share it" {
+    const gpa = testing.allocator;
+    var other: Model = try .create(gpa, .u16, 3);
+    defer other.deinit();
+    try other.stroke(.{ .kind = .add }, &.{.{ .from = .{ 0, 0, 0 }, .to = .{ 50, 20, -30 }, .radius = 20 }});
+    try other.paint(&.{ .colors = halves });
+    var one: Model = try .create(gpa, .u16, 4);
+    defer one.deinit();
+    for ([_]u32{ 1, 3, 8 }) |count| {
+        var model: Model = try .create(gpa, .u16, 4);
+        defer model.deinit();
+        model.jobs = @import("jobs.zig").threads(count);
+        const placement: Placement = .{ .scale = 1.2, .rotation = .{ 0, 0.6, 0, 0.8 }, .move = .{ 10, 20.5, 30 } };
+        try model.combine(&other, &.{}, .@"union", 3);
+        try model.combine(&other, &placement, .@"union", 12);
+        try model.combineShape(&.box(.{ 30, 20, -20 }, .{ 9, 90, 9 }, 2), .{ 1, 2, 3, 255 }, .subtract, 5);
+        try model.combineShape(&.sphere(.{ 30, 20, 0 }, 50), .{ 1, 2, 3, 255 }, .intersect, 8);
+        try checkModel(&model);
+        if (count == 1) std.mem.swap(Model, &one, &model) else try expectSameBytes(&one, &model);
+    }
+}
+
+test "a round seam ignores the walls that joins leave inside a model" {
+    // The box of the second model is joined from two parts. That leaves distances
+    // near zero inside, where the parts touch.
+    const case: Sunk = .{ .op = .subtract, .blend = 10, .height = 2 };
+    const box = case.box();
+    var models: [2]Model = undefined;
+    models[0] = try case.model(.{});
+    models[1] = try .create(testing.allocator, .f32, 3);
+    defer for (&models) |*model| model.deinit();
+    for ([2][2]f32{ .{ box.min[0], 0.15 }, .{ 0.15, box.max[0] } }) |ends| {
+        const middle = [3]f32{ (ends[0] + ends[1]) / 2, box.args[1], box.args[2] };
+        try models[1].combineShape(&.box(middle, .{ (ends[1] - ends[0]) / 2, box.args[4], box.args[5] }, 0), .{ 255, 0, 0, 255 }, .@"union", 0);
+    }
+    for (&models) |*model| try model.combineShape(&case.ball(), @splat(0), .subtract, case.blend);
+    var one: picovdb.Accessor = .init(&models[0].file, models[0].grid());
+    var two: picovdb.Accessor = .init(&models[1].file, models[1].grid());
+    var count: usize = 0;
+    var walk = case.walk();
+    while (walk.next()) |ijk| {
+        const value = one.getValue(ijk);
+        const at = case.distances(solids.floatsOf(ijk, 0));
+        // Only the arc counts. The flat top is a little off where the two parts
+        // touch.
+        if (@abs(value) >= 1 or at.box < 1.5 or at.ball < 1.5) continue;
+        try testing.expectApproxEqAbs(value, two.getValue(ijk), 0.15);
+        count += 1;
+    }
+    try testing.expect(count > 500);
+}
+
+test "on a round seam a voxel has the paint and channels of the nearer surface" {
+    const colors = [2]picovdb.Color{ .{ 255, 0, 0, 255 }, .{ 0, 0, 255, 255 } };
+    for (std.enums.values(Op)) |op| for ([_]bool{ false, true }) |is_model| {
+        const case: Sunk = .{ .op = op, .blend = 12, .height = 0, .radius = 20 };
+        var model = try case.model(.{});
+        defer model.deinit();
+        if (is_model) {
+            var other: Model = try .create(testing.allocator, .u16, 3);
+            defer other.deinit();
+            try other.combineShape(&.sphere(@splat(0), case.radius), colors[1], .@"union", 0);
+            // Neither model has zeros in its channels, so a voxel that got no data
+            // would show.
+            for ([_]*Model{ &model, &other }, 1..) |own, byte| try fillChannels(own, @intCast(byte));
+            try model.combine(&other, &.{ .rotation = .{ 0, 0.6, 0, 0.8 }, .move = case.ball().args[0..3].* }, op, case.blend);
+        } else try model.combineShape(&case.ball(), colors[1], op, case.blend);
+        try checkModel(&model);
+        var accessor: picovdb.Accessor = .init(&model.file, model.grid());
+        for (std.enums.values(picovdb.Voxels)) |on| {
+            if (on == .active and !is_model) continue;
+            var counts: [2]usize = @splat(0);
+            var walk = case.walk();
+            while (walk.next()) |ijk| {
+                const index = solids.dataAt(&accessor, ijk, on) orelse continue;
+                const at = case.distances(solids.floatsOf(ijk, if (on == .surface) 0.5 else 0));
+                if (@max(@abs(at.box), @abs(at.ball)) > case.blend or @abs(@abs(at.box) - @abs(at.ball)) < 2) continue;
+                const nearer: u8 = @intFromBool(@abs(at.ball) < @abs(at.box));
+                if (on == .surface) try testing.expectEqual(colors[nearer], model.file.colorsOf(model.grid(), index, 1)[0]);
+                for (model.file.channels.items) |*own| if (own.on == on) {
+                    for (own.run(index, 1)) |byte| try testing.expectEqual(nearer + 1, byte);
+                };
+                counts[nearer] += 1;
+            }
+            try testing.expect(counts[0] > 300 and counts[1] > 300);
+        }
+    };
+}
+
+test "the surface keeps its paint where a round seam ends" {
+    // The top of the floor is exactly on voxels. The arcs around the post end close to
+    // the side of a leaf, and lift the surface into the last cells of that leaf.
+    const red: [4]u8 = .{ 255, 0, 0, 255 };
+    const blue: [4]u8 = .{ 0, 0, 255, 255 };
+    const post: Shape = .box(.{ 0, 0, 0 }, .{ 25, 40, 25 }, 0);
+    for ([_]bool{ false, true }) |is_model| {
+        var model: Model = try .create(testing.allocator, .u16, 3);
+        defer model.deinit();
+        try model.combineShape(&.box(.{ 0, -40, 0 }, .{ 60, 30, 60 }, 0), red, .@"union", 0);
+        if (is_model) {
+            var other: Model = try .create(testing.allocator, .u16, 3);
+            defer other.deinit();
+            try other.combineShape(&post, blue, .@"union", 0);
+            try model.combine(&other, &.{}, .@"union", 8);
+        } else try model.combineShape(&post, blue, .@"union", 8);
+        try checkModel(&model);
+        var accessor: picovdb.Accessor = .init(&model.file, model.grid());
+        var count: usize = 0;
+        var walk: Walk = .init(.{ -59, -12, -59 }, .{ 58, -9, 58 }, null, 0, 1);
+        while (walk.next()) |ijk| {
+            const index = solids.dataAt(&accessor, ijk, .surface) orelse continue;
+            const away = @max(@abs(ijk[0]), @abs(ijk[2]));
+            if (away < 30) continue;
+            try testing.expectEqual(red, model.file.colorsOf(model.grid(), index, 1)[0]);
+            count += 1;
+        }
+        try testing.expect(count > 5000);
+    }
+}
+
+test "a voxel of the surface has the paint of the other solid where that is nearer" {
+    // The first voxels next to the post are 0.9 voxels below the top of the floor and
+    // 0.6 voxels from the post.
+    const colors = [2]picovdb.Color{ .{ 255, 0, 0, 255 }, .{ 0, 0, 255, 255 } };
+    const post: Shape = .box(.{ 0, 0, 0 }, .{ 25.4, 40, 25.4 }, 0);
+    for ([_]bool{ false, true }) |is_model| {
+        var model: Model = try .create(testing.allocator, .f32, 3);
+        defer model.deinit();
+        try model.combineShape(&.box(.{ 0, -39.1, 0 }, .{ 60, 30, 60 }, 0), colors[0], .@"union", 0);
+        if (is_model) {
+            var other: Model = try .create(testing.allocator, .f32, 3);
+            defer other.deinit();
+            try other.combineShape(&post, colors[1], .@"union", 0);
+            try model.combine(&other, &.{}, .@"union", 2);
+        } else try model.combineShape(&post, colors[1], .@"union", 2);
+        var accessor: picovdb.Accessor = .init(&model.file, model.grid());
+        var z: i32 = -20;
+        while (z < 20) : (z += 1) for ([_]i32{ 26, 27 }, [_]picovdb.Color{ colors[1], colors[0] }) |x, own| {
+            const index = solids.dataAt(&accessor, .{ x, -10, z }, .surface).?;
+            try testing.expectEqual(own, model.file.colorsOf(model.grid(), index, 1)[0]);
+        };
+    }
+}
+
+test "a voxel keeps its paint where both surfaces are the same" {
+    const way = [3]f32{ 0.8, 0.36, 0.48 };
+    var ends: [4][3]f32 = undefined;
+    for (&ends, [4]f32{ -60, 20, -20, 60 }) |*to, at| to.* = .{ at * way[0] + 0.3, at * way[1] + 0.2, at * way[2] + 0.1 };
+    const own: [4]u8 = .{ 255, 0, 0, 255 };
+    // Two bars overlap along the same line, so their surfaces are the same in the
+    // middle.
+    const bars = [2]Shape{ .capsule(ends[0], ends[1], 15), .capsule(ends[2], ends[3], 15) };
+    for ([_]Format{ .f32, .u16, .u8 }) |format| for ([_]f32{ 1, 6 }) |blend| for ([_]bool{ false, true }) |is_model| {
+        var model: Model = try .create(testing.allocator, format, 3);
+        defer model.deinit();
+        try model.combineShape(&bars[0], own, .@"union", 0);
+        if (is_model) {
+            var other: Model = try .create(testing.allocator, format, 3);
+            defer other.deinit();
+            try other.combineShape(&bars[1], .{ 0, 0, 255, 255 }, .@"union", 0);
+            try model.combine(&other, &.{}, .@"union", blend);
+        } else try model.combineShape(&bars[1], .{ 0, 0, 255, 255 }, .@"union", blend);
+        var accessor: picovdb.Accessor = .init(&model.file, model.grid());
+        var counts: [2]usize = @splat(0);
+        // Only the middle, away from the round ends of the bars.
+        var walk: Walk = .init(.{ -6, -40, -40 }, .{ 6, 40, 40 }, null, 0, 1);
+        while (walk.next()) |ijk| {
+            const index = solids.dataAt(&accessor, ijk, .surface) orelse continue;
+            counts[@intFromBool(std.mem.eql(u8, &own, &model.file.colorsOf(model.grid(), index, 1)[0]))] += 1;
+        }
+        errdefer std.debug.print("{t} {d} {}: {any}\n", .{ format, blend, is_model, counts });
+        // Leaves that aren't near the arc are joined as without a blend. There,
+        // rounding decides which of two equal distances is less.
+        try testing.expect(counts[1] > 2000 and counts[0] * 200 < counts[1]);
+    };
+}
+
+/// Replaces a model with one that also has the channels of `addChannels`, with this
+/// byte everywhere. It goes through a file, as `Model.channel` can't add channels of
+/// voxels with a value.
+fn fillChannels(model: *Model, byte: u8) !void {
+    const gpa = testing.allocator;
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    try model.save(gpa, &file, "");
+    try addChannels(&file);
+    for (file.channels.items) |*own| @memset(own.data.items, byte);
+    const filled: Model = try .open(gpa, &file, 0, null);
+    model.deinit();
+    model.* = filled;
+}
+
+/// Checks that two models have the same bounds, and that their files are the same.
+fn expectSameModel(a: *const Model, b: *const Model) !void {
+    var files: [2]picovdb.File = @splat(.{});
+    defer for (&files) |*file| file.deinit(testing.allocator);
+    for (&files, [_]*const Model{ a, b }) |*file, model| try model.save(testing.allocator, file, "");
+    try @import("file.zig").expectSameFile(&files[0], &files[1]);
+    try testing.expectEqual(a.grid().bounds_min, b.grid().bounds_min);
+    try testing.expectEqual(a.grid().bounds_max, b.grid().bounds_max);
+}
+
+/// Returns a box at the corner of eight upper nodes, and a bar around the origin to
+/// combine it with. Both have two channels.
+fn boxAndBar(jobs: Jobs) ![2]Model {
+    var box: Model = try .create(testing.allocator, .u16, 3);
+    errdefer box.deinit();
+    var bar: Model = try .create(testing.allocator, .u16, 3);
+    errdefer bar.deinit();
+    for ([_]*Model{ &box, &bar }, [_]u8{ 1, 2 }) |model, byte| {
+        _ = try model.channel("rough", .u8, 2, &.{ byte, 7 });
+        _ = try model.channel("heat", .u8, 1, &.{byte});
+        model.jobs = jobs;
+    }
+    try box.combineShape(&.box(.{ 4090, -20, -4093 }, .{ 26, 22, 24 }, 3), .{ 255, 0, 0, 255 }, .@"union", 0);
+    try bar.combineShape(&.capsule(.{ 0, -15, 0 }, .{ 0, 18, 4 }, 9), .{ 0, 0, 255, 255 }, .@"union", 0);
+    return .{ box, bar };
+}
+
+test "reblend gives the same model as combine with that blend" {
+    const threads = @import("jobs.zig").threads;
+    const placements = [_]Placement{
+        .{ .move = .{ 4095, 6, -4098 } },
+        .{ .scale = 1.3, .rotation = .{ 0, 0.6, 0, 0.8 }, .move = .{ 4095.4, 6.2, -4098.1 } },
+        .{ .scale = 0.4, .rotation = .{ 0.6, 0, 0, 0.8 }, .move = .{ 4100, 1, -4090 } },
+    };
+    for (std.enums.values(Op), placements, [_]u32{ 1, 3, 2 }) |op, placement, count| {
+        const before, var other = try boxAndBar(threads(count));
+        var box = before;
+        defer box.deinit();
+        defer other.deinit();
+        var model = try box.copy();
+        defer model.deinit();
+        var mirror: Mirror = .{};
+        defer mirror.deinit();
+        try model.combine(&other, &placement, op, 6);
+        const current = model.history().current;
+        for ([_]f32{ 12, 12, 2.5, 0, 17, 0, 6 }, 0..) |blend, i| {
+            errdefer std.debug.print("{t}, number {}\n", .{ op, i });
+            // This also works on a step that was undone and redone.
+            if (i % 3 == 1) {
+                try testing.expect(try model.undo() and try model.redo());
+            }
+            try testing.expect(try model.reblend(&other, blend));
+            try testing.expectEqual(current, model.history().current);
+            try testing.expect(!model.in_stroke);
+            try checkModel(&model);
+            try mirror.follow(&model);
+            var fresh = try box.copy();
+            defer fresh.deinit();
+            try fresh.combine(&other, &placement, op, blend);
+            try expectSameModel(&fresh, &model);
+
+            try testing.expect(try model.undo());
+            try expectSameModel(&box, &model);
+            try testing.expect(try model.redo());
+            try expectSameModel(&fresh, &model);
+            try checkModel(&model);
+            try mirror.follow(&model);
+            var old = try model.copyBeforeCombine();
+            defer old.deinit();
+            try expectSameModel(&box, &old);
+            try testing.expectEqual(0, old.steps.items.len);
+        }
+        try checkModel(&model);
+        try model.stroke(.{ .kind = .carve }, &.{.{ .from = .{ 4096, 0, -4096 }, .to = .{ 4096, 0, -4096 }, .radius = 6 }});
+        try checkUsed(&model);
+    }
+}
+
+test "reblend needs the last step to be a combine with the same model" {
+    var box, var bar = try boxAndBar(.{});
+    defer box.deinit();
+    defer bar.deinit();
+    const at: Placement = .{ .move = .{ 4095, 6, -4098 } };
+    const dab: Dab = .{ .from = .{ 4117, 0, -4096 }, .to = .{ 4117, 0, -4096 }, .radius = 6 };
+    try testing.expectError(error.NotCombined, box.reblend(&bar, 3));
+    try testing.expectError(error.NotCombined, box.copyBeforeCombine());
+    try box.combine(&bar, &at, .@"union", 2);
+    for ([_]f32{ -1, std.math.nan(f32), blends.FURTHEST + 1 }) |blend| try testing.expectError(error.BadBlend, box.reblend(&bar, blend));
+    var joined = try box.copy();
+    defer joined.deinit();
+
+    // A new blend drops the steps that were undone.
+    try box.stroke(.{ .kind = .add }, &.{dab});
+    try testing.expectError(error.NotCombined, box.reblend(&bar, 3));
+    try testing.expect(try box.undo());
+    try testing.expect(try box.reblend(&bar, 9));
+    try testing.expect(!try box.redo());
+    try checkModel(&box);
+    try testing.expect(try box.reblend(&bar, 2));
+    try expectSameModel(&joined, &box);
+    try testing.expect(try box.undo());
+    try testing.expectError(error.NotCombined, box.reblend(&bar, 3));
+
+    // A ball that is all inside the box. A union with it changes the surface only
+    // with a blend.
+    var pearl: Model = try .create(testing.allocator, .u16, 3);
+    defer pearl.deinit();
+    try pearl.combineShape(&.sphere(@splat(0), 6), .{ 0, 0, 255, 255 }, .@"union", 0);
+    try box.combine(&pearl, &.{ .move = .{ 4090, -5.5, -4093 } }, .subtract, 9);
+    var cut = try box.copy();
+    defer cut.deinit();
+    const history = box.history();
+    try testing.expect(try box.reblend(&pearl, 9));
+    try expectSameModel(&cut, &box);
+    try testing.expect(try box.undo());
+    try box.combine(&pearl, &.{ .move = .{ 4090, -12, -4093 } }, .@"union", 14);
+    try testing.expectEqual(history, box.history());
+    var round = try box.copy();
+    defer round.deinit();
+    try testing.expect(!try box.reblend(&pearl, 0));
+    try expectSameModel(&round, &box);
+    try testing.expectEqual(history, box.history());
+    try checkModel(&box);
+
+    // A combine that changes nothing makes no step, so the last step is still that of
+    // the bar. `reblend` also takes a copy of the bar, even with other paint, but not
+    // once its shape has changed.
+    try testing.expect(try box.undo());
+    try box.combine(&bar, &at, .@"union", 2);
+    try box.combine(&pearl, &.{ .move = .{ 4090, -12, -4093 } }, .@"union", 0);
+    try testing.expectError(error.NotCombined, box.reblend(&pearl, 14));
+    try expectSameModel(&joined, &box);
+    var same = try bar.copy();
+    defer same.deinit();
+    try same.paint(&.one(&.{ 9, 9, 9, 255 }));
+    try testing.expect(try box.reblend(&same, 9) and try box.reblend(&bar, 2));
+    try expectSameModel(&joined, &box);
+    try same.stroke(.{ .kind = .carve }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 9 }});
+    try testing.expectError(error.NotCombined, box.reblend(&same, 9));
+}
+
+test "a reblend that fails changes nothing" {
+    const gpa = testing.allocator;
+    var box, var bar = try boxAndBar(.{});
+    defer box.deinit();
+    defer bar.deinit();
+    try box.combine(&bar, &.{ .rotation = .{ 0, 0.6, 0, 0.8 }, .move = .{ 4095, 6, -4098 } }, .@"union", 5);
+    var before = try box.copy();
+    defer before.deinit();
+    const used = [_]u32{ box.values.used(), box.surface.used(), box.leaves.used() };
+    const history = box.history();
+    var failures: usize = 0;
+    var at: usize = 0;
+    while (true) : (at += 3) {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = at });
+        box.gpa = failing.allocator();
+        const result = box.reblend(&bar, 11);
+        box.gpa = gpa;
+        if (result) |is_there| {
+            try testing.expect(is_there);
+            break;
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+        failures += 1;
+        try testing.expectEqual(used, .{ box.values.used(), box.surface.used(), box.leaves.used() });
+        try testing.expectEqual(history, box.history());
+        if (failures % 8 == 0) try expectSameModel(&before, &box);
+    }
+    try testing.expect(failures > 20);
+    try testing.expect(try box.reblend(&bar, 5));
+    try expectSameModel(&before, &box);
+    try checkModel(&box);
+}
+
+test "brushes work on a round seam, and undo removes it" {
+    var before = try (Sunk{ .op = .@"union", .blend = 12, .height = 0 }).model(.{});
+    defer before.deinit();
+    for (std.enums.values(Op)[0..2]) |op| {
+        const case: Sunk = .{ .op = op, .blend = 12, .height = 0 };
+        var model = try before.copy();
+        defer model.deinit();
+        try model.combineShape(&case.ball(), @splat(0), op, case.blend);
+        // Next to the surface the values are distances, so their slope is 1.
+        var accessor: picovdb.Accessor = .init(&model.file, model.grid());
+        var walk = case.walk();
+        while (walk.next()) |ijk| {
+            const value = accessor.getValue(ijk);
+            const at = case.distances(solids.floatsOf(ijk, 0));
+            if (@abs(value) >= 1.9 or @max(at.box, at.ball) > case.blend) continue;
+            var slope: f32 = 0;
+            for (0..3) |axis| {
+                var next = ijk;
+                next[axis] += 1;
+                const above = accessor.getValue(next);
+                next[axis] -= 2;
+                const rise = (above - accessor.getValue(next)) / 2;
+                slope += rise * rise;
+            }
+            try testing.expectApproxEqAbs(1, @sqrt(slope), 0.06);
+            try testing.expectApproxEqAbs(at.round / at.steepness, if (op == .@"union") value else -value, 0.15);
+        }
+        // A smooth brush changes little on the seam.
+        const seam = [3]f32{ 0.4 + case.radius + 0.29 * case.blend, Sunk.TOP + 0.29 * case.blend * @as(f32, if (op == .@"union") 1 else -1), -4096.2 };
+        var smoothed = try model.copy();
+        defer smoothed.deinit();
+        try smoothed.stroke(.{ .kind = .smooth }, &.{.{ .from = seam, .to = seam, .radius = 9 }});
+        smoothed.endStroke();
+        try checkModel(&smoothed);
+        var other: picovdb.Accessor = .init(&smoothed.file, smoothed.grid());
+        walk = case.walk();
+        while (walk.next()) |ijk| {
+            const value = accessor.getValue(ijk);
+            if (@abs(value) < 1) try testing.expectApproxEqAbs(value, other.getValue(ijk), 0.2);
+        }
+        try model.stroke(.{ .kind = .add, .color = .{ 1, 2, 3, 255 } }, &.{.{ .from = seam, .to = seam, .radius = 6 }});
+        model.endStroke();
+        try checkModel(&model);
+        for (0..2) |_| try testing.expect(try model.undo());
+        try expectSameValues(&before, &model);
     }
 }
 
@@ -4801,7 +7110,7 @@ test "a whole model joins with the same bytes however many jobs share it" {
 fn offFrom(model: *const Model, shape: *const Shape) !struct { f32, f32, f32 } {
     var want: Model = try .create(testing.allocator, .f32, model.band());
     defer want.deinit();
-    try want.combineShape(shape, @splat(0), .@"union");
+    try want.combineShape(shape, @splat(0), .@"union", 0);
     var a: picovdb.Accessor = .init(&model.file, model.grid());
     var b: picovdb.Accessor = .init(&want.file, want.grid());
     var low = want.grid().bounds_min;
@@ -4860,7 +7169,7 @@ test "an offset gives the distances of a larger or a smaller shape" {
         };
         var model: Model = try .create(testing.allocator, case.format, case.band);
         defer model.deinit();
-        try model.combineShape(&from, @splat(0), .@"union");
+        try model.combineShape(&from, @splat(0), .@"union", 0);
         try model.offset(case.amount);
         try checkModel(&model);
         const all, const near, _ = try offFrom(&model, &to);
@@ -4877,8 +7186,8 @@ test "an offset follows the surface, not where solids were joined" {
         const c = [3]f32{ 4096 + x, y, 0.2 - 4096 };
         var two: Model = try .create(testing.allocator, .u16, 3);
         defer two.deinit();
-        try two.combineShape(&.box(.{ c[0] - 6, c[1], c[2] }, .{ 6, 8, 8 }, 0), @splat(0), .@"union");
-        try two.combineShape(&.box(.{ c[0] + 5.5, c[1], c[2] }, .{ 6.5, 8, 8 }, 0), @splat(0), .@"union");
+        try two.combineShape(&.box(.{ c[0] - 6, c[1], c[2] }, .{ 6, 8, 8 }, 0), @splat(0), .@"union", 0);
+        try two.combineShape(&.box(.{ c[0] + 5.5, c[1], c[2] }, .{ 6.5, 8, 8 }, 0), @splat(0), .@"union", 0);
         const size: [3]f32 = .{ 12 + @min(amount, 0), 8 + @min(amount, 0), 8 + @min(amount, 0) };
         try two.offset(amount);
         try checkModel(&two);
@@ -4929,8 +7238,8 @@ test "an offset is right where two balls were joined or cut" {
         for (&other, Balls.WAY) |*v, way| v.* += 13 * way;
         var model: Model = try .create(testing.allocator, .u16, 3);
         defer model.deinit();
-        try model.combineShape(&.sphere(c, 14), @splat(0), .@"union");
-        try model.combineShape(&.sphere(other, 10), @splat(0), if (is_joined) .@"union" else .subtract);
+        try model.combineShape(&.sphere(c, 14), @splat(0), .@"union", 0);
+        try model.combineShape(&.sphere(other, 10), @splat(0), if (is_joined) .@"union" else .subtract, 0);
         try model.offset(amount);
         try checkModel(&model);
         var shape: Shape = .box(c, @splat(40), 0);
@@ -4951,9 +7260,9 @@ test "an offset out and back closes gaps, and in and back removes thin walls" {
         defer model.deinit();
         const left: Shape = .box(.{ c[0] - 11.5, c[1], c[2] }, .{ 10, 10, 10 }, 0);
         const right: Shape = .box(.{ c[0] + 11.5, c[1], c[2] }, .{ 10, 10, 10 }, 0);
-        try model.combineShape(if (has_gap) &left else &.box(c, .{ 21.5, 10, 10 }, 0), @splat(0), .@"union");
-        try model.combineShape(if (has_gap) &right else &left, @splat(0), if (has_gap) .@"union" else .subtract);
-        if (!has_gap) try model.combineShape(&right, @splat(0), .subtract);
+        try model.combineShape(if (has_gap) &left else &.box(c, .{ 21.5, 10, 10 }, 0), @splat(0), .@"union", 0);
+        try model.combineShape(if (has_gap) &right else &left, @splat(0), if (has_gap) .@"union" else .subtract, 0);
+        if (!has_gap) try model.combineShape(&right, @splat(0), .subtract, 0);
         var accessor: picovdb.Accessor = .init(&model.file, model.grid());
         const middle: [3]i32 = .{ 130, 7, 0 };
         try testing.expectEqual(!has_gap, accessor.getValue(middle) < 0);
@@ -4978,7 +7287,7 @@ test "an offset past the end of a model leaves nothing, and some are refused" {
     try model.offset(3);
     try model.offset(-30);
     try testing.expectEqual(0, model.history().current);
-    try model.combineShape(&.sphere(c, 9), .{ 1, 2, 3, 255 }, .@"union");
+    try model.combineShape(&.sphere(c, 9), .{ 1, 2, 3, 255 }, .@"union", 0);
 
     const before: Slow = try .read(&model, Slow.UPPERS);
     defer before.deinit();
@@ -5016,7 +7325,7 @@ test "an offset takes the nearest paint, and steps back" {
         // The seeds give a channel too, or only paint.
         var model = try blob(if (i % 2 == 0) .u16 else .f32, Slow.UPPERS, i + 1);
         defer model.deinit();
-        if (amount < 0) try model.combineShape(&.sphere(.{ 4099, 2, -4094 }, 11), @splat(0), .@"union");
+        if (amount < 0) try model.combineShape(&.sphere(.{ 4099, 2, -4094 }, 11), @splat(0), .@"union", 0);
         try model.paint(&.{ .colors = placeColors });
         const has_channel = model.file.channels.items.len > 0;
         if (has_channel) for (model.file.colorsOf(model.grid(), 0, model.surface.len), 0..) |*own, n| @memcpy(model.file.channels.items[0].run(@intCast(n), 1), own[1..3]);
@@ -5076,11 +7385,12 @@ test "an edit of a whole model that fails changes nothing" {
             return if (stops()) 1 else 0;
         }
     };
-    const Edit = enum { join, shrink, shape, paint, grow };
+    // `blend` is `join` with a blend, and `blend_shape` is `shape` with one.
+    const Edit = enum { join, blend, shrink, shape, blend_shape, paint, grow };
     for (std.enums.values(Edit)) |edit| {
         const middle: [3]f32 = .{ 4097, 3, -4094 };
         var shape: Shape = .sphere(middle, 12);
-        if (edit == .shape) shape.distances = Stops.distances;
+        if (edit == .shape or edit == .blend_shape) shape.distances = Stops.distances;
         var step: usize = 1;
         var failures: usize = 0;
         var stopped: usize = 0;
@@ -5098,10 +7408,12 @@ test "an edit of a whole model that fails changes nothing" {
             Stops.left = if (stops) at else std.math.maxInt(usize);
             var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = if (stops) std.math.maxInt(usize) else at });
             model.gpa = failing.allocator();
-            const result: solids.Error!void = switch (edit) {
-                .join => model.combine(&other, &.{ .rotation = .{ 0, 0.6, 0, 0.8 }, .move = middle }, .@"union"),
-                .shrink => model.combine(&other, &.{ .scale = 0.3, .move = middle }, .subtract),
-                .shape => model.combineShape(&shape, .{ 1, 2, 3, 255 }, .@"union"),
+            const result: Model.CombineError!void = switch (edit) {
+                .join => model.combine(&other, &.{ .rotation = .{ 0, 0.6, 0, 0.8 }, .move = middle }, .@"union", 0),
+                .blend => model.combine(&other, &.{ .rotation = .{ 0, 0.6, 0, 0.8 }, .move = middle }, .@"union", 5),
+                .shrink => model.combine(&other, &.{ .scale = 0.3, .move = middle }, .subtract, 0),
+                .shape => model.combineShape(&shape, .{ 1, 2, 3, 255 }, .@"union", 0),
+                .blend_shape => model.combineShape(&shape, .{ 1, 2, 3, 255 }, .subtract, 6),
                 .paint => model.paint(&.{ .colors = Stops.colors }),
                 .grow => grow: {
                     model.offset(9) catch |err| break :grow @as(solids.Error, @errorCast(err));
@@ -5110,20 +7422,20 @@ test "an edit of a whole model that fails changes nothing" {
             model.gpa = gpa;
             if (result) |_| {
                 try testing.expect(model.history().current == history.current + 1);
-                if (stops or edit == .join or edit == .shrink or edit == .grow) break;
+                if (stops or edit == .join or edit == .blend or edit == .shrink or edit == .grow) break;
                 stopped = 1;
                 at = 0;
                 step = 0;
                 continue;
             } else |err| try testing.expectEqual(if (stops) error.Stopped else error.OutOfMemory, err);
-            step = if (edit == .grow) 5 else 1; // it has many of them
+            step = if (edit == .grow or edit == .blend or edit == .blend_shape) 5 else 1; // they have many allocations
             if (stops) stopped += 1 else failures += 1;
             try before.expectModel(&model);
             try testing.expectEqual(used, .{ model.values.used(), model.surface.used(), model.leaves.used() });
             try testing.expectEqual(history, model.history());
         }
         try testing.expect(failures > 10);
-        if (edit == .shape or edit == .paint) try testing.expect(stopped > 5);
+        if (edit == .shape or edit == .blend_shape or edit == .paint) try testing.expect(stopped > 5);
     }
 }
 
@@ -5145,9 +7457,9 @@ test "shapes and placements that make no sense are refused" {
         .{ .rotation = .{ nan, 0, 0, 1 } },
         .{ .move = .{ 0, inf, 0 } },
         .{ .move = .{ 0, 0, nan } },
-    }) |placement| try testing.expectError(error.BadPlacement, model.combine(&other, &placement, .@"union"));
-    try testing.expectError(error.GridTooLarge, model.combine(&other, &.{ .scale = 1e5 }, .@"union"));
-    try testing.expectError(error.GridTooLarge, model.combine(&other, &.{ .scale = 1e12 }, .@"union"));
+    }) |placement| try testing.expectError(error.BadPlacement, model.combine(&other, &placement, .@"union", 0));
+    try testing.expectError(error.GridTooLarge, model.combine(&other, &.{ .scale = 1e5 }, .@"union", 0));
+    try testing.expectError(error.GridTooLarge, model.combine(&other, &.{ .scale = 1e12 }, .@"union", 0));
 
     var endless: Shape = .sphere(.{ 4096, 0, -4096 }, 5);
     endless.max[1] = inf;
@@ -5161,16 +7473,21 @@ test "shapes and placements that make no sense are refused" {
     };
     var wrong: Shape = .sphere(.{ 4096, 0, -4096 }, 5);
     wrong.distances = Nan.distances;
-    for ([_]*const Shape{ &endless, &nothing, &wrong }) |shape| try testing.expectError(error.BadShape, model.combineShape(shape, @splat(0), .@"union"));
-    try model.combineShape(&endless, @splat(0), .subtract);
-    try testing.expectError(error.GridTooLarge, model.combineShape(&.box(@splat(0), @splat(100_000), 0), @splat(0), .@"union"));
+    for ([_]*const Shape{ &endless, &nothing, &wrong }) |shape| try testing.expectError(error.BadShape, model.combineShape(shape, @splat(0), .@"union", 0));
+    try model.combineShape(&endless, @splat(0), .subtract, 0);
+    try testing.expectError(error.GridTooLarge, model.combineShape(&.box(@splat(0), @splat(100_000), 0), @splat(0), .@"union", 0));
+
+    for ([_]f32{ -1, nan, inf, blends.FURTHEST + 1 }) |blend| {
+        try testing.expectError(error.BadBlend, model.combineShape(&.sphere(.{ 4096, 0, -4096 }, 5), @splat(0), .@"union", blend));
+        try testing.expectError(error.BadBlend, model.combine(&other, &.{}, .@"union", blend));
+    }
 
     // A band this narrow has nothing between its ends once it gets smaller.
     var thin: Model = try .create(gpa, .u16, 1.4);
     defer thin.deinit();
     try thin.stroke(.{ .kind = .add }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 9 }});
-    try testing.expectError(error.BadPlacement, model.combine(&thin, &.{ .rotation = .{ 0, 0.6, 0, 0.8 } }, .@"union"));
-    try model.combine(&thin, &.{}, .@"union");
+    try testing.expectError(error.BadPlacement, model.combine(&thin, &.{ .rotation = .{ 0, 0.6, 0, 0.8 } }, .@"union", 0));
+    try model.combine(&thin, &.{}, .@"union", 0);
     try checkModel(&model);
 
     // Nothing is left of one that gets this small, unless a sample that stays is
@@ -5179,9 +7496,9 @@ test "shapes and placements that make no sense are refused" {
     defer small.deinit();
     const history = model.history();
     const tiny: Placement = .{ .scale = 1e-3, .move = .{ 4096, 0, -4096 } };
-    try model.combine(&small, &tiny, .@"union");
+    try model.combine(&small, &tiny, .@"union", 0);
     try testing.expectEqual(history, model.history());
-    try model.combine(&small, &tiny, .intersect);
+    try model.combine(&small, &tiny, .intersect, 0);
     for (model.file.lowers.items[0..model.lower_count]) |*lower| try testing.expectEqual(0, childCount(lower));
     try testing.expect(try model.undo());
     try checkModel(&model);

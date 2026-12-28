@@ -216,7 +216,7 @@ const Maker = struct {
             takeSamples(f, &codec, &lane.fine, place.leaf, limit, values, is_sample);
             area.findAround(place, Sides{ .fine = &lane.fine });
         }
-        try bands.widen(self.gpa, area, limit, self.reach.passes);
+        try bands.widen(self.gpa, .{}, area, limit, self.reach.passes);
 
         const planes = try self.gpa.alloc(Planes, area.leaves.items.len);
         defer self.gpa.free(planes);

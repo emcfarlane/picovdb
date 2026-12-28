@@ -486,11 +486,11 @@ test "distances from elsewhere make the same edit" {
     const gpa = testing.allocator;
     var model: Model = try .create(gpa, .u16, 3);
     defer model.deinit();
-    try model.combineShape(&.sphere(.{ 126.3, 4, -2 }, 21), .{ 200, 0, 0, 255 }, .@"union");
-    try model.combineShape(&.box(.{ 100, 10, 0 }, .{ 30, 9, 9 }, 1), .{ 0, 0, 200, 255 }, .@"union");
+    try model.combineShape(&.sphere(.{ 126.3, 4, -2 }, 21), .{ 200, 0, 0, 255 }, .@"union", 0);
+    try model.combineShape(&.box(.{ 100, 10, 0 }, .{ 30, 9, 9 }, 1), .{ 0, 0, 200, 255 }, .@"union", 0);
     var other: Model = try .create(gpa, .u16, 3);
     defer other.deinit();
-    try other.combineShape(&.capsule(.{ 0, 0, 0 }, .{ 40, 5, 9 }, 8), @splat(255), .@"union");
+    try other.combineShape(&.capsule(.{ 0, 0, 0 }, .{ 40, 5, 9 }, 8), @splat(255), .@"union", 0);
     for ([_]f32{ 2, -1.5, 11, -17, 0 }) |amount| for ([_]usize{ 1, 300, 1 << 20 }) |most| {
         var expected = try model.copy();
         defer expected.deinit();
@@ -512,7 +512,7 @@ test "distances from elsewhere make the same edit" {
     for (placements) |placement| for ([_]models.Op{ .@"union", .subtract, .intersect }) |op| {
         var expected = try model.copy();
         defer expected.deinit();
-        try expected.combine(&other, &placement, op);
+        try expected.combine(&other, &placement, op, 0);
         var actual = try model.copy();
         defer actual.deinit();
         const fill: *Fill = try .place(gpa, &actual, &other, &placement, op);
@@ -527,7 +527,7 @@ test "an offset that runs out of memory between its rounds is not done" {
     const gpa = testing.allocator;
     var model: Model = try .create(gpa, .u16, 3);
     defer model.deinit();
-    try model.combineShape(&.sphere(.{ 4, 4, -2 }, 5), .{ 200, 0, 0, 255 }, .@"union");
+    try model.combineShape(&.sphere(.{ 4, 4, -2 }, 5), .{ 200, 0, 0, 255 }, .@"union", 0);
     var failures: usize = 0;
     while (true) : (failures += 1) {
         var failing: testing.FailingAllocator = .init(gpa, .{});

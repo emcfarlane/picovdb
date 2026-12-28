@@ -7,6 +7,7 @@ const picovdb = @import("picovdb.zig");
 const areas = @import("area.zig");
 const Area = areas.Area;
 const Eight = areas.Eight;
+const Jobs = @import("jobs.zig").Jobs;
 const lesser = picovdb.lesser;
 const greater = picovdb.greater;
 
@@ -33,14 +34,18 @@ pub const Reach = struct {
 };
 
 /// Works out the distances of an area, going outward from the voxels that have
-/// one: each pass goes one voxel further. Those have a 1 in `rest`. The others
-/// have a 0 there, and the limit as their value, on the side that they are on.
-pub fn widen(gpa: Allocator, area: *Area, limit: f32, passes: i32) Allocator.Error!void {
+/// one. Each pass goes one voxel further. A voxel that has a distance has a
+/// `rest` other than 0, and keeps its value. The others have to start with a
+/// `rest` of 0 and a value of `limit` outside or `-limit` inside.
+///
+/// A leaf without `is_work` keeps all its values. They have to be the same in
+/// `values` and in `next`, as each pass exchanges the two.
+pub fn widen(gpa: Allocator, jobs: Jobs, area: *Area, limit: f32, passes: i32) Allocator.Error!void {
     const has_changed = try gpa.alloc(bool, area.leaves.items.len);
     defer gpa.free(has_changed);
     try area.listWork(gpa);
     for (0..@intCast(passes)) |_| {
-        area.pass(.{}, limit, -limit, Outward{ .limit = limit });
+        area.pass(jobs, limit, -limit, Outward{ .limit = limit });
         @memset(has_changed, false);
         for (area.work.items) |block| has_changed[block] = !isSame(&area.values.items[block], &area.next.items[block]);
         area.listChanged(has_changed);

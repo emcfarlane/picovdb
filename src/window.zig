@@ -20,21 +20,32 @@ pub inline fn between(rows: anytype, part: Four, outside: f32, inside: f32) f32 
     const high = greater(4, greater(4, near[0], near[1]), greater(4, near[2], near[3]));
     if (low[1] >= outside and low[2] >= outside) return outside;
     if (high[1] <= inside and high[2] <= inside) return inside;
-    // How much each of four values along an axis counts, for all axes.
-    const weights: [4]Four = .{
-        ((splat(-0.5) * part + splat(1)) * part - splat(0.5)) * part,
-        (splat(1.5) * part - splat(2.5)) * part * part + splat(1),
-        ((splat(-1.5) * part + splat(2)) * part + splat(0.5)) * part,
-        (splat(0.5) * part - splat(0.5)) * part * part,
-    };
-    var sum = splat(0);
-    inline for (0..4) |x| {
-        var by_y = splat(0);
-        inline for (0..4) |y| by_y += rows.row(x, y) * splat(weights[y][1]);
-        sum += by_y * splat(weights[x][0]);
+    // How much each of four values along an axis counts, for all axes. Both
+    // sides of the point are worked out and added up in the same way, so that
+    // rounding is the same for a mirrored solid.
+    const rest = splat(1) - part;
+    const weights: [4]Four = .{ outerWeight(part), innerWeight(part), innerWeight(rest), outerWeight(rest) };
+    var by_x: [4]Four = undefined;
+    inline for (&by_x, 0..) |*sum, x| {
+        var by_y: [4]Four = undefined;
+        inline for (&by_y, 0..) |*row, y| row.* = rows.row(x, y) * splat(weights[y][1]);
+        sum.* = ((by_y[0] + by_y[3]) + (by_y[1] + by_y[2])) * splat(weights[x][0]);
     }
-    const value = @reduce(.Add, sum * Four{ weights[0][2], weights[1][2], weights[2][2], weights[3][2] });
+    const by_z = ((by_x[0] + by_x[3]) + (by_x[1] + by_x[2])) * Four{ weights[0][2], weights[1][2], weights[2][2], weights[3][2] };
+    const value = (by_z[0] + by_z[3]) + (by_z[1] + by_z[2]);
     return if (value < inside) inside else if (value > outside) outside else value;
+}
+
+/// Returns how much a voxel next to the point counts on each axis. `part` is how
+/// far the voxel is from the point, from 0 to 1.
+inline fn innerWeight(part: Four) Four {
+    return (splat(1.5) * part - splat(2.5)) * part * part + splat(1);
+}
+
+/// Returns how much the next voxel out counts, which is 1 + `part` from the
+/// point.
+inline fn outerWeight(part: Four) Four {
+    return ((splat(-0.5) * part + splat(1)) * part - splat(0.5)) * part;
 }
 
 inline fn splat(v: f32) Four {

@@ -181,6 +181,16 @@ test.skipIf(!gpu)('rays hit what is thinner than a voxel', async () => {
   expect(hits.filter(({ distance }) => distance >= 0).length).toBeGreaterThan(rays.length * 0.999);
 });
 
+test.skipIf(!gpu)('rays along the side of a leaf hit, even if rounding puts them beside it', async () => {
+  const file = await makeFile((model) => model.union(box([0, 0, 0], [40, 4.4, 40])));
+  for (const side of [1, -1]) {
+    const rays = [0, 1e-12, 1e-9, 1e-7].flatMap((slope) => [slope, -slope].map((x): Ray => (
+      { origin: [side * 1e-6, 100, 30.3], dir: [x, -1, 0], tmin: 0, tmax: 1000 })));
+    const found = await traceLeaves(await requestDevice(), file, rays, 1, side * -2e-6);
+    expect(found.filter((distance) => Math.abs(distance - 95.6) > 0.05)).toEqual([]);
+  }
+});
+
 test.skipIf(!gpu)('rays that visit the leaves from inside of a solid hit where picovdbTrace does', async () => {
   const device = await requestDevice();
   const file = await makeFile((model) => model.union(sphere([0, 0, 0], 30)));

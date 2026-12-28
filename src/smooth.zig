@@ -4,6 +4,10 @@
 //! slope, which keeps where it crosses zero, and further out it follows from
 //! the voxels nearer to the surface.
 //!
+//! The mean only takes off ridges and fills dents that are a few voxels wide.
+//! For wider ones, a brush with a radius over 12 voxels also moves the surface
+//! by as much as melt.zig finds, before the passes.
+//!
 //! No grid holds distances exactly, and a brush smooths many times a second.
 //! To pull all voxels every time would move the surface around a brush that is
 //! held still. So a pass leaves out what it would do to the values before,
@@ -21,6 +25,8 @@ const Eight = areas.Eight;
 const lesser = picovdb.lesser;
 const greater = picovdb.greater;
 const Dab = @import("model.zig").Dab;
+const Melt = @import("melt.zig").Melt;
+const FacingDab = @import("melt.zig").FacingDab;
 
 /// More passes don't make better distances, and move the surface more.
 pub const PASSES = 3;
@@ -31,19 +37,20 @@ pub const REACH = PASSES;
 /// that is nearer has nothing from beyond a band of 3.
 pub const FURTHEST = 1.3;
 
-/// How much a brush smooths each of n voxels, from 0 to 1: most in the middle
-/// of a dab, and nothing at its end.
-pub fn weights(comptime n: comptime_int, dabs: []const Dab, strength: f32, at: [3]@Vector(n, f32)) @Vector(n, f32) {
-    const one: @Vector(n, f32) = @splat(1);
-    var nearest = one;
-    for (dabs) |*dab| nearest = lesser(n, nearest, one + dab.distance(n, at) / @as(@Vector(n, f32), @splat(dab.radius)));
-    const rest = one - nearest * nearest;
-    return rest * rest * @as(@Vector(n, f32), @splat(strength));
+/// Returns how much a brush smooths each of n voxels: `strength` in the middle
+/// of a dab, and less further out, down to 0 at its radius. Where dabs overlap,
+/// the one that does the most counts.
+pub fn weights(comptime n: comptime_int, dabs: []const FacingDab, strength: f32, at: [3]@Vector(n, f32)) @Vector(n, f32) {
+    var most: @Vector(n, f32) = @splat(0);
+    for (dabs) |*dab| most = greater(n, most, dab.fade(n, at));
+    return most * @as(@Vector(n, f32), @splat(strength));
 }
 
-/// Four times the mean of a voxel and its neighbors on an axis. It counts twice.
+/// Returns four times the mean of a voxel and its neighbors on an axis, in
+/// which the voxel counts twice. The neighbors are added first, so that
+/// mirrored voxels get exactly the same value.
 pub fn blend(comptime n: comptime_int, below: @Vector(n, f32), value: @Vector(n, f32), above: @Vector(n, f32)) @Vector(n, f32) {
-    return below + value + value + above;
+    return (below + above) + (value + value);
 }
 
 /// The least and the greatest of the neighbors of a voxel, which are the one
@@ -117,37 +124,42 @@ pub fn step(comptime n: comptime_int, value: @Vector(n, f32), around: *const [3]
     return lesser(n, greater(n, next, @splat(inside)), @splat(outside));
 }
 
-/// Smooths the work of an area.
-pub fn apply(area: *Area, jobs: Jobs, dabs: []const Dab, strength: f32, outside: f32, inside: f32) void {
-    jobs.each(area.work.items.len, Area.PART, First{ .area = area, .dabs = dabs, .strength = strength, .outside = outside, .inside = inside });
+/// Smooths the work of an area. `melt` finds what a wide brush does, and keeps
+/// its memory for the next call.
+pub fn apply(gpa: Allocator, area: *Area, melt: *Melt, jobs: Jobs, dabs: []const Dab, strength: f32, outside: f32, inside: f32) Allocator.Error!void {
+    try melt.find(gpa, area, jobs, dabs, outside, inside);
+    jobs.each(area.work.items.len, Area.PART, First{ .melt = melt, .area = area, .strength = strength, .outside = outside, .inside = inside });
     std.mem.swap(std.ArrayList(Block), &area.values, &area.next);
-    passes(area, jobs, step, outside, inside);
+    // In a flat row, a pass pulls the values away from the surface by
+    // `pullAway`. If `rest` takes back no more than that, they stay at the end
+    // of the band.
+    passes(area, jobs, step, outside, inside, @min(pullAway(1, @splat(outside))[0], -pullAway(1, @splat(inside))[0]));
 }
 
-/// Pulls the values of the work back to distances. Each pass gives a voxel what
-/// `next_value` works out from it, its neighbors and what it leaves out, which
-/// is in `rest`.
-pub fn passes(area: *Area, jobs: Jobs, comptime next_value: anytype, outside: f32, inside: f32) void {
+/// Turns the values of the work back into distances. Each pass gives a voxel
+/// what `next_value` returns for its value, its neighbors, and its `rest`. The
+/// parameters of `next_value` are those of `step`, but what `rest` means is up
+/// to it. A row stays as it is if `isFlat` is true for it and no `rest` in it
+/// is further from 0 than `most`.
+pub fn passes(area: *Area, jobs: Jobs, comptime next_value: anytype, outside: f32, inside: f32, most: f32) void {
     const Pull = struct {
         outside: f32,
         inside: f32,
-        /// A pass that leaves out no more than this keeps values at the end of the band.
-        least: f32,
+        most: f32,
 
-        pub fn next(self: @This(), value: Eight, near: *const [3][2]Eight, left_out: Eight) Eight {
+        pub fn next(self: @This(), value: Eight, near: *const [3][2]Eight, rest: Eight) Eight {
             // Many rows are out of the band, and stay as they are.
-            if (isFlat(8, value, near, self.outside, self.inside) and @reduce(.And, @abs(left_out) <= @as(Eight, @splat(self.least)))) return value;
-            return next_value(8, value, near, left_out, self.outside, self.inside);
+            if (isFlat(8, value, near, self.outside, self.inside) and @reduce(.And, @abs(rest) <= @as(Eight, @splat(self.most)))) return value;
+            return next_value(8, value, near, rest, self.outside, self.inside);
         }
     };
-    const least = @min(pullAway(1, @splat(outside))[0], -pullAway(1, @splat(inside))[0]);
-    for (0..PASSES) |_| area.pass(jobs, outside, inside, Pull{ .outside = outside, .inside = inside, .least = least });
+    for (0..PASSES) |_| area.pass(jobs, outside, inside, Pull{ .outside = outside, .inside = inside, .most = most });
 }
 
 /// Writes the smoothed values of leaves, and what the passes leave out.
 const First = struct {
+    melt: *const Melt,
     area: *Area,
-    dabs: []const Dab,
     strength: f32,
     outside: f32,
     inside: f32,
@@ -157,36 +169,65 @@ const First = struct {
         var wide: Area.Wide = undefined;
         for (self.area.work.items[first..end]) |block| {
             self.area.widen(self.area.values.items, block, &sides, &wide);
-            self.leaf(&wide, self.area.leaves.items[block].leaf, &self.area.next.items[block], &self.area.rest.items[block]);
+            self.leaf(block, &wide, self.area.leaves.items[block].leaf, &self.area.next.items[block], &self.area.rest.items[block]);
         }
     }
 
-    fn leaf(self: First, wide: *const Area.Wide, origin: [3]i32, next: *Block, rest: *Block) void {
-        // One axis after the other.
-        var along_z: [10 * 10]Eight = undefined;
-        for (&along_z, 0..) |*to, row| to.* = blend(8, wide[row * 10 ..][0..8].*, wide[row * 10 + 1 ..][0..8].*, wide[row * 10 + 2 ..][0..8].*);
+    /// Smooths a leaf. `wide` has its values with a border, and `origin` is its
+    /// first voxel.
+    fn leaf(self: First, block: u32, wide: *const Area.Wide, origin: [3]i32, next: *Block, rest: *Block) void {
+        var buffer: [16]FacingDab = undefined;
+        const dabs = dabsNear(FacingDab, self.melt.dabs.items, origin, 0, &buffer);
+        // The leaf blended along z and y. The first row that needs this fills
+        // it.
         var along_y: [10 * 8]Eight = undefined;
-        for (&along_y, 0..) |*to, i| {
-            const row = i / 8 * 10 + i % 8;
-            to.* = blend(8, along_z[row], along_z[row + 1], along_z[row + 2]);
-        }
-        var buffer: [16]Dab = undefined;
-        const near = dabsNear(self.dabs, origin, 0, &buffer);
+        var is_known = false;
+        // A bit for each row that may change. Many rows are out of the band,
+        // and stay as they are. With a band narrower than FURTHEST, `smoothed`
+        // changes those too.
+        var rows: u64 = 0;
         for (0..64) |row| {
-            const mean = blend(8, along_y[row], along_y[row + 8], along_y[row + 16]) * @as(Eight, @splat(1.0 / 64.0));
             const at = Area.rowOf(row);
             const value: Eight = wide[at..][0..8].*;
-            const weight = weights(8, near, self.strength, Area.placesOf(origin, @splat(0), row));
-            next[row * 8 ..][0..8].* = smoothed(8, value, mean, &Area.neighbors(wide, at), weight);
-            rest[row * 8 ..][0..8].* = restOf(8, value, pull(8, value, &Area.neighbors(wide, at)), weight, self.outside, self.inside);
+            next[row * 8 ..][0..8].* = value;
+            rest[row * 8 ..][0..8].* = @splat(0);
+            const is_same = @min(self.outside, -self.inside) >= FURTHEST and isFlat(8, value, &Area.neighbors(wide, at), self.outside, self.inside);
+            rows |= @as(u64, @intFromBool(!is_same)) << @intCast(row);
+        }
+        const is_wide = self.melt.isWide() and dabs.len > 0;
+        const moves: Melt.Moves = if (is_wide) self.melt.movesOf(self.area, block, wide, rows, dabs, self.strength, self.outside, self.inside) else undefined;
+        while (rows != 0) : (rows &= rows - 1) {
+            const row: usize = @ctz(rows);
+            const at = Area.rowOf(row);
+            const value: Eight = wide[at..][0..8].*;
+            const around = Area.neighbors(wide, at);
+            const share = if (is_wide) moves.weight[row] else weights(8, dabs, self.strength, Area.placesOf(origin, @splat(0), row));
+            if (@reduce(.Or, share > @as(Eight, @splat(0)))) {
+                if (!is_known) blendAlongZAndY(wide, &along_y);
+                is_known = true;
+                const mean = blend(8, along_y[row], along_y[row + 8], along_y[row + 16]) * @as(Eight, @splat(1.0 / 64.0));
+                var after = smoothed(8, value, mean, &around, if (is_wide) moves.mean_weight[row] else share);
+                if (is_wide) after = moved(8, value, after, moves.shift[row], self.outside, self.inside);
+                next[row * 8 ..][0..8].* = after;
+            }
+            rest[row * 8 ..][0..8].* = restOf(8, value, pull(8, value, &around), share, self.outside, self.inside);
+        }
+    }
+
+    /// Blends the voxels of a leaf along z and then along y.
+    fn blendAlongZAndY(wide: *const Area.Wide, along_y: *[10 * 8]Eight) void {
+        var along_z: [10 * 10]Eight = undefined;
+        for (&along_z, 0..) |*to, row| to.* = blend(8, wide[row * 10 ..][0..8].*, wide[row * 10 + 1 ..][0..8].*, wide[row * 10 + 2 ..][0..8].*);
+        for (along_y, 0..) |*to, i| {
+            const row = i / 8 * 10 + i % 8;
+            to.* = blend(8, along_z[row], along_z[row + 1], along_z[row + 2]);
         }
     }
 };
 
-/// The dabs that voxels of a leaf may be nearer to than `reach`, or all of them
-/// if they are too many for the buffer.
-pub fn dabsNear(dabs: []const Dab, leaf: [3]i32, reach: f32, buffer: *[16]Dab) []const Dab {
-    if (dabs.len == 1) return dabs;
+/// Returns the dabs that voxels of a leaf may be nearer to than `reach`, or all
+/// `dabs` if those are too many for the buffer. `T` is `Dab` or `FacingDab`.
+pub fn dabsNear(comptime T: type, dabs: []const T, leaf: [3]i32, reach: f32, buffer: *[16]T) []const T {
     var middle: [3]@Vector(1, f32) = undefined;
     for (&middle, leaf) |*to, v| to.* = @splat(@as(f32, @floatFromInt(v)) + 3.5);
     var count: usize = 0;
@@ -205,9 +246,19 @@ pub fn smoothed(comptime n: comptime_int, value: @Vector(n, f32), mean: @Vector(
     return @select(f32, counts, value + weight * (mean - value), value);
 }
 
+/// Returns the smoothed values `mild` with the surface also moved out by
+/// `shift`, in voxels. `value` is what the voxels had before.
+pub fn moved(comptime n: comptime_int, value: @Vector(n, f32), mild: @Vector(n, f32), shift: @Vector(n, f32), outside: f32, inside: f32) @Vector(n, f32) {
+    const Many = @Vector(n, f32);
+    // At an end of the band the distance isn't known, so nothing moves.
+    const is_known = (value < @as(Many, @splat(outside))) & (value > @as(Many, @splat(inside)));
+    return @select(f32, is_known, lesser(n, greater(n, mild - shift, @splat(inside)), @splat(outside)), mild);
+}
+
 /// 32³ voxels around the origin, all of them under the brush or none.
 const Box = struct {
     area: Area = .{},
+    melt: Melt = .{},
 
     fn init(distance: anytype) !Box {
         var self: Box = .{};
@@ -231,15 +282,16 @@ const Box = struct {
 
     fn deinit(self: *Box) void {
         self.area.deinit(testing.allocator);
+        self.melt.deinit(testing.allocator);
     }
 
     fn pointOf(leaf: [3]i32, voxel: usize) [3]f32 {
         return .{ @floatFromInt(leaf[0] + @as(i32, @intCast(voxel / 64))), @floatFromInt(leaf[1] + @as(i32, @intCast(voxel / 8 % 8))), @floatFromInt(leaf[2] + @as(i32, @intCast(voxel % 8))) };
     }
 
-    fn smooth(self: *Box, times: usize, radius: f32) void {
+    fn smooth(self: *Box, times: usize, radius: f32) !void {
         const dab: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = radius };
-        for (0..times) |_| apply(&self.area, .{}, &.{dab}, 1, 3, -3);
+        for (0..times) |_| try apply(testing.allocator, &self.area, &self.melt, .{}, &.{dab}, 1, 3, -3);
     }
 
     /// The mean distance of the surface from the origin.
@@ -314,7 +366,7 @@ test "a pass gives each voxel what step gives it" {
             values[n] = step(1, @splat(before[n]), &around, @splat(rests[n]), 3, -3)[0];
         };
     }
-    passes(area, .{}, step, 3, -3);
+    passes(area, .{}, step, 3, -3, 0);
     for (area.leaves.items, area.values.items) |*place, *actual| {
         for (actual, 0..) |value, v| try testing.expectEqual(values[indexOf(place.leaf, v)], value);
     }
@@ -327,9 +379,9 @@ fn indexOf(leaf: [3]i32, voxel: usize) usize {
 }
 
 test "a brush fades to nothing at its end" {
-    const dabs = [_]Dab{
-        .{ .from = .{ 0, 0, 0 }, .to = .{ 10, 0, 0 }, .radius = 4 },
-        .{ .from = .{ 5, 0, 0 }, .to = .{ 5, 0, 0 }, .radius = 2 },
+    const dabs = [_]FacingDab{
+        .{ .dab = .{ .from = .{ 0, 0, 0 }, .to = .{ 10, 0, 0 }, .radius = 4 } },
+        .{ .dab = .{ .from = .{ 5, 0, 0 }, .to = .{ 5, 0, 0 }, .radius = 2 } },
     };
     const x: @Vector(8, f32) = .{ -5, -4, -3.9, -2, 0, 5, 10, 13.9 };
     const weight: [8]f32 = weights(8, &dabs, 0.5, .{ x, @splat(0), @splat(0) });
@@ -348,7 +400,7 @@ test "a flat wall stays where it is" {
         const wall: Wall = .{ .normal = normal };
         var box: Box = try .init(wall);
         defer box.deinit();
-        box.smooth(20, 9);
+        try box.smooth(20, 9);
         try testing.expect(box.worst(wall) < 1e-3);
     }
 }
@@ -356,7 +408,7 @@ test "a flat wall stays where it is" {
 test "a ball shrinks as fast as it bends" {
     var box: Box = try .init(Ball{ .radius = 9 });
     defer box.deinit();
-    box.smooth(30, 1000);
+    try box.smooth(30, 1000);
     // Each call moves the surface in by half of 1 / radius. The passes add a little.
     const radius = box.radiusOf();
     try testing.expectApproxEqAbs(@sqrt(81.0 - 30.0), radius, 0.3);
@@ -369,6 +421,6 @@ test "a rough surface gets smooth" {
     defer box.deinit();
     const ball: Ball = .{ .radius = 9 };
     try testing.expect(box.worst(ball) > 0.9);
-    box.smooth(4, 1000);
+    try box.smooth(4, 1000);
     try testing.expect(box.worst(ball) < 0.6);
 }

@@ -33,22 +33,89 @@ export const ARRAYS = ['grids', 'roots', 'uppers', 'lowers', 'leaves', 'values']
 /** sRGB from 0 to 1, and how much it covers of what is below. */
 export type Color = [number, number, number, number];
 
-const BRUSHES = ['add', 'carve', 'paint', 'smooth', 'move'] as const;
+const BRUSHES = ['add', 'carve', 'paint', 'smooth', 'move', 'clay', 'flatten'] as const;
 
+/** What a stroke does to the surface. */
 export interface Brush {
+  /**
+   * What the brush does:
+   * - `add` fills the dabs with solid, also in empty space. Use it to start a
+   *   solid or to draw a tube.
+   * - `carve` empties the dabs. Use it to cut a hole. For both, the dabs give
+   *   the exact shape.
+   * - `paint` paints the surface inside the dabs.
+   * - `smooth` removes ridges and fills dents that are narrower than about half
+   *   its radius, a little more with each call. With a radius of 12 voxels or
+   *   less, it only evens out detail that is a few voxels wide.
+   * - `move` drags the surface from one end of a dab to the other.
+   * - `clay` adds a layer to the surface, or digs one off if `strength` is
+   *   negative. It fills hollows before it raises what is already high, and
+   *   adds another layer each time it passes. Use it to sculpt.
+   * - `flatten` lowers what stands out from the surface under the brush, and
+   *   never fills a hollow. A stroke leaves a strip that is flat across its
+   *   width and follows the surface along its length. On a ball, the strip is
+   *   still round from end to end. Clear edges stay sharp. Next to a step or a
+   *   high ridge, the brush flattens only one of the two levels, so a stroke
+   *   along the top of the ridge leaves it as it is. To take it down, stroke
+   *   across it with a radius of at least twice its width and twice its height.
+   */
   kind: (typeof BRUSHES)[number];
   /**
-   * sRGB from 0 to 1, and how much the paint covers: what a paint brush paints,
-   * and the paint of new surface that add and carve make. They leave it bare by
-   * default. The others keep the paint that is there, and a move brush takes
-   * it along.
+   * The paint of a `paint` brush, and of the new surface that `add` and `carve`
+   * make. Without it, that surface is bare. The other brushes keep the paint
+   * that is there, and `move` takes it along.
    */
   color?: Color;
   /**
-   * How much a smooth brush does in one call, or how much of the way the
-   * surface goes with a move brush, from 0 to 1. The default is 1.
+   * How strong the brush is, 1 by default. What it means depends on `kind`:
+   * - `smooth`: how much one call smooths, from 0 to 1.
+   * - `move`: how far the surface follows the brush, from 0 to 1.
+   * - `clay`: how thick the layer is, from -1 to 1. At 1, each pass over a flat
+   *   surface adds about 0.3 of the radius along its middle. Below 0, the brush
+   *   digs.
+   * - `flatten`: how fast the surface gets flat, from 0 to 1.
+   *
+   * The other brushes ignore it. The strength and the radius can change from
+   * call to call, for example with the pressure of a pen. The `clay` and
+   * `flatten` brushes work as they move. If you hold one still, it soon stops
+   * changing the surface.
    */
   strength?: number;
+  /**
+   * Whether the dabs come in pairs, as for a mirrored stroke. The default is
+   * false. The first dab of each pair is for one side, and the second is for
+   * the other. Work out the mirrored dabs yourself. The plane between the sides
+   * can be anywhere. If one side has nothing to do, give its dab a radius of 0.
+   *
+   * Where both sides overlap and go the same way, they do about as much as one
+   * side alone, and leave no crease. Where the sides of a `clay` or `flatten`
+   * brush cross, each does its own part, so a `clay` stroke straight across the
+   * middle lays about twice as much. For the `add`, `carve`, `paint`, and
+   * `smooth` brushes, the result is the same as without pairs.
+   *
+   * If the solid and the dabs are mirror images across the plane x = 0, so is
+   * the result. Across another plane, the sides can differ by a small part of a
+   * voxel. A `smooth` brush with a radius over 12 voxels is an exception: next
+   * to small detail, its sides can differ by about a voxel after one call, and
+   * by more after many.
+   */
+  pairs?: boolean;
+  /**
+   * How the strength of a `move`, `clay`, or `flatten` brush falls from its
+   * middle to its edge. The two numbers, each from 0 to 1, raise it in between:
+   * the first mostly at about half the radius, and the second mostly at about
+   * 0.7 of it. Zeros give a narrow brush that acts mostly in its middle. Ones
+   * give a wide brush that stays strong until close to its edge. The other
+   * brushes ignore the curve.
+   *
+   * To draw the curve, let s be the square of the distance from the middle, in
+   * radii, and a and b the two numbers. The part of the strength that is left
+   * there is `(1 - s)^4 + 4 a s (1 - s)^3 + 6 b s^2 (1 - s)^2`.
+   *
+   * The default is `[1, 2 / 3]` for `clay` and `flatten`, and `[1 / 2, 1 / 6]`
+   * for `move`.
+   */
+  curve?: [number, number];
 }
 
 /** A ball, or one moved from one point to another, in voxels. */
@@ -73,6 +140,30 @@ export interface Placement {
   rotation?: [number, number, number, number];
   /** In voxels. */
   move?: Vec3;
+}
+
+/** How a model is joined with another solid. */
+export interface Blend {
+  /**
+   * The radius of the round seam between the two solids, in voxels. It can be
+   * up to 64. The default is 0, which leaves a sharp edge. A union fills the
+   * corner where the surfaces meet. A cut or an intersection rounds off the
+   * edge there. The seam has exactly this radius where the surfaces meet at a
+   * right angle, and it reaches at most this far from each of them. A voxel on
+   * the seam takes the paint and the channels of the nearer surface, or those
+   * of the model if both are equally near.
+   *
+   * In a union, the solids don't have to touch. Where the gap between them is
+   * smaller than the blend, their surfaces bulge toward each other. Where it is
+   * less than about 0.6 of the blend, they join.
+   *
+   * Thin walls change too. A cut or an intersection thins a wall that it would
+   * leave thinner than the blend, and removes one that it would leave thinner
+   * than about 0.6 of the blend. A wall that the other solid only comes near
+   * can also get thinner or go away. A union thickens the back of a wall that
+   * is thinner than the blend.
+   */
+  blend?: number;
 }
 
 /** A solid to join a model with, or to cut from it. */
@@ -261,7 +352,10 @@ export class Saver {
   }
 }
 
-/** One grid of distances. A call that throws leaves it as it was. */
+/**
+ * One grid of distances that you can edit. A call that throws leaves it as it
+ * was, except for a `clay` or `flatten` stroke (see `stroke`).
+ */
 export class Model {
   /** @internal */
   readonly ex: Exports;
@@ -294,16 +388,59 @@ export class Model {
   }
 
   /**
-   * Applies a brush along some dabs, which act as one shape together. A move
-   * brush takes them one after the other: give it the way since the last call,
-   * which can be at most 256 times the radius. All calls until endStroke are
-   * one step to undo. End a stroke when the hand lifts, as a move brush
-   * remembers its way until then.
+   * Returns a copy of this model from before its last step, with nothing to
+   * undo. That step must be a `union`, `subtract`, or `intersect` with another
+   * model, and undo must still have it, or this throws. The call ends the
+   * stroke.
+   */
+  copyBeforeCombine(): Model {
+    return new Model(this.ex, (out) => check(this.ex, 'copy', this.ex.picovdb_model_copy_before_combine(this.ptr, out)));
+  }
+
+  /**
+   * Applies a brush along some dabs. Call it each time the pointer moves, and
+   * call `endStroke` when it lifts. All calls until then are one step to undo.
+   *
+   * The `add`, `carve`, `paint`, and `smooth` brushes treat the dabs of a call
+   * as one shape. The `move`, `clay`, and `flatten` brushes take them in order
+   * and go on from the last call. So pass the path since then, and start it
+   * exactly where the last dab ended. If you trace that point again, a `clay`
+   * brush that is held still adds another layer with each call.
+   *
+   * The number of dabs that a path is cut into makes little difference. A dab
+   * of a `clay` or `flatten` brush can be at most 256 times as long as its
+   * radius, and so can the whole path of a call with a `move` brush.
+   *
+   * Where to place the dabs depends on the brush:
+   * - `clay`, `flatten`, `smooth`, and `paint`: on the surface as it is now.
+   * - `add` and `carve`: on the surface from before the stroke (`beforeStroke`
+   *   of `trace`). Otherwise `add` climbs up what it adds, and `carve` digs
+   *   deeper with each call.
+   * - `move`: on the surface when the stroke starts. After that, keep the same
+   *   distance from the camera, and the surface follows the pointer. If you
+   *   trace again for each call, the brush slides along the surface instead.
+   *
+   * The call throws if the strength or the curve is out of its range, or if a
+   * dab is too long or has no radius. With `pairs`, the number of dabs must be
+   * even, and only one dab of each pair needs a radius.
+   *
+   * If a call throws, the model stays as it was, with one exception. A `clay`
+   * or `flatten` call that fails partway, such as when memory runs out, can
+   * leave a part of its changes. They belong to the stroke, so `undo` takes
+   * back the whole stroke. If the stroke has changed nothing yet, `undo` takes
+   * back the step before it.
    */
   stroke(brush: Brush, dabs: Dab[]): void {
     using memory = new Staged(this.ex);
-    const strength = new Uint8Array(new Float32Array([brush.strength ?? 1]).buffer);
-    const brushPtr = memory.bytes(new Uint8Array([BRUSHES.indexOf(brush.kind), 0, 0, 0, ...toBytes(brush.color), ...strength]));
+    const floats = (values: number[]) => new Uint8Array(new Float32Array(values).buffer);
+    const brushPtr = memory.bytes(new Uint8Array([
+      BRUSHES.indexOf(brush.kind), 0, 0, 0,
+      ...toBytes(brush.color),
+      ...floats([brush.strength ?? 1]),
+      brush.pairs ? 1 : 0, 0, 0, 0,
+      brush.curve ? 1 : 0, 0, 0, 0,
+      ...floats(brush.curve ?? [0, 0]),
+    ]));
     const dabsPtr = memory.floats(dabs.flatMap(({ from, to, radius }) => [...from, ...(to ?? from), radius]));
     check(this.ex, 'stroke', this.ex.picovdb_stroke(this.ptr, brushPtr, dabsPtr, dabs.length));
   }
@@ -321,39 +458,67 @@ export class Model {
    * cut shows the paint of the one that cuts. A shape has the color, or is bare
    * without one. A channel that only the other model has is left out: add it with
    * `channel` first.
+   *
+   * With a `blend`, the seam between the two is round.
    */
-  union(other: Model, placement?: Placement): this;
-  union(shape: Shape, options?: { color?: Color }): this;
-  union(other: Model | Shape, options?: Placement & { color?: Color }): this {
+  union(other: Model, options?: Placement & Blend): this;
+  union(shape: Shape, options?: { color?: Color } & Blend): this;
+  union(other: Model | Shape, options?: Placement & { color?: Color } & Blend): this {
     return this.combine('union', other, options);
   }
 
   /** Cuts another model or a shape off. */
-  subtract(other: Model, placement?: Placement): this;
-  subtract(shape: Shape, options?: { color?: Color }): this;
-  subtract(other: Model | Shape, options?: Placement & { color?: Color }): this {
+  subtract(other: Model, options?: Placement & Blend): this;
+  subtract(shape: Shape, options?: { color?: Color } & Blend): this;
+  subtract(other: Model | Shape, options?: Placement & { color?: Color } & Blend): this {
     return this.combine('subtract', other, options);
   }
 
   /** Keeps only what is also in another model or a shape. */
-  intersect(other: Model, placement?: Placement): this;
-  intersect(shape: Shape, options?: { color?: Color }): this;
-  intersect(other: Model | Shape, options?: Placement & { color?: Color }): this {
+  intersect(other: Model, options?: Placement & Blend): this;
+  intersect(shape: Shape, options?: { color?: Color } & Blend): this;
+  intersect(other: Model | Shape, options?: Placement & { color?: Color } & Blend): this {
     return this.combine('intersect', other, options);
   }
 
-  private combine(what: (typeof OPS)[number], other: Model | Shape, { scale = 1, rotation = [0, 0, 0, 1], move = [0, 0, 0], color }: Placement & { color?: Color } = {}): this {
+  /**
+   * Changes the blend of the last step, for example while the user drags a
+   * slider. The result is the same as if that `union`, `subtract`, or
+   * `intersect` had used this blend, and it stays one step to undo. Only the
+   * seam is computed again, so this is faster than an undo and a new join if
+   * the solids are large.
+   *
+   * The last step must be a `union`, `subtract`, or `intersect` with another
+   * model, and undo must still have it. Pass the same model as `other`,
+   * unchanged since then. This throws if there is no such step, or if the
+   * bounds or the number of surface voxels of `other` changed. It doesn't
+   * notice other changes, and the result can then be wrong.
+   *
+   * A join that changes nothing makes no step, so the last step is then an
+   * earlier one. To find out, compare `history().current` before and after the
+   * join. If it is the same, join again with the new blend instead of this.
+   *
+   * Returns true if the step now has this blend. Returns false if the step
+   * would change nothing with it, and keeps the old blend. After a change,
+   * steps that were undone can't be redone.
+   */
+  reblend(other: Model, blend: number): boolean {
+    if (other.ex !== this.ex) throw new Error('a model of another editor');
+    return check(this.ex, 'blend', this.ex.picovdb_reblend(this.ptr, other.ptr, blend)) === 1;
+  }
+
+  private combine(what: (typeof OPS)[number], other: Model | Shape, { scale = 1, rotation = [0, 0, 0, 1], move = [0, 0, 0], color, blend = 0 }: Placement & { color?: Color } & Blend = {}): this {
     const { ex, ptr } = this;
     using memory = new Staged(ex);
     const op = OPS.indexOf(what);
     if (other instanceof Model) {
       if (other.ex !== ex) throw new Error('a model of another editor');
-      check(ex, what, ex.picovdb_combine(ptr, other.ptr, memory.floats([scale, ...rotation, ...move]), op));
+      check(ex, what, ex.picovdb_combine(ptr, other.ptr, memory.floats([scale, ...rotation, ...move]), op, blend));
       return this;
     }
     const out = memory.words(new Array(16).fill(0));
     const colorPtr = memory.bytes(toBytes(color));
-    const call = () => ex.picovdb_combine_shape(ptr, out, colorPtr, op);
+    const call = () => ex.picovdb_combine_shape(ptr, out, colorPtr, op, blend);
     switch (other.kind) {
       case 'sphere':
         ex.picovdb_sphere(out, memory.floats(other.center), other.radius);
@@ -412,9 +577,10 @@ export class Model {
 
   /**
    * Finds the first surface along a ray, such as what is under the pointer, or
-   * null. The direction can have any length but 0. A brush that adds should
-   * follow the surface from before its stroke, or it climbs up what it adds. A
-   * ray that starts behind the surface hits where it comes to it.
+   * null. The direction can have any length but 0. To place the dabs of an
+   * `add` or `carve` brush, set `beforeStroke`. For the other brushes, leave it
+   * out (see `stroke`). A ray that starts behind the surface hits where it
+   * comes to it.
    */
   trace(origin: Vec3, direction: Vec3, { maxDistance = Infinity, beforeStroke = false }: { maxDistance?: number; beforeStroke?: boolean } = {}): Hit | null {
     using memory = new Staged(this.ex);

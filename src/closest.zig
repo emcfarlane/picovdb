@@ -431,7 +431,7 @@ test "the closest place on a ball" {
         const c = [3]f32{ 4090.3, -0.4, 5.1 - 4096 };
         var ball: Model = try .create(testing.allocator, format, half_width);
         defer ball.deinit();
-        try ball.combineShape(&.sphere(c, 40), @splat(0), .@"union");
+        try ball.combineShape(&.sphere(c, 40), @splat(0), .@"union", 0);
         const places = try placesOn(&ball);
         defer testing.allocator.free(places);
         for (0..80) |i| {
@@ -464,8 +464,8 @@ test "the closest place is on the surface, not where solids were joined" {
     // The face of the one is inside of the other.
     var two: Model = try .create(testing.allocator, .u16, 3);
     defer two.deinit();
-    try two.combineShape(&.box(.{ -30, 0, 0 }, .{ 30.5, 30, 30 }, 0), @splat(0), .@"union");
-    try two.combineShape(&.box(.{ 30, 0, 0 }, .{ 30.2, 30, 30 }, 0), @splat(0), .@"union");
+    try two.combineShape(&.box(.{ -30, 0, 0 }, .{ 30.5, 30, 30 }, 0), @splat(0), .@"union", 0);
+    try two.combineShape(&.box(.{ 30, 0, 0 }, .{ 30.2, 30, 30 }, 0), @splat(0), .@"union", 0);
     for ([_]f32{ -3, -0.4, 0, 0.3, 2 }) |x| {
         const hit = try two.closest(.{ x, 12.2, 0 }, std.math.inf(f32));
         try testing.expectApproxEqAbs(-17.8, hit.distance, 0.01);
@@ -480,7 +480,7 @@ test "the closest place on a box, also with a limit" {
         const random = prng.random();
         var box: Model = try .create(testing.allocator, format, 3);
         defer box.deinit();
-        try box.combineShape(&.box(@splat(0), half, 0), @splat(0), .@"union");
+        try box.combineShape(&.box(@splat(0), half, 0), @splat(0), .@"union", 0);
         const places = try placesOn(&box);
         defer testing.allocator.free(places);
         for (0..400) |i| {
@@ -509,7 +509,7 @@ test "the closest place on a box, also with a limit" {
 test "the closest place on a wall that is thinner than a voxel" {
     var wall: Model = try .create(testing.allocator, .u16, 3);
     defer wall.deinit();
-    try wall.combineShape(&.box(.{ 0, 0.1, 0 }, .{ 40, 0.45, 40 }, 0), @splat(0), .@"union");
+    try wall.combineShape(&.box(.{ 0, 0.1, 0 }, .{ 40, 0.45, 40 }, 0), @splat(0), .@"union", 0);
     for ([_]f32{ -20, -2.5, -0.6, 0.1, 0.2, 0.8, 3, 60 }) |y| {
         const hit = try wall.closest(.{ 3.3, y, -7.6 }, std.math.inf(f32));
         try testing.expectApproxEqAbs(@abs(y - 0.1) - 0.45, hit.distance, 0.15);
@@ -518,7 +518,7 @@ test "the closest place on a wall that is thinner than a voxel" {
     // The place is at the rim, in a small part of one cell.
     var plate: Model = try .create(testing.allocator, .u16, 3);
     defer plate.deinit();
-    try plate.combineShape(&.box(@splat(0), .{ 0.05, 20, 20 }, 0), @splat(0), .@"union");
+    try plate.combineShape(&.box(@splat(0), .{ 0.05, 20, 20 }, 0), @splat(0), .@"union", 0);
     try testing.expectApproxEqAbs(6.48, (try plate.closest(.{ -1.62, 25.7, 22.59 }, std.math.inf(f32))).distance, 0.05);
 }
 
@@ -536,10 +536,13 @@ test "the closest place after many strokes" {
                 to.* = from.* + random.float(f32) * 20 - 10;
             }
             dab.radius = 4 + random.float(f32) * 6;
-            const kinds = [_]model.Brush.Kind{ .add, .add, .carve, .smooth, .move };
-            try many.stroke(.{ .kind = kinds[i % kinds.len], .strength = if (i % 2 == 0) 1 else 0.5 }, &.{dab});
+            const kinds = [_]model.Brush.Kind{ .add, .clay, .add, .carve, .flatten, .add, .smooth, .move };
+            const mirrored: model.Dab = .{ .from = .{ -dab.from[0], dab.from[1], dab.from[2] }, .to = .{ -dab.to[0], dab.to[1], dab.to[2] }, .radius = dab.radius };
+            const pairs = i % 3 == 0;
+            try many.stroke(.{ .kind = kinds[i % kinds.len], .strength = if (i % 5 < 3) 1 else 0.5, .pairs = pairs }, if (pairs) &.{ dab, mirrored } else &.{dab});
             many.endStroke();
             if (i % 9 == 8) _ = try many.undo();
+            if (i % 25 == 24) try many.combineShape(&.capsule(dab.from, .{ 0, 0, 0 }, 9), @splat(0), if (i == 24) .@"union" else .subtract, 5);
             if (i % 7 != 6) continue;
             const places = try placesOn(&many);
             defer testing.allocator.free(places);
@@ -557,13 +560,13 @@ test "the closest place is not always where the values lead" {
         // The stroke makes the plate thinner. The values in it don't show that.
         var plate: Model = try .create(testing.allocator, format, 3);
         defer plate.deinit();
-        try plate.combineShape(&.box(@splat(0), .{ 7, 1.3, 7 }, 0), @splat(0), .@"union");
+        try plate.combineShape(&.box(@splat(0), .{ 7, 1.3, 7 }, 0), @splat(0), .@"union", 0);
         try plate.stroke(.{ .kind = .move }, &.{.{ .from = .{ -1, -2, 1 }, .to = .{ 0, -1, -3 }, .radius = 4 }});
         for ([_]f32{ 1, std.math.inf(f32) }) |furthest| try testing.expectApproxEqAbs(-0.893, (try plate.closest(@splat(0), furthest)).distance, 0.01);
         // The corner is nearer than the three faces that the values count from.
         var corner: Model = try .create(testing.allocator, format, 3);
         defer corner.deinit();
-        try corner.combineShape(&.box(@splat(9.4), @splat(10), 0), @splat(0), .@"union");
+        try corner.combineShape(&.box(@splat(9.4), @splat(10), 0), @splat(0), .@"union", 0);
         const hit = try corner.closest(@splat(0), std.math.inf(f32));
         const onto = (try corner.trace(@splat(-5), @splat(1), 100, .now)).?;
         try testing.expectApproxEqAbs(onto.distance - 5 * @sqrt(3.0), hit.distance, 0.02);
@@ -579,8 +582,8 @@ test "a model with nothing in it has no closest place" {
             try testing.expectEqual(ray.Hit{ .distance = furthest, .voxel = .{ 1, 2, 3 }, .surface = picovdb.NONE, .normal = @splat(0) }, hit);
         }
         if (i == 0) {
-            try none.combineShape(&.sphere(@splat(0), 9), @splat(0), .@"union");
-            try none.combineShape(&.sphere(@splat(0), 19), @splat(0), .subtract);
+            try none.combineShape(&.sphere(@splat(0), 9), @splat(0), .@"union", 0);
+            try none.combineShape(&.sphere(@splat(0), 19), @splat(0), .subtract, 0);
         }
     }
 }
@@ -588,7 +591,7 @@ test "a model with nothing in it has no closest place" {
 test "the closest place from very far away" {
     var ball: Model = try .create(testing.allocator, .u16, 3);
     defer ball.deinit();
-    try ball.combineShape(&.sphere(@splat(0), 9), @splat(0), .@"union");
+    try ball.combineShape(&.sphere(@splat(0), 9), @splat(0), .@"union", 0);
     for ([_]f32{ 1e4, 1e6, FURTHEST }) |x| {
         const hit = try ball.closest(.{ -x, 0, 0 }, std.math.inf(f32));
         try testing.expectApproxEqRel(x - 9, hit.distance, 1e-6);
@@ -599,7 +602,7 @@ test "the closest place from very far away" {
     // The surface of a thin disk is easy to go past.
     var disk: Model = try .create(testing.allocator, .u8, 3);
     defer disk.deinit();
-    try disk.combineShape(&.cylinder(.{ -1.98, 1.59, 1.59 }, .{ 1.98, -1.59, -1.59 }, 50), @splat(0), .@"union");
+    try disk.combineShape(&.cylinder(.{ -1.98, 1.59, 1.59 }, .{ 1.98, -1.59, -1.59 }, 50), @splat(0), .@"union", 0);
     const far = try disk.closest(.{ 1073038976, 1059051264, 1060845120 }, std.math.inf(f32));
     try testing.expectApproxEqRel(1.8434734e9, far.distance, 1e-6);
     for ([_]f32{ 2 * FURTHEST, std.math.inf(f32), std.math.nan(f32) }) |bad| try testing.expectError(error.BadPoint, ball.closest(.{ 0, 0, bad }, 1));
