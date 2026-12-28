@@ -111,6 +111,7 @@ export class PicoVDBSequence {
    */
   static async open(device: GPUDevice, source: string | ReadRange, options: SequenceOptions = {}): Promise<PicoVDBSequence> {
     const reader = await PicoVDBReader.open(keep(typeof source === 'string' ? urlRange(source, options.request) : source));
+    if (reader.grids.length > 0 && gridType(reader.grids[0]).kind === 'height') throw new Error("PicoVDBSequence can't draw heights");
     const sequence = new PicoVDBSequence(device, reader, options);
     try {
       if (await sequence.outOfMemory) throw new Error('the GPU has no memory for the frames');

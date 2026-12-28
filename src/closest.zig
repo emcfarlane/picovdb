@@ -24,8 +24,9 @@ const SLACK = 0.05;
 pub const FURTHEST = 1 << 30;
 
 /// Does what `Model.closest` does, without checks. No coordinate of the point can
-/// be larger than FURTHEST.
+/// be larger than FURTHEST. The grid has to have distances.
 pub fn closest(file: *const picovdb.File, grid: *const picovdb.Grid, point: [3]f64, furthest: f64) ray.Hit {
+    std.debug.assert(grid.kind == @backingInt(picovdb.Kind.distance));
     var accessor: picovdb.Accessor = .init(file, grid);
     const here: Cell = .at(&accessor, point);
     var way: Way = .{ .accessor = &accessor, .from = point, .is_inside = here.value < 0 };

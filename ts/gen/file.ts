@@ -4,7 +4,7 @@ import * as $ from "../laze.ts";
 import * as gpu from "./gpu.ts";
 
 export interface Channel {
-  /** What the values mean. distance or density for a shape. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. Readers skip a name they don't know. */
+  /** What the values mean. distance, density or height for a shape. A grid of heights is the only one of its file. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. Readers skip a name they don't know. */
   name: string;
   /** Which voxels have a value. */
   on: Voxels;
@@ -31,9 +31,9 @@ export const Channel: $.Type<Channel> = $.record(28, 4, () => ({
   inside: [24, $.f32],
 }));
 
-/** Delta stores each integer as its difference from the one before it in the leaf, or in the run of constant slots. Each component has the same component before it. The first counts from the middle of the range. For u16 the low bytes of a block come first, then the high bytes. */
-export type Coding = "raw" | "delta";
-export const Coding = $.enumOf(["raw", "delta"] as const);
+/** Delta stores each integer as its difference from the one before it in the leaf, or in the run of constant slots. Each component has the same component before it. The first counts from the middle of the range. For u16 the low bytes of a block come first, then the high bytes. Plane is for heights, and heights have no other: each is stored as its difference from the one to the left, plus the one above, minus the one above to the left. In the first row that is the one to the left, in the first column the one above, and 0 for the first. The difference d wraps to 16 bits and is stored as (d << 1) ^ (d >> 15), all low bytes first, then the high bytes. */
+export type Coding = "raw" | "delta" | "plane";
+export const Coding = $.enumOf(["raw", "delta", "plane"] as const);
 
 export type Compression = "none" | "gzip";
 export const Compression = $.enumOf(["none", "gzip"] as const);
@@ -45,7 +45,7 @@ export interface Grid {
   tree: Uint8Array;
   /** The first one is the shape: it says which voxels are active. The others describe the same voxels. */
   channels: Channel[];
-  /** Level 0 is full resolution. Each one after it has half the resolution of the one before. */
+  /** Level 0 is full resolution. Each one after it has half the resolution of the one before. For heights, column i of a level is column 2i of the finer one, with the same stored number, and only the last level has to have all of its tiles. */
   levels: Level[];
 }
 export const Grid: $.Type<Grid> = $.record(32, 4, () => ({
@@ -71,7 +71,7 @@ export const Head: $.Type<Head> = $.record(16, 4, () => ({
 
 export interface Level {
   boundsMin: number[];
-  /** Inclusive. */
+  /** Inclusive. For heights, x and z count cells, which lie between columns, and y goes from the bottom of the ground to its highest place. Level n has the x and z of level 0 shifted right by n, and the same y. All are at most 2^30 from 0, and hold at most 2^22 tiles. */
   boundsMax: number[];
   uppers: Upper[];
 }
@@ -81,7 +81,7 @@ export const Level: $.Type<Level> = $.record(32, 4, () => ({
   uppers: [24, $.list(Upper)],
 }));
 
-/** A lower node and everything in it. */
+/** A lower node and everything in it. For heights, a tile of 128 x 128 cells, in a slot with y = 0 of an upper node with y = 0. It has no leaves, and 17161 values. */
 export interface Region {
   /** Bytes of its block. */
   size: number;
@@ -98,6 +98,7 @@ export const Region: $.Type<Region> = $.record(16, 4, () => ({
   surface: [12, $.u32],
 }));
 
+/** For heights, the masks and leaves are empty, and the first channel has 131 x 131 heights, for the columns -1 to 129 of the tile, row by row, x first. So a tile needs no other to be drawn. */
 export interface RegionBlock {
   /** 128 state words, then 128 value words. */
   masks: Uint32Array;
@@ -134,7 +135,7 @@ export interface UpperBlock {
   masks: Uint32Array;
   /** One per child, in slot order. */
   regions: Region[];
-  /** The values of its constant slots, per channel. */
+  /** The values of its constant slots, per channel. For heights, the lowest and the highest stored height of each region in its columns 0 to 128, a u16 each. */
   channels: Uint8Array[];
 }
 export const UpperBlock: $.Type<UpperBlock> = $.record(24, 4, () => ({

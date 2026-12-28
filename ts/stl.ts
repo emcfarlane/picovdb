@@ -13,7 +13,7 @@
 
 import type { FillKernels } from './gpu/fill.ts';
 import type { Format } from './picovdb.ts';
-import { VALUE_TYPES, check, instantiate, stage } from './wasm.ts';
+import { VALUE_TYPES, check, instantiate, stage, type Exports } from './wasm.ts';
 
 export const LEVEL_SET_HALF_WIDTH = 3.0;
 
@@ -111,8 +111,15 @@ export async function importSTL(stl: Uint8Array, options: STLImportOptions): Pro
     check(ex, 'STL import', ex.picovdb_stl_to_grid(stlPtr, stl.length, optsPtr, outPtr));
   }
 
-  // Read picovdb_buffer { data u32@0, len u32@4, stats@8 } and copy the result out;
-  // the instance (and its grown memory) is discarded, so no frees needed.
+  return takeResult(ex, outPtr);
+}
+
+/**
+ * Reads picovdb_buffer { data u32@0, len u32@4, stats@8 } and copies the file out. The instance
+ * (and its grown memory) is discarded, so no frees needed.
+ * @internal
+ */
+export function takeResult(ex: Exports, outPtr: number): STLImportResult {
   const view = new DataView(ex.memory.buffer);
   const dataPtr = view.getUint32(outPtr + 0, true);
   const dataLen = view.getUint32(outPtr + 4, true);

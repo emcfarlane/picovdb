@@ -49,6 +49,8 @@ pub fn main(init: std.process.Init) !void {
         try convertCommand(init.io, init.gpa, args[2..]);
     } else if (std.mem.eql(u8, command, "mesh")) {
         try meshCommand(init.io, init.gpa, args[2..]);
+    } else if (std.mem.eql(u8, command, "heights")) {
+        try heightsCommand(init.io, init.gpa, args[2..]);
     } else if (std.mem.eql(u8, command, "levels")) {
         try levelsCommand(init.io, init.gpa, args[2..]);
     } else {
@@ -86,10 +88,14 @@ fn printUsage() void {
     std.debug.print("  mesh --voxel <size> [--width <hw>] [--rotate-x|y|z <deg>]... [--type <type>] [--levels <n>] <src>.stl <dst>.pvdb\n", .{});
     std.debug.print("                                                   Voxelize an STL mesh to a PicoVDB level set\n", .{});
     std.debug.print("                                                   (rotations apply in command-line order)\n", .{});
+    std.debug.print("  heights --voxel <size> [--step <s>] [--range <low> <high>] [--floor <y>] <src>:<width>x<depth>[:<x>,<z>[:<level>]]... <dst>.pvdb\n", .{});
+    std.debug.print("                                                   Convert heights to a grid of ground, with all of its levels\n", .{});
     std.debug.print("  levels [--levels <n>] <src>.pvdb <dst>.pvdb      Add coarser levels to the grids that have none\n", .{});
     std.debug.print("\nThe type is how values are stored: " ++ FORMATS ++ ". The default is f32.\n", .{});
     std.debug.print("Levels is how many coarser versions of each grid to add at most, each at half the resolution\nof the one before. The default is to add them until one is at most 128 voxels across.\n", .{});
     std.debug.print("Grids is which grids to take from each source, by name and in the order given. The default is all of them.\nThe first one starts a frame, so it must have the same name in each source.\nA grid of colors, with three floats for each voxel, has to be named here. It becomes three grids: its name with .r, .g and .b.\n", .{});
+    std.debug.print("\nHeights are 32-bit floats, little endian, row by row from north to south, with west first. NaN is no height.\nRange and floor are in the same units as the heights. The range is what can be stored, and the floor is the bottom of the ground.\nThe defaults are the range of the heights, and a voxel below the lowest. Step is that of a stored height, in voxels:\na power of two that is at most 1. The default is the finest that fits, from 1/128 on.\n", .{});
+    std.debug.print("With several sources, x and z are the first column of each, counted in columns of its level. Those of level 1 are two voxels apart,\nthose of level 2 four, and so on. The finest source that has a height is taken. The coarsest one has to cover everything.\n", .{});
 }
 
 /// The two positional <src> <dst> arguments, checked for their extensions.
@@ -212,12 +218,22 @@ fn levelsCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const
     try writeFile(io, allocator, dst_path, &file);
 }
 
-fn readFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+/// The most to read or write at once. macOS refuses 2 GB and more.
+const MOST_AT_ONCE = 1 << 30;
+
+/// Reads a whole file. The bytes are aligned for floats.
+fn readFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![]align(4) u8 {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
-    const buffer = try allocator.alloc(u8, (try file.stat(io)).size);
+    const size = std.math.cast(usize, (try file.stat(io)).size) orelse return error.FileTooBig;
+    const buffer = try allocator.alignedAlloc(u8, .@"4", size);
     errdefer allocator.free(buffer);
-    if (try file.readPositionalAll(io, buffer, 0) != buffer.len) return error.UnexpectedEndOfFile;
+    var at: usize = 0;
+    while (at < size) {
+        const part = buffer[at..][0..@min(size - at, MOST_AT_ONCE)];
+        if (try file.readPositionalAll(io, part, at) != part.len) return error.UnexpectedEndOfFile;
+        at += part.len;
+    }
     return buffer;
 }
 
@@ -310,6 +326,112 @@ fn meshCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const u
     try writeFile(io, allocator, dst_path, &file);
 }
 
+/// A source of heights on the command line.
+const HeightsArg = struct {
+    path: []const u8,
+    width: u32,
+    depth: u32,
+    x: i32 = 0,
+    z: i32 = 0,
+    level: u32 = 0,
+
+    /// Reads <file>:<width>x<depth>[:<x>,<z>[:<level>]]. It starts at the end, as a path on
+    /// Windows has a colon too. Returns null if it is something else.
+    fn parse(arg: []const u8) ?HeightsArg {
+        var source: HeightsArg = .{ .path = undefined, .width = undefined, .depth = undefined };
+        var rest, var part = std.mem.cutScalarLast(u8, arg, ':') orelse return null;
+        if (std.mem.indexOfAny(u8, part, "x,") == null) {
+            source.level = std.fmt.parseInt(u32, part, 10) catch return null;
+            rest, part = std.mem.cutScalarLast(u8, rest, ':') orelse return null;
+            if (std.mem.indexOfScalar(u8, part, ',') == null) return null; // a level needs a place
+        }
+        if (std.mem.cutScalar(u8, part, ',')) |place| {
+            source.x = std.fmt.parseInt(i32, place[0], 10) catch return null;
+            source.z = std.fmt.parseInt(i32, place[1], 10) catch return null;
+            rest, part = std.mem.cutScalarLast(u8, rest, ':') orelse return null;
+        }
+        const width, const depth = std.mem.cutScalar(u8, part, 'x') orelse return null;
+        source.width = std.fmt.parseInt(u32, width, 10) catch return null;
+        source.depth = std.fmt.parseInt(u32, depth, 10) catch return null;
+        source.path = rest;
+        return if (rest.len > 0) source else null;
+    }
+};
+
+fn heightsCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !void {
+    var voxel_size: ?f32 = null;
+    var options: picovdb.heights.Options = .{ .voxel_size = undefined };
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer paths.deinit(allocator);
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        var values: [2]f32 = undefined;
+        const count: usize = if (std.mem.eql(u8, arg, "--range")) 2 else if (std.mem.eql(u8, arg, "--voxel") or std.mem.eql(u8, arg, "--step") or std.mem.eql(u8, arg, "--floor")) 1 else 0;
+        for (values[0..count]) |*value| {
+            i += 1;
+            if (i >= args.len) fatal("{s} requires {s}", .{ arg, if (count == 2) "two values: <low> <high>" else "a value" });
+            value.* = std.fmt.parseFloat(f32, args[i]) catch fatal("invalid number '{s}' for {s}", .{ args[i], arg });
+            if (!std.math.isFinite(value.*)) fatal("{s} must be finite", .{arg});
+        }
+        if (count == 2) {
+            options.low, options.high = values;
+        } else if (std.mem.eql(u8, arg, "--voxel")) {
+            voxel_size = values[0];
+        } else if (std.mem.eql(u8, arg, "--step")) {
+            if (values[0] <= 0) fatal("--step must be > 0", .{});
+            options.step = values[0];
+        } else if (std.mem.eql(u8, arg, "--floor")) {
+            options.floor = values[0];
+        } else {
+            if (std.mem.startsWith(u8, arg, "--")) fatal("unknown flag '{s}'", .{arg});
+            try paths.append(allocator, arg);
+        }
+    }
+    options.voxel_size = voxel_size orelse fatal("heights requires --voxel <size>", .{});
+    if (options.voxel_size <= 0) fatal("--voxel must be > 0", .{});
+    const expected = "<src>:<width>x<depth>[:<x>,<z>[:<level>]]";
+    if (paths.items.len < 2) fatal("expected " ++ expected ++ "... <dst>.pvdb", .{});
+    const dst_path = paths.pop().?;
+    if (!std.mem.endsWith(u8, dst_path, ".pvdb")) fatal("destination file must have .pvdb extension", .{});
+
+    var file: picovdb.File = .{};
+    defer file.deinit(allocator);
+    {
+        // The sources go before the file is packed, as both can take gigabytes.
+        var sources: std.ArrayList(picovdb.heights.Source) = .empty;
+        defer sources.deinit(allocator);
+        defer for (sources.items) |*source| allocator.free(source.heights);
+        for (paths.items) |arg| {
+            const source = HeightsArg.parse(arg) orelse fatal("invalid source '{s}', expected " ++ expected, .{arg});
+            const bytes = readFile(io, allocator, source.path) catch |err| fatal("could not read '{s}': {t}", .{ source.path, err });
+            if (bytes.len != @as(u64, source.width) * source.depth * 4) fatal("'{s}' has {} bytes, but {}x{} heights take {}", .{ source.path, bytes.len, source.width, source.depth, @as(u64, source.width) * source.depth * 4 });
+            try sources.append(allocator, .{ .heights = std.mem.bytesAsSlice(f32, bytes), .width = source.width, .depth = source.depth, .x = source.x, .z = source.z, .level = source.level });
+        }
+        var missing: [2]i32 = undefined;
+        const name = std.fs.path.stem(HeightsArg.parse(paths.items[0]).?.path);
+        picovdb.heights.heightsToGrid(allocator, jobsOf(&io), &file, name, sources.items, options, &missing) catch |err| switch (err) {
+            error.NoHeight => fatal("no source has a height at column {}, {} of the full resolution, which the coarsest level needs", .{ missing[0], missing[1] }),
+            error.BadHeights => fatal("the heights don't fit: one is infinite or out of --range, --step is not a power of two or too fine for the range, --floor is above the lowest height, or the sources are smaller than a cell or too far apart", .{}),
+            else => fatal("could not convert the heights: {t}", .{err}),
+        };
+    }
+    try writeFile(io, allocator, dst_path, &file);
+}
+
+/// Prints how heights are stored, and which levels have which part of them.
+fn printHeights(file: *const picovdb.File) void {
+    const step = file.grids.items[0].value_scale;
+    std.debug.print("Heights: from {d} in steps of {d} voxels\n", .{ file.grids.items[0].value_min, step });
+    if (step >= 1.0 / 16.0) std.debug.print("The light on flat ground can show steps this large. A smaller range or larger voxels make them finer.\n", .{});
+    for (file.grids.items, 0..) |*grid, level| {
+        const table = file.tableOf(grid);
+        var count: usize = 0;
+        for (table) |*tile| count += @intFromBool(tile.page != picovdb.NONE);
+        std.debug.print("Level {}: {} of {} tiles{s}\n", .{ level, count, table.len, if (count < table.len) ". The others are read from the next level" else "" });
+    }
+}
+
 fn writeFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, file: *const picovdb.File) !void {
     for (file.grids.items[0..file.names.items.len], file.names.items) |*grid, name| {
         const min = grid.bounds_min;
@@ -319,11 +441,22 @@ fn writeFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, file: *
         while (level != picovdb.NONE) : (level = file.grids.items[level].coarser) levels += 1;
         std.debug.print("Grid '{s}': {t}, voxels [{}, {}, {}] to [{}, {}, {}], {} coarser levels\n", .{ name, @as(picovdb.Kind, @fromBackingInt(@intCast(grid.kind))), min[0], min[1], min[2], max[0], max[1], max[2], levels });
     }
-    std.debug.print("Tree: {} uppers, {} lowers, {} leaves, {} bytes of values\n", .{ file.uppers.items.len, file.lowers.items.len, file.leaves.items.len, file.values.items.len });
+    if (file.heights.items.len > 0) printHeights(file) else std.debug.print("Tree: {} uppers, {} lowers, {} leaves, {} bytes of values\n", .{ file.uppers.items.len, file.lowers.items.len, file.leaves.items.len, file.values.items.len });
     const bytes = try picovdb.encode(allocator, jobsOf(&io), file, .gzip);
     defer allocator.free(bytes);
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes }) catch |err| fatal("could not write '{s}': {t}", .{ path, err });
+    writeBytes(io, path, bytes) catch |err| fatal("could not write '{s}': {t}", .{ path, err });
     std.debug.print("Wrote '{s}', {} bytes\n", .{ path, bytes.len });
+}
+
+fn writeBytes(io: std.Io, path: []const u8, bytes: []const u8) !void {
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    var rest = bytes;
+    while (rest.len > 0) {
+        const part = rest[0..@min(rest.len, MOST_AT_ONCE)];
+        try file.writeStreamingAll(io, part);
+        rest = rest[part.len..];
+    }
 }
 
 /// A grid of a NanoVDB file. Both slices point into the bytes of the file, so free those last.
@@ -569,7 +702,7 @@ const Converter = struct {
 const GRID_TYPE = c.PNANOVDB_GRID_TYPE_FLOAT; // of the grids that most tests read
 
 /// Sample data is not in the repository, so tests skip without it.
-fn readTestFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+fn readTestFile(allocator: std.mem.Allocator, path: []const u8) ![]align(4) u8 {
     return readFile(std.testing.io, allocator, path) catch |err| switch (err) {
         error.FileNotFound => error.SkipZigTest,
         else => err,
@@ -635,6 +768,30 @@ fn halfStep(format: picovdb.Format, range: f32) f32 {
         .f16 => 1.0 / 4096.0,
         else => 0,
     });
+}
+
+test "a source of heights is read from the end" {
+    const Case = struct { []const u8, ?HeightsArg };
+    for ([_]Case{
+        .{ "a.f32:20x30", .{ .path = "a.f32", .width = 20, .depth = 30 } },
+        .{ "a.f32:20x30:-4,5", .{ .path = "a.f32", .width = 20, .depth = 30, .x = -4, .z = 5 } },
+        .{ "C:\\my,x:maps\\a:20x30:0,-1:3", .{ .path = "C:\\my,x:maps\\a", .width = 20, .depth = 30, .z = -1, .level = 3 } },
+        .{ "a.f32", null },
+        .{ "a.f32:20", null },
+        .{ ":20x30", null },
+        .{ "a.f32:20x30:3", null }, // a level without a place
+        .{ "a.f32:20x-3", null },
+        .{ "a.f32:20x30:1,2:-1", null },
+        .{ "a.f32:20x30:1,2,3", null },
+    }) |case| {
+        const parsed = HeightsArg.parse(case[0]);
+        if (case[1]) |expected| {
+            try std.testing.expectEqualStrings(expected.path, parsed.?.path);
+            var same = parsed.?;
+            same.path = expected.path;
+            try std.testing.expectEqual(expected, same);
+        } else try std.testing.expectEqual(null, parsed);
+    }
 }
 
 test "voxels match NanoVDB in every format" {

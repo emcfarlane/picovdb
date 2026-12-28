@@ -25,7 +25,7 @@ public struct GridStats {
     public let leafCount: UInt32
     public let lowerCount: UInt32
     public let upperCount: UInt32
-    /// Post-rotation mesh bounds in world units.
+    /// Bounds in world units, of a mesh after its rotation.
     public let worldMin: SIMD3<Float>
     public let worldMax: SIMD3<Float>
 }
@@ -98,6 +98,53 @@ public enum PicoVDB {
         let rc = stl.withUnsafeBytes { raw in
             picovdb_stl_to_grid(raw.bindMemory(to: UInt8.self).baseAddress, stl.count, &options, &buffer)
         }
+        return try take(&buffer, rc)
+    }
+
+    /// Convert a rectangle of heights to an encoded .pvdb with one grid of
+    /// heights and all of its levels. In the stats, `activeVoxels` counts the
+    /// cells of the full resolution, and the counts of nodes are 0.
+    /// - Parameters:
+    ///   - heights: width * depth of them in world units, row by row, x first.
+    ///     NaN where there is none. A tile of 128 x 128 cells with a NaN is only
+    ///     in the coarser levels that leave out that column, and `activeVoxels`
+    ///     leaves out its cells.
+    ///   - step: of a stored height, in voxels: a power of two that is at most 1.
+    ///     0 = the finest that fits.
+    ///   - range: what can be stored, in world units. nil = that of the heights.
+    ///     Files that lie next to each other need the same one.
+    ///   - floor: the bottom of the ground, in world units. nil = a voxel below
+    ///     the lowest height.
+    ///   - threads: how many share the work at most. The result is the same with
+    ///     any number.
+    public static func heightsToGrid(
+        _ heights: [Float],
+        width: Int,
+        depth: Int,
+        voxelsPerUnit: Float,
+        step: Float = 0,
+        range: ClosedRange<Float>? = nil,
+        floor: Float? = nil,
+        threads: Int = ProcessInfo.processInfo.activeProcessorCount
+    ) throws -> (pvdb: Data, stats: GridStats) {
+        precondition(heights.count == width * depth, "there have to be width * depth heights")
+        var options = picovdb_heights_to_grid_options(
+            voxels_per_unit: voxelsPerUnit,
+            step: step,
+            low: range?.lowerBound ?? .nan,
+            high: range?.upperBound ?? .nan,
+            floor: floor ?? .nan,
+            job_count: UInt32(max(threads, 1)),
+            run: sideBySide,
+            context: nil
+        )
+        var buffer = picovdb_buffer()
+        let rc = picovdb_heights_to_grid(heights, UInt32(width), UInt32(depth), &options, &buffer)
+        return try take(&buffer, rc)
+    }
+
+    /// The file and the stats of an import, or its error. Frees the buffer.
+    private static func take(_ buffer: inout picovdb_buffer, _ rc: Int32) throws -> (pvdb: Data, stats: GridStats) {
         guard rc == 0, let data = buffer.data else { throw PicoVDBError(code: rc) }
         defer { picovdb_buffer_free(&buffer) }
         let stats = GridStats(

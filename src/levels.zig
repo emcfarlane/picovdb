@@ -47,6 +47,7 @@ pub fn addLevelsAbove(gpa: Allocator, jobs: Jobs, file: *picovdb.File, max_level
         if (first == end) break;
         for (first..end) |i| {
             const fine = file.grids.items[i]; // a copy, as the array grows
+            if (fine.kind == @backingInt(picovdb.Kind.height)) continue; // the import makes all of their levels
             if (fine.coarser != picovdb.NONE or across(&fine) <= smallest) continue;
             const next = std.math.cast(u32, file.grids.items.len) orelse return error.GridTooLarge;
             try file.grids.ensureUnusedCapacity(gpa, 1);

@@ -64,7 +64,7 @@ class Builder {
   done(names: string[]): PicoVDBFile {
     const { file } = this;
     while (file.values.length % 16) file.values.push(0);
-    return { names, grids: file.grids, roots: new Uint32Array(file.roots), uppers: new Uint32Array(file.uppers), lowers: new Uint32Array(file.lowers), leaves: new Uint32Array(file.leaves), values: new Uint8Array(file.values) };
+    return { names, grids: file.grids, roots: new Uint32Array(file.roots), uppers: new Uint32Array(file.uppers), lowers: new Uint32Array(file.lowers), leaves: new Uint32Array(file.leaves), values: new Uint8Array(file.values), heights: new Uint16Array(0) };
   }
 }
 

@@ -1,5 +1,6 @@
 /* C ABI for the PicoVDB library (src/c_api.zig).
- * Struct layouts must stay in sync with src/c_api.zig, stl.ts and edit.ts. */
+ * Struct layouts must stay in sync with src/c_api.zig, stl.ts, heights.ts and
+ * edit.ts. */
 #ifndef PICOVDB_H
 #define PICOVDB_H
 
@@ -10,7 +11,7 @@
 extern "C" {
 #endif
 
-#define PICOVDB_ABI_VERSION 4
+#define PICOVDB_ABI_VERSION 5
 
 /* Error codes: 0 is success; map to strings with picovdb_error_string(). */
 #define PICOVDB_ERROR_PARSE (-1)
@@ -25,6 +26,7 @@ extern "C" {
 #define PICOVDB_ERROR_UNSUPPORTED (-10)
 #define PICOVDB_ERROR_STOPPED (-11)
 #define PICOVDB_ERROR_IN_USE (-12)
+#define PICOVDB_ERROR_BAD_HEIGHTS (-13)
 
 /* How distances are stored. */
 typedef enum {
@@ -66,6 +68,21 @@ typedef struct {
     picovdb_run run;
     void *context;
 } picovdb_mesh_to_grid_options;
+
+typedef struct {
+    float voxels_per_unit; /* > 0 */
+    /* Of a stored height, in voxels: a power of two that is at most 1. 0 => the
+     * finest that fits, from 1/128 on. A range of up to 511 voxels has that one. */
+    float step;
+    /* The range to store, in world units. NaN => that of the heights. Files that
+     * lie next to each other need the same one. 0 is a height, not a default. */
+    float low;
+    float high;
+    float floor; /* the bottom of the ground, in world units; NaN => a voxel below the lowest height */
+    uint32_t job_count; /* as in picovdb_mesh_to_grid_options */
+    picovdb_run run;
+    void *context;
+} picovdb_heights_to_grid_options;
 
 /* Counts of the full resolution. */
 typedef struct {
@@ -109,6 +126,18 @@ int32_t picovdb_mesh_to_grid(const float *points, uint32_t point_count,
 int32_t picovdb_stl_to_grid(const uint8_t *stl, size_t len,
                             const picovdb_mesh_to_grid_options *opts,
                             picovdb_buffer *out);
+
+/* Turns a rectangle of heights into an encoded .pvdb with one grid of heights and
+ * all of its levels. They are in world units, row by row, x first, at least 2 x 2.
+ * NaN where there is none. A tile of 128 x 128 cells with a NaN is only in the
+ * coarser levels that leave out that column. If the coarsest one needs it, the
+ * call fails with PICOVDB_ERROR_BAD_HEIGHTS.
+ * In the stats, active_voxels counts the cells of the full resolution, without
+ * those of such tiles: (width - 1) * (depth - 1) if there are none. The bounds are
+ * those of the ground, and all other counts are 0. */
+int32_t picovdb_heights_to_grid(const float *heights, uint32_t width, uint32_t depth,
+                                const picovdb_heights_to_grid_options *opts,
+                                picovdb_buffer *out);
 
 void picovdb_buffer_free(picovdb_buffer *buf);
 

@@ -18,6 +18,7 @@
   ],
   "exclude": [
     "ts/**/*.test.ts",
+    "ts/heights.ts",
     "ts/gpu/test_*.ts"
   ]
 }

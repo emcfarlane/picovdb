@@ -123,6 +123,72 @@ pub const Channel = struct {
     }
 };
 
+/// Columns of a page along each axis: -1 to 129 of its tile. So the slope at the
+/// sides of a tile is known without the tiles next to it.
+pub const PAGE_COLUMNS = 131;
+/// Heights of a page.
+pub const PAGE = PAGE_COLUMNS * PAGE_COLUMNS;
+
+/// The lowest and the highest height of the columns 0 to 128 of a page.
+pub fn rangeOf(page: *const [PAGE]u16) [2]u16 {
+    const Row = @Vector(PAGE_COLUMNS - 2, u16);
+    var lowest: Row = @splat(std.math.maxInt(u16));
+    var highest: Row = @splat(0);
+    for (1..PAGE_COLUMNS - 1) |z| {
+        const row: Row = page[z * PAGE_COLUMNS + 1 ..][0 .. PAGE_COLUMNS - 2].*;
+        lowest = @min(lowest, row);
+        highest = @max(highest, row);
+    }
+    return .{ @reduce(.Min, lowest), @reduce(.Max, highest) };
+}
+
+/// A tile in the table of a level of heights.
+pub const Tile = extern struct {
+    /// Its page in File.heights, or NONE if the level doesn't have it.
+    page: u32 = NONE,
+    /// The lowest and the highest stored height of its columns 0 to 128.
+    lowest: u16 = 0,
+    highest: u16 = 0,
+};
+
+/// The tiles in the bounds of a level of heights, row by row, x first.
+pub const Tiles = struct {
+    /// The first one along x and z, counted in tiles.
+    first: [2]i32,
+    width: u32,
+    depth: u32,
+
+    /// How many a level can have.
+    const MOST = 1 << 22;
+    /// The furthest from 0 that bounds can be.
+    pub const FURTHEST = 1 << 30;
+
+    /// Null if no level of heights can have these bounds.
+    pub fn of(bounds_min: [3]i32, bounds_max: [3]i32) ?Tiles {
+        for (bounds_min, bounds_max) |min, max| if (min > max or min < -FURTHEST or max > FURTHEST) return null;
+        const first = [2]i32{ bounds_min[0] >> 7, bounds_min[2] >> 7 };
+        const tiles: Tiles = .{ .first = first, .width = @intCast((bounds_max[0] >> 7) - first[0] + 1), .depth = @intCast((bounds_max[2] >> 7) - first[1] + 1) };
+        return if (@as(u64, tiles.width) * tiles.depth > MOST) null else tiles;
+    }
+
+    pub fn count(self: Tiles) usize {
+        return @as(usize, self.width) * self.depth;
+    }
+
+    /// The first cell of a tile along x and z, by its place in the table.
+    pub fn cellOf(self: Tiles, index: usize) [2]i32 {
+        return .{ (self.first[0] + @as(i32, @intCast(index % self.width))) * 128, (self.first[1] + @as(i32, @intCast(index / self.width))) * 128 };
+    }
+
+    /// The place in the table of the tile that has a cell, or null if it is not in the bounds.
+    pub fn find(self: Tiles, x: i32, z: i32) ?usize {
+        const column = @as(i64, x >> 7) - self.first[0];
+        const row = @as(i64, z >> 7) - self.first[1];
+        if (column < 0 or row < 0 or column >= self.width or row >= self.depth) return null;
+        return @as(usize, @intCast(row)) * self.width + @as(usize, @intCast(column));
+    }
+};
+
 /// The grids of a file.
 pub const File = struct {
     /// The name of each grid of the file.
@@ -139,6 +205,10 @@ pub const File = struct {
     values: std.ArrayListAligned(u8, .@"4") = .empty,
     /// The further channels of each grid. All levels of a grid have the same ones.
     channels: std.ArrayList(Channel) = .empty,
+    /// The stored heights of a grid of heights, a page for each tile. Only the
+    /// tables in the values say which tile has which. Shaders read them from
+    /// textures.
+    heights: std.ArrayList(u16) = .empty,
 
     pub fn deinit(self: *File, gpa: std.mem.Allocator) void {
         for (self.names.items) |name| gpa.free(name);
@@ -152,7 +222,7 @@ pub const File = struct {
             var channel = self.channels.pop().?;
             channel.deinit(gpa);
         }
-        inline for (.{ "grids", "roots", "uppers", "lowers", "leaves", "values" }) |array| {
+        inline for (.{ "grids", "roots", "uppers", "lowers", "leaves", "values", "heights" }) |array| {
             @field(self, array).shrinkRetainingCapacity(@field(before, array).items.len);
         }
         for (self.grids.items) |*grid| {
@@ -184,6 +254,34 @@ pub const File = struct {
     pub fn colorsOf(self: *const File, grid: *const Grid, start: u32, count: u32) []Color {
         std.debug.assert(grid.colors != NONE);
         return std.mem.bytesAsSlice(Color, self.values.items[(@as(usize, grid.colors) + start) * 4 ..][0 .. @as(usize, count) * 4]);
+    }
+
+    /// Adds a level of heights without any tiles, and returns its table. Its
+    /// bounds have to be those that Tiles.of takes. Tables move when another
+    /// one is added.
+    pub fn addHeights(self: *File, gpa: std.mem.Allocator, values: Values, bounds_min: [3]i32, bounds_max: [3]i32) Builder.Error![]Tile {
+        const tiles = Tiles.of(bounds_min, bounds_max).?;
+        var builder: Builder = try .init(gpa, self, values, bounds_min, bounds_max);
+        builder.grid.upper_start = try Builder.index(self.values.items.len / 4);
+        try self.grids.ensureUnusedCapacity(gpa, 1);
+        try self.values.ensureUnusedCapacity(gpa, tiles.count() * @sizeOf(Tile));
+        self.values.appendNTimesAssumeCapacity(0, tiles.count() * @sizeOf(Tile));
+        self.grids.appendAssumeCapacity(builder.grid);
+        const table = self.tableOf(&builder.grid);
+        @memset(table, .{});
+        return table;
+    }
+
+    /// The tiles of a level of heights, in the order of Tiles.
+    pub fn tableOf(self: *const File, grid: *const Grid) []Tile {
+        std.debug.assert(grid.kind == @backingInt(Kind.height));
+        const tiles = Tiles.of(grid.bounds_min, grid.bounds_max).?;
+        return @alignCast(std.mem.bytesAsSlice(Tile, self.values.items[@as(usize, grid.upper_start) * 4 ..][0 .. tiles.count() * @sizeOf(Tile)]));
+    }
+
+    /// The heights of a page: row by row, x first.
+    pub fn pageOf(self: *const File, page: u32) *[PAGE]u16 {
+        return self.heights.items[@as(usize, page) * PAGE ..][0..PAGE];
     }
 };
 
@@ -345,9 +443,10 @@ pub const Builder = struct {
 /// Adds a grid of another file under a name, without its coarser levels. The
 /// source can have free room, and nodes in any order. The copy is depth first
 /// without room, and leaves out nodes that are the same everywhere. It stores
-/// the values as `other` says, or as they are for null.
+/// the values as `other` says, or as they are for null. Heights can't be copied.
 pub fn copyGrid(gpa: std.mem.Allocator, to: *File, from: *const File, index: usize, name: []const u8, other: ?Values) Builder.Error!void {
     const grid = &from.grids.items[index];
+    std.debug.assert(grid.kind != @backingInt(Kind.height));
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -693,6 +792,7 @@ pub const Accessor = struct {
     }
 
     fn findUpper(self: *const Accessor, ijk: [3]i32) ?u32 {
+        if (self.grid.upper_count == 0) return null; // upper_start is the place of a table for heights
         const key = coordToKey(ijk);
         for (self.file.roots.items[self.grid.upper_start..][0..self.grid.upper_count], self.grid.upper_start..) |root, i| {
             if (std.mem.eql(u32, &root.key, &key)) return @intCast(i);
@@ -762,6 +862,30 @@ pub fn slotOrigin(origin: [3]i32, slot: u32, comptime child_bits: u5, comptime b
         origin[1] + @as(i32, @intCast(((slot >> bits) & mask) << child_bits)),
         origin[2] + @as(i32, @intCast((slot & mask) << child_bits)),
     };
+}
+
+test "tiles of heights are in the bounds" {
+    const tiles = Tiles.of(.{ -129, -5, 127 }, .{ 128, 3, 128 }).?;
+    try testing.expectEqual(Tiles{ .first = .{ -2, 0 }, .width = 4, .depth = 2 }, tiles);
+    for (0..tiles.count()) |i| {
+        const cell = tiles.cellOf(i);
+        for ([_]i32{ 0, 127 }) |more| try testing.expectEqual(i, tiles.find(cell[0] + more, cell[1] + more));
+    }
+    for ([_][2]i32{ .{ -257, 0 }, .{ 256, 0 }, .{ 0, -1 }, .{ 0, 256 } }) |cell| try testing.expectEqual(null, tiles.find(cell[0], cell[1]));
+
+    const furthest = Tiles.FURTHEST;
+    try testing.expectEqual(1 << 22, Tiles.of(.{ 0, -furthest, 0 }, .{ (128 << 22) - 1, furthest, 127 }).?.count());
+    try testing.expectEqual(2, Tiles.of(.{ furthest - 1, 0, -furthest }, .{ furthest, 0, -furthest }).?.count());
+    for ([_][2][3]i32{
+        .{ .{ 0, 0, 0 }, .{ 128 << 22, 0, 0 } }, // a tile too many
+        .{ .{ 0, 0, 0 }, .{ 128 << 12, 0, 128 << 12 } },
+        .{ .{ 1, 0, 0 }, .{ 0, 0, 0 } },
+        .{ .{ 0, 1, 0 }, .{ 0, 0, 0 } },
+        .{ .{ 0, 0, 0 }, .{ 0, 0, -1 } },
+        .{ .{ -furthest - 1, 0, 0 }, .{ -furthest, 0, 0 } },
+        .{ .{ 0, 0, 0 }, .{ 0, furthest + 1, 0 } },
+        .{ @splat(std.math.minInt(i32)), @splat(std.math.maxInt(i32)) },
+    }) |bounds| try testing.expectEqual(null, Tiles.of(bounds[0], bounds[1]));
 }
 
 test "keys and slots hold any coordinate" {

@@ -9,8 +9,8 @@
   },
   "kind": {
     "$type": "enum",
-    "cases": ["distance", "density"],
-    "$doc": "What a grid's values mean. Distances are in voxels, negative inside."
+    "cases": ["distance", "density", "height"],
+    "$doc": "What a grid's values mean. Distances are in voxels, negative inside. Heights are in voxels of the full resolution at every level, one for each column along y, and the ground is solid from there down to the bottom of its box."
   },
 
   "grid": {
@@ -18,9 +18,9 @@
     "$doc": "One level of a grid.",
     "upperStart": {
       "$type": "u32",
-      "$doc": "The first root key, and the first upper node."
+      "$doc": "The first root key, and the first upper node. For heights, the word of the values where its table starts. The table has two words for each tile of 128 x 128 cells in the bounds, row by row, x first: the page with its heights, or 0xffffffff if this level doesn't have the tile, then its lowest stored height and, in the high half, its highest."
     },
-    "upperCount": "u32",
+    "upperCount": { "$type": "u32", "$doc": "0 for heights, which have no nodes." },
     "coarser": {
       "$type": "u32",
       "$doc": "The grid with the next level, at half this resolution, or 0xffffffff."
@@ -28,7 +28,10 @@
     "format": { "$type": "u32", "$doc": "How its values are stored." },
     "boundsMin": "vec3i",
     "valueMin": { "$type": "f32", "$doc": "What a stored 0 stands for." },
-    "boundsMax": { "$type": "vec3i", "$doc": "Inclusive." },
+    "boundsMax": {
+      "$type": "vec3i",
+      "$doc": "Inclusive. For heights, x and z count cells. A cell lies between 4 columns, so there is one more column than cells."
+    },
     "valueScale": { "$type": "f32", "$doc": "What a stored 1 adds to it." },
     "outside": { "$type": "f32", "$doc": "The value at index 0." },
     "inside": { "$type": "f32", "$doc": "The value at index 1." },

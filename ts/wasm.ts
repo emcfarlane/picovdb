@@ -1,12 +1,12 @@
 // The Zig library as a wasm module (src/c_api.zig). `zig build wasm` makes it,
-// as zig-out/wasm/picovdb.wasm. The STL import and the editor use it.
+// as zig-out/wasm/picovdb.wasm. The imports and the editor use it.
 
 import type { Format } from './picovdb.ts';
 
 // Safari before 27.3 has WebGPU, but not this symbol. Classes and `using` look for it.
 (Symbol as { dispose?: symbol }).dispose ??= Symbol.for('Symbol.dispose');
 
-const ABI_VERSION = 4;
+const ABI_VERSION = 5;
 
 /**
  * picovdb_value_type, in order.
@@ -32,6 +32,7 @@ export interface Exports {
   picovdb_error_string(code: number): number;
   picovdb_stl_info(stl: number, len: number, out: number): number;
   picovdb_stl_to_grid(stl: number, len: number, opts: number, out: number): number;
+  picovdb_heights_to_grid(heights: number, width: number, depth: number, opts: number, out: number): number;
   picovdb_model_open(file: number, len: number, name: number, valueType: number, out: number): number;
   picovdb_model_create(halfWidth: number, valueType: number, out: number): number;
   picovdb_model_copy(model: number, out: number): number;

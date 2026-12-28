@@ -27,6 +27,17 @@ export const NONE = 0xffffffff;
 /** Where the values of the first grid start, in bytes. Value indices 0 and 1 stand for outside and inside, so no value has them. */
 export const VALUES_START = 8;
 
+/** Columns of a page along each axis: -1 to 129 of its tile. So the slope at the sides of a tile is known without the tiles next to it. */
+export const PAGE_COLUMNS = 131;
+/** Heights of a page. */
+export const PAGE = PAGE_COLUMNS * PAGE_COLUMNS;
+/** Words of a tile in the table of a level of heights. */
+const TILE_U32 = 2;
+/** The most tiles in the bounds of a level of heights, how far from 0 those can be, and the most levels. */
+const MOST_TILES = 1 << 22;
+const FURTHEST = 1 << 30;
+const MOST_LEVELS = 31;
+
 const FORMAT_SIZE: Record<gpu.Format, number> = { u8: 1, u16: 2, f16: 2, f32: 4 };
 /** The stored value that stands for the max of a channel: the largest integer of the format, or 1 for floats. */
 export const FORMAT_MAX: Record<gpu.Format, number> = { u8: 255, u16: 65535, f16: 1, f32: 1 };
@@ -45,8 +56,10 @@ export interface PicoVDBFile {
   uppers: Uint32Array<ArrayBuffer>;
   lowers: Uint32Array<ArrayBuffer>;
   leaves: Uint32Array<ArrayBuffer>;
-  /** The values of every grid, each in its own format. The colors of a painted grid follow its values. */
+  /** The values of every grid, each in its own format. The colors of a painted grid follow its values. A level of heights has its table here. */
   values: Uint8Array<ArrayBuffer>;
+  /** The stored heights of a grid of heights, PAGE for each tile. Only the tables say which tile has which. No shader binds them. */
+  heights: Uint16Array<ArrayBuffer>;
 }
 
 /** The fields of a grid without voxels. Its box is inside out. */
@@ -55,6 +68,14 @@ const EMPTY = { upperStart: 0, upperCount: 0, coarser: NONE, colors: NONE, bound
 /** The format and kind of a grid's values, by name. */
 export function gridType(grid: PicoVDBGrid): { format: gpu.Format; kind: gpu.Kind } {
   return { format: gpu.Format.cases[grid.format], kind: gpu.Kind.cases[grid.kind] };
+}
+
+const isHeights = (grid: PicoVDBGrid): boolean => gpu.Kind.cases[grid.kind] === 'height';
+
+/** The tiles in the bounds of a level of heights: the first one along x and z, and how many along each. */
+function tilesOf({ boundsMin, boundsMax }: Pick<PicoVDBGrid, 'boundsMin' | 'boundsMax'>): { x: number; z: number; width: number; depth: number } {
+  const [x, z] = [boundsMin[0] >> 7, boundsMin[2] >> 7];
+  return { x, z, width: (boundsMax[0] >> 7) - x + 1, depth: (boundsMax[2] >> 7) - z + 1 };
 }
 
 /** The grids as the bytes of their array. */
@@ -155,8 +176,26 @@ function shapeOf(grid: pvdb.Grid): pvdb.Channel & { name: gpu.Kind } {
   const [shape] = grid.channels;
   if (!shape || !gpu.Kind.cases.includes(shape.name as gpu.Kind)) throw new Error(`unsupported shape ${shape?.name}, expected ${gpu.Kind.cases.join(' or ')}`);
   if (shape.on !== 'active' || shape.components !== 1) throw new Error('a shape has one number per active voxel');
+  if ((shape.name === 'height') !== (shape.coding === 'plane')) throw new Error(`the values of a ${shape.name} can't be ${shape.coding} coded`);
+  if (shape.name === 'height' && shape.format !== 'u16') throw new Error(`heights are u16, not ${shape.format}`);
   if (shape.coding === 'delta' && FORMAT_MAX[shape.format] === 1) throw new Error(`${shape.format} values can't be delta coded`);
   return shape as pvdb.Channel & { name: gpu.Kind };
+}
+
+/** Checks the bounds of the levels of heights. Tables get their sizes from them. */
+function checkLevels(levels: pvdb.Level[]): void {
+  if (levels.length > MOST_LEVELS) throw new Error(`a grid of heights has ${levels.length} levels, expected at most ${MOST_LEVELS}`);
+  const [first] = levels;
+  levels.forEach(({ boundsMin, boundsMax }, n) => {
+    const isShifted = [0, 1, 2].every((a) => {
+      const by = a === 1 ? 0 : n;
+      return boundsMin[a] === first.boundsMin[a] >> by && boundsMax[a] === first.boundsMax[a] >> by;
+    });
+    if (!isShifted) throw new Error(`the bounds of level ${n} are not those of level 0, ${n} times halved`);
+    if ([0, 1, 2].some((a) => boundsMin[a] > boundsMax[a] || boundsMin[a] < -FURTHEST || boundsMax[a] > FURTHEST)) throw new Error(`heights can't have the bounds ${boundsMin.join()} to ${boundsMax.join()}`);
+    const { width, depth } = tilesOf({ boundsMin, boundsMax });
+    if (width * depth > MOST_TILES) throw new Error(`a level has ${width} x ${depth} tiles, expected at most ${MOST_TILES}`);
+  });
 }
 
 /** The channel with the colors of a grid, if it has paint, and where its values are in a block. */
@@ -168,11 +207,11 @@ function colorOf(grid: pvdb.Grid): { channel: pvdb.Channel; index: number } | nu
   return { channel, index };
 }
 
-/** A lower node and all that it holds: what a file is compressed in, and loaded in. */
+/** A lower node and all that it holds, or a tile of heights: what a file is compressed in, and loaded in. */
 export interface Region {
   /** The grid that it is part of. */
   grid: number;
-  /** Its first voxel. It is 128 voxels wide. */
+  /** Its first voxel, or its first cell with y = 0. It is 128 voxels wide. */
   origin: [number, number, number];
   /** Its upper node, and its slot there. */
   upper: number;
@@ -183,6 +222,9 @@ export interface Region {
   leaves: number;
   values: number;
   surface: number;
+  /** Its lowest and its highest stored height. 0 for voxels. */
+  lowest: number;
+  highest: number;
 }
 
 /**
@@ -198,13 +240,15 @@ export interface Place {
   surface: number;
 }
 
-/** The arrays that a region is written to. They hold it and nothing else. */
+/** The arrays that a region is written to. They hold it and nothing else. A tile of heights is only written to `heights`. */
 export interface RegionArrays {
   lower: Uint32Array;
   leaves: Uint32Array;
   values: Uint8Array;
   /** Empty when the grid has no paint. */
   colors: Uint8Array;
+  /** A page of them. Empty for voxels. */
+  heights: Uint16Array;
 }
 
 /** An upper node of a file. */
@@ -220,7 +264,8 @@ interface Upper {
 /**
  * A .pvdb file whose regions are read one by one. Opening it reads the head
  * and the upper nodes, which say where every region is and how large.
- * Region i is lower node i of the arrays.
+ * Region i is lower node i of the arrays. Heights have no nodes there: their
+ * grids here have the upper nodes of the file, and those of a PicoVDBFile have none.
  */
 export class PicoVDBReader {
   /** The name of each grid of the file. `names[i]` is the name of `grids[i]`. */
@@ -243,8 +288,12 @@ export class PicoVDBReader {
   static async open(read: ReadRange): Promise<PicoVDBReader> {
     const head = await readHead(read);
     const reader = new PicoVDBReader(read, head);
-    const grids = head.grids.map((grid) => ({ channels: { shape: shapeOf(grid), color: colorOf(grid) }, levels: grid.levels }));
+    const grids = head.grids.map((grid) => ({ channels: { shape: shapeOf(grid), color: grid.channels[0].name === 'height' ? null : colorOf(grid) }, levels: grid.levels }));
     if (grids.some(({ levels }) => levels.length === 0)) throw new Error('a grid has no levels');
+    if (grids.some(({ channels }) => channels.shape.name === 'height')) {
+      if (grids.length > 1) throw new Error('a grid of heights has to be the only one of its file');
+      checkLevels(grids[0].levels);
+    }
     // Full resolution first, so that grid i of the file is grid i here.
     const uppers: pvdb.Upper[] = [];
     for (let n = 0; grids.some(({ levels }) => n < levels.length); n++) {
@@ -260,9 +309,26 @@ export class PicoVDBReader {
     const spans = uppers.map(({ offset, size }) => ({ offset: Number(offset), size }));
     const blocks = await Promise.all(readSpans(read, spans).map((bytes) => reader.unpack(pvdb.UpperBlock, bytes, UPPER_WORDS)));
     reader.grids.forEach(({ upperStart, upperCount }, grid) => {
+      const first = reader.regions.length;
       for (let upper = upperStart; upper < upperStart + upperCount; upper++) reader.addUpper(grid, uppers[upper], blocks[upper]);
+      if (isHeights(reader.grids[grid])) reader.checkTiles(grid, reader.regions.slice(first));
     });
     return reader;
+  }
+
+  /** Checks which tiles a level of heights has. */
+  private checkTiles(grid: number, regions: Region[]): void {
+    const { x, z, width, depth } = tilesOf(this.grids[grid]);
+    const seen = new Set<number>();
+    for (const { origin, leaves, values, surface, lowest, highest } of regions) {
+      const [column, row] = [(origin[0] >> 7) - x, (origin[2] >> 7) - z];
+      if (origin[1] !== 0 || column < 0 || row < 0 || column >= width || row >= depth) throw new Error(`the tile at ${origin.join()} is not in the bounds`);
+      if (leaves !== 0 || values !== PAGE || surface !== 0 || lowest > highest) throw new Error(`the tile at ${origin.join()} doesn't have ${PAGE} heights, or a wrong range of them`);
+      seen.add(row * width + column);
+    }
+    if (seen.size !== regions.length) throw new Error('a level has a tile twice');
+    // A tile that isn't there is read from the next level.
+    if (this.grids[grid].coarser === NONE && seen.size !== width * depth) throw new Error(`the coarsest level has ${seen.size} of ${width * depth} tiles`);
   }
 
   private addUpper(grid: number, entry: pvdb.Upper, block: pvdb.UpperBlock): void {
@@ -270,13 +336,19 @@ export class PicoVDBReader {
     if (origin.some((v) => v & 4095)) throw new Error(`an upper node at ${origin.join()} is not on a 4096 voxel boundary`);
     const slots = childSlots(block.masks);
     if (slots.length !== block.regions.length) throw new Error(`an upper node has ${slots.length} children and ${block.regions.length} regions`);
+    let ranges: DataView | null = null;
+    if (isHeights(this.grids[grid])) {
+      const [stored] = block.channels;
+      if (stored?.length !== slots.length * 4 || !block.masks.subarray(0, UPPER_WORDS).every((word, w) => word === block.masks[UPPER_WORDS + w])) throw new Error('an upper node of heights has something else than tiles');
+      ranges = new DataView(stored.buffer, stored.byteOffset, stored.length);
+    }
     const upper = this.uppers.length;
     this.uppers.push({ grid, origin, block, firstRegion: this.regions.length, constants: countConstants(block.masks) });
     let offset = Number(entry.regions);
     block.regions.forEach(({ size, leaves, values, surface }, i) => {
       const slot = slots[i];
       const at = [slot >> 10, (slot >> 5) & 31, slot & 31];
-      this.regions.push({ grid, origin: origin.map((v, a) => v + at[a] * 128) as Region['origin'], upper, slot, offset, size, leaves, values, surface });
+      this.regions.push({ grid, origin: origin.map((v, a) => v + at[a] * 128) as Region['origin'], upper, slot, offset, size, leaves, values, surface, lowest: ranges?.getUint16(i * 4, true) ?? 0, highest: ranges?.getUint16(i * 4 + 2, true) ?? 0 });
       offset += size;
     });
   }
@@ -310,7 +382,7 @@ export class PicoVDBReader {
    */
   readRegions(indices: number[]): Promise<(place: Place, out: RegionArrays) => void>[] {
     return readSpans(this.read, indices.map((i) => this.regions[i])).map(async (bytes, i) => {
-      const block = await this.unpack(pvdb.RegionBlock, bytes, LOWER_WORDS);
+      const block = await this.unpack(pvdb.RegionBlock, bytes, isHeights(this.grids[this.regions[indices[i]].grid]) ? 0 : LOWER_WORDS);
       return (place: Place, out: RegionArrays) => this.putRegion(indices[i], block, place, out);
     });
   }
@@ -318,6 +390,13 @@ export class PicoVDBReader {
   private putRegion(index: number, block: pvdb.RegionBlock, place: Place, out: RegionArrays): void {
     const region = this.regions[index];
     const { shape, color } = this.channels[region.grid];
+    if (shape.name === 'height') {
+      putPage(out.heights, block);
+      // Rays pass over a tile by these. Wrong ones would leave holes.
+      const [lowest, highest] = rangeOf(out.heights);
+      if (lowest !== region.lowest || highest !== region.highest) throw new Error(`the heights of a tile go from ${lowest} to ${highest}, expected ${region.lowest} to ${region.highest}`);
+      return;
+    }
     const [children, constants] = putNode(out.lower, 0, [place.leaf, place.upper, place.value, region.slot], block.masks, 0, LOWER_WORDS);
     if (children !== region.leaves || block.leaves.length !== children * LEAF_WORDS * 2) throw new Error(`a region has ${children} children, and masks for ${block.leaves.length / LEAF_WORDS / 2} of ${region.leaves} leaves`);
     const values = [constants];
@@ -344,7 +423,7 @@ export class PicoVDBReader {
   /**
    * Returns the bytes of each array that `readGrids` makes of these grids, in the order of the
    * bindings: grids, roots, uppers, lowers, leaves, and values. It fetches nothing, so you can make
-   * the buffers first.
+   * the buffers first. Heights aren't counted, as no buffer has them.
    */
   arraySizes(indices: number[]): number[] {
     const { grids, uppers, lowers, leaves, values } = this.place(indices);
@@ -353,17 +432,34 @@ export class PicoVDBReader {
 
   /**
    * Works out where everything in some grids goes in the arrays. The order is depth first: the
-   * constants of a node, then its children. Also counts the leaves, and the bytes of values.
+   * constants of a node, then its children. Also counts the leaves, and the bytes of values. A
+   * level of heights has a table in the values, and its tiles have pages instead of nodes.
    */
   private place(indices: number[]) {
     // A grid whose coarser level isn't in the list has none: -1 becomes NONE.
     const grids = indices.map((index) => (index < 0 ? { ...this.grids[0], ...EMPTY } : { ...this.grids[index], coarser: indices.indexOf(this.grids[index].coarser) >>> 0 }));
     const uppers: { index: number; lower: number; value: number }[] = [];
     const lowers: (Place & { index: number })[] = [];
+    /** The regions with pages, and the word of the values where each has its tile. */
+    const pages: { index: number; tile: number }[] = [];
     let end = VALUES_START;
     let leaf = 0;
     grids.forEach((grid, g) => {
       if (indices[g] < 0) return;
+      if (isHeights(grid)) {
+        const { x, z, width, depth } = tilesOf(grid);
+        const table = alignTo(end, 4) / 4;
+        for (const { firstRegion, block } of this.uppers.slice(grid.upperStart, grid.upperStart + grid.upperCount)) {
+          for (let index = firstRegion; index < firstRegion + block.regions.length; index++) {
+            const { origin } = this.regions[index];
+            pages.push({ index, tile: table + (((origin[2] >> 7) - z) * width + (origin[0] >> 7) - x) * TILE_U32 });
+          }
+        }
+        grid.upperStart = table;
+        grid.upperCount = 0;
+        end = (table + width * depth * TILE_U32) * 4;
+        return;
+      }
       const size = this.valueSize(indices[g]);
       let value = alignTo(end, 4) / size;
       let surface = 0;
@@ -388,7 +484,7 @@ export class PicoVDBReader {
         end = (grid.colors + surface) * 4;
       }
     });
-    return { grids, uppers, lowers, leaves: leaf, values: alignTo(end, 16) };
+    return { grids, uppers, lowers, pages, leaves: leaf, values: alignTo(end, 16) };
   }
 
   /**
@@ -398,7 +494,7 @@ export class PicoVDBReader {
    * of the first grid of the file.
    */
   async readGrids(indices: number[]): Promise<PicoVDBFile> {
-    const { grids, uppers, lowers, leaves, values } = this.place(indices);
+    const { grids, uppers, lowers, pages, leaves, values } = this.place(indices);
     const file: PicoVDBFile = {
       names: indices.filter((index) => index < this.names.length).map((index) => this.names[index] ?? ''),
       grids,
@@ -407,22 +503,38 @@ export class PicoVDBReader {
       lowers: new Uint32Array(lowers.length * LOWER_U32),
       leaves: new Uint32Array(leaves * LEAF_U32),
       values: new Uint8Array(values),
+      heights: new Uint16Array(pages.length * PAGE),
     };
 
-    const part = <T extends Uint8Array | Uint32Array>(array: T, first: number, count: number, size: number) => array.subarray(first * size, (first + count) * size) as T;
+    const words = new Uint32Array(file.values.buffer);
+    grids.forEach((grid, g) => {
+      if (indices[g] < 0 || !isHeights(grid)) return;
+      const { width, depth } = tilesOf(grid);
+      for (let tile = 0; tile < width * depth; tile++) words[grid.upperStart + tile * TILE_U32] = NONE;
+    });
+    pages.forEach(({ index, tile }, page) => {
+      const { lowest, highest } = this.regions[index];
+      words.set([page, lowest | (highest << 16)], tile);
+    });
+
+    const nothing = { lower: new Uint32Array(0), leaves: new Uint32Array(0), values: new Uint8Array(0), colors: new Uint8Array(0), heights: new Uint16Array(0) };
+    const nowhere = { upper: 0, lower: 0, leaf: 0, value: 0, surface: 0 };
+    const part = <T extends Uint8Array | Uint16Array | Uint32Array>(array: T, first: number, count: number, size: number) => array.subarray(first * size, (first + count) * size) as T;
     uppers.forEach((place, i) => {
       const { grid, constants } = this.uppers[place.index];
       this.putUpper(place.index, place, part(file.uppers, i, 1, UPPER_U32), part(file.values, place.value, constants, this.valueSize(grid)));
     });
-    await Promise.all(this.readRegions(lowers.map(({ index }) => index)).map(async (read, i) => {
+    await Promise.all(this.readRegions([...lowers, ...pages].map(({ index }) => index)).map(async (read, i) => {
       const put = await read;
+      if (i >= lowers.length) return put(nowhere, { ...nothing, heights: part(file.heights, i - lowers.length, 1, PAGE) });
       const place = lowers[i];
       const { grid, leaves, values, surface } = this.regions[place.index];
       put(place, {
         lower: part(file.lowers, i, 1, LOWER_U32),
         leaves: part(file.leaves, place.leaf, leaves, LEAF_U32),
         values: part(file.values, place.value, values, this.valueSize(grid)),
-        colors: this.isPainted(grid) ? part(file.values, grids[indices.indexOf(grid)].colors + place.surface, surface, 4) : new Uint8Array(0),
+        colors: this.isPainted(grid) ? part(file.values, grids[indices.indexOf(grid)].colors + place.surface, surface, 4) : nothing.colors,
+        heights: nothing.heights,
       });
     }));
     return file;
@@ -573,6 +685,31 @@ function putValues(out: Uint8Array, { format, components, coding }: Coded, store
   }
 }
 
+/** Decodes the heights of a tile: each is stored as its difference from the one to the left, plus the one above, minus the one above to the left. */
+function putPage(out: Uint16Array, { leaves, channels: [stored] }: pvdb.RegionBlock): void {
+  if (leaves.length !== 0 || stored?.length !== PAGE * 2) throw new Error(`a tile has ${stored?.length ?? 0} bytes of heights, expected ${PAGE * 2}`);
+  for (let i = 0; i < PAGE; i++) {
+    const folded = stored[i] | (stored[PAGE + i] << 8);
+    const left = i % PAGE_COLUMNS > 0;
+    const above = i >= PAGE_COLUMNS;
+    const guess = (left ? out[i - 1] : 0) + (above ? out[i - PAGE_COLUMNS] : 0) - (left && above ? out[i - PAGE_COLUMNS - 1] : 0);
+    out[i] = guess + ((folded >>> 1) ^ -(folded & 1));
+  }
+}
+
+/** The lowest and the highest height of the columns 0 to 128 of a page. */
+function rangeOf(page: Uint16Array): [number, number] {
+  let [lowest, highest] = [65535, 0];
+  for (let z = 1; z < PAGE_COLUMNS - 1; z++) {
+    for (let x = 1; x < PAGE_COLUMNS - 1; x++) {
+      const height = page[z * PAGE_COLUMNS + x];
+      if (height < lowest) lowest = height;
+      if (height > highest) highest = height;
+    }
+  }
+  return [lowest, highest];
+}
+
 // Writing
 
 /** How a value of the shape is stored. Only integers can be stored as differences. */
@@ -655,8 +792,9 @@ class Blocks {
   }
 }
 
-/** Writes a .pvdb file. */
+/** Writes a .pvdb file. It can't write heights: only the Zig library does that. */
 export async function encodePicoVDB(file: PicoVDBFile, options: EncodeOptions = {}): Promise<Uint8Array<ArrayBuffer>> {
+  if (file.grids.some(isHeights)) throw new Error("encodePicoVDB can't write heights");
   const compression = options.compression ?? 'gzip';
   const pack = async <T>(type: Type<T>, value: T) => {
     const block = write(type, value);

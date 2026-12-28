@@ -8,8 +8,9 @@ export const Format = $.enumOf(["u8", "u16", "f16", "f32"] as const);
 
 /** One level of a grid. */
 export interface Grid {
-  /** The first root key, and the first upper node. */
+  /** The first root key, and the first upper node. For heights, the word of the values where its table starts. The table has two words for each tile of 128 x 128 cells in the bounds, row by row, x first: the page with its heights, or 0xffffffff if this level doesn't have the tile, then its lowest stored height and, in the high half, its highest. */
   upperStart: number;
+  /** 0 for heights, which have no nodes. */
   upperCount: number;
   /** The grid with the next level, at half this resolution, or 0xffffffff. */
   coarser: number;
@@ -18,7 +19,7 @@ export interface Grid {
   boundsMin: number[];
   /** What a stored 0 stands for. */
   valueMin: number;
-  /** Inclusive. */
+  /** Inclusive. For heights, x and z count cells. A cell lies between 4 columns, so there is one more column than cells. */
   boundsMax: number[];
   /** What a stored 1 adds to it. */
   valueScale: number;
@@ -46,9 +47,9 @@ export const Grid: $.Type<Grid> = $.record(64, 4, () => ({
   colors: [60, $.u32],
 }));
 
-/** What a grid's values mean. Distances are in voxels, negative inside. */
-export type Kind = "distance" | "density";
-export const Kind = $.enumOf(["distance", "density"] as const);
+/** What a grid's values mean. Distances are in voxels, negative inside. Heights are in voxels of the full resolution at every level, one for each column along y, and the ground is solid from there down to the bottom of its box. */
+export type Kind = "distance" | "density" | "height";
+export const Kind = $.enumOf(["distance", "density", "height"] as const);
 
 /** 8^3 voxels. */
 export interface Leaf {

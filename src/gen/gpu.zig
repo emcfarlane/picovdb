@@ -14,8 +14,9 @@ pub const Format = enum(u8) {
 
 /// One level of a grid.
 pub const Grid = extern struct {
-    /// The first root key, and the first upper node.
+    /// The first root key, and the first upper node. For heights, the word of the values where its table starts. The table has two words for each tile of 128 x 128 cells in the bounds, row by row, x first: the page with its heights, or 0xffffffff if this level doesn't have the tile, then its lowest stored height and, in the high half, its highest.
     upper_start: u32,
+    /// 0 for heights, which have no nodes.
     upper_count: u32,
     /// The grid with the next level, at half this resolution, or 0xffffffff.
     coarser: u32,
@@ -24,7 +25,7 @@ pub const Grid = extern struct {
     bounds_min: [3]i32,
     /// What a stored 0 stands for.
     value_min: f32,
-    /// Inclusive.
+    /// Inclusive. For heights, x and z count cells. A cell lies between 4 columns, so there is one more column than cells.
     bounds_max: [3]i32,
     /// What a stored 1 adds to it.
     value_scale: f32,
@@ -54,10 +55,11 @@ pub const Grid = extern struct {
     }
 };
 
-/// What a grid's values mean. Distances are in voxels, negative inside.
+/// What a grid's values mean. Distances are in voxels, negative inside. Heights are in voxels of the full resolution at every level, one for each column along y, and the ground is solid from there down to the bottom of its box.
 pub const Kind = enum(u8) {
     distance,
     density,
+    height,
     _,
 };
 

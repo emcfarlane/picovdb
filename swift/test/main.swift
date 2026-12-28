@@ -29,6 +29,18 @@ let (mesh, stats) = try PicoVDB.stlToGrid(stl, voxelsPerUnit: 5, valueType: .u8,
 expect(stats.surfaceVoxels > 0, "surface voxels")
 expect(try PicoVDB.stlToGrid(stl, voxelsPerUnit: 5, valueType: .u8, maxLevels: 1, threads: 1).0 == mesh, "one thread gives the same file")
 
+// Heights: a slope of 300 x 200 cells, with a tile less where one is missing.
+var slope = (0..<201 * 301).map { Float($0 % 301) * 0.25 }
+let (ground, cells) = try PicoVDB.heightsToGrid(slope, width: 301, depth: 201, voxelsPerUnit: 2)
+expect(cells.activeVoxels == 300 * 200 && cells.leafCount == 0, "all cells are there")
+expect(cells.worldMin == [0, -0.5, 0] && cells.worldMax == [150, 75, 100], "the box of the ground: \(cells)")
+expect(try PicoVDB.heightsToGrid(slope, width: 301, depth: 201, voxelsPerUnit: 2, threads: 1).pvdb == ground, "one thread gives the same ground")
+expect(try PicoVDB.heightsToGrid(slope, width: 301, depth: 201, voxelsPerUnit: 2, step: 0.25, range: -10...200, floor: -3).stats.worldMin.y == -3, "the floor is given")
+expectError(-13, "a range that is too small") { _ = try PicoVDB.heightsToGrid(slope, width: 301, depth: 201, voxelsPerUnit: 2, range: 0...70) }
+expectError(-10, "a model of heights") { _ = try PicoVDB.Model(opening: ground, valueType: .u16) }
+slope[302] = .nan
+expect(try PicoVDB.heightsToGrid(slope, width: 301, depth: 201, voxelsPerUnit: 2).stats.activeVoxels == 300 * 200 - 128 * 128, "a tile is only in coarser levels")
+
 let body = try PicoVDB.Model(opening: mesh, valueType: .u16)
 expect(body.bytes(of: PicoVDB.Arrays.grids)!.load(fromByteOffset: 12, as: UInt32.self) == 1, "it is u16 now")
 let hit = try body.trace(origin: [20, 20, -50], direction: [0, 0, 2])

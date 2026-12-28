@@ -51,12 +51,13 @@ The tree reaches down to leaves only where voxels are active. Of the 191 million
 box around the bunny, 5.5 million are active. A lower node with its leaves is called a region.
 
 All other voxels are outside or inside. The grid has one value for all that are outside and one
-for all that are inside. There are two kinds of grids:
+for all that are inside. There are three kinds of grids:
 
 | Kind | Example | Value | Active voxels | Outside | Inside |
 |---|---|---|---|--:|--:|
 | `distance` | the bunny | voxels to the surface, negative inside | up to 3 from the surface | 3 | -3 |
 | `density` | a cloud | how dense the fog is | in the fog | 0 | not used |
+| `height` | a map | how high the ground is, one for each column | none | not used | not used |
 
 Every slot of a node and every voxel of a leaf has two bits:
 
@@ -72,6 +73,20 @@ if the surface passes through that cube.
 
 All sizes are in voxels. A file doesn't say how large a voxel is or where the model belongs in a
 scene.
+
+### Heights
+
+Ground without caves or overhangs needs only one number for each column of voxels. A grid of heights
+has no nodes. It is a table of tiles, each 128 x 128 cells wide. A cell is the square between four
+columns. Heights are 16 bits, in steps of 1/128 voxel if the range is less than 512 voxels. A map of
+8192 x 8192 columns of mountains is 83 MB with all levels.
+
+In a file, each tile is a region. So levels and range requests work as they do for other grids. A
+finer level can leave out tiles, for a map that has more detail in some places. A grid of heights is
+the only grid of its file.
+
+The converter and the libraries write and read such files. The shaders, the stream, and the viewer
+can't draw them yet.
 
 ### Levels of detail
 
@@ -119,7 +134,7 @@ of the tree. [Laze](https://github.com/lazebuild/laze) generates the structs for
 TypeScript, and WGSL from them.
 
 - **In a file**, a region starts with the two bits of each slot and voxel. Its channels follow. A
-  channel holds one kind of value. The first one holds the distances or densities. The others,
+  channel holds one kind of value. The first one holds the distances, densities, or heights. The others,
   such as colors, have values for all active voxels or only for those on the surface.
 - **On the GPU**, the nodes are arrays of structs, and the values are packed into words. Each
   word of bits comes with the number of values before it. A shader finds a value with a single
@@ -162,10 +177,20 @@ Then use `./zig-out/bin/picovdb` in place of `./picovdb`.
 
 # An STL mesh. A voxel is 0.05 units of the mesh wide. The rotation turns z-up into y-up.
 ./picovdb mesh --voxel 0.05 --rotate-x -90 skeleton.stl skeleton.pvdb
+
+# Heights of the ground: 32-bit floats, row by row from north to south, with west first. NaN is no
+# height. The source ends with how many there are along x and z. Here they are 10 m apart.
+./picovdb heights --voxel 10 hills.f32:8192x8192 hills.pvdb
+
+# A map with more detail in one place. After the size comes the place of the first column, then the
+# level. The columns of all.f32 are 8 voxels apart, as it is for level 3. The place counts them in its
+# own level. The coarsest source has to cover everything.
+./picovdb heights --voxel 10 all.f32:1025x1025:0,0:3 town.f32:2049x2049:3072,1024 map.pvdb
 ```
 
-Both commands add [coarser levels](#levels-of-detail) until one is at most 128 voxels across. To
-add them later, pass `--levels 0` first:
+`picovdb heights` always makes all levels. The two other commands add
+[coarser levels](#levels-of-detail) until one is at most 128 voxels across. To add them later, pass
+`--levels 0` first:
 
 ```bash
 # Only the full resolution, 4.0 MB

@@ -192,6 +192,7 @@ export function joinFiles(a: PicoVDBFile, b: PicoVDBFile): PicoVDBFile {
     lowers: joinU32(a.lowers, shiftNodes(b.lowers, LOWER_U32, [leaf, upper, values])),
     leaves: joinU32(a.leaves, shiftNodes(b.leaves, LEAF_U32, [0, lower, values])),
     values: join(new Uint8Array(a.values.length + b.values.length - VALUES_START), a.values, b.values.subarray(VALUES_START)),
+    heights: new Uint16Array(0),
   };
 }
 

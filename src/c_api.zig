@@ -1,5 +1,5 @@
 //! C ABI. Compiled to wasm32-freestanding for the browser (`zig build wasm`,
-//! consumed by stl.ts and edit.ts) and to Apple static libraries (`zig build
+//! consumed by stl.ts, heights.ts and edit.ts) and to Apple static libraries (`zig build
 //! xcframework`, consumed from Swift). Struct layouts must match
 //! include/picovdb.h and the offsets hardcoded in the TypeScript; comptime
 //! asserts below pin them.
@@ -23,7 +23,7 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 /// For savers and imports. They take and give back many large blocks. The malloc
 /// of macOS keeps those, so a program would grow by 50 MB with each save of a
@@ -43,6 +43,7 @@ pub const ERROR_NO_GRID: i32 = -9;
 pub const ERROR_UNSUPPORTED: i32 = -10;
 pub const ERROR_STOPPED: i32 = -11;
 pub const ERROR_IN_USE: i32 = -12;
+pub const ERROR_BAD_HEIGHTS: i32 = -13;
 
 pub const ValueType = enum(u32) {
     f32,
@@ -93,6 +94,23 @@ pub const MeshToGridOptions = extern struct {
     context: ?*anyopaque,
 };
 
+pub const HeightsToGridOptions = extern struct {
+    /// Voxels per world unit; required, > 0.
+    voxels_per_unit: f32,
+    /// Of a stored height, in voxels: a power of two that is at most 1. 0 selects
+    /// the finest that fits, from 1/128 on.
+    step: f32,
+    /// The range to store, in world units. NaN for that of the heights.
+    low: f32,
+    high: f32,
+    /// The bottom of the ground, in world units. NaN for a voxel below the lowest height.
+    floor: f32,
+    /// As in MeshToGridOptions.
+    job_count: u32,
+    run: ?picovdb.Jobs.Run,
+    context: ?*anyopaque,
+};
+
 pub const GridStats = extern struct {
     active_voxels: u64,
     surface_voxels: u64,
@@ -128,8 +146,11 @@ comptime {
     std.debug.assert(@offsetOf(MeshToGridOptions, "voxels_per_unit") == 8);
     std.debug.assert(@offsetOf(MeshToGridOptions, "max_levels") == 32);
     std.debug.assert(@offsetOf(MeshToGridOptions, "run") == 40);
+    std.debug.assert(@sizeOf(HeightsToGridOptions) == 24 + 2 * @sizeOf(usize));
+    std.debug.assert(@offsetOf(HeightsToGridOptions, "floor") == 16);
+    std.debug.assert(@offsetOf(HeightsToGridOptions, "run") == 24);
     if (builtin.target.cpu.arch == .wasm32) {
-        // stl.ts and edit.ts hardcode these offsets.
+        // stl.ts, heights.ts and edit.ts hardcode these offsets.
         std.debug.assert(@sizeOf(picovdb.model.Range) == 12);
         std.debug.assert(@offsetOf(picovdb.Shape, "min") == 40);
         std.debug.assert(@offsetOf(Buffer, "stats") == 8);
@@ -177,6 +198,7 @@ export fn picovdb_error_string(code: i32) [*:0]const u8 {
         ERROR_NO_GRID => "the file has no such grid",
         ERROR_STOPPED => "a function of the caller stopped it",
         ERROR_IN_USE => "a kernel is still at work on the model",
+        ERROR_BAD_HEIGHTS => "a height is missing or doesn't fit in the range, or there are less than 2 x 2 or too many",
         ERROR_UNSUPPORTED => "the file needs another version, or has a kind of grid that can't be edited",
         else => "unknown error",
     };
@@ -256,7 +278,42 @@ fn meshToGrid(vertices: []const f32, triangles: []const u32, opts: *const MeshTo
     return encodeMesh(jobsOf(opts), &file, stats, picovdb.stl.vertexBounds(vertices), opts.max_levels, out);
 }
 
-fn jobsOf(opts: *const MeshToGridOptions) picovdb.Jobs {
+/// Heights in world units, row by row, x first -> encoded .pvdb with a grid of
+/// heights and all of its levels. NaN where there is no height.
+export fn picovdb_heights_to_grid(heights: [*]const f32, width: u32, depth: u32, opts: *const HeightsToGridOptions, out: *Buffer) i32 {
+    out.* = std.mem.zeroes(Buffer);
+    const voxel_size = 1.0 / opts.voxels_per_unit;
+    if (!(voxel_size > 0 and std.math.isFinite(voxel_size))) return ERROR_BAD_OPTIONS;
+    const count = std.math.mul(usize, width, depth) catch return ERROR_BAD_HEIGHTS;
+    var file: picovdb.File = .{};
+    defer file.deinit(pages);
+    picovdb.heights.heightsToGrid(pages, jobsOf(opts), &file, "", &.{.{ .heights = heights[0..count], .width = width, .depth = depth }}, .{
+        .voxel_size = voxel_size,
+        .step = opts.step,
+        .low = given(opts.low),
+        .high = given(opts.high),
+        .floor = given(opts.floor),
+    }, null) catch |err| return mapError(err);
+    const code = encodeFile(jobsOf(opts), &file, out);
+    if (code < 0) return code;
+    const grid = &file.grids.items[0];
+    out.stats.active_voxels = picovdb.heights.countCells(&file);
+    out.stats.bbox_min = grid.bounds_min;
+    out.stats.bbox_max = grid.bounds_max;
+    for (&out.stats.world_min, &out.stats.world_max, grid.bounds_min, grid.bounds_max) |*low, *high, min, max| {
+        low.* = @as(f32, @floatFromInt(min)) * voxel_size;
+        high.* = @as(f32, @floatFromInt(max + 1)) * voxel_size;
+    }
+    return 0;
+}
+
+/// Null for a NaN, which stands for the default.
+fn given(value: f32) ?f32 {
+    return if (std.math.isNan(value)) null else value;
+}
+
+/// The options are those of a mesh or of heights.
+fn jobsOf(opts: anytype) picovdb.Jobs {
     return .{ .run = opts.run, .context = opts.context, .count = @max(opts.job_count, 1) };
 }
 
@@ -288,28 +345,33 @@ fn checkMesh(vertices: []const f32, triangles: []const u32, opts: *const MeshToG
 
 fn encodeMesh(jobs: picovdb.Jobs, file: *picovdb.File, stats: picovdb.mesh_to_grid.Stats, b: [2][3]f32, max_levels: u32, out: *Buffer) i32 {
     picovdb.addLevels(pages, jobs, file, max_levels) catch |err| return mapError(err);
-    const bytes = picovdb.encode(pages, jobs, file, .gzip) catch |err| return mapError(err);
-    defer pages.free(bytes);
-    const encoded = gpa.dupe(u8, bytes) catch return ERROR_OOM; // for picovdb_buffer_free
-    out.* = .{
-        .data = encoded.ptr,
-        .len = encoded.len,
-        .stats = .{
-            .active_voxels = stats.active_voxels,
-            .surface_voxels = stats.surface_voxels,
-            .leaf_count = stats.leaf_count,
-            .lower_count = stats.lower_count,
-            .upper_count = stats.upper_count,
-            .bbox_min = stats.index_bounds_min,
-            .bbox_max = stats.index_bounds_max,
-            .world_min = b[0],
-            .world_max = b[1],
-        },
+    const code = encodeFile(jobs, file, out);
+    if (code < 0) return code;
+    out.stats = .{
+        .active_voxels = stats.active_voxels,
+        .surface_voxels = stats.surface_voxels,
+        .leaf_count = stats.leaf_count,
+        .lower_count = stats.lower_count,
+        .upper_count = stats.upper_count,
+        .bbox_min = stats.index_bounds_min,
+        .bbox_max = stats.index_bounds_max,
+        .world_min = b[0],
+        .world_max = b[1],
     };
     return 0;
 }
 
-fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadPoint, BadShape, BadPlacement, BadAmount, BadImage, BadOrder, BandTooWide, NoActiveVoxels, NonFiniteVertex, VertexOutOfRange, TriangleIndexOutOfRange, Stopped, InvalidFormat, UnsupportedPolygon, InvalidCharacter }) i32 {
+/// Gives the bytes of a file, without the stats.
+fn encodeFile(jobs: picovdb.Jobs, file: *const picovdb.File, out: *Buffer) i32 {
+    const bytes = picovdb.encode(pages, jobs, file, .gzip) catch |err| return mapError(err);
+    defer pages.free(bytes);
+    const encoded = gpa.dupe(u8, bytes) catch return ERROR_OOM; // for picovdb_buffer_free
+    out.data = encoded.ptr;
+    out.len = encoded.len;
+    return 0;
+}
+
+fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadPoint, BadShape, BadPlacement, BadAmount, BadImage, BadOrder, BandTooWide, NoActiveVoxels, NonFiniteVertex, VertexOutOfRange, TriangleIndexOutOfRange, NoHeight, BadHeights, Stopped, InvalidFormat, UnsupportedPolygon, InvalidCharacter }) i32 {
     return switch (err) {
         error.OutOfMemory => ERROR_OOM,
         error.GridTooLarge, error.FileTooLarge => ERROR_TOO_MANY_VOXELS,
@@ -319,6 +381,7 @@ fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, Inv
         error.NoActiveVoxels => ERROR_EMPTY_MESH,
         error.NonFiniteVertex => ERROR_NON_FINITE,
         error.VertexOutOfRange, error.TriangleIndexOutOfRange => ERROR_BAD_GEOMETRY,
+        error.NoHeight, error.BadHeights => ERROR_BAD_HEIGHTS,
         error.Stopped => ERROR_STOPPED,
         error.InvalidFormat, error.UnsupportedPolygon, error.InvalidCharacter => ERROR_PARSE,
     };
@@ -768,6 +831,74 @@ test "levels of a mesh" {
         defer file.deinit(std.testing.allocator);
         try std.testing.expectEqual(count, file.grids.items.len);
     }
+}
+
+test "heights" {
+    const nan = std.math.nan(f32);
+    const allocator = std.testing.allocator;
+    const width = 300;
+    const heights = try allocator.alloc(f32, width * width);
+    defer allocator.free(heights);
+    for (heights, 0..) |*height, i| height.* = 10 + @sin(@as(f32, @floatFromInt(i % width)) * 0.1) * @cos(@as(f32, @floatFromInt(i / width)) * 0.07);
+    var options: HeightsToGridOptions = .{ .voxels_per_unit = 4, .step = 0, .low = nan, .high = nan, .floor = nan, .job_count = 0, .run = null, .context = null };
+    var out: Buffer = undefined;
+    try std.testing.expectEqual(0, picovdb_heights_to_grid(heights.ptr, width, width, &options, &out));
+    defer picovdb_buffer_free(&out);
+    try std.testing.expectEqual(299 * 299, out.stats.active_voxels);
+    try std.testing.expectEqual([3]i32{ 0, 35, 0 }, out.stats.bbox_min);
+    try std.testing.expectEqual([3]i32{ 298, 43, 298 }, out.stats.bbox_max);
+    try std.testing.expectEqual([3]f32{ 0, 8.75, 0 }, out.stats.world_min);
+    try std.testing.expectEqual([3]f32{ 74.75, 11, 74.75 }, out.stats.world_max);
+    try std.testing.expectEqual(0, out.stats.surface_voxels + out.stats.leaf_count + out.stats.lower_count + out.stats.upper_count);
+    var file = try picovdb.decode(allocator, out.data.?[0..out.len]);
+    defer file.deinit(allocator);
+    try std.testing.expectEqual(3, file.grids.items.len);
+    try std.testing.expectEqualStrings("", file.names.items[0]);
+
+    const Lent = struct {
+        fn run(calls: ?*anyopaque, job: picovdb.Jobs.Job, work: *anyopaque, count: u32) callconv(.c) void {
+            @as(*u32, @ptrCast(@alignCast(calls))).* += 1;
+            for (0..count) |i| job(work, @intCast(count - 1 - i));
+        }
+    };
+    var calls: u32 = 0;
+    options.job_count = 4;
+    options.run = Lent.run;
+    options.context = &calls;
+    var with_jobs: Buffer = undefined;
+    try std.testing.expectEqual(0, picovdb_heights_to_grid(heights.ptr, width, width, &options, &with_jobs));
+    defer picovdb_buffer_free(&with_jobs);
+    try std.testing.expect(calls > 0);
+    try std.testing.expectEqualSlices(u8, out.data.?[0..out.len], with_jobs.data.?[0..with_jobs.len]);
+
+    // The counts say that a tile isn't there.
+    heights[width + 1] = nan;
+    var holed: Buffer = undefined;
+    try std.testing.expectEqual(0, picovdb_heights_to_grid(heights.ptr, width, width, &options, &holed));
+    defer picovdb_buffer_free(&holed);
+    try std.testing.expectEqual(299 * 299 - 128 * 128, holed.stats.active_voxels);
+
+    var none: Buffer = undefined;
+    heights[0] = nan;
+    try std.testing.expectEqual(ERROR_BAD_HEIGHTS, picovdb_heights_to_grid(heights.ptr, width, width, &options, &none));
+    try std.testing.expect(none.data == null);
+    heights[0] = 10;
+    try std.testing.expectEqual(ERROR_BAD_HEIGHTS, picovdb_heights_to_grid(heights.ptr, 1, width, &options, &none));
+    try std.testing.expectEqual(ERROR_BAD_HEIGHTS, picovdb_heights_to_grid(heights.ptr, 0, 0, &options, &none));
+    options.floor = 10;
+    try std.testing.expectEqual(ERROR_BAD_HEIGHTS, picovdb_heights_to_grid(heights.ptr, width, width, &options, &none));
+    options.floor = nan;
+    options.step = 0.3;
+    try std.testing.expectEqual(ERROR_BAD_HEIGHTS, picovdb_heights_to_grid(heights.ptr, width, width, &options, &none));
+    options.step = 0;
+    for ([_]f32{ 0, -1, std.math.inf(f32), nan }) |voxels_per_unit| {
+        options.voxels_per_unit = voxels_per_unit;
+        try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_heights_to_grid(heights.ptr, width, width, &options, &none));
+    }
+
+    // A grid of heights can't be edited.
+    var model: ?*picovdb.Model = null;
+    try std.testing.expectEqual(ERROR_UNSUPPORTED, picovdb_model_open(out.data.?, out.len, null, .keep, &model));
 }
 
 test "error codes" {

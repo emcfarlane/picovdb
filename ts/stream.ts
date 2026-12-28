@@ -175,6 +175,7 @@ export class PicoVDBStream {
   /** Opens a file, and loads the coarsest level of each grid. */
   static async open(device: GPUDevice, source: string | ReadRange, options: StreamOptions = {}): Promise<PicoVDBStream> {
     const reader = await PicoVDBReader.open(typeof source === 'string' ? urlRange(source, options.request) : source);
+    if (Kind.cases[reader.grids[0]?.kind] === 'height') throw new Error("PicoVDBStream can't draw heights");
     const stream = new PicoVDBStream(device, reader, options);
     try {
       const coarsest = stream.entries.filter(({ score }) => score === Infinity);
@@ -414,7 +415,7 @@ export class PicoVDBStream {
       const colors = words.size * 4 - (this.reader.isPainted(grid) ? surface * 4 : 0);
       put(
         { upper, lower: entry.index, leaf: leaves.start, value: (words.start * 4) / size, surface: words.start + colors / 4 },
-        { lower, leaves: nodes, values: bytes.subarray(0, values * size), colors: bytes.subarray(colors) },
+        { lower, leaves: nodes, values: bytes.subarray(0, values * size), colors: bytes.subarray(colors), heights: new Uint16Array(0) },
       );
       const { queue } = this.device;
       queue.writeBuffer(this.buffers.leaves, leaves.start * LEAF_U32 * 4, nodes);

@@ -8,8 +8,9 @@ const PICOVDB_FORMAT_F32: u32 = 3u;
 
 // One level of a grid.
 struct PicoVDBGrid {
-    // The first root key, and the first upper node.
+    // The first root key, and the first upper node. For heights, the word of the values where its table starts. The table has two words for each tile of 128 x 128 cells in the bounds, row by row, x first: the page with its heights, or 0xffffffff if this level doesn't have the tile, then its lowest stored height and, in the high half, its highest.
     upperStart: u32,
+    // 0 for heights, which have no nodes.
     upperCount: u32,
     // The grid with the next level, at half this resolution, or 0xffffffff.
     coarser: u32,
@@ -18,7 +19,7 @@ struct PicoVDBGrid {
     boundsMin: vec3i,
     // What a stored 0 stands for.
     valueMin: f32,
-    // Inclusive.
+    // Inclusive. For heights, x and z count cells. A cell lies between 4 columns, so there is one more column than cells.
     boundsMax: vec3i,
     // What a stored 1 adds to it.
     valueScale: f32,
@@ -32,9 +33,10 @@ struct PicoVDBGrid {
     colors: u32,
 }
 
-// What a grid's values mean. Distances are in voxels, negative inside.
+// What a grid's values mean. Distances are in voxels, negative inside. Heights are in voxels of the full resolution at every level, one for each column along y, and the ground is solid from there down to the bottom of its box.
 const PICOVDB_KIND_DISTANCE: u32 = 0u;
 const PICOVDB_KIND_DENSITY: u32 = 1u;
+const PICOVDB_KIND_HEIGHT: u32 = 2u;
 
 // 8^3 voxels.
 struct PicoVDBLeaf {
