@@ -156,7 +156,9 @@ pub const Brush = struct {
         /// Lowers what is above a plane through the surface under the brush,
         /// and never fills a hollow. The plane bends along the stroke as the
         /// surface does, so a stroke on a ball leaves a strip that is flat
-        /// across its width. Clear edges stay sharp.
+        /// across its width. Clear edges stay sharp. Where the surface has two
+        /// levels, the brush works on one of them: a stroke along the top of a
+        /// high ridge keeps the ridge, and strokes across it take it down.
         flatten,
     };
 
