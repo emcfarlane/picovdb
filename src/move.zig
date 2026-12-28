@@ -95,7 +95,7 @@ pub const Path = struct {
     /// Returns false if the path would have more legs than it takes to go
     /// `FURTHEST`. After that, or after an error, clear the path.
     pub fn add(self: *Path, gpa: Allocator, dabs: []const Dab, strength: f32, swept: *std.ArrayList(Dab)) Allocator.Error!bool {
-        if (furthest(dabs) == 0) return true;
+        if (longestOf(dabs) == 0) return true;
         if (self.legs.items.len == 0) self.sides = dabs.len;
         std.debug.assert(self.sides == dabs.len);
         var whole: [2]Dab = undefined;
@@ -254,7 +254,7 @@ pub const Path = struct {
 };
 
 /// Returns the length of the longest of some dabs, in voxels.
-pub fn furthest(dabs: []const Dab) f32 {
+pub fn longestOf(dabs: []const Dab) f32 {
     var most: f32 = 0;
     for (dabs) |*dab| most = @max(most, lengthOf(dab));
     return most;

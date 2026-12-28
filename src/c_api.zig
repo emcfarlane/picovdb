@@ -1020,7 +1020,7 @@ test "whole models are joined, copied and painted through C" {
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_combine_shape(body.?, &picovdb_sphere(&.{ 0, 0, 0 }, 9), &red, join, 65));
 }
 
-test "a post melts into a plate through C" {
+test "a blend makes a round seam through C" {
     const post = picovdb_cylinder(&.{ 0, 0, 0 }, &.{ 0, 30, 0 }, 8);
     const red: picovdb.Color = .{ 255, 0, 0, 255 };
     var tool: ?*picovdb.Model = null;

@@ -93,7 +93,7 @@ const REACH = 7;
 /// Returns the parts of a flatten stroke, as `clay.partsOf` does for clay.
 pub fn partsOf(dabs: []const Dab, sides: usize, curve: Curve, strength: f32, outside: f32, last: [2]?clay.End) clay.Parts {
     const amount: clay.Amount = .{ .of_radius = strength * RATE * HIGHEST, .least = strength * RATE * LEAST_HIGHEST };
-    return .{ .dabs = dabs, .sides = sides, .curve = curve, .amount = amount, .most = clay.mostOf(outside), .last = last };
+    return .{ .dabs = dabs, .sides = sides, .curve = curve, .amount = amount, .most = clay.furthestInRound(outside), .last = last };
 }
 
 /// What a tip flattens the surface to: a plane that can bend along the stroke. Lengths are
@@ -120,13 +120,13 @@ const Axes = struct {
     along: [3]f32,
     across: [3]f32,
     /// Whether `along` is the direction of the stroke. A tap has none.
-    has_way: bool,
+    has_direction: bool,
 
     /// `way` is the direction of the stroke, or zeros.
     fn init(up: [3]f32, way: [3]f32) Axes {
-        var self: Axes = .{ .along = undefined, .across = undefined, .has_way = true };
+        var self: Axes = .{ .along = undefined, .across = undefined, .has_direction = true };
         self.across = unit(cross(up, way)) orelse across: {
-            self.has_way = false;
+            self.has_direction = false;
             break :across unit(cross(up, if (@abs(up[0]) < 0.6) .{ 1, 0, 0 } else .{ 0, 1, 0 })).?;
         };
         self.along = cross(self.across, up);
@@ -173,7 +173,7 @@ const Fit = struct {
         };
         const weight = rows[0][0];
         if (weight < 0.5) return null;
-        const count: usize = if (axes.has_way) 4 else 3;
+        const count: usize = if (axes.has_direction) 4 else 3;
         for (1..count) |i| rows[i][i] += STIFFNESS * weight;
         for (0..count) |i| for (0..5) |j| {
             const times = rows[j][i] / rows[i][i];
@@ -259,7 +259,7 @@ fn steepness(comptime n: comptime_int, around: *const [3][2]@Vector(n, f32)) @Ve
 /// takes at most half of `spare`.
 fn freeOf(comptime n: comptime_int, spare: @Vector(n, f32), over: @Vector(n, f32), outside: f32) @Vector(n, f32) {
     const Many = @Vector(n, f32);
-    const enough = lesser(n, over * @as(Many, @splat(SPARE)), @splat(2 * clay.mostOf(outside)));
+    const enough = lesser(n, over * @as(Many, @splat(SPARE)), @splat(2 * clay.furthestInRound(outside)));
     return ramp(n, spare / greater(n, enough, @splat(1e-9)), .{ 0, 1 });
 }
 
@@ -302,7 +302,7 @@ pub fn planesOf(tips: []const Tip, sides: usize, facing: *[2]?[3]f32, surface: a
     const levels = clay.planesOf(tips, sides, facing, surface);
     for (planes[0..tips.len], levels[0..tips.len], tips) |*plane, found, *tip| {
         const level = found orelse continue;
-        var fitted: Plane = .{ .up = level.up, .axes = .init(level.up, tip.way), .parts = .{ level.height / tip.radius, 0, 0, 0 } };
+        var fitted: Plane = .{ .up = level.up, .axes = .init(level.up, tip.direction), .parts = .{ level.height / tip.radius, 0, 0, 0 } };
         var rough: f32 = 0;
         plane.* = for (WINDOWS) |window| {
             const measure: Measure = .{ .near = fitted, .window = @max(window, LEAST_WINDOW / tip.radius) };
@@ -771,7 +771,7 @@ test "two faces that go down together leave enough between them" {
     while (spare < 4) : (spare += 0.1) {
         var over: f32 = 0;
         while (over < 8) : (over += 0.1) {
-            const down = clay.mostOf(outside) * @min(over / LEAST_HIGHEST, 1) * freeOf(1, @splat(spare), @splat(over), outside)[0];
+            const down = clay.furthestInRound(outside) * @min(over / LEAST_HIGHEST, 1) * freeOf(1, @splat(spare), @splat(over), outside)[0];
             try testing.expect(2 * down <= spare + 1e-4);
         }
     }

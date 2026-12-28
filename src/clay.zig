@@ -56,7 +56,7 @@ const REACH = 2;
 /// were more than `FURTHEST_SOURCE` of model.zig.
 pub const FURTHEST_IN_PART = MOST * ROUNDS;
 /// The longest dab that a clay or flatten brush takes, in radii.
-pub const FURTHEST = 256;
+pub const LONGEST_DAB = 256;
 /// The most that the amounts of the tips of one side add up to at one place, in voxels.
 /// This limits how many rounds a very large brush takes.
 const MOST_AT_PLACE = 64;
@@ -73,7 +73,7 @@ pub const Tip = struct {
     /// lowers surface that is high above its plane.
     amount: f32,
     /// The direction of the stroke, with a length of 1, or 0 if the brush doesn't move.
-    way: [3]f32 = @splat(0),
+    direction: [3]f32 = @splat(0),
     /// True if the stroke comes here from the tip before on the same side. Both tips are
     /// then on the same face of a thin solid.
     goes_on: bool,
@@ -82,7 +82,7 @@ pub const Tip = struct {
     as_one: f32 = 0,
 
     /// Returns how far from the middle of the tip the surface counts for
-    /// `What.direction`.
+    /// `Goal.direction`.
     fn directionReach(self: *const Tip) f32 {
         return self.radius * 0.5 + 8;
     }
@@ -153,16 +153,16 @@ pub const End = struct {
     /// The mean direction of the stroke up to here. Places further back count less. The
     /// length is at most 1, and less after a short stroke or one that goes back and
     /// forth.
-    way: [3]f32,
+    direction: [3]f32,
 
     /// Returns the end of a stroke after one more dab. `before` is null if the stroke
     /// starts with this dab.
     fn after(before: ?End, dab: *const Dab) End {
-        var end: End = .{ .at = dab.to, .way = if (before) |own| own.way else @splat(0) };
+        var end: End = .{ .at = dab.to, .direction = if (before) |own| own.direction else @splat(0) };
         const length = move.lengthOf(dab);
         if (length == 0) return end;
         const old = @exp(-length / (dab.radius * STEADY));
-        for (&end.way, dab.from, dab.to) |*way, a, b| way.* = way.* * old + (b - a) / length * (1 - old);
+        for (&end.direction, dab.from, dab.to) |*way, a, b| way.* = way.* * old + (b - a) / length * (1 - old);
         return end;
     }
 };
@@ -215,7 +215,7 @@ pub const Parts = struct {
         /// `sameWay` does. Both sides need a dab.
         fn sameAt(self: *const Leg, place: usize) f32 {
             var ways: [2][3]f32 = undefined;
-            for (&ways, self.before, 0..) |*way, before, side| way.* = End.after(before, &self.upTo(side, place)).way;
+            for (&ways, self.before, 0..) |*way, before, side| way.* = End.after(before, &self.upTo(side, place)).direction;
             return sameWay(ways[0], ways[1]);
         }
 
@@ -255,7 +255,7 @@ pub const Parts = struct {
                     const dab = leg.upTo(side, place);
                     tip.* = .{ .center = dab.to, .radius = dab.radius, .amount = leg.amounts[side], .goes_on = leg.tip > 0 or leg.before[side] != null };
                     const length = move.lengthOf(&dab);
-                    if (length > 0) for (&tip.way, dab.from, dab.to) |*way, a, b| {
+                    if (length > 0) for (&tip.direction, dab.from, dab.to) |*way, a, b| {
                         way.* = (b - a) / length;
                     };
                     part.dabs[count + side] = .{ .from = tip.center, .to = tip.center, .radius = tip.radius };
@@ -343,10 +343,10 @@ pub const Parts = struct {
 /// before, or nulls for a new stroke.
 pub fn partsOf(dabs: []const Dab, sides: usize, curve: Curve, strength: f32, outside: f32, last: [2]?End) Parts {
     // In a hollow, a tip moves the surface by up to twice its amount.
-    return .{ .dabs = dabs, .sides = sides, .curve = curve, .amount = .{ .of_radius = strength * RISE }, .most = mostOf(outside) / 2, .last = last };
+    return .{ .dabs = dabs, .sides = sides, .curve = curve, .amount = .{ .of_radius = strength * RISE }, .most = furthestInRound(outside) / 2, .last = last };
 }
 
-/// Returns how much two sides go the same way, from 0 to 1. `a` and `b` are the `End.way`
+/// Returns how much two sides go the same way, from 0 to 1. `a` and `b` are the `End.direction`
 /// of each side. If both have a length of 1, the result is the cosine of the angle
 /// between them, or 0 if that is negative. The shorter they are, the closer the result is
 /// to 1, as a short `way` says little about the direction. So both sides count as one for
@@ -376,7 +376,7 @@ fn closest(dabs: *const [2]Dab) f32 {
 /// Returns the furthest that a round may move the surface, in voxels. With a thin band
 /// that is less than `MOST`, as the voxels next to the surface need a distance after the
 /// round too.
-pub fn mostOf(outside: f32) f32 {
+pub fn furthestInRound(outside: f32) f32 {
     return @min(MOST, @max(outside - 1, 0.2));
 }
 
@@ -428,7 +428,7 @@ pub const Sums = struct {
     }
 
     /// Returns the surface around a tip, or null if `direction` returns null. The sums
-    /// have to be those of `What.plane`.
+    /// have to be those of `Goal.plane`.
     pub fn plane(self: *const Sums, tip: *const Tip) ?Plane {
         const up = self.direction() orelse return null;
         var height: f64 = 0;
@@ -467,19 +467,19 @@ pub fn splat(comptime n: comptime_int, v: [3]f32) [3]@Vector(n, f32) {
     return .{ @splat(v[0]), @splat(v[1]), @splat(v[2]) };
 }
 
-/// Returns the sums over the surface near a tip that `what` needs. `surface` is as for
+/// Returns the sums over the surface near a tip that `goal` needs. `surface` is as for
 /// `planesOf`. With a `side`, surface that faces 90 degrees or more away from that
 /// direction doesn't count.
-pub fn sumsOf(surface: anytype, tip: *const Tip, what: What, side: ?[3]f32) Sums {
-    const reach = switch (what) {
+pub fn sumsOf(surface: anytype, tip: *const Tip, goal: Goal, side: ?[3]f32) Sums {
+    const reach = switch (goal) {
         .direction => tip.directionReach(),
         .plane => tip.radius * AROUND,
     };
-    return surface.total(Sums, tip, reach, Measure{ .what = what, .side = side });
+    return surface.total(Sums, tip, reach, Measure{ .goal = goal, .side = side });
 }
 
 /// What the sums of a tip are for.
-pub const What = enum {
+pub const Goal = enum {
     /// The direction that the surface faces next to the middle of the tip. The nearest
     /// surface counts most.
     direction,
@@ -489,7 +489,7 @@ pub const What = enum {
 
 /// Adds voxels to the sums of a tip, for `sumsOf`.
 const Measure = struct {
-    what: What,
+    goal: Goal,
     side: ?[3]f32,
 
     /// Adds n voxels. The parameter without a name is an `Under`, which only flatten.zig
@@ -506,7 +506,7 @@ const Measure = struct {
         const squared = dot(n, foot, foot);
         var weight = greater(n, here, zero);
         if (self.side) |up| weight = @select(f32, dot(n, normal, splat(n, up)) > zero, weight, zero);
-        switch (self.what) {
+        switch (self.goal) {
             .direction => {
                 const away = squared * @as(@Vector(n, f32), @splat(tip.radius * tip.radius));
                 const near = greater(n, one - away / @as(@Vector(n, f32), @splat(tip.directionReach() * tip.directionReach())), zero);
@@ -942,11 +942,11 @@ test "a brush acts at one place in a quarter of its radius, however many dabs th
     for (parts.last, [2]f32{ 1, -1 }) |last, sign| {
         try testing.expectEqual([3]f32{ sign * 100, 0, 0 }, last.?.at);
         // The first side has gone half a radius further, so its mean is closer to 1.
-        try testing.expectApproxEqAbs(sign * (1 - @exp(-@as(f32, if (sign > 0) 1 else 0.5) / STEADY)), last.?.way[0], 1e-4);
+        try testing.expectApproxEqAbs(sign * (1 - @exp(-@as(f32, if (sign > 0) 1 else 0.5) / STEADY)), last.?.direction[0], 1e-4);
     }
     // The direction of an earlier stroke doesn't count for one that starts somewhere
     // else.
-    var again = partsOf(&dabs, 2, .wide, 0.05, 3, .{ .{ .at = @splat(9), .way = .{ 0, 1, 0 } }, null });
+    var again = partsOf(&dabs, 2, .wide, 0.05, 3, .{ .{ .at = @splat(9), .direction = .{ 0, 1, 0 } }, null });
     while (again.next()) |_| {}
     try testing.expectEqual(parts.last, again.last);
 }

@@ -400,7 +400,7 @@ pub const Model = struct {
         for (given, 0..) |*dab, i| {
             if (sides == 2 and dab.radius == 0 and given[i ^ 1].radius > 0) continue; // nothing on this side
             if (!dab.isValid()) return error.BadDab;
-            if (has_tips and !(move.lengthOf(dab) <= clay.FURTHEST * dab.radius)) return error.BadDab;
+            if (has_tips and !(move.lengthOf(dab) <= clay.LONGEST_DAB * dab.radius)) return error.BadDab;
         }
         if (brush.kind != .move or self.path.isOver(sides, brush.curveOf())) self.endPath();
         errdefer self.endPath();
@@ -442,7 +442,7 @@ pub const Model = struct {
                     for (0..dabs.len / sides) |i| {
                         const step = dabs[i * sides ..][0..sides];
                         if (!try self.path.add(self.gpa, step, brush.strength, swept)) return error.BadDab;
-                        length += move.furthest(step);
+                        length += move.longestOf(step);
                     }
                     if (length == 0 or brush.strength == 0) return;
                     try self.moveSurface(f, swept.items, length);
@@ -2441,8 +2441,8 @@ pub const Model = struct {
             try seam.init(gpa, self.jobs, &model.file, model.band(), self.solid.what, self.op.?, most, .nothing);
             defer seam.deinit();
             try seam.find();
-            for (seam.regions.keys(), seam.close) |region, *close| {
-                var slots = close.leaves.iterator(.{});
+            for (seam.regions.keys(), seam.near) |region, *near| {
+                var slots = near.leaves.iterator(.{});
                 while (slots.next()) |slot| {
                     const leaf = picovdb.slotOrigin(region, @intCast(slot), 3, 4);
                     for (0..8) |corner| {
@@ -3965,10 +3965,10 @@ const Slow = struct {
                 };
             }
         }
-        var buffer: [8]melt.Side = undefined;
-        const sides = buffer[0..dabs.len];
-        for (sides, dabs) |*side, *dab| side.* = .of(dab, Surface{ .slow = self, .values = values, .grid = grid });
-        var patches: Patches = try .init(self, sides, dabs[0].to, values);
+        var buffer: [8]melt.FacingDab = undefined;
+        const facing = buffer[0..dabs.len];
+        for (facing, dabs) |*to, *dab| to.* = .of(dab, Surface{ .slow = self, .values = values, .grid = grid });
+        var patches: Patches = try .init(self, facing, dabs[0].to, values);
         defer patches.deinit();
         @memcpy(out, values);
         for (values, out, rest, 0..) |value, *to, *left, n| {
@@ -3984,12 +3984,12 @@ const Slow = struct {
                 sum_y.* = (by_y[0] + by_y[2]) + 2 * by_y[1];
             }
             const mean = ((by_x[0] + by_x[2]) + 2 * by_x[1]) / 64;
-            var share = smooth.weights(1, sides, strength, at);
+            var share = smooth.weights(1, facing, strength, at);
             var mild = share;
             var shift: @Vector(1, f32) = .{0};
             if (patches.isWide()) {
                 const normal = clay.normalOf(1, &around(values, n));
-                const all, const own = melt.weights(1, sides, at, &normal);
+                const all, const own = melt.weights(1, facing, at, &normal);
                 const wide: @Vector(1, f32) = if (value < grid.outside and value > grid.inside) own else .{0};
                 share = all * @as(@Vector(1, f32), @splat(strength));
                 mild = (all - wide / @as(@Vector(1, f32), @splat(2))) * @as(@Vector(1, f32), @splat(strength));
@@ -4016,7 +4016,7 @@ const Slow = struct {
     /// voxel of a leaf.
     const Patches = struct {
         slow: Slow,
-        sides: []const melt.Side,
+        dabs: []const melt.FacingDab,
         /// The places in the sums are measured from here.
         origin: [3]f32,
         values: []const f32,
@@ -4029,11 +4029,11 @@ const Slow = struct {
 
         /// `means` are the means of the surface around the patch, and `next` is what a
         /// pass writes.
-        const Patch = struct { leaf: usize, sums: melt.Sums = @splat(0), means: melt.Sums = undefined, next: melt.Sums = undefined, pull: melt.Pull = undefined };
+        const Patch = struct { leaf: usize, sums: melt.PatchSums = @splat(0), means: melt.PatchSums = undefined, next: melt.PatchSums = undefined, pull: melt.Pull = undefined };
 
-        fn init(slow: Slow, sides: []const melt.Side, origin: [3]f32, values: []const f32) !Patches {
+        fn init(slow: Slow, dabs: []const melt.FacingDab, origin: [3]f32, values: []const f32) !Patches {
             const gpa = testing.allocator;
-            var self: Patches = .{ .slow = slow, .sides = sides, .origin = origin, .values = values, .of = try gpa.alloc(u32, values.len) };
+            var self: Patches = .{ .slow = slow, .dabs = dabs, .origin = origin, .values = values, .of = try gpa.alloc(u32, values.len) };
             errdefer self.deinit();
             @memset(self.of, NONE);
             if (!self.isWide()) return self;
@@ -4050,7 +4050,7 @@ const Slow = struct {
         }
 
         fn isWide(self: *const Patches) bool {
-            for (self.sides) |*side| if (side.part > 0) return true;
+            for (self.dabs) |*dab| if (dab.melting > 0) return true;
             return false;
         }
 
@@ -4061,7 +4061,7 @@ const Slow = struct {
                 const n = voxelOf(leaf, voxel);
                 to.* = @splat(0);
                 if (isAtEnd(n)) continue;
-                const own = melt.sumsOf(1, self.sides, self.origin, pointOf(self.slow.position(n)), @splat(self.values[n]), &clay.normalOf(1, &around(self.values, n)));
+                const own = melt.patchSumsOf(1, self.dabs, self.origin, pointOf(self.slow.position(n)), @splat(self.values[n]), &clay.normalOf(1, &around(self.values, n)));
                 if (own[0][0] > 1e-6) for (to, own) |*sum, v| {
                     sum.* = v[0];
                 };
@@ -4158,8 +4158,8 @@ const Slow = struct {
             const shares = try gpa.alloc(f32, patches.len * patches.len);
             defer gpa.free(shares);
             @memset(shares, 0);
-            const passes: melt.Passes = .of(self.sides);
-            for (patches) |*patch| patch.means = patch.sums / @as(melt.Sums, @splat(patch.sums[0]));
+            const passes: melt.SpreadPasses = .of(self.dabs);
+            for (patches) |*patch| patch.means = patch.sums / @as(melt.PatchSums, @splat(patch.sums[0]));
             for (patches, 0..) |*patch, i| {
                 const own = shares[i * patches.len ..][0..patches.len];
                 var all: f32 = 0;
@@ -4170,15 +4170,15 @@ const Slow = struct {
                     share.* = melt.nearness(squared) * other.sums[0];
                     all += share.*;
                 };
-                for (own) |*share| share.* *= passes.part / all;
-                own[i] += 1 - passes.part;
+                for (own) |*share| share.* *= passes.share / all;
+                own[i] += 1 - passes.share;
             }
             for (0..passes.count) |_| {
                 for (patches, 0..) |*patch, i| {
                     patch.next = @splat(0);
                     for (0..27) |away| for (patches, 0..) |*other, j| {
                         if (nextLeaf(patch.leaf, away) != other.leaf or !self.is_near[i * patches.len + j]) continue;
-                        patch.next += other.means * @as(melt.Sums, @splat(shares[i * patches.len + j]));
+                        patch.next += other.means * @as(melt.PatchSums, @splat(shares[i * patches.len + j]));
                     };
                 }
                 for (patches) |*patch| patch.means = patch.next;
@@ -4298,7 +4298,7 @@ const Slow = struct {
         return near;
     }
 
-    /// The voxels of the box, for `clay.planesOf` and `melt.Side`. It takes the place
+    /// The voxels of the box, for `clay.planesOf` and `melt.FacingDab`. It takes the place
     /// of `clay.Surface`.
     const Surface = struct {
         slow: Slow,
@@ -4383,7 +4383,7 @@ const Slow = struct {
         for (0..dabs.len / sides) |i| {
             const step = dabs[i * sides ..][0..sides];
             try testing.expect(try way.path.add(gpa, step, brush.strength, &way.swept));
-            length += move.furthest(step);
+            length += move.longestOf(step);
         }
         if (length == 0 or brush.strength == 0) return false;
 
@@ -7338,12 +7338,12 @@ test "an edit of a whole model that fails changes nothing" {
             return if (stops()) 1 else 0;
         }
     };
-    // `melt` is `join` with a blend, and `round` is `shape` with one.
-    const Edit = enum { join, melt, shrink, shape, round, paint, grow };
+    // `blend` is `join` with a blend, and `blend_shape` is `shape` with one.
+    const Edit = enum { join, blend, shrink, shape, blend_shape, paint, grow };
     for (std.enums.values(Edit)) |edit| {
         const middle: [3]f32 = .{ 4097, 3, -4094 };
         var shape: Shape = .sphere(middle, 12);
-        if (edit == .shape or edit == .round) shape.distances = Stops.distances;
+        if (edit == .shape or edit == .blend_shape) shape.distances = Stops.distances;
         var step: usize = 1;
         var failures: usize = 0;
         var stopped: usize = 0;
@@ -7363,10 +7363,10 @@ test "an edit of a whole model that fails changes nothing" {
             model.gpa = failing.allocator();
             const result: Model.CombineError!void = switch (edit) {
                 .join => model.combine(&other, &.{ .rotation = .{ 0, 0.6, 0, 0.8 }, .move = middle }, .@"union", 0),
-                .melt => model.combine(&other, &.{ .rotation = .{ 0, 0.6, 0, 0.8 }, .move = middle }, .@"union", 5),
+                .blend => model.combine(&other, &.{ .rotation = .{ 0, 0.6, 0, 0.8 }, .move = middle }, .@"union", 5),
                 .shrink => model.combine(&other, &.{ .scale = 0.3, .move = middle }, .subtract, 0),
                 .shape => model.combineShape(&shape, .{ 1, 2, 3, 255 }, .@"union", 0),
-                .round => model.combineShape(&shape, .{ 1, 2, 3, 255 }, .subtract, 6),
+                .blend_shape => model.combineShape(&shape, .{ 1, 2, 3, 255 }, .subtract, 6),
                 .paint => model.paint(&.{ .colors = Stops.colors }),
                 .grow => grow: {
                     model.offset(9) catch |err| break :grow @as(solids.Error, @errorCast(err));
@@ -7375,20 +7375,20 @@ test "an edit of a whole model that fails changes nothing" {
             model.gpa = gpa;
             if (result) |_| {
                 try testing.expect(model.history().current == history.current + 1);
-                if (stops or edit == .join or edit == .melt or edit == .shrink or edit == .grow) break;
+                if (stops or edit == .join or edit == .blend or edit == .shrink or edit == .grow) break;
                 stopped = 1;
                 at = 0;
                 step = 0;
                 continue;
             } else |err| try testing.expectEqual(if (stops) error.Stopped else error.OutOfMemory, err);
-            step = if (edit == .grow or edit == .melt or edit == .round) 5 else 1; // they have many allocations
+            step = if (edit == .grow or edit == .blend or edit == .blend_shape) 5 else 1; // they have many allocations
             if (stops) stopped += 1 else failures += 1;
             try before.expectModel(&model);
             try testing.expectEqual(used, .{ model.values.used(), model.surface.used(), model.leaves.used() });
             try testing.expectEqual(history, model.history());
         }
         try testing.expect(failures > 10);
-        if (edit == .shape or edit == .round or edit == .paint) try testing.expect(stopped > 5);
+        if (edit == .shape or edit == .blend_shape or edit == .paint) try testing.expect(stopped > 5);
     }
 }
 

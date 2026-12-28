@@ -8,7 +8,7 @@
 //!      are known there.
 //!   2. `passOn` has each voxel try the feet of its six neighbors, until none finds a
 //!      nearer one.
-//!   3. `Surface.from` corrects the distances. A foot can be a little to the side of the
+//!   3. `Surface.correct` corrects the distances. A foot can be a little to the side of the
 //!      nearest place, which makes the way too long. The further away the voxel is, the
 //!      smaller this error gets.
 
@@ -396,7 +396,7 @@ pub const Surface = struct {
     /// and the distance follows from these. If the way is shorter than `KNOWN`, the
     /// distance that the voxel itself has is enough. Where this fails, as in a corner,
     /// the result is the length of `way`.
-    pub fn from(self: *const Surface, ijk: [3]i32, way: [3]f32, is_inside: bool) Far {
+    pub fn correct(self: *const Surface, ijk: [3]i32, way: [3]f32, is_inside: bool) Far {
         const side: f32 = if (is_inside) -1 else 1;
         const length = @sqrt(dot(way, way));
         var far: Far = .{ .distance = side * length, .slope = undefined };

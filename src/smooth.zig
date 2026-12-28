@@ -26,7 +26,7 @@ const lesser = picovdb.lesser;
 const greater = picovdb.greater;
 const Dab = @import("model.zig").Dab;
 const Melt = @import("melt.zig").Melt;
-const Side = @import("melt.zig").Side;
+const FacingDab = @import("melt.zig").FacingDab;
 
 /// More passes don't make better distances, and move the surface more.
 pub const PASSES = 3;
@@ -40,9 +40,9 @@ pub const FURTHEST = 1.3;
 /// Returns how much a brush smooths each of n voxels: `strength` in the middle
 /// of a dab, and less further out, down to 0 at its radius. Where dabs overlap,
 /// the one that does the most counts.
-pub fn weights(comptime n: comptime_int, sides: []const Side, strength: f32, at: [3]@Vector(n, f32)) @Vector(n, f32) {
+pub fn weights(comptime n: comptime_int, dabs: []const FacingDab, strength: f32, at: [3]@Vector(n, f32)) @Vector(n, f32) {
     var most: @Vector(n, f32) = @splat(0);
-    for (sides) |*side| most = greater(n, most, side.fade(n, at));
+    for (dabs) |*dab| most = greater(n, most, dab.fade(n, at));
     return most * @as(@Vector(n, f32), @splat(strength));
 }
 
@@ -176,8 +176,8 @@ const First = struct {
     /// Smooths a leaf. `wide` has its values with a border, and `origin` is its
     /// first voxel.
     fn leaf(self: First, block: u32, wide: *const Area.Wide, origin: [3]i32, next: *Block, rest: *Block) void {
-        var buffer: [16]Side = undefined;
-        const sides = dabsNear(Side, self.melt.sides.items, origin, 0, &buffer);
+        var buffer: [16]FacingDab = undefined;
+        const dabs = dabsNear(FacingDab, self.melt.dabs.items, origin, 0, &buffer);
         // The leaf blended along z and y. The first row that needs this fills
         // it.
         var along_y: [10 * 8]Eight = undefined;
@@ -194,19 +194,19 @@ const First = struct {
             const is_same = @min(self.outside, -self.inside) >= FURTHEST and isFlat(8, value, &Area.neighbors(wide, at), self.outside, self.inside);
             rows |= @as(u64, @intFromBool(!is_same)) << @intCast(row);
         }
-        const is_wide = self.melt.isWide() and sides.len > 0;
-        const moves: Melt.Moves = if (is_wide) self.melt.movesOf(self.area, block, wide, rows, sides, self.strength, self.outside, self.inside) else undefined;
+        const is_wide = self.melt.isWide() and dabs.len > 0;
+        const moves: Melt.Moves = if (is_wide) self.melt.movesOf(self.area, block, wide, rows, dabs, self.strength, self.outside, self.inside) else undefined;
         while (rows != 0) : (rows &= rows - 1) {
             const row: usize = @ctz(rows);
             const at = Area.rowOf(row);
             const value: Eight = wide[at..][0..8].*;
             const around = Area.neighbors(wide, at);
-            const share = if (is_wide) moves.all[row] else weights(8, sides, self.strength, Area.placesOf(origin, @splat(0), row));
+            const share = if (is_wide) moves.weight[row] else weights(8, dabs, self.strength, Area.placesOf(origin, @splat(0), row));
             if (@reduce(.Or, share > @as(Eight, @splat(0)))) {
                 if (!is_known) blendAlongZAndY(wide, &along_y);
                 is_known = true;
                 const mean = blend(8, along_y[row], along_y[row + 8], along_y[row + 16]) * @as(Eight, @splat(1.0 / 64.0));
-                var after = smoothed(8, value, mean, &around, if (is_wide) moves.mild[row] else share);
+                var after = smoothed(8, value, mean, &around, if (is_wide) moves.mean_weight[row] else share);
                 if (is_wide) after = moved(8, value, after, moves.shift[row], self.outside, self.inside);
                 next[row * 8 ..][0..8].* = after;
             }
@@ -379,7 +379,7 @@ fn indexOf(leaf: [3]i32, voxel: usize) usize {
 }
 
 test "a brush fades to nothing at its end" {
-    const dabs = [_]Side{
+    const dabs = [_]FacingDab{
         .{ .dab = .{ .from = .{ 0, 0, 0 }, .to = .{ 10, 0, 0 }, .radius = 4 } },
         .{ .dab = .{ .from = .{ 5, 0, 0 }, .to = .{ 5, 0, 0 }, .radius = 2 } },
     };

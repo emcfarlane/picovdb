@@ -36,7 +36,7 @@ const LEAST = 12;
 /// `smooth.passes` has to turn the values back into distances after the move, and those
 /// passes reach only a few voxels.
 const MOST = 0.5;
-/// The least dot product of a voxel's normal and `Side.up` with which the voxel moves all
+/// The least dot product of a voxel's normal and `FacingDab.up` with which the voxel moves all
 /// of its way. With less it moves less, and with 0 it stays. Surface that faces to the
 /// side would only move sideways, along the surface under the brush.
 const FACING = 0.5;
@@ -44,19 +44,19 @@ const FACING = 0.5;
 /// uses it too.
 pub const THIN = 4;
 
-/// A dab, and the way that the surface under it faces. `up` and `part` are 0 if the brush
-/// doesn't melt there.
-pub const Side = struct {
+/// A dab, and the direction that the surface under it faces. `up` and `melting` are 0 if the
+/// brush doesn't melt there.
+pub const FacingDab = struct {
     dab: Dab,
     /// The mean normal of the surface under the dab, with a length of 1.
     up: [3]f32 = @splat(0),
     /// How much the brush melts, from 0 to 1. It grows from 0 at a radius of LEAST, and
     /// is nearly 1 from a few times that radius on.
-    part: f32 = 0,
+    melting: f32 = 0,
 
-    /// Finds the way that the surface under a dab faces, and how much the brush melts.
+    /// Finds the direction that the surface under a dab faces, and how much the brush melts.
     /// `surface` is a `clay.Surface`, or has a `total` that does the same.
-    pub fn of(dab: *const Dab, surface: anytype) Side {
+    pub fn of(dab: *const Dab, surface: anytype) FacingDab {
         if (dab.radius <= LEAST) return .{ .dab = dab.* };
         // Only the surface near both ends counts, as for a tip with half the radius.
         // The ends are on the surface, but the middle of a long dab may be nearer to
@@ -69,17 +69,17 @@ pub const Side = struct {
         }
         const up = sums.direction() orelse return .{ .dab = dab.* };
         const rest = 1 - (LEAST / dab.radius) * (LEAST / dab.radius);
-        return .{ .dab = dab.*, .up = up, .part = rest * rest };
+        return .{ .dab = dab.*, .up = up, .melting = rest * rest };
     }
 
     /// Returns the distance of n points from the dab, as `Dab.distance` does.
-    pub fn distance(self: *const Side, comptime n: comptime_int, at: [3]@Vector(n, f32)) @Vector(n, f32) {
+    pub fn distance(self: *const FacingDab, comptime n: comptime_int, at: [3]@Vector(n, f32)) @Vector(n, f32) {
         return self.dab.distance(n, at);
     }
 
     /// Returns how much the brush does at n points: 1 in its middle, and less further
     /// out, down to 0 at its radius.
-    pub fn fade(self: *const Side, comptime n: comptime_int, at: [3]@Vector(n, f32)) @Vector(n, f32) {
+    pub fn fade(self: *const FacingDab, comptime n: comptime_int, at: [3]@Vector(n, f32)) @Vector(n, f32) {
         const one: @Vector(n, f32) = @splat(1);
         const away = lesser(n, one, one + self.distance(n, at) / @as(@Vector(n, f32), @splat(self.dab.radius)));
         const rest = one - away * away;
@@ -88,28 +88,28 @@ pub const Side = struct {
 
     /// Returns how much n voxels face the brush: the dot product of their normals and
     /// `up`, or 0 if it is negative.
-    fn facing(self: *const Side, comptime n: comptime_int, normal: *const [3]@Vector(n, f32)) @Vector(n, f32) {
+    fn facing(self: *const FacingDab, comptime n: comptime_int, normal: *const [3]@Vector(n, f32)) @Vector(n, f32) {
         return greater(n, clay.dot(n, normal.*, clay.splat(n, self.up)), @splat(0));
     }
 };
 
-/// Sums over voxels at the surface. The first number is the sum of their weights. The
+/// PatchSums over voxels at the surface. The first number is the sum of their weights. The
 /// others are sums of the foot (x, y, z), the normal (x, y, z), and the dot product of
 /// the two, each times the weight of its voxel. Divided by the first number, they are
 /// means. The mean foot is the mean place of a patch. `footOf` says what a foot is.
-pub const Sums = Eight;
+pub const PatchSums = Eight;
 
 /// Returns what n voxels add to the sums, with their feet relative to `origin`. A voxel
-/// adds 0 if it is 1 voxel or more from the surface, if no dab with a `part` above 0
+/// adds 0 if it is 1 voxel or more from the surface, if no dab with `melting` above 0
 /// reaches it, or if it faces away from the brush.
-pub fn sumsOf(comptime n: comptime_int, sides: []const Side, origin: [3]f32, at: [3]@Vector(n, f32), value: @Vector(n, f32), normal: *const [3]@Vector(n, f32)) [8]@Vector(n, f32) {
+pub fn patchSumsOf(comptime n: comptime_int, dabs: []const FacingDab, origin: [3]f32, at: [3]@Vector(n, f32), value: @Vector(n, f32), normal: *const [3]@Vector(n, f32)) [8]@Vector(n, f32) {
     const Many = @Vector(n, f32);
     const zero: Many = @splat(0);
     // The surface counts by its area as seen along `up`. So it goes down in some places
     // by about as much as it comes up in others.
     var most = zero;
-    for (sides) |*side| {
-        if (side.part > 0) most = greater(n, most, @select(f32, side.distance(n, at) < zero, side.facing(n, normal), zero));
+    for (dabs) |*dab| {
+        if (dab.melting > 0) most = greater(n, most, @select(f32, dab.distance(n, at) < zero, dab.facing(n, normal), zero));
     }
     // With `1 - |value|`, equal areas of the surface count the same, wherever they are
     // between voxels.
@@ -128,14 +128,14 @@ pub fn footOf(comptime n: comptime_int, origin: [3]f32, at: [3]@Vector(n, f32), 
 
 /// Returns two numbers from 0 to 1 for each of n voxels: how much the brush does there,
 /// and how much it melts. The strength of the brush isn't in them.
-pub fn weights(comptime n: comptime_int, sides: []const Side, at: [3]@Vector(n, f32), normal: *const [3]@Vector(n, f32)) [2]@Vector(n, f32) {
+pub fn weights(comptime n: comptime_int, dabs: []const FacingDab, at: [3]@Vector(n, f32), normal: *const [3]@Vector(n, f32)) [2]@Vector(n, f32) {
     const Many = @Vector(n, f32);
     var all: Many = @splat(0);
     var wide: Many = @splat(0);
-    for (sides) |*side| {
-        const fade = side.fade(n, at);
+    for (dabs) |*dab| {
+        const fade = dab.fade(n, at);
         all = greater(n, all, fade);
-        wide = greater(n, wide, fade * lesser(n, side.facing(n, normal) / @as(Many, @splat(FACING)), @splat(1)) * @as(Many, @splat(side.part)));
+        wide = greater(n, wide, fade * lesser(n, dab.facing(n, normal) / @as(Many, @splat(FACING)), @splat(1)) * @as(Many, @splat(dab.melting)));
     }
     return .{ all, wide };
 }
@@ -147,8 +147,8 @@ pub fn weights(comptime n: comptime_int, sides: []const Side, at: [3]@Vector(n, 
 pub const Pull = @Vector(12, f32);
 
 /// Returns the pull of a patch, from its own sums and the means around it.
-pub fn pullOf(sums: Sums, around: Sums) Pull {
-    const own: [8]f32 = sums / @as(Sums, @splat(sums[0]));
+pub fn pullOf(sums: PatchSums, around: PatchSums) Pull {
+    const own: [8]f32 = sums / @as(PatchSums, @splat(sums[0]));
     const far: [8]f32 = around;
     // How high the surface around the patch is over it, measured in two ways: `up` is
     // along the normal of the patch, and `other` along the normals around it. On a ball,
@@ -208,28 +208,28 @@ pub const BLEND: [3][8]f32 = blend: {
 
 /// The passes that spread the means from patch to patch. They aren't the passes of
 /// smooth.zig, which turn values back into distances.
-pub const Passes = struct {
+pub const SpreadPasses = struct {
     count: usize,
     /// How much a patch takes of the mean of those around it in each pass, from 0 to 1.
-    part: f32,
+    share: f32,
 
     /// The limit for `count`. Without it, a brush that is much larger than the solid
     /// would take very long. With a radius above about 256 voxels, the means reach no
     /// further.
     const MOST_PASSES = 128;
-    /// The variance along an axis that a pass with a `part` of 1 adds on a flat wall,
+    /// The variance along an axis that a pass with a `share` of 1 adds on a flat wall,
     /// in leaves squared. It follows from `nearness`.
     const IN_PASS = 0.5;
 
     /// Returns the passes that the widest of some dabs needs.
-    pub fn of(sides: []const Side) Passes {
+    pub fn of(dabs: []const FacingDab) SpreadPasses {
         var widest: f32 = 0;
-        for (sides) |*side| widest = @max(widest, side.dab.radius);
+        for (dabs) |*dab| widest = @max(widest, dab.dab.radius);
         // The variance along an axis that the passes have to add, in leaves squared.
         // The size of a leaf already gives 1/12 and BLEND gives 1/4, which makes 1/3.
         const wanted = @max(WIDTH * widest / 8 * WIDTH * widest / 8 - 1.0 / 3.0, 0);
         const count = @min(@ceil(wanted / IN_PASS), MOST_PASSES);
-        return .{ .count = @intFromFloat(count), .part = @min(wanted / IN_PASS / @max(count, 1), 1) };
+        return .{ .count = @intFromFloat(count), .share = @min(wanted / IN_PASS / @max(count, 1), 1) };
     }
 };
 
@@ -323,7 +323,7 @@ pub const Patches = struct {
     count: usize = 0,
     /// The voxels at the surface that count for each patch, and their sums.
     voxels: [MOST_PATCHES]Voxels = undefined,
-    sums: [MOST_PATCHES]Sums = undefined,
+    sums: [MOST_PATCHES]PatchSums = undefined,
 };
 
 /// One of the patches that a patch is connected to. `share` is how much of its means the
@@ -334,7 +334,7 @@ const Link = struct { patch: u32, share: f32 };
 /// and `movesOf` then tells how each voxel moves. It keeps its memory for the next call.
 pub const Melt = struct {
     /// The dabs of the call.
-    sides: std.ArrayList(Side) = .empty,
+    dabs: std.ArrayList(FacingDab) = .empty,
     /// The patches of each block of the area.
     patches: std.ArrayList(Patches) = .empty,
     /// The number of the first patch of each block. The patches of all blocks are counted
@@ -352,14 +352,14 @@ pub const Melt = struct {
     /// Where the links of each patch end.
     ends: std.ArrayList(u32) = .empty,
     /// The means around each patch, and the list that a pass writes the new ones to.
-    means: std.ArrayList(Sums) = .empty,
-    next: std.ArrayList(Sums) = .empty,
+    means: std.ArrayList(PatchSums) = .empty,
+    next: std.ArrayList(PatchSums) = .empty,
     pulls: std.ArrayList(Pull) = .empty,
     /// The feet in the sums are relative to this, so that the numbers stay small.
     origin: [3]f32 = @splat(0),
 
     /// The names of all fields that are lists.
-    const LISTS = .{ "sides", "patches", "first", "blocks", "near", "is_all", "links", "ends", "means", "next", "pulls" };
+    const LISTS = .{ "dabs", "patches", "first", "blocks", "near", "is_all", "links", "ends", "means", "next", "pulls" };
     /// How many patches a thread takes at a time. There is little to do for each.
     const PART = 256;
 
@@ -383,9 +383,9 @@ pub const Melt = struct {
         self.clearRetainingCapacity();
         var is_wide = false;
         for (dabs) |*dab| {
-            const side: Side = .of(dab, clay.Surface{ .area = area, .jobs = jobs, .outside = outside, .inside = inside });
-            try self.sides.append(gpa, side);
-            is_wide = is_wide or side.part > 0;
+            const facing: FacingDab = .of(dab, clay.Surface{ .area = area, .jobs = jobs, .outside = outside, .inside = inside });
+            try self.dabs.append(gpa, facing);
+            is_wide = is_wide or facing.melting > 0;
         }
         if (!is_wide) return;
         self.origin = dabs[0].to;
@@ -406,16 +406,16 @@ pub const Melt = struct {
             to.* = end;
         }
         try self.links.resize(gpa, end);
-        const passes: Passes = .of(self.sides.items);
-        jobs.each(count, PART, Weigh{ .melt = self, .area = area, .part = passes.part });
+        const passes: SpreadPasses = .of(self.dabs.items);
+        jobs.each(count, PART, Weigh{ .melt = self, .area = area, .share = passes.share });
         for (0..passes.count) |_| {
             jobs.each(count, PART, Spread{ .melt = self });
-            std.mem.swap(std.ArrayList(Sums), &self.means, &self.next);
+            std.mem.swap(std.ArrayList(PatchSums), &self.means, &self.next);
         }
         jobs.each(count, PART, Settle{ .melt = self });
     }
 
-    fn sumsAt(self: *const Melt, patch: usize) Sums {
+    fn sumsAt(self: *const Melt, patch: usize) PatchSums {
         const block = self.blocks.items[patch];
         return self.patches.items[block].sums[patch - self.first.items[block]];
     }
@@ -429,15 +429,15 @@ pub const Melt = struct {
         /// How far each voxel moves out, in voxels.
         shift: [64]Eight,
         /// How much the brush does at each voxel, from 0 to 1, as `smooth.weights`.
-        all: [64]Eight,
+        weight: [64]Eight,
         /// How much of the mean around it each voxel takes, from 0 to 1.
-        mild: [64]Eight,
+        mean_weight: [64]Eight,
     };
 
     /// Returns what the brush does to the leaf of a block, after `find`. Only the rows
     /// with a bit in `rows` are defined. `wide` has the values of the leaf with a border,
-    /// and `sides` has the dabs that may reach it.
-    pub fn movesOf(self: *const Melt, area: *const Area, block: u32, wide: *const Area.Wide, rows: u64, sides: []const Side, strength: f32, outside: f32, inside: f32) Moves {
+    /// and `dabs` has those that may reach it.
+    pub fn movesOf(self: *const Melt, area: *const Area, block: u32, wide: *const Area.Wide, rows: u64, dabs: []const FacingDab, strength: f32, outside: f32, inside: f32) Moves {
         const zero: Eight = @splat(0);
         const place = &area.leaves.items[block];
         var moves: Moves = undefined;
@@ -453,14 +453,14 @@ pub const Melt = struct {
             // At an end of the band the values have no slope, and nothing moves.
             const is_in = (value < @as(Eight, @splat(outside))) & (value > @as(Eight, @splat(inside)));
             normals[row] = if (@reduce(.Or, is_in)) clay.normalOf(8, &Area.neighbors(wide, at)) else @splat(zero);
-            const all, const own = weights(8, sides, Area.placesOf(place.leaf, @splat(0), row), &normals[row]);
+            const all, const own = weights(8, dabs, Area.placesOf(place.leaf, @splat(0), row), &normals[row]);
             weight[row] = @select(f32, is_in, own, zero);
             moves.shift[row] = zero;
-            moves.all[row] = all * @as(Eight, @splat(strength));
+            moves.weight[row] = all * @as(Eight, @splat(strength));
             // The mean around a voxel takes off what is rough from one voxel to the
             // next, but it makes round forms smaller. Where the brush melts, half of the
             // mean is enough.
-            moves.mild[row] = (all - weight[row] / @as(Eight, @splat(2))) * @as(Eight, @splat(strength));
+            moves.mean_weight[row] = (all - weight[row] / @as(Eight, @splat(2))) * @as(Eight, @splat(strength));
             if (@reduce(.Or, weight[row] > zero)) moved |= @as(u64, 1) << @intCast(row);
         }
         if (moved == 0) return moves;
@@ -635,24 +635,24 @@ const Gather = struct {
         for (0..64) |row| {
             if (@reduce(.Or, @abs(@as(Eight, values[row * 8 ..][0..8].*)) < @as(Eight, @splat(1)))) break;
         } else return;
-        var buffer: [16]Side = undefined;
-        const sides = smooth.dabsNear(Side, self.melt.sides.items, origin, 0, &buffer);
-        if (sides.len == 0) return;
+        var buffer: [16]FacingDab = undefined;
+        const dabs = smooth.dabsNear(FacingDab, self.melt.dabs.items, origin, 0, &buffer);
+        if (dabs.len == 0) return;
         const ends: Area.Sides = .{ @splat(self.outside), @splat(self.inside) };
         var wide: Area.Wide = undefined;
         self.area.widen(self.area.values.items, block, &ends, &wide);
-        const all, var left = self.sumsOver(&wide, sides, origin, @splat(std.math.maxInt(u64)));
+        const all, var left = self.sumsOver(&wide, dabs, origin, @splat(std.math.maxInt(u64)));
         while (@reduce(.Or, left != @as(Voxels, @splat(0)))) : (patches.count += 1) {
             const voxels = if (patches.count == Patches.MOST_PATCHES - 1) left else partOf(left);
             left &= ~voxels;
             const is_only = patches.count == 0 and @reduce(.And, left == @as(Voxels, @splat(0)));
             patches.voxels[patches.count] = voxels;
-            patches.sums[patches.count] = if (is_only) all else self.sumsOver(&wide, sides, origin, voxels)[0];
+            patches.sums[patches.count] = if (is_only) all else self.sumsOver(&wide, dabs, origin, voxels)[0];
         }
     }
 
     /// Returns the sums of some voxels of a leaf, and which of these voxels count.
-    fn sumsOver(self: Gather, wide: *const Area.Wide, sides: []const Side, origin: [3]i32, voxels: Voxels) struct { Sums, Voxels } {
+    fn sumsOver(self: Gather, wide: *const Area.Wide, dabs: []const FacingDab, origin: [3]i32, voxels: Voxels) struct { PatchSums, Voxels } {
         const zero: Eight = @splat(0);
         var lanes: [8]Eight = @splat(zero);
         var counts: [8]u64 = @splat(0);
@@ -662,7 +662,7 @@ const Gather = struct {
             const byte: u6 = @intCast(row % 8 * 8);
             const is_wanted: @Vector(8, bool) = @bitCast(@as(u8, @truncate(@as([8]u64, voxels)[row / 8] >> byte)));
             if (!@reduce(.Or, (@abs(value) < @as(Eight, @splat(1))) & is_wanted)) continue;
-            const sums = sumsOf(8, sides, self.melt.origin, Area.placesOf(origin, @splat(0), row), value, &clay.normalOf(8, &Area.neighbors(wide, at)));
+            const sums = patchSumsOf(8, dabs, self.melt.origin, Area.placesOf(origin, @splat(0), row), value, &clay.normalOf(8, &Area.neighbors(wide, at)));
             // The sums get divided by the weight, so a voxel with a weight close to 0
             // doesn't count.
             const is_there = is_wanted & (sums[0] > @as(Eight, @splat(1e-6)));
@@ -740,8 +740,8 @@ const Meet = struct {
 const Weigh = struct {
     melt: *Melt,
     area: *const Area,
-    /// The `part` of the `Passes`.
-    part: f32,
+    /// The `share` of the `SpreadPasses`.
+    share: f32,
 
     pub fn run(self: Weigh, _: usize, first: usize, end: usize) void {
         for (first..end) |patch| {
@@ -763,14 +763,14 @@ const Weigh = struct {
                 }
             }
             for (links) |*link| {
-                link.share *= self.part / all;
-                if (link.patch == patch) link.share += 1 - self.part;
+                link.share *= self.share / all;
+                if (link.patch == patch) link.share += 1 - self.share;
             }
         }
     }
 
-    fn meanOf(sums: Sums) Sums {
-        return sums / @as(Sums, @splat(sums[0]));
+    fn meanOf(sums: PatchSums) PatchSums {
+        return sums / @as(PatchSums, @splat(sums[0]));
     }
 };
 
@@ -781,8 +781,8 @@ const Spread = struct {
 
     pub fn run(self: Spread, _: usize, first: usize, end: usize) void {
         for (self.melt.next.items[first..end], first..) |*to, patch| {
-            var sum: Sums = @splat(0);
-            for (self.melt.linksOf(patch)) |link| sum += self.melt.means.items[link.patch] * @as(Sums, @splat(link.share));
+            var sum: PatchSums = @splat(0);
+            for (self.melt.linksOf(patch)) |link| sum += self.melt.means.items[link.patch] * @as(PatchSums, @splat(link.share));
             to.* = sum;
         }
     }
@@ -912,8 +912,8 @@ test "a patch goes nowhere on a wall, a ball or a cylinder, and not up beside an
         falls: bool = false,
 
         /// Returns the sums of a square part of the surface.
-        fn sumsOf(self: @This(), middle: [2]f32, half: f32) Sums {
-            var sums: Sums = @splat(0);
+        fn sumsOf(self: @This(), middle: [2]f32, half: f32) PatchSums {
+            var sums: PatchSums = @splat(0);
             for (0..400) |n| {
                 const at = [2]f32{ middle[0] + half * ((@as(f32, @floatFromInt(n / 20)) + 0.5) / 10 - 1), middle[1] + half * ((@as(f32, @floatFromInt(n % 20)) + 0.5) / 10 - 1) };
                 const away = [2]f32{ at[0] * self.bends[0], at[1] * self.bends[1] };
@@ -934,7 +934,7 @@ test "a patch goes nowhere on a wall, a ball or a cylinder, and not up beside an
         const round: Round = .{ .bends = bends };
         const middle = [2]f32{ 20 * random.float(f32) - 10, 20 * random.float(f32) - 10 };
         const around = round.sumsOf(@splat(0), 15);
-        const pull = pullOf(round.sumsOf(middle, 4), around / @as(Sums, @splat(around[0])));
+        const pull = pullOf(round.sumsOf(middle, 4), around / @as(PatchSums, @splat(around[0])));
         try testing.expectApproxEqAbs(0, pull[1] / pull[0], 1e-3);
         // The voxels near the patch don't move either, at any distance from the
         // surface.
@@ -951,17 +951,17 @@ test "a patch goes nowhere on a wall, a ball or a cylinder, and not up beside an
     const edge: Round = .{ .bends = .{ 0, 0 }, .falls = true };
     const around = edge.sumsOf(@splat(0), 15);
     for (0..5) |i| {
-        const pull = pullOf(edge.sumsOf(.{ @as(f32, @floatFromInt(i)) * 2 - 6, 0 }, 4), around / @as(Sums, @splat(around[0])));
+        const pull = pullOf(edge.sumsOf(.{ @as(f32, @floatFromInt(i)) * 2 - 6, 0 }, 4), around / @as(PatchSums, @splat(around[0])));
         try testing.expect(pull[1] <= 0);
     }
 }
 
 test "a slope counts for as much as the brush sees of it" {
     const dab: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 50 };
-    const sides = [1]Side{.{ .dab = dab, .up = .{ 0, 0, 1 }, .part = 1 }};
+    const dabs = [1]FacingDab{.{ .dab = dab, .up = .{ 0, 0, 1 }, .melting = 1 }};
     for ([_][2]f32{ .{ 0, 1 }, .{ 0.6, 0.8 }, .{ 0.8, 0.6 }, .{ 1, 0 }, .{ 0.6, -0.8 } }) |way| {
         const normal = [3]@Vector(1, f32){ .{way[0]}, .{0}, .{way[1]} };
-        const sums = sumsOf(1, &sides, @splat(0), .{ .{3}, .{4}, .{5} }, .{0.25}, &normal);
+        const sums = patchSumsOf(1, &dabs, @splat(0), .{ .{3}, .{4}, .{5} }, .{0.25}, &normal);
         try testing.expectApproxEqAbs(0.75 * @max(way[1], 0), sums[0][0], 1e-6);
         try testing.expectApproxEqAbs(sums[0][0] * (3 - 0.25 * way[0]), sums[1][0], 1e-6);
         try testing.expectApproxEqAbs(sums[0][0] * (3 * way[0] + 5 * way[1] - 0.25), sums[7][0], 1e-6);
@@ -1106,7 +1106,7 @@ test "a brush that is much larger than the solid takes no longer" {
     for ([_]f32{ 1e3, 1e6 }) |size| {
         var piece: Piece = try .init(&.{.sphere(@splat(0), radius)});
         defer piece.deinit();
-        try testing.expect(Passes.of(&.{.{ .dab = .{ .from = @splat(0), .to = @splat(0), .radius = size } }}).count <= Passes.MOST_PASSES);
+        try testing.expect(SpreadPasses.of(&.{.{ .dab = .{ .from = @splat(0), .to = @splat(0), .radius = size } }}).count <= SpreadPasses.MOST_PASSES);
         try piece.rub(.{ 0, 0, radius }, size, 1, 2);
         try testing.expectApproxEqAbs(radius, try piece.heightAt(0, 0), 0.1);
     }

@@ -95,7 +95,7 @@ pub const Blend = struct {
     /// The regions that both solids reach.
     regions: solids.Regions,
     /// For each of `regions`, its leaves that are near both surfaces.
-    close: []Close,
+    near: []Near,
     /// The leaves that `make` works on, and those around them that their ways go through.
     area: Area,
     /// The distances that each solid knows, for the leaves of `area`.
@@ -111,10 +111,10 @@ pub const Blend = struct {
     seam: Area,
     /// How many leaves the seam changes in the regions that `make` works on. They come
     /// first in `seam`.
-    count: usize,
+    changed_count: usize,
     /// Which voxels are inside the union, for each leaf of `seam`.
     planes: std.ArrayList(Planes),
-    /// The steps of the first `count` leaves of `seam`, before `kept` gets those it
+    /// The steps of the first `changed_count` leaves of `seam`, before `kept` gets those it
     /// needs.
     steps: std.ArrayList([512]Step),
     /// An entry for each leaf that the seam changed in any call of `make` so far, with
@@ -140,7 +140,7 @@ pub const Blend = struct {
 
     /// The leaves of a region that are near both surfaces, or the error from finding
     /// them.
-    const Close = struct { leaves: LowerMask, failed: ?solids.Error };
+    const Near = struct { leaves: LowerMask, failed: ?solids.Error };
 
     /// Prepares to join the model in `file` with `what`. `band` is the end of the model's
     /// band and `radius` is the blend, both in voxels.
@@ -159,14 +159,14 @@ pub const Blend = struct {
             .both = undefined,
             .lanes = &.{},
             .regions = .empty,
-            .close = &.{},
+            .near = &.{},
             .area = .{},
             .known = @splat(.empty),
             .ways = @splat(.empty),
             .parts = undefined,
             .has_arc = .empty,
             .seam = .{},
-            .count = 0,
+            .changed_count = 0,
             .planes = .empty,
             .steps = .empty,
             .seams = .empty,
@@ -191,7 +191,7 @@ pub const Blend = struct {
         const gpa = self.gpa;
         for (self.lanes) |*lane| for (&lane.both) |*own| own.deinit(gpa);
         gpa.free(self.lanes);
-        gpa.free(self.close);
+        gpa.free(self.near);
         for (&self.known) |*known| known.deinit(gpa);
         for (&self.ways) |*all| all.deinit(gpa);
         inline for (.{ "regions", "area", "has_arc", "seam", "planes", "steps", "seams", "kept" }) |name| @field(self, name).deinit(gpa);
@@ -215,9 +215,9 @@ pub const Blend = struct {
         while (i < self.regions.count()) {
             if (self.both[1].reaches(self.regions.keys()[i])) i += 1 else self.regions.swapRemoveAt(i);
         }
-        self.close = try self.gpa.alloc(Close, self.regions.count());
-        self.jobs.each(self.close.len, 1, Find{ .blend = self });
-        for (self.close) |*close| if (close.failed) |err| return err;
+        self.near = try self.gpa.alloc(Near, self.regions.count());
+        self.jobs.each(self.near.len, 1, Find{ .blend = self });
+        for (self.near) |*near| if (near.failed) |err| return err;
     }
 
     /// A job that finds the leaves of some regions that are near both surfaces.
@@ -225,10 +225,10 @@ pub const Blend = struct {
         blend: *Blend,
 
         pub fn run(self: Find, lane: usize, first: usize, end: usize) void {
-            for (self.blend.regions.keys()[first..end], self.blend.close[first..end]) |region, *close| {
-                close.* = .{ .leaves = .empty, .failed = null };
-                self.make(&self.blend.lanes[lane], region, &close.leaves) catch |err| {
-                    close.failed = err;
+            for (self.blend.regions.keys()[first..end], self.blend.near[first..end]) |region, *near| {
+                near.* = .{ .leaves = .empty, .failed = null };
+                self.make(&self.blend.lanes[lane], region, &near.leaves) catch |err| {
+                    near.failed = err;
                 };
             }
         }
@@ -295,14 +295,14 @@ pub const Blend = struct {
     fn addLeaves(self: *Blend, first: usize) Allocator.Error!usize {
         const reach: i32 = @intFromFloat(@ceil(self.radius) + 8);
         var own = first;
-        while (own < self.close.len) : (own += 1) {
-            if (self.close[own].leaves.findFirstSet() == null) continue;
+        while (own < self.near.len) : (own += 1) {
+            if (self.near[own].leaves.findFirstSet() == null) continue;
             const before = self.area.leaves.items.len;
             const region = self.regions.keys()[own];
             var near: picovdb.Walk = .init(.{ region[0] - 128, region[1] - 128, region[2] - 128 }, .{ region[0] + 128, region[1] + 128, region[2] + 128 }, null, 0, 128);
             while (near.next()) |next| {
                 const index = self.regions.getIndex(next) orelse continue;
-                var slots = self.close[index].leaves.iterator(.{});
+                var slots = self.near[index].leaves.iterator(.{});
                 while (slots.next()) |slot| {
                     const leaf = picovdb.slotOrigin(next, @intCast(slot), 3, 4);
                     if (!Area.isIn(leaf, .{ region[0] - reach, region[1] - reach, region[2] - reach }, .{ region[0] + 127 + reach, region[1] + 127 + reach, region[2] + 127 + reach })) continue;
@@ -449,8 +449,8 @@ pub const Blend = struct {
             const index = self.regions.getIndex(area.regions.keys()[place.region]).?;
             if (index >= first and index < end and self.changes(@intCast(block))) try self.seam.add(self.gpa, place.leaf, true);
         }
-        self.count = self.seam.leaves.items.len;
-        for (0..self.count) |i| {
+        self.changed_count = self.seam.leaves.items.len;
+        for (0..self.changed_count) |i| {
             const place = self.seam.leaves.items[i]; // a copy, as `add` can move the list
             for (self.seam.around(&place), 0..) |near, n| {
                 if (near != Area.NOTHING) continue;
@@ -601,7 +601,7 @@ pub const Blend = struct {
                 if (!is_one) continue;
                 const n = row * 8 + z;
                 const way = own.wayOf(n, self.blend.parts) orelse continue;
-                const far = self.surface.from(picovdb.slotOrigin(leaf, @intCast(n), 0, 3), way, distances[z] < 0);
+                const far = self.surface.correct(picovdb.slotOrigin(leaf, @intCast(n), 0, 3), way, distances[z] < 0);
                 distances[z] = far.distance;
                 for (&slopes, far.slope) |*to, along| to[z] = along;
             }
@@ -712,7 +712,7 @@ pub const Blend = struct {
         const seam = &self.seam;
         try self.planes.resize(gpa, seam.leaves.items.len);
         for (self.planes.items, seam.values.items) |*planes, *values| planes.* = .of(values);
-        const count = self.count;
+        const count = self.changed_count;
         try resize([512]Step, gpa, &self.steps, count);
         const first = self.seams.items.len;
         try self.seams.resize(gpa, first + count);
