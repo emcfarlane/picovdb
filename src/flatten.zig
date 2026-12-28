@@ -1,16 +1,16 @@
-//! The flatten brush. It lowers what is above a plane through the surface under the brush,
-//! as a scraper does. The bumps of a scan and the curve of a ball become a flat facet.
-//! Two facets meet in a sharp edge, as surface that faces another way doesn't count for a
-//! plane. The brush never fills a hollow, as that would also pull out the walls next to
-//! it.
+//! The flatten brush. It lowers what is above a plane through the surface under the
+//! brush, as a scraper does. The bumps of a scan and the curve of a ball become a flat
+//! facet. Two facets meet in a sharp edge, as surface that faces another way doesn't
+//! count for a plane. The brush never fills a hollow, as that would also pull out the
+//! walls next to it.
 //!
 //! The brush goes in rounds of tips, as in clay.zig, and lowers the surface more the
-//! further it goes. Each tip fits its plane to the surface within its radius, so the plane
-//! is steady on rough ground and follows the form of the solid.
+//! further it goes. Each tip fits its plane to the surface within its radius, so the
+//! plane is steady on rough ground and follows the form of the solid.
 //!
-//! The plane bends along the stroke as the surface does. A flat plane would lower the back
-//! of a limb with each stroke, without end. With the bend, strokes over the same place
-//! stop once the strip under them is flat across its width.
+//! The plane bends along the stroke as the surface does. A flat plane would lower the
+//! back of a limb with each stroke, without end. With the bend, strokes over the same
+//! place stop once the strip under them is flat across its width.
 //!
 //! Next to a ridge or a step, the surface has two levels. One plane through both would be
 //! tilted and cut into the lower one. So each tip fits its plane twice, and the second
@@ -31,44 +31,43 @@ const Part = clay.Part;
 const Dab = @import("model.zig").Dab;
 
 /// The surface goes down faster the higher it is over the plane, up to this height, as a
-/// part of the radius. With a lower limit, all of a round form under a wide brush would go
-/// down at the same speed, and the edge of the brush would leave a groove.
+/// part of the radius. With a lower limit, all of a round form under a wide brush would
+/// go down at the same speed, and the edge of the brush would leave a groove.
 const HIGHEST = 0.08;
 /// The least that this height can be, in voxels, for a small brush.
 const LEAST_HIGHEST = 4;
 /// How far a stroke of full strength would lower a place that stays at least HIGHEST over
-/// the plane, as a multiple of HIGHEST. A stroke does less, as each tip goes by the height
-/// that the tips before it have left.
+/// the plane, as a multiple of HIGHEST. A stroke does less, as each tip goes by the
+/// height that the tips before it have left.
 const RATE = 4;
 /// Surface counts for a plane only if the cosine of the angle between its normal and
 /// `Plane.up` is more than this. Level surface counts most. Steeper surface is another
 /// face.
 const SAME_FACE = 0.87;
-/// How far from a plane surface counts for the next fit, as parts of the radius. The first
-/// is for the first fit, which starts from the level that clay.zig finds. It takes in both
-/// levels of a low ridge, so that the ridge goes down. The second leaves only the surface
-/// around the plane of the first fit.
+/// How far from the previous plane the surface still counts for a fit, in radii. The
+/// first number is for the first fit, which starts from the level that clay.zig finds. It
+/// takes in both levels of a low ridge, so that the ridge goes down. The second number
+/// leaves only the surface around the plane of the first fit.
 const WINDOWS = [2]f32{ 0.8, 0.16 };
 /// The least that a window can be, in voxels, for a small brush.
 const LEAST_WINDOW = 4;
-/// How much a tip does goes by the part of the surface that its plane fits. That is the
-/// weight of the fit, compared with the weight of the fit and of what the tip would lower
-/// without having counted it. Up to the first part the tip does nothing, and from the
-/// second on it does all. At the foot of a wall, a plane halfway between floor and wall
-/// fits little, and would cut into both.
+/// How much of the surface under a tip its plane has to fit. This is the weight of the
+/// fit, divided by the sum of that weight and `Fit.left_out`. Up to the first number the
+/// tip does nothing, and from the second on it does its full amount. At the foot of a
+/// wall, a plane halfway between floor and wall fits little, and would cut into both.
 const FITTED = [2]f32{ 0.4, 0.7 };
-/// The same cosine, for how much a tip lowers the surface. Up to the first the surface
-/// stays, and between the two it goes down slower the steeper it is. The border of a plate
-/// and the sides of a bump are in between.
+/// Two values of the cosine that SAME_FACE explains, for how much a tip lowers the
+/// surface. Up to the first the surface stays, and between the two it goes down slower
+/// the steeper it is. The border of a plate and the sides of a bump are in between.
 const OTHER_FACE = [2]f32{ 0.5, 0.8 };
-/// On a slope between the two cosines of OTHER_FACE, small waves would grow into steps, as
-/// their steeper sides go down slower. The normals of the voxels show too little of such
-/// short waves. So a voxel that goes down there also moves toward the mean of its six
-/// neighbors. It moves by up to this, times how far it goes down, times the sum of its
-/// differences to them.
-const EVENS = 2;
-/// The sum of those differences counts only up to this, in voxels. A small wave stays below
-/// it. An edge is above it, so it moves little and stays sharp.
+/// On a slope between the two cosines of OTHER_FACE, small waves would grow into steps,
+/// as their steeper sides go down slower. The normals of the voxels show too little of
+/// such short waves. So a voxel that goes down there also moves toward the mean of its
+/// six neighbors. It moves by up to this, times how far it goes down, times the sum of
+/// its differences to them.
+const SMOOTHING = 2;
+/// The sum of those differences counts only up to this, in voxels. A small wave stays
+/// below it. An edge is above it, so it moves little and stays sharp.
 const WAVE = 0.25;
 /// The length of the gradient of the values, which is 1 for exact distances. Up to the
 /// first, a voxel tells nothing about the surface, and from the second on it counts in
@@ -77,17 +76,18 @@ const WAVE = 0.25;
 const SLOPES = [2]f32{ 0.4, 0.8 };
 /// How far the plane is raised, as a part of the radius. No plane fits a strip on a small
 /// ball exactly, so without this each stroke would lower it further.
-const CLOSE = 0.004;
+const RAISE = 0.004;
 /// How much the fit resists a tilt or a bend of the plane, as a part of the weight of the
 /// surface. Without this, a plane on a narrow ridge could tilt to either side.
 const STIFFNESS = 0.00005;
-/// The surface goes down at full speed where the `spare` of `freeOf` is at least this many
-/// times the height over the plane. 2 would be enough for two faces that go down in the
-/// same round. But where little is left to lower, one voxel would then go down and the
-/// next one not, which makes dents in thin parts.
+/// The surface goes down at full speed where the `spare` of `freeOf` is at least this
+/// many times the height over the plane, or at least twice `clay.furthestInRound`. For
+/// two faces that go down in the same round, 2 would be enough. But where little is left
+/// to lower, one voxel would then go down and the next one not, which makes dents in thin
+/// parts.
 const SPARE = 6;
-/// How far below the surface to look from a voxel, at most, in voxels. Only the leaves
-/// around a leaf are at hand, and they end 8 voxels below its first voxel.
+/// The furthest that the brush looks down into the solid from a voxel, in voxels. Only
+/// the leaves around the leaf of that voxel are at hand, and they end 8 voxels past it.
 const REACH = 7;
 
 /// Returns the parts of a flatten stroke, as `clay.partsOf` does for clay.
@@ -96,21 +96,22 @@ pub fn partsOf(dabs: []const Dab, sides: usize, curve: Curve, strength: f32, out
     return .{ .dabs = dabs, .sides = sides, .curve = curve, .amount = amount, .most = clay.furthestInRound(outside), .last = last };
 }
 
-/// What a tip flattens the surface to: a plane that can bend along the stroke. Lengths are
-/// in radii, from the middle of the tip.
+/// What a tip flattens the surface to: a plane that can bend along the stroke. Lengths
+/// are in radii, from the middle of the tip.
 pub const Plane = struct {
     /// The direction that the surface faces.
     up: [3]f32,
     axes: Axes,
-    /// The height of the plane is the sum of the terms of `axes`, each times one of these.
-    parts: [4]f32,
+    /// The height of the plane is the sum of the terms of `axes`, each times one of
+    /// these.
+    factors: [4]f32,
     /// How much of its amount the tip does, from 0 to 1. See FITTED.
     share: f32 = 1,
 
     /// Returns how high some places are over the plane.
     fn heightOf(self: *const Plane, comptime n: comptime_int, places: [3]@Vector(n, f32)) @Vector(n, f32) {
         var height = clay.dot(n, places, clay.splat(n, self.up));
-        for (self.axes.termsOf(n, places), self.parts) |term, part| height -= term * @as(@Vector(n, f32), @splat(part));
+        for (self.axes.termsOf(n, places), self.factors) |term, factor| height -= term * @as(@Vector(n, f32), @splat(factor));
         return height;
     }
 };
@@ -156,9 +157,11 @@ fn unit(v: [3]f32) ?[3]f32 {
 const Fit = struct {
     /// Each place has five numbers: the terms of `Axes.termsOf`, and its height. This has
     /// the sum of the product of every two of them, as whole numbers like those of
-    /// `clay.Sums`. The plane with the least squares follows from these sums.
+    /// `clay.Sums`. Only `products[i][j]` with `i <= j` is filled, as the order of the
+    /// two makes no difference. The plane with the least squares follows from these sums.
     products: [5][5]i64 = @splat(@splat(0)),
-    /// The weight of what the tip would lower without having counted it. See FITTED.
+    /// The weight of the surface that the tip would lower although it is neither level
+    /// with the plane nor near it. See FITTED.
     left_out: i64 = 0,
 
     /// A plane through the middle of the surface, and how rough the surface is: the root
@@ -181,17 +184,17 @@ const Fit = struct {
                 to.* -= times * v;
             };
         };
-        var parts: [4]f32 = @splat(0);
+        var factors: [4]f32 = @splat(0);
         var squares = rows[4][4];
-        for (parts[0..count], 0..) |*part, i| {
+        for (factors[0..count], 0..) |*factor, i| {
             const own = rows[i][4] / rows[i][i];
-            part.* = @floatCast(own);
+            factor.* = @floatCast(own);
             if (i > 0) squares -= STIFFNESS * weight * own * own;
         }
         const left_out = @as(f64, @floatFromInt(self.left_out)) / clay.Sums.ONE;
         const share = ramp(1, @splat(@floatCast(weight / (weight + left_out))), FITTED)[0];
         return .{
-            .plane = .{ .up = up, .axes = axes, .parts = parts, .share = share },
+            .plane = .{ .up = up, .axes = axes, .factors = factors, .share = share },
             .rough = @floatCast(@sqrt(@max(squares, 0) / weight)),
         };
     }
@@ -204,6 +207,8 @@ const Measure = struct {
     /// Surface that is further from the plane than this doesn't count, in radii.
     window: f32,
 
+    /// Adds n voxels to the fit of a tip. `under` is an `Under` of clay.zig. It has the
+    /// values around the voxels, which `depthAt` needs.
     pub fn add(self: Measure, comptime n: comptime_int, fit: *Fit, tip: *const Tip, at: [3]@Vector(n, f32), value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), under: anytype) void {
         const Many = @Vector(n, f32);
         const zero: Many = @splat(0);
@@ -254,9 +259,9 @@ fn steepness(comptime n: comptime_int, around: *const [3][2]@Vector(n, f32)) @Ve
 }
 
 /// Returns how much of the way down the surface goes, from 0 to 1. `spare` is how much of
-/// the solid is left below a depth of melt.THIN, and `over` is how high the surface is over
-/// the plane, both in voxels. The other face may go down in the same round, so each face
-/// takes at most half of `spare`.
+/// the solid is left below a depth of melt.THIN, and `over` is how high the surface is
+/// over the plane, both in voxels. The other face may go down in the same round, so each
+/// face takes at most half of `spare`.
 fn freeOf(comptime n: comptime_int, spare: @Vector(n, f32), over: @Vector(n, f32), outside: f32) @Vector(n, f32) {
     const Many = @Vector(n, f32);
     const enough = lesser(n, over * @as(Many, @splat(SPARE)), @splat(2 * clay.furthestInRound(outside)));
@@ -294,15 +299,15 @@ fn depthAt(comptime n: comptime_int, away: [3]@Vector(n, f32), under: anytype) @
     return -@select(f32, is_between, there, nearest);
 }
 
-/// Returns the plane of each tip of a round. The parameters are as for `clay.planesOf`, and
-/// so is what null means. That function finds the direction that the surface faces, and the
-/// level to start from. The fits find the height, the tilts, and the bend.
+/// Returns the plane of each tip of a round. The parameters are as for `clay.planesOf`,
+/// and so is what null means. That function finds the direction that the surface faces,
+/// and the level to start from. The fits find the height, the tilts, and the bend.
 pub fn planesOf(tips: []const Tip, sides: usize, facing: *[2]?[3]f32, surface: anytype) [Part.TIPS]?Plane {
     var planes: [Part.TIPS]?Plane = @splat(null);
     const levels = clay.planesOf(tips, sides, facing, surface);
     for (planes[0..tips.len], levels[0..tips.len], tips) |*plane, found, *tip| {
         const level = found orelse continue;
-        var fitted: Plane = .{ .up = level.up, .axes = .init(level.up, tip.direction), .parts = .{ level.height / tip.radius, 0, 0, 0 } };
+        var fitted: Plane = .{ .up = level.up, .axes = .init(level.up, tip.direction), .factors = .{ level.height / tip.radius, 0, 0, 0 } };
         var rough: f32 = 0;
         plane.* = for (WINDOWS) |window| {
             const measure: Measure = .{ .near = fitted, .window = @max(window, LEAST_WINDOW / tip.radius) };
@@ -312,7 +317,7 @@ pub fn planesOf(tips: []const Tip, sides: usize, facing: *[2]?[3]f32, surface: a
         } else fitted;
         // The rougher the surface is, the lower the plane goes. Otherwise the last bumps
         // would take many strokes.
-        if (plane.*) |*to| to.parts[0] += CLOSE - rough;
+        if (plane.*) |*to| to.factors[0] += RAISE - rough;
     }
     return planes;
 }
@@ -329,8 +334,8 @@ fn Lowering(comptime n: comptime_int) type {
     return struct {
         /// How far the surface goes down, in voxels.
         down: @Vector(n, f32) = zero,
-        /// Like `down`, with the part of each tip times how steep the surface is: from 0
-        /// at the second cosine of OTHER_FACE up to 1 at the first.
+        /// Like `down`, but what each tip adds is multiplied by how steep the surface is
+        /// for that tip: 0 at the second cosine of OTHER_FACE, and 1 at the first.
         tilted: @Vector(n, f32) = zero,
         /// Sums of the `up` of the planes, and of how high the surface is over them, each
         /// times what the tip does.
@@ -427,7 +432,7 @@ pub fn moved(comptime n: comptime_int, part: *const Part, tips: []const Tip, pla
     // Only voxels next to the surface count. Further off, a voxel on one side of a mirror
     // plane may have a neighbor with a distance where its mirror image has none.
     const next_to = lesser(n, greater(n, @as(Many, @splat(2)) - @abs(value), zero), @splat(1));
-    down += lesser(n, down * tilted * @as(Many, @splat(EVENS)), @splat(1.0 / 6.0)) * bend * next_to;
+    down += lesser(n, down * tilted * @as(Many, @splat(SMOOTHING)), @splat(1.0 / 6.0)) * bend * next_to;
     return .{ lesser(n, value + down, @splat(outside)), @select(f32, stays, zero, share) };
 }
 
@@ -869,8 +874,8 @@ test "a high ridge goes down, and the floor next to it stays" {
 }
 
 test "a stroke along a low ridge lowers it to the floor" {
-    // The first window has to reach from the top of the ridge to the floor. With a smaller
-    // one the ridge would stay.
+    // The first window has to reach from the top of the ridge to the floor. With a
+    // smaller one the ridge would stay.
     var model = try plateWithBox(.{ 0, 0, 0 }, .{ 50, 4, 5 });
     defer model.deinit();
     for (0..4) |_| try stroke(&model, .{ .kind = .flatten }, 15, 0, 24, 24);

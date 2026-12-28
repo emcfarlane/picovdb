@@ -5,8 +5,8 @@
 //! the voxels nearer to the surface.
 //!
 //! The mean only takes off ridges and fills dents that are a few voxels wide.
-//! With a radius over 12 voxels, a brush also moves the surface as melt.zig
-//! finds, before the passes. That does the same to wider ones.
+//! For wider ones, a brush with a radius over 12 voxels also moves the surface
+//! by as much as melt.zig finds, before the passes.
 //!
 //! No grid holds distances exactly, and a brush smooths many times a second.
 //! To pull all voxels every time would move the surface around a brush that is
@@ -226,7 +226,7 @@ const First = struct {
 };
 
 /// Returns the dabs that voxels of a leaf may be nearer to than `reach`, or all
-/// `dabs` if those are too many for the buffer. `T` is `Dab` or `Side`.
+/// `dabs` if those are too many for the buffer. `T` is `Dab` or `FacingDab`.
 pub fn dabsNear(comptime T: type, dabs: []const T, leaf: [3]i32, reach: f32, buffer: *[16]T) []const T {
     var middle: [3]@Vector(1, f32) = undefined;
     for (&middle, leaf) |*to, v| to.* = @splat(@as(f32, @floatFromInt(v)) + 3.5);

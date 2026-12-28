@@ -38,8 +38,9 @@ const Ways = ways.Ways;
 const greater = picovdb.greater;
 const lesser = picovdb.lesser;
 
-/// The largest blend, in voxels. The work on a region reads only the regions next to it,
-/// which are 128 voxels wide.
+/// The largest blend, in voxels. Above 120, `addLeaves` would miss leaves. It needs those
+/// up to 8 voxels further away than the blend, but looks no further than the next
+/// regions, which are 128 voxels wide.
 pub const FURTHEST = 64;
 
 /// The most leaves that one call of `make` puts in `area`, which limits its memory. A
@@ -52,7 +53,9 @@ const MOST_LEAVES = if (@import("builtin").is_test) 64 else 16384;
 /// `bands.widen` works out those further away.
 const NEAR = 1;
 
-/// How much too small a distance can be, in voxels, before `Voxels.correct` corrects it.
+/// How much too small the sum of the two distances of a voxel can be, in voxels, where
+/// `Voxels.correct` hasn't corrected them. `Join.join` allows for this, so that it
+/// doesn't find an arc where there is none.
 const MOST_LESS = 0.1;
 
 /// How much nearer the surface of the other solid has to be, in voxels, for a voxel to
@@ -112,10 +115,12 @@ pub const Blend = struct {
     /// How many leaves the seam changes in the regions that `make` works on. They come
     /// first in `seam`.
     changed_count: usize,
-    /// Which voxels are inside the union, for each leaf of `seam`.
+    /// Which voxels are inside the union, for each leaf of `seam`. `listSteps` fills
+    /// this, and at its end keeps only the entries of the first `changed_count` leaves.
+    /// `numberOf` relies on that.
     planes: std.ArrayList(Planes),
-    /// The steps of the first `changed_count` leaves of `seam`, before `kept` gets those it
-    /// needs.
+    /// The steps of the first `changed_count` leaves of `seam`, before `kept` gets those
+    /// it needs.
     steps: std.ArrayList([512]Step),
     /// An entry for each leaf that the seam changed in any call of `make` so far, with
     /// those of the last call at the end. Empty if no voxel needs data.
@@ -284,6 +289,9 @@ pub const Blend = struct {
         try self.has_arc.resize(gpa, seam.leaves.items.len);
         try self.each(seam.leaves.items.len, Join{ .blend = self });
         self.jobs.each(seam.leaves.items.len, Area.PART, Settle{ .blend = self });
+        // `Join.join` compares only an estimate of the distance with `NEAR`. A voxel that
+        // is a little nearer than `NEAR` can end up without a distance, so count the
+        // passes from half of it.
         try bands.widen(gpa, self.jobs, seam, self.band, bands.Reach.of(self.band, 0.5 * NEAR).passes);
         if (self.needs != .nothing) try self.listSteps();
         return end;
@@ -317,8 +325,8 @@ pub const Blend = struct {
     }
 
     /// Runs jobs that put their error in their lane if they fail. If lanes have different
-    /// errors, this returns the one with the lowest number, so that the result doesn't
-    /// depend on which lane had which leaves.
+    /// errors, this returns the error with the lowest `@intFromError`, so the order of
+    /// the lanes makes no difference.
     fn each(self: *Blend, things: usize, work: anytype) solids.Error!void {
         self.jobs.each(things, Area.PART, work);
         var failed: ?solids.Error = null;
@@ -590,14 +598,14 @@ pub const Blend = struct {
 
         /// Returns the corrected distances of a row of voxels, and their slopes. `about`
         /// has the distances from `farFrom`. If those come from ways, this corrects only
-        /// the voxels in `which`, and the others have a slope of 0.
-        fn correct(self: *const Voxels, row: usize, about: Eight, which: @Vector(8, bool)) struct { Eight, [3]Eight } {
+        /// the voxels in `wanted`, and the others have a slope of 0.
+        fn correct(self: *const Voxels, row: usize, about: Eight, wanted: @Vector(8, bool)) struct { Eight, [3]Eight } {
             if (self.blend.isExact(self.which)) return .{ about, slopesOf(&Area.neighbors(&self.wide, Area.rowOf(row))) };
             const own = &self.blend.ways[self.which].items[self.block];
             const leaf = self.blend.area.leaves.items[self.block].leaf;
             var distances: [8]f32 = about;
             var slopes: [3][8]f32 = @splat(@splat(0));
-            for (@as([8]bool, which), 0..) |is_one, z| {
+            for (@as([8]bool, wanted), 0..) |is_one, z| {
                 if (!is_one) continue;
                 const n = row * 8 + z;
                 const way = own.wayOf(n, self.blend.parts) orelse continue;

@@ -313,8 +313,9 @@ pub const Placed = struct {
         return self.boxHere(own, margin);
     }
 
-    /// How far a voxel in the band of the model can be from one of the grid that
-    /// has a value.
+    /// Returns how far a voxel of the model can be from the nearest voxel of the grid
+    /// with a value, if it is within `limit` of the surface. The result and `limit` are
+    /// in voxels of the model.
     fn around(self: *const Placed, limit: f32) f64 {
         if (self.is_exact) return if (self.band >= limit) 0 else limit - self.band + 2 * HALF_VOXEL;
         return @max(limit - (self.band - HALF_VOXEL) * self.scale, 0) + HALF_VOXEL * self.scale;

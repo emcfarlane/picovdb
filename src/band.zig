@@ -37,6 +37,9 @@ pub const Reach = struct {
 /// one. Each pass goes one voxel further. A voxel that has a distance has a
 /// `rest` other than 0, and keeps its value. The others have to start with a
 /// `rest` of 0 and a value of `limit` outside or `-limit` inside.
+///
+/// A leaf without `is_work` keeps all its values. They have to be the same in
+/// `values` and in `next`, as each pass exchanges the two.
 pub fn widen(gpa: Allocator, jobs: Jobs, area: *Area, limit: f32, passes: i32) Allocator.Error!void {
     const has_changed = try gpa.alloc(bool, area.leaves.items.len);
     defer gpa.free(has_changed);

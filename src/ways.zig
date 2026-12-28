@@ -8,9 +8,9 @@
 //!      are known there.
 //!   2. `passOn` has each voxel try the feet of its six neighbors, until none finds a
 //!      nearer one.
-//!   3. `Surface.correct` corrects the distances. A foot can be a little to the side of the
-//!      nearest place, which makes the way too long. The further away the voxel is, the
-//!      smaller this error gets.
+//!   3. `Surface.correct` corrects the distances. A foot can be a little to the side of
+//!      the nearest place, which makes the way too long. The further away the voxel is,
+//!      the smaller this error gets.
 
 const std = @import("std");
 const picovdb = @import("picovdb.zig");
@@ -439,7 +439,8 @@ pub const Surface = struct {
         return far;
     }
 
-    /// The foot of a voxel near the surface, seen from the voxel that `from` corrects.
+    /// The foot of a voxel near the surface, as seen from the voxel whose distance
+    /// `correct` corrects. The fields call that one the corrected voxel.
     const Foot = struct {
         /// The vector from the corrected voxel to the foot.
         at: [3]f32,

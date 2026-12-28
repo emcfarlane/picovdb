@@ -43,7 +43,7 @@ const TAP = 1.0;
 /// radii.
 const SPACING = 0.25;
 
-/// The direction of a stroke is a mean over about this much of its end, in radii. The
+/// `End.direction` is a mean over about this much of the end of a stroke, in radii. The
 /// single dabs of a hand that trembles go in many directions.
 const STEADY = 0.5;
 /// The furthest that a round moves the surface, in voxels.
@@ -72,7 +72,9 @@ pub const Tip = struct {
     /// clay brush that digs. For a flatten brush it is positive, and says how far the tip
     /// lowers surface that is high above its plane.
     amount: f32,
-    /// The direction of the stroke, with a length of 1, or 0 if the brush doesn't move.
+    /// The direction in which the brush moves at this tip, with a length of 1, or zeros
+    /// if it doesn't move. Unlike `End.direction`, this isn't a mean over the end of the
+    /// stroke.
     direction: [3]f32 = @splat(0),
     /// True if the stroke comes here from the tip before on the same side. Both tips are
     /// then on the same face of a thin solid.
@@ -137,10 +139,10 @@ pub const Amount = struct {
     /// that `of_radius` would give less.
     least: f32 = 0,
 
-    /// Returns the sum of the amounts of all tips along `way` voxels of a stroke, times
-    /// the area under the curve. The caller divides by that area, as a place in the
-    /// middle of a stroke gets the amounts along one radius of the stroke, times the
-    /// area.
+    /// Returns the amount in voxels, times the length of `way` in radii. `way` itself is
+    /// in voxels. Divided by `Curve.area`, the result is the sum of the amounts of all
+    /// tips along `way`. The division is needed because the tips overlap: a place in the
+    /// middle of a stroke gets `Curve.area` times the amounts along one radius of it.
     fn over(self: Amount, way: f32, radius: f32) f32 {
         const far = self.of_radius * radius;
         return (if (@abs(far) > self.least) far else self.least) * way / radius;
@@ -346,11 +348,11 @@ pub fn partsOf(dabs: []const Dab, sides: usize, curve: Curve, strength: f32, out
     return .{ .dabs = dabs, .sides = sides, .curve = curve, .amount = .{ .of_radius = strength * RISE }, .most = furthestInRound(outside) / 2, .last = last };
 }
 
-/// Returns how much two sides go the same way, from 0 to 1. `a` and `b` are the `End.direction`
-/// of each side. If both have a length of 1, the result is the cosine of the angle
-/// between them, or 0 if that is negative. The shorter they are, the closer the result is
-/// to 1, as a short `way` says little about the direction. So both sides count as one for
-/// a tap, and for a pen that is held still or goes back and forth.
+/// Returns how much two sides go the same way, from 0 to 1. `a` and `b` are the
+/// `End.direction` of each side. If both have a length of 1, the result is the cosine of
+/// the angle between them, or 0 if that is negative. The shorter they are, the closer the
+/// result is to 1, as a short vector says little about where a side goes. So both sides
+/// count as one for a tap, and for a pen that is held still or goes back and forth.
 fn sameWay(a: [3]f32, b: [3]f32) f32 {
     const u = splat(1, a);
     const v = splat(1, b);
@@ -635,7 +637,7 @@ pub fn apply(comptime brush: type, area: *Area, jobs: Jobs, part: *const Part, f
     }
 }
 
-/// The voxels of an area, as `planesOf` and `melt.Side.of` read them.
+/// The voxels of an area, as `planesOf` and `melt.FacingDab.of` read them.
 pub const Surface = struct {
     area: *const Area,
     jobs: Jobs,

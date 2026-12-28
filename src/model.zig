@@ -289,8 +289,9 @@ pub const Model = struct {
     /// before the path.
     path: move.Path = .{},
     past: Area = .{},
-    /// Where the next dab of a clay or flatten stroke goes on, for each side of
-    /// the brush. Null for a side that the stroke isn't on.
+    /// The end of a clay or flatten stroke so far, for each side of the brush.
+    /// A dab that starts there continues the stroke. Null for a side that the
+    /// stroke isn't on.
     tip_ends: [2]?clay.End = @splat(null),
     /// Bytes that only the steps need, and how many they may.
     kept: usize = 0,
@@ -2538,7 +2539,8 @@ pub const Model = struct {
         }
     };
 
-    /// The leaves that `reblend` makes again, and the tree with the others.
+    /// The leaves that `reblend` works out again, and the tree that it
+    /// exchanges with that of the model to do so.
     const Subset = struct {
         /// The leaves of each region, by its first voxel.
         regions: std.AutoArrayHashMapUnmanaged([3]i32, LowerMask) = .empty,
@@ -2720,7 +2722,8 @@ pub const Model = struct {
                     var next: usize = 0;
                     for (self.leaves.items) |*leaf| {
                         if (leaf.result.is == .same) {
-                            // Its surface voxels still need the seam.
+                            // The leaf keeps its values, but it can get new surface
+                            // voxels. The seam says where those get their data from.
                             const cell = try model.cellAt(f, .init(model.grid()), try model.editRegion(origin), leaf.slot);
                             model.edit.leaves.items[cell.leaf().?].seam = leaf.result.new.seam;
                             continue;
@@ -4298,8 +4301,8 @@ const Slow = struct {
         return near;
     }
 
-    /// The voxels of the box, for `clay.planesOf` and `melt.FacingDab`. It takes the place
-    /// of `clay.Surface`.
+    /// The voxels of the box, for `clay.planesOf` and `melt.FacingDab`. This takes the
+    /// place of `clay.Surface`.
     const Surface = struct {
         slow: Slow,
         values: []const f32,
@@ -4449,8 +4452,10 @@ const Slow = struct {
         return pairs;
     }
 
-    /// The neighbor that new surface has its paint from: of those that have
-    /// some, the one most along the slope.
+    /// Returns the voxel that voxel `n` gets its data from when the surface moves to it,
+    /// by the same rule as `DataMask.nearestSource`. Of the neighbors with data, it is
+    /// the one closest to the line along the slope. If no neighbor has data, this looks
+    /// further, up to `FURTHEST_SOURCE`. Returns null if it finds nothing.
     fn nextTo(voxels: []const Voxel, n: usize, on: picovdb.Voxels) ?usize {
         var slope: [3]f32 = undefined;
         for (&slope, AWAY) |*to, away| to.* = voxels[n + away].value - voxels[n - away].value;

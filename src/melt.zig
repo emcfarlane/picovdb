@@ -36,16 +36,16 @@ const LEAST = 12;
 /// `smooth.passes` has to turn the values back into distances after the move, and those
 /// passes reach only a few voxels.
 const MOST = 0.5;
-/// The least dot product of a voxel's normal and `FacingDab.up` with which the voxel moves all
-/// of its way. With less it moves less, and with 0 it stays. Surface that faces to the
-/// side would only move sideways, along the surface under the brush.
+/// The least dot product of a voxel's normal and `FacingDab.up` with which the voxel
+/// moves all of its way. With less it moves less, and with 0 it stays. Surface that faces
+/// to the side would only move sideways, along the surface under the brush.
 const FACING = 0.5;
 /// The thickness, in voxels, at which melting stops making a solid thinner. flatten.zig
 /// uses it too.
 pub const THIN = 4;
 
-/// A dab, and the direction that the surface under it faces. `up` and `melting` are 0 if the
-/// brush doesn't melt there.
+/// A dab, and the direction that the surface under it faces. `up` and `melting` are 0 if
+/// the brush doesn't melt there.
 pub const FacingDab = struct {
     dab: Dab,
     /// The mean normal of the surface under the dab, with a length of 1.
@@ -54,8 +54,8 @@ pub const FacingDab = struct {
     /// is nearly 1 from a few times that radius on.
     melting: f32 = 0,
 
-    /// Finds the direction that the surface under a dab faces, and how much the brush melts.
-    /// `surface` is a `clay.Surface`, or has a `total` that does the same.
+    /// Finds the direction that the surface under a dab faces, and how much the brush
+    /// melts. `surface` is a `clay.Surface`, or has a `total` that does the same.
     pub fn of(dab: *const Dab, surface: anytype) FacingDab {
         if (dab.radius <= LEAST) return .{ .dab = dab.* };
         // Only the surface near both ends counts, as for a tip with half the radius.
@@ -93,7 +93,7 @@ pub const FacingDab = struct {
     }
 };
 
-/// PatchSums over voxels at the surface. The first number is the sum of their weights. The
+/// Sums over voxels at the surface. The first number is the sum of their weights. The
 /// others are sums of the foot (x, y, z), the normal (x, y, z), and the dot product of
 /// the two, each times the weight of its voxel. Divided by the first number, they are
 /// means. The mean foot is the mean place of a patch. `footOf` says what a foot is.
