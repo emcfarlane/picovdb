@@ -139,6 +139,8 @@ comptime {
     std.debug.assert(@sizeOf(Brush) == 12);
     std.debug.assert(@sizeOf(picovdb.model.Dab) == 28);
     std.debug.assert(@sizeOf(picovdb.ray.Hit) == 32);
+    std.debug.assert(@sizeOf(picovdb.model.SurfaceLeaf) == 32);
+    std.debug.assert(@sizeOf(picovdb.Heights.Info) == 32);
     std.debug.assert(@sizeOf(picovdb.Placement) == 32);
     std.debug.assert(@sizeOf(picovdb.Shape) == 56 + 2 * @sizeOf(usize));
     std.debug.assert(@sizeOf(MeshInfo) == 28);
@@ -371,13 +373,13 @@ fn encodeFile(jobs: picovdb.Jobs, file: *const picovdb.File, out: *Buffer) i32 {
     return 0;
 }
 
-fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadPoint, BadShape, BadPlacement, BadAmount, BadImage, BadOrder, BandTooWide, NoActiveVoxels, NonFiniteVertex, VertexOutOfRange, TriangleIndexOutOfRange, NoHeight, BadHeights, Stopped, InvalidFormat, UnsupportedPolygon, InvalidCharacter }) i32 {
+fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadPoint, BadLevel, BadPage, BadShape, BadPlacement, BadAmount, BadImage, BadOrder, BandTooWide, NoActiveVoxels, NonFiniteVertex, VertexOutOfRange, TriangleIndexOutOfRange, NoHeight, BadHeights, Stopped, InvalidFormat, UnsupportedPolygon, InvalidCharacter }) i32 {
     return switch (err) {
         error.OutOfMemory => ERROR_OOM,
         error.GridTooLarge, error.FileTooLarge => ERROR_TOO_MANY_VOXELS,
         error.NotPicoVDB, error.InvalidData => ERROR_BAD_FILE,
         error.UnsupportedVersion, error.UnsupportedGrid => ERROR_UNSUPPORTED,
-        error.BadDab, error.BadBrush, error.BadChannel, error.BadRay, error.BadPoint, error.BadShape, error.BadPlacement, error.BadAmount, error.BadImage, error.BadOrder, error.BandTooWide => ERROR_BAD_OPTIONS,
+        error.BadDab, error.BadBrush, error.BadChannel, error.BadRay, error.BadPoint, error.BadLevel, error.BadPage, error.BadShape, error.BadPlacement, error.BadAmount, error.BadImage, error.BadOrder, error.BandTooWide => ERROR_BAD_OPTIONS,
         error.NoActiveVoxels => ERROR_EMPTY_MESH,
         error.NonFiniteVertex => ERROR_NON_FINITE,
         error.VertexOutOfRange, error.TriangleIndexOutOfRange => ERROR_BAD_GEOMETRY,
@@ -385,6 +387,60 @@ fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, Inv
         error.Stopped => ERROR_STOPPED,
         error.InvalidFormat, error.UnsupportedPolygon, error.InvalidCharacter => ERROR_PARSE,
     };
+}
+
+/// Opens the heights of a file, to read.
+export fn picovdb_heights_open(bytes: [*]const u8, len: usize, out: *?*picovdb.Heights) i32 {
+    out.* = null;
+    const heights = gpa.create(picovdb.Heights) catch return ERROR_OOM;
+    heights.* = picovdb.Heights.open(gpa, bytes[0..len]) catch |err| {
+        gpa.destroy(heights);
+        return mapError(err);
+    };
+    out.* = heights;
+    return 0;
+}
+
+export fn picovdb_heights_free(heights: ?*picovdb.Heights) void {
+    const own = heights orelse return;
+    own.deinit(gpa);
+    gpa.destroy(own);
+}
+
+/// The records of the levels, the values with their tables, or the pages.
+export fn picovdb_heights_get_array(heights: *const picovdb.Heights, array: u32, len: *usize) ?[*]const u8 {
+    const file = &heights.file;
+    const bytes = switch (array) {
+        0 => std.mem.sliceAsBytes(file.grids.items),
+        1 => file.values.items,
+        2 => std.mem.sliceAsBytes(file.heights.items),
+        else => return null,
+    };
+    len.* = bytes.len;
+    return bytes.ptr;
+}
+
+export fn picovdb_heights_get_boxes(heights: *const picovdb.Heights, page: u32, out: *[256]picovdb.model.SurfaceLeaf) i32 {
+    return @intCast(heights.boxes(page, out) catch |err| return mapError(err));
+}
+
+/// Returns 1, or 0 outside of the ground.
+export fn picovdb_heights_at(heights: *const picovdb.Heights, x: f32, z: f32, out_height: *f32, out_slopes: *[2]f32) i32 {
+    const found = heights.at(x, z) catch |err| return mapError(err);
+    const point = found orelse return 0;
+    out_height.* = point.height;
+    out_slopes.* = point.slopes;
+    return 1;
+}
+
+export fn picovdb_heights_get_info(heights: *const picovdb.Heights, level: u32, out: *picovdb.Heights.Info) i32 {
+    out.* = heights.info(level) catch |err| return mapError(err);
+    return 0;
+}
+
+export fn picovdb_heights_get_rows(heights: *const picovdb.Heights, level: u32, out: [*]f32) i32 {
+    heights.rows(level, out) catch |err| return mapError(err);
+    return 0;
 }
 
 /// Opens a grid of a file by its name, or the first one for null.
@@ -899,6 +955,49 @@ test "heights" {
     // A grid of heights can't be edited.
     var model: ?*picovdb.Model = null;
     try std.testing.expectEqual(ERROR_UNSUPPORTED, picovdb_model_open(out.data.?, out.len, null, .keep, &model));
+
+    // It can be read.
+    var opened: ?*picovdb.Heights = null;
+    try std.testing.expectEqual(0, picovdb_heights_open(out.data.?, out.len, &opened));
+    defer picovdb_heights_free(opened);
+    const ground = opened.?;
+    for ([_][]const u8{ std.mem.sliceAsBytes(file.grids.items), file.values.items, std.mem.sliceAsBytes(file.heights.items) }, 0..) |bytes, array| {
+        var len: usize = 0;
+        const own = picovdb_heights_get_array(ground, @intCast(array), &len).?;
+        try std.testing.expectEqualSlices(u8, bytes, own[0..len]);
+    }
+    var len: usize = 0;
+    try std.testing.expectEqual(null, picovdb_heights_get_array(ground, 3, &len));
+    var level: picovdb.Heights.Info = undefined;
+    try std.testing.expectEqual(0, picovdb_heights_get_info(ground, 1, &level));
+    try std.testing.expectEqual([2]u32{ 151, 151 }, [2]u32{ level.width, level.depth });
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_heights_get_info(ground, 3, &level));
+    const rows = try allocator.alloc(f32, 151 * 151);
+    defer allocator.free(rows);
+    try std.testing.expectEqual(0, picovdb_heights_get_rows(ground, 1, rows.ptr));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_heights_get_rows(ground, 3, rows.ptr));
+    var height: f32 = 0;
+    var slopes: [2]f32 = undefined;
+    try std.testing.expectEqual(1, picovdb_heights_at(ground, 20, 14, &height, &slopes));
+    try std.testing.expectEqual(rows[7 * 151 + 10], height);
+    try std.testing.expectApproxEqAbs(4 * heights[14 * width + 20], height, 1.0 / 256.0);
+    try std.testing.expectEqual(0, picovdb_heights_at(ground, -0.01, 14, &height, &slopes));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_heights_at(ground, 20, nan, &height, &slopes));
+    var boxes: [256]picovdb.model.SurfaceLeaf = undefined;
+    try std.testing.expectEqual(256, picovdb_heights_get_boxes(ground, 0, &boxes));
+    try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_heights_get_boxes(ground, 1 << 20, &boxes));
+
+    // Files of anything else, and broken ones, can't.
+    var stl_buf: [134]u8 = undefined;
+    writeTestStl(&stl_buf);
+    var mesh: Buffer = undefined;
+    try std.testing.expectEqual(0, picovdb_stl_to_grid(&stl_buf, stl_buf.len, &test_options, &mesh));
+    defer picovdb_buffer_free(&mesh);
+    var other: ?*picovdb.Heights = null;
+    try std.testing.expectEqual(ERROR_UNSUPPORTED, picovdb_heights_open(mesh.data.?, mesh.len, &other));
+    try std.testing.expectEqual(ERROR_BAD_FILE, picovdb_heights_open(out.data.?, out.len / 2, &other));
+    try std.testing.expectEqual(null, other);
+    picovdb_heights_free(null);
 }
 
 test "error codes" {

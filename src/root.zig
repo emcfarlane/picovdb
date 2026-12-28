@@ -55,6 +55,7 @@ pub const decode = file.decode;
 pub const stl = @import("stl.zig");
 pub const mesh_to_grid = @import("mesh_to_grid.zig");
 pub const heights = @import("heights.zig");
+pub const Heights = heights.Heights;
 
 test {
     @import("std").testing.refAllDecls(@This());

@@ -8,6 +8,7 @@ import { read, write, type Type } from './laze.ts';
 import { groundFile, hasWebGPU, mulberry32, readBackU32, requestDevice, traceGround, traceGroundPlainly, uploadFile, type Ground, type GroundHit, type Ray } from './gpu/test_util.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
 import { importHeights, type HeightsImportOptions } from './heights.ts';
+import { check, instantiate, stage } from './wasm.ts';
 import { PicoVDBSequence } from './sequence.ts';
 import { PicoVDBStream, frustumPlanes, type View } from './stream.ts';
 
@@ -524,4 +525,30 @@ test.skipIf(!gpu)('a stream has the picture of the whole file in a small budget,
   stream.destroy();
   await expect(PicoVDBStream.open(device, read, { budget: 40_000 })).rejects.toThrow('over the budget');
   device.destroy();
+});
+
+test.skipIf(!gpu)('the library says how high the ground is where a ray from above hits it', async () => {
+  const [width, depth] = [400, 300];
+  const { bytes } = await makeHills(width, depth, {}, 130 * width + 7); // the finest level lacks the tile from (0, 128) to (128, 256)
+  const file = await decodePicoVDB(bytes);
+  const places = Array.from({ length: 2000 }, (_, i) => [((i * 0.6180339887) % 1) * (width - 1), ((i * 0.7548776662) % 1) * (depth - 1)].map(Math.fround));
+  const device = await requestDevice();
+  const hits = await traceFile(device, file, places.map(([x, z]) => ({ origin: [x, 60, z], dir: [0, -1, 0], tmin: 0, tmax: 200 })));
+  device.destroy();
+
+  const ex = await instantiate();
+  const out = stage(ex, new Uint8Array(16));
+  check(ex, 'open', ex.picovdb_heights_open(stage(ex, bytes), bytes.length, out));
+  const heights = new DataView(ex.memory.buffer).getUint32(out, true);
+  const levels = new Set<number>();
+  hits.forEach(({ distance, grid, normal }, i) => {
+    expect(ex.picovdb_heights_at(heights, places[i][0], places[i][1], out, out + 4)).toBe(1);
+    const [height, ...slopes] = new Float32Array(ex.memory.buffer, out, 3);
+    expect(Math.abs(60 - distance - height)).toBeLessThan(0.001);
+    // At a side of a cell, rounding can put the ray in the next one.
+    if (places[i].every((v) => Math.abs(v - Math.round(v)) > 1e-3)) slopes.forEach((slope, a) => expect(Math.abs(slope + normal[a * 2])).toBeLessThan(0.001));
+    levels.add(grid);
+  });
+  expect([...levels].sort()).toEqual([0, 1]);
+  ex.picovdb_heights_free(heights);
 });

@@ -33,6 +33,9 @@ export interface Exports {
   picovdb_stl_info(stl: number, len: number, out: number): number;
   picovdb_stl_to_grid(stl: number, len: number, opts: number, out: number): number;
   picovdb_heights_to_grid(heights: number, width: number, depth: number, opts: number, out: number): number;
+  picovdb_heights_open(file: number, len: number, out: number): number;
+  picovdb_heights_free(heights: number): void;
+  picovdb_heights_at(heights: number, x: number, z: number, outHeight: number, outSlopes: number): number;
   picovdb_model_open(file: number, len: number, name: number, valueType: number, out: number): number;
   picovdb_model_create(halfWidth: number, valueType: number, out: number): number;
   picovdb_model_copy(model: number, out: number): number;

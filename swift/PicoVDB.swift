@@ -583,6 +583,96 @@ extension PicoVDB {
         }
     }
 
+    /// The heights of a file, to read. Positions and heights are in voxels of the
+    /// full resolution: x goes east, y up and z south. Threads can use them at the
+    /// same time.
+    public final class Heights: @unchecked Sendable {
+        /// The arrays that `wgsl/heights.wgsl` reads.
+        public enum Arrays: UInt32 {
+            /// The records of the levels, the full resolution first.
+            case grids
+            /// Words. The table of a level starts at the `upperStart` of its record.
+            case table
+            /// 131 × 131 `UInt16` for each page.
+            case pages
+        }
+
+        /// A level: how many columns it has, where its first one is, how far apart
+        /// they are, and the range of its heights.
+        public typealias Info = picovdb_heights_info
+
+        private let heights: OpaquePointer
+        /// Level 0 is the full resolution, and each one after it has half of that.
+        public let levelCount: Int
+        /// Tiles of 128 × 128 cells, in all levels.
+        public let pageCount: Int
+
+        /// Opens a file of heights. Others throw.
+        public init(opening file: Data) throws {
+            var out: OpaquePointer?
+            try file.withUnsafeBytes { raw in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                guard let base = bytes.baseAddress else { throw PicoVDBError(code: PICOVDB_ERROR_BAD_FILE) }
+                try check(picovdb_heights_open(base, bytes.count, &out))
+            }
+            heights = out!
+            levelCount = Self.bytes(of: .grids, in: heights).count / 64
+            pageCount = Self.bytes(of: .pages, in: heights).count / (131 * 131 * 2)
+        }
+
+        deinit {
+            picovdb_heights_free(heights)
+        }
+
+        /// Calls `body` with the bytes of an array, to copy them to the GPU.
+        public func withBytes<Result>(of array: Arrays, _ body: (UnsafeRawBufferPointer) throws -> Result) rethrows -> Result {
+            try withExtendedLifetime(self) { try body(Self.bytes(of: array, in: heights)) }
+        }
+
+        private static func bytes(of array: Arrays, in heights: OpaquePointer) -> UnsafeRawBufferPointer {
+            var count = 0
+            let bytes = picovdb_heights_get_array(heights, array.rawValue, &count)
+            return UnsafeRawBufferPointer(start: bytes, count: count)
+        }
+
+        /// The boxes of the blocks of 8 × 8 cells of a page, for ray tracing hardware.
+        /// The index of one is `page * 256 + z * 16 + x` of the block in its tile. A
+        /// box at a side of the ground goes down to the floor.
+        public func boxes(of page: Int) throws -> [SurfaceLeaf] {
+            try [SurfaceLeaf](unsafeUninitializedCapacity: 256) { boxes, count in
+                count = Int(try check(picovdb_heights_get_boxes(heights, UInt32(exactly: page) ?? .max, boxes.baseAddress!)))
+            }
+        }
+
+        /// The height at a point, and how much it grows there per voxel along x and z,
+        /// or nil outside of the ground. It is from the finest level that has a tile
+        /// there.
+        public func at(x: Float, z: Float) throws -> (height: Float, slopes: SIMD2<Float>)? {
+            var height: Float = 0
+            var slopes: (Float, Float) = (0, 0)
+            let found = try withUnsafeMutablePointer(to: &slopes) {
+                try $0.withMemoryRebound(to: Float.self, capacity: 2) { try check(picovdb_heights_at(heights, x, z, &height, $0)) }
+            }
+            return found == 0 ? nil : (height, SIMD2(slopes.0, slopes.1))
+        }
+
+        public func info(level: Int) throws -> Info {
+            var info = Info()
+            try check(picovdb_heights_get_info(heights, UInt32(exactly: level) ?? .max, &info))
+            return info
+        }
+
+        /// The heights of all columns of a level, row by row, x first. Where the level
+        /// has no tile, they are from between the columns of the next one that has.
+        public func rows(level: Int) throws -> [Float] {
+            let info = try info(level: level)
+            return try [Float](unsafeUninitializedCapacity: Int(info.width) * Int(info.depth)) { rows, count in
+                try check(picovdb_heights_get_rows(heights, UInt32(level), rows.baseAddress!))
+                count = rows.count
+            }
+        }
+    }
+
     /// Saves models again and again, while they are edited. Call `copy` where they
     /// are edited, which takes about 10 ms, and then `write` on any thread. It
     /// keeps its last file, and only compresses what changed since.

@@ -858,6 +858,32 @@ PicoVDBHit solve(PicoVDBRay ray, Nearest nearest, constant Arrays& a) {
 
 Give both the same ray, in voxels of the model. The direction can have any length.
 
+### Use heights in a native app
+
+`picovdb_heights_open` opens a file of [heights](#draw-heights) to read. In Swift:
+
+```swift
+let ground = try PicoVDB.Heights(opening: Data(contentsOf: url))
+let point = try ground.at(x: 310.5, z: 96) // the height and the slopes, or nil outside of the ground
+let rows = try ground.rows(level: 2) // every fourth column along x and z
+```
+
+- **Hardware ray tracing.** Build an acceleration structure from the boxes of all pages of level 0,
+  which `picovdb_heights_get_boxes` lists. On an M2 it takes about 2 bytes for each cell. Where level 0
+  has no tile, take the boxes of the next level. In the intersection shader, step from cell to cell
+  and call `picovdbHeightCell` of [`wgsl/heights.wgsl`](wgsl/heights.wgsl). End only at the sides of
+  the box along x and z: flat ground has a box without any height, and rounding can put the hit just
+  after its end. For the light, fill a `PicoVDBHit` as the end of `picovdbTraceHeights` does, and call
+  `picovdbHeightNormal`. Rays from below the ground pass through its bottom.
+- **Ground and models in one picture, without that hardware.** Trace the ground first, and give its
+  distance to `picovdbTrace` as the `tmax` of the ray.
+- **Physics.** `picovdb_heights_get_info` has the size and the range of a level, and
+  `picovdb_heights_get_rows` its heights. Box3D takes y up, and height fields next to each other need
+  the same lowest and highest height. MuJoCo takes z up, heights from 0 to 1, and a base that is more
+  than 0 deep.
+- **Paint.** Files of heights have no colors. In an array of your own, column (x, z) of a tile can be
+  item `page * 16384 + z * 128 + x`.
+
 ## Development
 
 The TypeScript library and the viewer use [Bun](https://bun.sh).

@@ -41,6 +41,26 @@ expectError(-10, "a model of heights") { _ = try PicoVDB.Model(opening: ground, 
 slope[302] = .nan
 expect(try PicoVDB.heightsToGrid(slope, width: 301, depth: 201, voxelsPerUnit: 2).stats.activeVoxels == 300 * 200 - 128 * 128, "a tile is only in coarser levels")
 
+
+// The same slope to read. Its tile in the corner is only in the second level.
+let table = try PicoVDB.Heights(opening: PicoVDB.heightsToGrid(slope, width: 301, depth: 201, voxelsPerUnit: 2).pvdb)
+expect(table.levelCount == 3 && table.pageCount == 5 + 2 + 1, "levels and pages: \(table.levelCount), \(table.pageCount)")
+let place = try table.at(x: 10.5, z: 200)
+expect(place! == (5.25, SIMD2(0.5, 0)), "the slope: \(place!)")
+expect(try table.at(x: 300.5, z: 0) == nil, "outside of the ground")
+expectError(-5, "a point that isn't a number") { _ = try table.at(x: .nan, z: 0) }
+let second = try table.info(level: 1)
+expect(second.width == 151 && second.depth == 101 && second.spacing == 2 && second.highest == 150, "the second level: \(second)")
+let rows = try table.rows(level: 1)
+expect(rows.count == 151 * 101 && rows[151 * 7 + 20] == 20, "its heights")
+expectError(-5, "a level too far") { _ = try table.rows(level: 3) }
+let boxes = try (0..<5).flatMap { try table.boxes(of: $0) }
+expect(boxes.reduce(0) { $0 + ($1.max.0 - $1.min.0) * ($1.max.2 - $1.min.2) } == 300 * 200 - 128 * 128, "the boxes of the full resolution cover its tiles")
+for page in [-1, 8] { expectError(-5, "page \(page)") { _ = try table.boxes(of: page) } }
+expect(table.withBytes(of: .pages) { $0.count } == 8 * 131 * 131 * 2, "the pages")
+expectError(-10, "the heights of a mesh") { _ = try PicoVDB.Heights(opening: mesh) }
+expectError(-8, "the heights of nothing") { _ = try PicoVDB.Heights(opening: Data()) }
+
 let body = try PicoVDB.Model(opening: mesh, valueType: .u16)
 expect(body.bytes(of: PicoVDB.Arrays.grids)!.load(fromByteOffset: 12, as: UInt32.self) == 1, "it is u16 now")
 let hit = try body.trace(origin: [20, 20, -50], direction: [0, 0, 2])

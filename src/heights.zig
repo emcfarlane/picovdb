@@ -1,4 +1,5 @@
-//! Makes a grid of heights, with all of its levels, from rectangles of heights.
+//! Makes a grid of heights, with all of its levels, from rectangles of heights,
+//! and reads one for programs that need more than its picture.
 //!
 //! Column i of a level is column 2i of the finer one. No level is made from
 //! another one: each column asks the rectangles itself, the finest first. So
@@ -9,6 +10,7 @@ const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const picovdb = @import("picovdb.zig");
 const files = @import("file.zig");
+const SurfaceLeaf = @import("model.zig").SurfaceLeaf;
 const jobs_file = @import("jobs.zig");
 const Jobs = jobs_file.Jobs;
 const Tile = picovdb.Tile;
@@ -320,6 +322,177 @@ pub fn countCells(file: *const picovdb.File) u64 {
     return count;
 }
 
+/// The heights of a file, to read. Positions and heights are in voxels of the full
+/// resolution. Threads can use it at the same time.
+pub const Heights = struct {
+    file: picovdb.File,
+    /// Where each page is.
+    places: []const Place,
+
+    const Place = struct { level: u32, tile: u32 };
+
+    /// A level, and the range of its heights.
+    pub const Info = extern struct { width: u32, depth: u32, first: [2]i32, spacing: f32, lowest: f32, highest: f32, floor: f32 };
+
+    /// The ground at a point: its height, and how much it grows there per voxel
+    /// along x and z.
+    pub const Point = struct { height: f32, slopes: [2]f32 };
+
+    /// Reads a file, which has to be one of heights.
+    pub fn open(gpa: Allocator, bytes: []const u8) files.DecodeError!Heights {
+        var file = try files.decode(gpa, bytes);
+        errdefer file.deinit(gpa);
+        const grids = file.grids.items;
+        if (grids.len == 0 or grids[0].kind != @backingInt(picovdb.Kind.height)) return error.UnsupportedGrid;
+        const places = try gpa.alloc(Place, file.heights.items.len / picovdb.PAGE);
+        for (grids, 0..) |*grid, level| for (file.tableOf(grid), 0..) |*tile, i| {
+            if (tile.page != picovdb.NONE) places[tile.page] = .{ .level = @intCast(level), .tile = @intCast(i) };
+        };
+        return .{ .file = file, .places = places };
+    }
+
+    pub fn deinit(self: *Heights, gpa: Allocator) void {
+        gpa.free(self.places);
+        self.file.deinit(gpa);
+    }
+
+    /// The ground at a point, from the finest level that has it, or null outside.
+    pub fn at(self: *const Heights, x: f32, z: f32) error{BadPoint}!?Point {
+        if (!std.math.isFinite(x) or !std.math.isFinite(z)) return error.BadPoint;
+        const grid = &self.file.grids.items[0];
+        for ([2]f64{ x, z }, [2]i32{ grid.bounds_min[0], grid.bounds_min[2] }, [2]i32{ grid.bounds_max[0], grid.bounds_max[2] }) |v, min, max| {
+            if (v < @as(f64, @floatFromInt(min)) or v > @as(f64, @floatFromInt(max)) + 1) return null;
+        }
+        return self.look(0, .{ x, z });
+    }
+
+    /// The ground at a point of a level, which counts in columns of that level.
+    fn look(self: *const Heights, first: usize, point: [2]f64) Point {
+        var at_level = point;
+        for (self.file.grids.items[first..], first..) |*grid, level| {
+            const tiles = Tiles.of(grid.bounds_min, grid.bounds_max).?;
+            // The last column has no cell of its own.
+            const cell = [2]i32{
+                @min(@as(i32, @intFromFloat(@floor(at_level[0]))), grid.bounds_max[0]),
+                @min(@as(i32, @intFromFloat(@floor(at_level[1]))), grid.bounds_max[2]),
+            };
+            const tile = &self.file.tableOf(grid)[tiles.find(cell[0], cell[1]).?];
+            if (tile.page == picovdb.NONE) {
+                for (&at_level) |*v| v.* /= 2;
+                continue;
+            }
+            const corner = (@as(usize, @intCast(cell[1] & 127)) + 1) * picovdb.PAGE_COLUMNS + @as(usize, @intCast(cell[0] & 127)) + 1;
+            const page = self.file.pageOf(tile.page);
+            var h: [4]f64 = undefined;
+            for (&h, [4]usize{ 0, 1, picovdb.PAGE_COLUMNS, picovdb.PAGE_COLUMNS + 1 }) |*height, next| height.* = @floatFromInt(page[corner + next]);
+            const u = at_level[0] - @as(f64, @floatFromInt(cell[0]));
+            const v = at_level[1] - @as(f64, @floatFromInt(cell[1]));
+            const twist = h[3] - h[2] - h[1] + h[0];
+            const per_voxel = grid.value_scale / @as(f64, @floatFromInt(@as(u32, 1) << @intCast(level)));
+            return .{
+                .height = heightOf(grid, h[0] + u * (h[1] - h[0]) + v * (h[2] - h[0]) + u * v * twist),
+                .slopes = .{ @floatCast((h[1] - h[0] + v * twist) * per_voxel), @floatCast((h[2] - h[0] + u * twist) * per_voxel) },
+            };
+        }
+        unreachable; // the coarsest level has all tiles
+    }
+
+    /// What a stored height stands for, which can be between two of them.
+    fn heightOf(grid: *const picovdb.Grid, stored: f64) f32 {
+        return @floatCast(grid.value_min + stored * grid.value_scale);
+    }
+
+    pub fn info(self: *const Heights, level: u32) error{BadLevel}!Info {
+        const grids = self.file.grids.items;
+        if (level >= grids.len) return error.BadLevel;
+        const grid = &grids[level];
+        // Where the level has no tile, its heights are those of the next one that has.
+        var lowest: u16 = LARGEST;
+        var highest: u16 = 0;
+        for (grids[level..]) |*coarser| for (self.file.tableOf(coarser)) |*tile| if (tile.page != picovdb.NONE) {
+            lowest = @min(lowest, tile.lowest);
+            highest = @max(highest, tile.highest);
+        };
+        return .{
+            .width = @intCast(grid.bounds_max[0] - grid.bounds_min[0] + 2),
+            .depth = @intCast(grid.bounds_max[2] - grid.bounds_min[2] + 2),
+            .first = .{ grid.bounds_min[0], grid.bounds_min[2] },
+            .spacing = @floatFromInt(@as(u32, 1) << @intCast(level)),
+            .lowest = heightOf(grid, @floatFromInt(lowest)),
+            .highest = heightOf(grid, @floatFromInt(highest)),
+            .floor = @floatFromInt(grid.bounds_min[1]),
+        };
+    }
+
+    /// Fills the heights of all columns of a level, row by row, x first. Where it has
+    /// no tile, they are from between the columns of the next level that has.
+    pub fn rows(self: *const Heights, level: u32, out: [*]f32) error{BadLevel}!void {
+        const width = (try self.info(level)).width;
+        const grid = &self.file.grids.items[level];
+        const tiles = Tiles.of(grid.bounds_min, grid.bounds_max).?;
+        for (self.file.tableOf(grid), 0..) |*tile, i| {
+            // The columns of the tile in the bounds. The last tiles also have the last columns.
+            var first = tiles.cellOf(i);
+            var end = first;
+            const start = first;
+            for (&first, &end, [2]i32{ grid.bounds_min[0], grid.bounds_min[2] }, [2]i32{ grid.bounds_max[0], grid.bounds_max[2] }) |*from, *to, min, max| {
+                to.* = if (from.* + 127 >= max) max + 2 else from.* + 128;
+                from.* = @max(from.*, min);
+            }
+            var z = first[1];
+            while (z < end[1]) : (z += 1) {
+                const row = out[@as(usize, @intCast(z - grid.bounds_min[2])) * width + @as(usize, @intCast(first[0] - grid.bounds_min[0])) ..][0..@intCast(end[0] - first[0])];
+                if (tile.page != picovdb.NONE) {
+                    const stored = self.file.pageOf(tile.page)[@as(usize, @intCast(z - start[1] + 1)) * picovdb.PAGE_COLUMNS + @as(usize, @intCast(first[0] - start[0] + 1)) ..];
+                    for (row, stored[0..row.len]) |*height, one| height.* = heightOf(grid, @floatFromInt(one));
+                } else for (row, 0..) |*height, n| {
+                    const x = @as(f64, @floatFromInt(first[0])) + @as(f64, @floatFromInt(n));
+                    height.* = self.look(level + 1, .{ x / 2, @as(f64, @floatFromInt(z)) / 2 }).height;
+                }
+            }
+        }
+    }
+
+    /// The boxes of the blocks of 8 x 8 cells of a page, without those outside of the
+    /// ground. The index is page * 256 + z * 16 + x of the block. A box at a side of the
+    /// ground goes down to the floor, for the rays that come in there.
+    pub fn boxes(self: *const Heights, page: u32, out: *[256]SurfaceLeaf) error{BadPage}!usize {
+        if (page >= self.places.len) return error.BadPage;
+        const place = self.places[page];
+        const ground = &self.file.grids.items[0];
+        const grid = &self.file.grids.items[place.level];
+        const cell = Tiles.of(grid.bounds_min, grid.bounds_max).?.cellOf(place.tile);
+        const stored = self.file.pageOf(page);
+        var count: usize = 0;
+        for (0..256) |i| {
+            const block = [2]usize{ i % 16, i / 16 };
+            var low: [2]i64 = undefined;
+            var high: [2]i64 = undefined;
+            var is_side = false;
+            for (&low, &high, cell, block, [2]i64{ ground.bounds_min[0], ground.bounds_min[2] }, [2]i64{ ground.bounds_max[0], ground.bounds_max[2] }) |*from, *to, first, b, min, max| {
+                const start = first + @as(i64, @intCast(b * 8));
+                from.* = @max(start << @intCast(place.level), min);
+                to.* = @min((start + 8) << @intCast(place.level), max + 1);
+                is_side = is_side or from.* == min or to.* == max + 1;
+            }
+            if (low[0] >= high[0] or low[1] >= high[1]) continue;
+            var lowest: u16 = LARGEST;
+            var highest: u16 = 0;
+            for (0..9) |row| for (stored[(block[1] * 8 + row + 1) * picovdb.PAGE_COLUMNS + block[0] * 8 + 1 ..][0..9]) |height| {
+                lowest = @min(lowest, height);
+                highest = @max(highest, height);
+            };
+            out[count] = .{
+                .min = .{ @floatFromInt(low[0]), if (is_side) @floatFromInt(ground.bounds_min[1]) else heightOf(grid, @floatFromInt(lowest)), @floatFromInt(low[1]) },
+                .max = .{ @floatFromInt(high[0]), heightOf(grid, @floatFromInt(highest)), @floatFromInt(high[1]) },
+                .index = page * 256 + @as(u32, @intCast(i)),
+            };
+            count += 1;
+        }
+        return count;
+    }
+};
+
 /// Hills with some noise, up to 21 voxels up and down. The same place has the same
 /// height in any rectangle.
 fn hillAt(x: i64, z: i64) f32 {
@@ -522,6 +695,132 @@ test "a column without a height makes its tile coarser, or is an error" {
 /// A single cell with two heights.
 fn cellOf(file: *picovdb.File, low: f32, high: f32, options: Options) Error!void {
     return heightsToGrid(testing.allocator, .{}, file, "cell", &.{.{ .heights = &.{ low, low, low, high }, .width = 2, .depth = 2 }}, options, null);
+}
+
+test "heights at points, in rows and in boxes are those of the ground" {
+    const gpa = testing.allocator;
+    const Hole = struct {
+        fn at(x: i64, z: i64) bool {
+            return x == 131 and z == 7; // the level after the first doesn't have this column
+        }
+    };
+    const source = try hills(gpa, -31, 5, 400, 170, 0, Hole.at);
+    defer gpa.free(source.heights);
+    var made: picovdb.File = .{};
+    defer made.deinit(gpa);
+    try heightsToGrid(gpa, .{}, &made, "ground", &.{source}, .{ .voxel_size = 1, .floor = -30 }, null);
+    const bytes = try files.encode(gpa, .{}, &made, .none);
+    defer gpa.free(bytes);
+    var ground: Heights = try .open(gpa, bytes);
+    defer ground.deinit(gpa);
+    const grids = ground.file.grids.items;
+    try testing.expectEqual(3, grids.len);
+    const first = &grids[0];
+    const step = first.value_scale;
+
+    const own = try gpa.alloc(f32, 400 * 170);
+    defer gpa.free(own);
+    for (0..grids.len) |i| {
+        const level: u5 = @intCast(i);
+        const info = try ground.info(level);
+        const rows = own[0 .. info.width * info.depth];
+        try ground.rows(level, rows.ptr);
+        try testing.expectEqual(@as(f32, @floatFromInt(@as(u32, 1) << level)), info.spacing);
+        try testing.expectEqual(-30, info.floor);
+        var range = [2]f32{ std.math.inf(f32), -std.math.inf(f32) };
+        for (rows, 0..) |height, n| {
+            range = .{ @min(range[0], height), @max(range[1], height) };
+            const x = (info.first[0] + @as(i32, @intCast(n % info.width))) << level;
+            const z = (info.first[1] + @as(i32, @intCast(n / info.width))) << level;
+            const found = try ground.at(@floatFromInt(x), @floatFromInt(z)) orelse {
+                // Only the outer columns of a level can be outside of the ground.
+                try testing.expect(level > 0 and (x < -31 or z < 5 or x > 368 or z > 174));
+                continue;
+            };
+            try testing.expectEqual(height, found.height);
+            const is_between = level == 0 and x >= 128 and x < 256 and z < 128 and (x | z) & 1 != 0; // in the tile that isn't there
+            if (!is_between) try testing.expectApproxEqAbs(hillAt(x, z), height, step / 2);
+        }
+        // The range is that of the rows, or of the tiles that they are from.
+        try testing.expect(info.lowest <= range[0] and range[1] <= info.highest);
+        try testing.expect(range[0] - info.lowest < 1.5 and info.highest - range[1] < 1.5);
+    }
+
+    // Between columns it is the patch over the four around the point.
+    var prng: std.Random.DefaultPrng = .init(5);
+    const random = prng.random();
+    for (0..2000) |_| {
+        const x = random.float(f32) * 398.9 - 31;
+        const z = random.float(f32) * 168.9 + 5;
+        const by: u5 = if (x >= 128 and x < 256 and z < 128) 1 else 0;
+        const scale: f64 = @floatFromInt(@as(u32, 1) << by);
+        const cell = [2]i64{ @intFromFloat(@floor(x / scale)), @intFromFloat(@floor(z / scale)) };
+        const u = x / scale - @as(f64, @floatFromInt(cell[0]));
+        const v = z / scale - @as(f64, @floatFromInt(cell[1]));
+        var h: [4]f64 = undefined;
+        for (&h, 0..) |*height, i| height.* = hillAt((cell[0] + @as(i64, @intCast(i & 1))) << by, (cell[1] + @as(i64, @intCast(i >> 1))) << by);
+        const found = (try ground.at(x, z)).?;
+        try testing.expectApproxEqAbs((h[0] * (1 - u) + h[1] * u) * (1 - v) + (h[2] * (1 - u) + h[3] * u) * v, found.height, step / 2 + 1e-5);
+        try testing.expectApproxEqAbs(((h[1] - h[0]) * (1 - v) + (h[3] - h[2]) * v) / scale, found.slopes[0], step + 1e-5);
+        try testing.expectApproxEqAbs(((h[2] - h[0]) * (1 - u) + (h[3] - h[1]) * u) / scale, found.slopes[1], step + 1e-5);
+    }
+    try testing.expect(try ground.at(-31, 5) != null and try ground.at(368, 174) != null);
+    for ([_][2]f32{ .{ -31.01, 9 }, .{ 368.01, 9 }, .{ 9, 4.99 }, .{ 9, 174.01 }, .{ 1e30, 9 } }) |out| try testing.expectEqual(null, try ground.at(out[0], out[1]));
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32) }) |bad| {
+        try testing.expectError(error.BadPoint, ground.at(bad, 9));
+        try testing.expectError(error.BadPoint, ground.at(9, bad));
+    }
+
+    // The boxes of a page fit around its columns.
+    var areas: [3]f64 = @splat(0);
+    for (ground.places, 0..) |place, page| {
+        const level: u5 = @intCast(place.level);
+        var boxes: [256]SurfaceLeaf = undefined;
+        for (boxes[0..try ground.boxes(@intCast(page), &boxes)]) |box| {
+            areas[level] += (box.max[0] - box.min[0]) * (box.max[2] - box.min[2]);
+            const tile = Tiles.of(grids[level].bounds_min, grids[level].bounds_max).?.cellOf(place.tile);
+            try testing.expectEqual(page, box.index >> 8);
+            var range = [2]f32{ std.math.inf(f32), -std.math.inf(f32) };
+            for (0..81) |i| {
+                const x = (tile[0] + @as(i32, @intCast((box.index & 15) * 8 + i % 9))) << level;
+                const z = (tile[1] + @as(i32, @intCast((box.index >> 4 & 15) * 8 + i / 9))) << level;
+                const height = hillAt(std.math.clamp(x, -31, 368), std.math.clamp(z, 5, 174));
+                range = .{ @min(range[0], height), @max(range[1], height) };
+            }
+            const is_side = box.min[0] == -31 or box.min[2] == 5 or box.max[0] == 368 or box.max[2] == 174;
+            try testing.expect(box.min[0] >= -31 and box.min[2] >= 5 and box.max[0] <= 368 and box.max[2] <= 174);
+            try testing.expect(box.max[0] > box.min[0] and box.max[2] > box.min[2]);
+            try testing.expectApproxEqAbs(if (is_side) -30 else range[0], box.min[1], step / 2);
+            try testing.expectApproxEqAbs(range[1], box.max[1], step / 2);
+        }
+    }
+    // They cover all tiles once.
+    try testing.expectEqual([3]f64{ 399 * 169 - 128 * 123, 399 * 169, 399 * 169 }, areas);
+
+    var boxes: [256]SurfaceLeaf = undefined;
+    try testing.expectError(error.BadPage, ground.boxes(@intCast(ground.places.len), &boxes));
+    try testing.expectError(error.BadLevel, ground.info(3));
+    try testing.expectError(error.BadLevel, ground.rows(3, own.ptr));
+}
+
+test "the range of a level counts what it has from the next one" {
+    const gpa = testing.allocator;
+    const heights = try gpa.alloc(f32, 300 * 200);
+    defer gpa.free(heights);
+    @memset(heights, 0);
+    heights[7 * 300 + 131] = std.math.nan(f32); // so the first level doesn't have this tile
+    heights[40 * 300 + 200] = 9;
+    var made: picovdb.File = .{};
+    defer made.deinit(gpa);
+    try heightsToGrid(gpa, .{}, &made, "ground", &.{.{ .heights = heights, .width = 300, .depth = 200 }}, .{ .voxel_size = 1 }, null);
+    const bytes = try files.encode(gpa, .{}, &made, .none);
+    defer gpa.free(bytes);
+    var ground: Heights = try .open(gpa, bytes);
+    defer ground.deinit(gpa);
+    for (0..3) |level| {
+        const info = try ground.info(@intCast(level));
+        try testing.expectEqual([3]f32{ 0, 9, -1 }, .{ info.lowest, info.highest, info.floor });
+    }
 }
 
 test "the step is the finest that fits" {

@@ -524,6 +524,58 @@ uint32_t picovdb_surface_leaves(const picovdb_model *model,
                                 const int32_t region[3],
                                 picovdb_surface_leaf out[4096]);
 
+/* The heights of a file, to read. Positions and heights are in voxels of the full
+ * resolution: x goes east, y up and z south. Threads can use them at the same time. */
+typedef struct picovdb_heights picovdb_heights;
+
+/* Opens a file of heights. Others fail with PICOVDB_ERROR_UNSUPPORTED. The file's
+ * bytes can go once this returns. */
+int32_t picovdb_heights_open(const uint8_t *file, size_t len, picovdb_heights **out);
+void picovdb_heights_free(picovdb_heights *heights);
+
+/* What wgsl/heights.wgsl reads. It says how the table and the pages are laid out. */
+typedef enum {
+    PICOVDB_HEIGHTS_GRIDS = 0, /* the records of its levels, the full resolution first */
+    PICOVDB_HEIGHTS_TABLE = 1, /* words. The table of a level starts at the upperStart of its record */
+    PICOVDB_HEIGHTS_PAGES = 2  /* 131 x 131 uint16_t for each page */
+} picovdb_heights_array;
+
+/* Returns NULL if there is no such array. It stays where it is until the heights are freed. */
+const void *picovdb_heights_get_array(const picovdb_heights *heights, uint32_t array,
+                                      size_t *out_len);
+
+/* The boxes of the blocks of 8 x 8 cells of a page, for ray tracing hardware, with
+ * the layout of picovdb_surface_leaves. index is page * 256 + z * 16 + x of the block
+ * in its tile. Blocks outside of the ground are left out. A box at a side of the
+ * ground goes down to the floor, and others only to the lowest height in them. Flat
+ * ground has boxes without any height. Returns how many there are, or an error. */
+int32_t picovdb_heights_get_boxes(const picovdb_heights *heights, uint32_t page,
+                                  picovdb_surface_leaf out[256]);
+
+/* The height at a point, and how much it grows there per voxel along x and z. It is
+ * from the finest level that has a tile there. Returns 1, or 0 outside of the ground,
+ * or an error. */
+int32_t picovdb_heights_at(const picovdb_heights *heights, float x, float z,
+                           float *out_height, float out_slopes[2]);
+
+typedef struct {
+    uint32_t width;   /* columns along x */
+    uint32_t depth;   /* columns along z */
+    int32_t first[2]; /* its first column along x and z, counted in columns of this level */
+    float spacing;    /* voxels from one column to the next */
+    float lowest;     /* of the heights that picovdb_heights_get_rows gives */
+    float highest;
+    float floor;      /* the bottom of the ground */
+} picovdb_heights_info;
+
+/* Level 0 is the full resolution, and each one after it has half of that. */
+int32_t picovdb_heights_get_info(const picovdb_heights *heights, uint32_t level,
+                                 picovdb_heights_info *out);
+
+/* Fills width * depth heights of a level, row by row, x first. Where the level has no
+ * tile, they are from between the columns of the next one that has. */
+int32_t picovdb_heights_get_rows(const picovdb_heights *heights, uint32_t level, float *out);
+
 /* Static string, never freed. */
 const char *picovdb_error_string(int32_t code);
 
