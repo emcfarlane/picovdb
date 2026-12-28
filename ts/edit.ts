@@ -380,8 +380,8 @@ export class Model {
    * That step has to be a `union`, `subtract` or `intersect` with another model
    * that can be undone, or this throws. The call ends the stroke.
    */
-  copyBefore(): Model {
-    return new Model(this.ex, (out) => check(this.ex, 'copy', this.ex.picovdb_model_copy_before(this.ptr, out)));
+  copyBeforeCombine(): Model {
+    return new Model(this.ex, (out) => check(this.ex, 'copy', this.ex.picovdb_model_copy_before_combine(this.ptr, out)));
   }
 
   /**
@@ -460,9 +460,9 @@ export class Model {
    * Returns false if the step would change nothing with this blend. Then the
    * step keeps the blend it had.
    */
-  blendAgain(other: Model, blend: number): boolean {
+  reblend(other: Model, blend: number): boolean {
     if (other.ex !== this.ex) throw new Error('a model of another editor');
-    return check(this.ex, 'blend', this.ex.picovdb_blend_again(this.ptr, other.ptr, blend)) === 1;
+    return check(this.ex, 'blend', this.ex.picovdb_reblend(this.ptr, other.ptr, blend)) === 1;
   }
 
   private combine(what: (typeof OPS)[number], other: Model | Shape, { scale = 1, rotation = [0, 0, 0, 1], move = [0, 0, 0], color, blend = 0 }: Placement & { color?: Color } & Blend = {}): this {

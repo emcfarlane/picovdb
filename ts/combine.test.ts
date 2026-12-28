@@ -112,13 +112,13 @@ test.skipIf(!wasm)('a blend makes the seam round, and leaves the rest as it is',
     using none = base.copy()[what](ball, { blend: 0 });
     expect(editor.save({ none })).toEqual(editor.save({ none: plain }));
     for (const next of [2, 0, blend]) {
-      expect(same.blendAgain(other, next)).toBe(true);
+      expect(same.reblend(other, next)).toBe(true);
       using fresh = base.copy()[what](other, { blend: next });
       expect(editor.save({ same })).toEqual(editor.save({ same: fresh }));
     }
-    using old = same.copyBefore();
+    using old = same.copyBeforeCombine();
     expect(editor.save({ old })).toEqual(editor.save({ old: base }));
-    expect(() => round.blendAgain(other, 3)).toThrow();
+    expect(() => round.reblend(other, 3)).toThrow();
   }
   for (const bad of [-1, NaN, Infinity, 65]) expect(() => base.union(other, { blend: bad })).toThrow();
 });

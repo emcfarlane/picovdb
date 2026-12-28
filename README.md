@@ -471,7 +471,7 @@ model.undo(); // takes back the last call. The model is solid again
 // A knob with a round seam. Its radius is 8 voxels where the surfaces meet at a right angle.
 using knob = editor.create().union(sphere([0, 70, 0], 15));
 model.union(knob, { blend: 8 });
-model.blendAgain(knob, 4); // gives the last union another blend. It stays one step to undo
+model.reblend(knob, 4); // gives the last union another blend. It stays one step to undo
 
 const file = editor.save({ model, bolt }); // one file with two grids and their coarser levels
 ```

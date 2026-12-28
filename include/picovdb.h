@@ -137,7 +137,7 @@ int32_t picovdb_model_copy(const picovdb_model *model, picovdb_model **out);
 /* A copy of the model as it was before its last step, with nothing to undo. That
  * step has to be a picovdb_combine that can be undone, or this returns
  * PICOVDB_ERROR_BAD_OPTIONS. The call ends the stroke. */
-int32_t picovdb_model_copy_before(picovdb_model *model, picovdb_model **out);
+int32_t picovdb_model_copy_before_combine(picovdb_model *model, picovdb_model **out);
 
 void picovdb_model_free(picovdb_model *model);
 
@@ -310,7 +310,7 @@ int32_t picovdb_combine(picovdb_model *model, const picovdb_model *other,
  *
  * Returns 1, or 0 if the step would change nothing with this blend, or an error. On
  * 0, the step keeps the blend it had. */
-int32_t picovdb_blend_again(picovdb_model *model, const picovdb_model *other, float blend);
+int32_t picovdb_reblend(picovdb_model *model, const picovdb_model *other, float blend);
 
 typedef struct picovdb_shape picovdb_shape;
 
@@ -344,7 +344,7 @@ picovdb_shape picovdb_cylinder(const float from[3], const float to[3], float rad
 
 /* Joins a model with a shape. The surface that it makes gets this color, with how
  * much the paint covers at the end. The blend is as for picovdb_combine, but
- * picovdb_blend_again can't change it. */
+ * picovdb_reblend can't change it. */
 int32_t picovdb_combine_shape(picovdb_model *model, const picovdb_shape *shape,
                               const uint8_t color[4], uint32_t op, float blend);
 

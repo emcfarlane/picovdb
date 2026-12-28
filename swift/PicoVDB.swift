@@ -391,9 +391,9 @@ extension PicoVDB {
         /// A copy of a model as it was before its last step, with nothing to
         /// undo. That step has to be a `combine` with another model that can be
         /// undone, or this throws. The call ends the stroke of `other`.
-        public init(before other: Model) throws {
+        public init(beforeCombineOf other: Model) throws {
             var out: OpaquePointer?
-            try check(picovdb_model_copy_before(other.model, &out))
+            try check(picovdb_model_copy_before_combine(other.model, &out))
             model = out!
         }
 
@@ -456,12 +456,12 @@ extension PicoVDB {
         ///
         /// Returns false if the step would change nothing with this blend. Then
         /// the step keeps the blend it had.
-        public func blendAgain(_ other: Model, blend: Float) throws -> Bool {
-            try withExtendedLifetime(other) { try check(picovdb_blend_again(model, other.model, blend)) == 1 }
+        public func reblend(_ other: Model, blend: Float) throws -> Bool {
+            try withExtendedLifetime(other) { try check(picovdb_reblend(model, other.model, blend)) == 1 }
         }
 
         /// Joins it with a shape. The surface that this makes gets the color.
-        /// The blend is as for another model, but `blendAgain` can't change it.
+        /// The blend is as for another model, but `reblend` can't change it.
         public func combine(_ op: Op, _ shape: Shape, color: SIMD4<UInt8> = .zero, blend: Float = 0) throws {
             var own = shape.shape
             try withExtendedLifetime(shape) { _ = try check(picovdb_combine_shape(model, &own, [color.x, color.y, color.z, color.w], op.rawValue, blend)) }

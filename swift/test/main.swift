@@ -151,11 +151,11 @@ try ball.combine(.union, .sphere(center: .zero, radius: 20))
 let place = PicoVDB.Placement(move: [40, 0, 0])
 let block = try PicoVDB.Model(copying: blended)
 try blended.combine(.union, ball, at: place, blend: 3)
-expect(try blended.blendAgain(ball, blend: 8), "the seam gets another blend")
+expect(try blended.reblend(ball, blend: 8), "the seam gets another blend")
 expect(blended.history.newest == 4, "it stays one step: \(blended.history)")
 try block.combine(.union, ball, at: place, blend: 8)
 expect(try PicoVDB.Model.save([("", blended)]) == PicoVDB.Model.save([("", block)]), "as if it had that at once")
-expect(try block.undo() && PicoVDB.Model.save([("", PicoVDB.Model(before: blended))]) == PicoVDB.Model.save([("", block)]), "a copy without the step")
+expect(try block.undo() && PicoVDB.Model.save([("", PicoVDB.Model(beforeCombineOf: blended))]) == PicoVDB.Model.save([("", block)]), "a copy without the step")
 
 while try body.makeRoom() {}
 follow()
@@ -191,6 +191,6 @@ expectError(-6, "an offset that is too large") { try peg.offset(1e9) }
 expectError(-5, "a bad placement") { try peg.combine(.union, pair, at: .init(scale: 0)) }
 expectError(-5, "a union without an end") { try peg.combine(.union, .custom(min: .init(repeating: -.infinity), max: .zero) { $0.x }) }
 expectError(-5, "a bad blend") { try peg.combine(.union, .sphere(center: .zero, radius: 5), blend: 65) }
-expectError(-5, "no step to blend again") { _ = try peg.blendAgain(ball, blend: 3) }
+expectError(-5, "no step to blend again") { _ = try peg.reblend(ball, blend: 3) }
 expectError(-5, "an image with too few pixels") { try peg.paint(.image(pixels: Data(count: 20), width: 2, height: 3, size: 9)) }
 print("The Swift wrapper works.")

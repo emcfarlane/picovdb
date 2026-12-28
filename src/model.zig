@@ -438,7 +438,7 @@ pub const Model = struct {
     ///
     /// Returns false if the step would change nothing with this blend. Then, and
     /// after an error, the model is as it was before the call.
-    pub fn blendAgain(self: *Model, other: *const Model, blend: f32) (CombineError || error{NotCombined})!bool {
+    pub fn reblend(self: *Model, other: *const Model, blend: f32) (CombineError || error{NotCombined})!bool {
         self.endStroke();
         if (!isBlend(blend)) return error.BadBlend;
         const last = try self.lastCombined();
@@ -472,7 +472,7 @@ pub const Model = struct {
 
     /// A copy of the model as it was before the last step, with nothing to undo.
     /// That step has to be a `combine`, or this returns error.NotCombined.
-    pub fn copyBefore(self: *Model) (Error || error{NotCombined})!Model {
+    pub fn copyBeforeCombine(self: *Model) (Error || error{NotCombined})!Model {
         self.endStroke();
         _ = try self.lastCombined();
         var tree = try self.treeBefore();
@@ -1216,7 +1216,7 @@ pub const Model = struct {
         changed: LowerMask = .empty,
         look: LowerMask = .empty,
         write: LowerMask = .empty,
-        /// Those that `blendAgain` takes back to what they were before the last
+        /// Those that `reblend` takes back to what they were before the last
         /// step.
         back: LowerMask = .empty,
         /// The node to be, and the run for its leaves.
@@ -2306,7 +2306,7 @@ pub const Model = struct {
         blend: ?Blend = null,
         /// The leaves that the edit is limited to, or null for all.
         among: ?*const Among = null,
-        /// What the step keeps for `blendAgain`.
+        /// What the step keeps for `reblend`.
         combined: ?Combined = null,
 
         /// It is too large to copy.
@@ -2449,7 +2449,7 @@ pub const Model = struct {
         }
     };
 
-    /// The leaves that `blendAgain` makes again, and the tree that has the others.
+    /// The leaves that `reblend` makes again, and the tree that has the others.
     const Among = struct {
         regions: std.AutoArrayHashMapUnmanaged([3]i32, LowerMask) = .empty,
         /// The tree before the last step. While that one is in the model, this is
@@ -6755,7 +6755,7 @@ test "another blend is as if it had been that at once" {
             if (i % 3 == 1) {
                 try testing.expect(try model.undo() and try model.redo());
             }
-            try testing.expect(try model.blendAgain(&other, blend));
+            try testing.expect(try model.reblend(&other, blend));
             try testing.expectEqual(current, model.history().current);
             try testing.expect(!model.in_stroke);
             try checkModel(&model);
@@ -6771,7 +6771,7 @@ test "another blend is as if it had been that at once" {
             try expectSameModel(&fresh, &model);
             try checkModel(&model);
             try mirror.follow(&model);
-            var old = try model.copyBefore();
+            var old = try model.copyBeforeCombine();
             defer old.deinit();
             try expectSameModel(&box, &old);
             try testing.expectEqual(0, old.steps.items.len);
@@ -6788,24 +6788,24 @@ test "only a step that combined a model gets another blend" {
     defer bar.deinit();
     const at: Placement = .{ .move = .{ 4095, 6, -4098 } };
     const dab: Dab = .{ .from = .{ 4117, 0, -4096 }, .to = .{ 4117, 0, -4096 }, .radius = 6 };
-    try testing.expectError(error.NotCombined, box.blendAgain(&bar, 3));
-    try testing.expectError(error.NotCombined, box.copyBefore());
+    try testing.expectError(error.NotCombined, box.reblend(&bar, 3));
+    try testing.expectError(error.NotCombined, box.copyBeforeCombine());
     try box.combine(&bar, &at, .@"union", 2);
-    for ([_]f32{ -1, std.math.nan(f32), blends.FURTHEST + 1 }) |blend| try testing.expectError(error.BadBlend, box.blendAgain(&bar, blend));
+    for ([_]f32{ -1, std.math.nan(f32), blends.FURTHEST + 1 }) |blend| try testing.expectError(error.BadBlend, box.reblend(&bar, blend));
     var joined = try box.copy();
     defer joined.deinit();
 
     // Another blend drops the steps that were undone.
     try box.stroke(.{ .kind = .add }, &.{dab});
-    try testing.expectError(error.NotCombined, box.blendAgain(&bar, 3));
+    try testing.expectError(error.NotCombined, box.reblend(&bar, 3));
     try testing.expect(try box.undo());
-    try testing.expect(try box.blendAgain(&bar, 9));
+    try testing.expect(try box.reblend(&bar, 9));
     try testing.expect(!try box.redo());
     try checkModel(&box);
-    try testing.expect(try box.blendAgain(&bar, 2));
+    try testing.expect(try box.reblend(&bar, 2));
     try expectSameModel(&joined, &box);
     try testing.expect(try box.undo());
-    try testing.expectError(error.NotCombined, box.blendAgain(&bar, 3));
+    try testing.expectError(error.NotCombined, box.reblend(&bar, 3));
 
     // A ball in the box, below its surface. A union with it changes the surface
     // only with a blend.
@@ -6816,14 +6816,14 @@ test "only a step that combined a model gets another blend" {
     var cut = try box.copy();
     defer cut.deinit();
     const history = box.history();
-    try testing.expect(try box.blendAgain(&pearl, 9));
+    try testing.expect(try box.reblend(&pearl, 9));
     try expectSameModel(&cut, &box);
     try testing.expect(try box.undo());
     try box.combine(&pearl, &.{ .move = .{ 4090, -12, -4093 } }, .@"union", 14);
     try testing.expectEqual(history, box.history());
     var round = try box.copy();
     defer round.deinit();
-    try testing.expect(!try box.blendAgain(&pearl, 0));
+    try testing.expect(!try box.reblend(&pearl, 0));
     try expectSameModel(&round, &box);
     try testing.expectEqual(history, box.history());
     try checkModel(&box);
@@ -6833,15 +6833,15 @@ test "only a step that combined a model gets another blend" {
     try testing.expect(try box.undo());
     try box.combine(&bar, &at, .@"union", 2);
     try box.combine(&pearl, &.{ .move = .{ 4090, -12, -4093 } }, .@"union", 0);
-    try testing.expectError(error.NotCombined, box.blendAgain(&pearl, 14));
+    try testing.expectError(error.NotCombined, box.reblend(&pearl, 14));
     try expectSameModel(&joined, &box);
     var same = try bar.copy();
     defer same.deinit();
     try same.paint(&.one(&.{ 9, 9, 9, 255 }));
-    try testing.expect(try box.blendAgain(&same, 9) and try box.blendAgain(&bar, 2));
+    try testing.expect(try box.reblend(&same, 9) and try box.reblend(&bar, 2));
     try expectSameModel(&joined, &box);
     try same.stroke(.{ .kind = .carve }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 9 }});
-    try testing.expectError(error.NotCombined, box.blendAgain(&same, 9));
+    try testing.expectError(error.NotCombined, box.reblend(&same, 9));
 }
 
 test "another blend that fails changes nothing" {
@@ -6859,7 +6859,7 @@ test "another blend that fails changes nothing" {
     while (true) : (at += 3) {
         var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = at });
         box.gpa = failing.allocator();
-        const result = box.blendAgain(&bar, 11);
+        const result = box.reblend(&bar, 11);
         box.gpa = gpa;
         if (result) |is_there| {
             try testing.expect(is_there);
@@ -6871,7 +6871,7 @@ test "another blend that fails changes nothing" {
         if (failures % 8 == 0) try expectSameModel(&before, &box);
     }
     try testing.expect(failures > 20);
-    try testing.expect(try box.blendAgain(&bar, 5));
+    try testing.expect(try box.reblend(&bar, 5));
     try expectSameModel(&before, &box);
     try checkModel(&box);
 }

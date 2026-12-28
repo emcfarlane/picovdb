@@ -351,10 +351,10 @@ export fn picovdb_model_copy(model: *const picovdb.Model, out: *?*picovdb.Model)
     return give(model.copy(), out);
 }
 
-export fn picovdb_model_copy_before(model: *picovdb.Model, out: *?*picovdb.Model) i32 {
+export fn picovdb_model_copy_before_combine(model: *picovdb.Model, out: *?*picovdb.Model) i32 {
     out.* = null;
     if (model.fills_open > 0) return ERROR_IN_USE;
-    return give(model.copyBefore(), out);
+    return give(model.copyBeforeCombine(), out);
 }
 
 /// Hands a new model to the caller.
@@ -450,9 +450,9 @@ export fn picovdb_combine(model: *picovdb.Model, other: *const picovdb.Model, pl
 }
 
 /// Returns 1, or 0 if the step would change nothing with this blend.
-export fn picovdb_blend_again(model: *picovdb.Model, other: *const picovdb.Model, blend: f32) i32 {
+export fn picovdb_reblend(model: *picovdb.Model, other: *const picovdb.Model, blend: f32) i32 {
     if (model.fills_open > 0) return ERROR_IN_USE;
-    return @intFromBool(model.blendAgain(other, blend) catch |err| return mapError(err));
+    return @intFromBool(model.reblend(other, blend) catch |err| return mapError(err));
 }
 
 export fn picovdb_combine_shape(model: *picovdb.Model, shape: *const picovdb.Shape, color: *const picovdb.Color, op: u32, blend: f32) i32 {
