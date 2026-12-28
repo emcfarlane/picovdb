@@ -21,7 +21,8 @@
 
 const std = @import("std");
 const testing = std.testing;
-const picovdb = @import("picovdb.zig");
+const any_brush = @import("../any_brush.zig");
+const picovdb = @import("../picovdb.zig");
 const lesser = picovdb.lesser;
 const greater = picovdb.greater;
 const clay = @import("clay.zig");
@@ -30,7 +31,7 @@ const curves = @import("curve.zig");
 const Curve = curves.Curve;
 const Tip = clay.Tip;
 const Part = clay.Part;
-const Dab = @import("model.zig").Dab;
+const Dab = @import("../model.zig").Dab;
 
 /// The surface goes down faster the higher it is over the plane, up to this height, as a
 /// part of the radius. With a lower limit, all of a round form under a wide brush would
@@ -460,8 +461,8 @@ pub fn moved(comptime n: comptime_int, part: *const Part, tips: []const Tip, pla
     return .{ lesser(n, value + down, @splat(outside)), @select(f32, stays, zero, share) };
 }
 
-const Model = @import("model.zig").Model;
-const Brush = @import("model.zig").Brush;
+const Model = @import("../model.zig").Model;
+const Brush = any_brush.Brush;
 
 /// The solid below some planes. Each plane is a direction with a length of 1, and how far
 /// the plane is along it. The first few planes are rough.
@@ -484,7 +485,7 @@ const Body = struct {
         return out;
     }
 
-    fn distances(shape: *const @import("model.zig").Shape, origin: *const [3]f32, step: f32, out: *[512]f32) callconv(.c) i32 {
+    fn distances(shape: *const @import("../model.zig").Shape, origin: *const [3]f32, step: f32, out: *[512]f32) callconv(.c) i32 {
         const self: *const Body = @ptrCast(@alignCast(shape.context.?));
         for (out, 0..) |*to, n| {
             var at = origin.*;
@@ -518,7 +519,7 @@ fn stroke(model: *Model, brush: Brush, radius: f32, y: f32, end: f32, dabs: usiz
     for (0..dabs + 1) |i| {
         const x = end * (2 * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(dabs)) - 1);
         const to = [3]f32{ x, y, try heightAt(model, x, y) };
-        if (from) |a| try model.stroke(brush, &.{.{ .from = a, .to = to, .radius = radius }});
+        if (from) |a| try any_brush.stroke(model, brush, &.{.{ .from = a, .to = to, .radius = radius }});
         from = to;
     }
     model.endStroke();
@@ -707,7 +708,7 @@ fn strokeBoth(model: *Model, pairs: bool, radius: f32, y: f32, end: f32, dabs: u
             const to = [3]f32{ x, y, up * (500 - try distanceTo(model, .{ x, y, 500 * up }, .{ 0, 0, -up })) };
             if (from) |a| {
                 const pair = [2]Dab{ .{ .from = a, .to = to, .radius = radius }, .{ .from = .{ a[0], a[1], -a[2] }, .to = .{ to[0], to[1], -to[2] }, .radius = radius } };
-                try model.stroke(.{ .kind = .flatten, .pairs = pairs }, pair[0..if (pairs) 2 else 1]);
+                try any_brush.stroke(model, .{ .kind = .flatten, .pairs = pairs }, pair[0..if (pairs) 2 else 1]);
             }
             from = to;
         }
@@ -955,7 +956,7 @@ test "a blade between two sides gets flat on both, as with a stroke on each" {
             if (last) |from| {
                 const dab: Dab = .{ .from = .{ from[0], from[1], 0 }, .to = .{ to[0], to[1], 0 }, .radius = 20 };
                 const other: Dab = .{ .from = .{ -from[0], from[1], 0 }, .to = .{ -to[0], to[1], 0 }, .radius = 20 };
-                try model.stroke(.{ .kind = .flatten, .strength = 0.5, .pairs = pairs }, if (pairs) &.{ dab, other } else &.{dab});
+                try any_brush.stroke(&model, .{ .kind = .flatten, .strength = 0.5, .pairs = pairs }, if (pairs) &.{ dab, other } else &.{dab});
             }
             last = to;
         }
@@ -1003,7 +1004,7 @@ test "two sides flatten about as much as one, and more where they cross" {
                     var pair: [2]Dab = @splat(.{ .from = from, .to = to, .radius = 20 });
                     pair[1].from[0] = -from[0];
                     pair[1].to[0] = -to[0];
-                    try model.stroke(.{ .kind = .flatten, .strength = 0.5, .pairs = pairs }, pair[0..if (pairs) 2 else 1]);
+                    try any_brush.stroke(model, .{ .kind = .flatten, .strength = 0.5, .pairs = pairs }, pair[0..if (pairs) 2 else 1]);
                 }
                 last = to;
             }
@@ -1056,7 +1057,7 @@ test "taps take a knob off a plate" {
     try model.combineShape(&.sphere(@splat(0), 12.5), @splat(0), .@"union", 0);
     for (0..4) |_| {
         const at = [3]f32{ 0, 0, try heightAt(&model, 0, 0) };
-        try model.stroke(.{ .kind = .flatten, .strength = 0.5 }, &.{.{ .from = at, .to = at, .radius = 25 }});
+        try any_brush.stroke(&model, .{ .kind = .flatten, .strength = 0.5 }, &.{.{ .from = at, .to = at, .radius = 25 }});
         model.endStroke();
     }
     try testing.expectApproxEqAbs(0, try heightAt(&model, 0, 0), 1);

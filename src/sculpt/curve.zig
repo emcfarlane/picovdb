@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const picovdb = @import("picovdb.zig");
+const picovdb = @import("../picovdb.zig");
 const lesser = picovdb.lesser;
 
 /// The strength of a brush at a distance from its middle. It is 1 in the middle, and 0 at

@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const any_brush = @import("any_brush.zig");
 const picovdb = @import("picovdb.zig");
 const ray = @import("ray.zig");
 const lengthOf = ray.lengthOf;
@@ -536,10 +537,10 @@ test "the closest place after many strokes" {
                 to.* = from.* + random.float(f32) * 20 - 10;
             }
             dab.radius = 4 + random.float(f32) * 6;
-            const kinds = [_]model.Brush.Kind{ .add, .clay, .add, .carve, .flatten, .add, .smooth, .move };
+            const kinds = [_]any_brush.Brush.Kind{ .add, .clay, .add, .carve, .flatten, .add, .smooth, .move };
             const mirrored: model.Dab = .{ .from = .{ -dab.from[0], dab.from[1], dab.from[2] }, .to = .{ -dab.to[0], dab.to[1], dab.to[2] }, .radius = dab.radius };
             const pairs = i % 3 == 0;
-            try many.stroke(.{ .kind = kinds[i % kinds.len], .strength = if (i % 5 < 3) 1 else 0.5, .pairs = pairs }, if (pairs) &.{ dab, mirrored } else &.{dab});
+            try any_brush.stroke(&many, .{ .kind = kinds[i % kinds.len], .strength = if (i % 5 < 3) 1 else 0.5, .pairs = pairs }, if (pairs) &.{ dab, mirrored } else &.{dab});
             many.endStroke();
             if (i % 9 == 8) _ = try many.undo();
             if (i % 25 == 24) try many.combineShape(&.capsule(dab.from, .{ 0, 0, 0 }, 9), @splat(0), if (i == 24) .@"union" else .subtract, 5);
@@ -561,7 +562,7 @@ test "the closest place is not always where the values lead" {
         var plate: Model = try .create(testing.allocator, format, 3);
         defer plate.deinit();
         try plate.combineShape(&.box(@splat(0), .{ 7, 1.3, 7 }, 0), @splat(0), .@"union", 0);
-        try plate.stroke(.{ .kind = .move }, &.{.{ .from = .{ -1, -2, 1 }, .to = .{ 0, -1, -3 }, .radius = 4 }});
+        try any_brush.stroke(&plate, .{ .kind = .move }, &.{.{ .from = .{ -1, -2, 1 }, .to = .{ 0, -1, -3 }, .radius = 4 }});
         for ([_]f32{ 1, std.math.inf(f32) }) |furthest| try testing.expectApproxEqAbs(-0.893, (try plate.closest(@splat(0), furthest)).distance, 0.01);
         // The corner is nearer than the three faces that the values count from.
         var corner: Model = try .create(testing.allocator, format, 3);

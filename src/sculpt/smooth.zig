@@ -16,20 +16,20 @@
 const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
-const picovdb = @import("picovdb.zig");
-const Jobs = @import("jobs.zig").Jobs;
-const areas = @import("area.zig");
+const picovdb = @import("../picovdb.zig");
+const Jobs = @import("../jobs.zig").Jobs;
+const areas = @import("../area.zig");
 const Area = areas.Area;
 const Block = areas.Block;
 const Eight = areas.Eight;
 const lesser = picovdb.lesser;
 const greater = picovdb.greater;
-const Dab = @import("model.zig").Dab;
+const redistance = @import("../redistance.zig");
+const PASSES = redistance.PASSES;
+const Dab = @import("../model.zig").Dab;
 const Melt = @import("melt.zig").Melt;
 const FacingDab = @import("melt.zig").FacingDab;
 
-/// More passes don't make better distances, and move the surface more.
-pub const PASSES = 3;
 /// Voxels further from a brush than this keep their value, as a pass takes a
 /// change one voxel further.
 pub const REACH = PASSES;
@@ -53,62 +53,6 @@ pub fn blend(comptime n: comptime_int, below: @Vector(n, f32), value: @Vector(n,
     return (below + above) + (value + value);
 }
 
-/// The least and the greatest of the neighbors of a voxel, which are the one
-/// below and the one above it on each axis.
-fn rangeOf(comptime n: comptime_int, around: *const [3][2]@Vector(n, f32)) [2]@Vector(n, f32) {
-    var low = lesser(n, around[0][0], around[0][1]);
-    var high = greater(n, around[0][0], around[0][1]);
-    for (around[1..]) |pair| {
-        low = lesser(n, low, lesser(n, pair[0], pair[1]));
-        high = greater(n, high, greater(n, pair[0], pair[1]));
-    }
-    return .{ low, high };
-}
-
-/// If the surface passes between a voxel and one of its neighbors.
-pub fn isNear(comptime n: comptime_int, value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32)) @Vector(n, bool) {
-    const zero: @Vector(n, f32) = @splat(0);
-    const low, const high = rangeOf(n, around);
-    // The one that is most likely on the other side.
-    const other = @select(f32, value < zero, high, low);
-    return (value == zero) | ((other < zero) != (value < zero));
-}
-
-/// What a value lacks to be a distance, going by its neighbors.
-pub fn pull(comptime n: comptime_int, value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32)) @Vector(n, f32) {
-    const Many = @Vector(n, f32);
-    const zero: Many = @splat(0);
-    const one: Many = @splat(1);
-    const side = @select(f32, value > zero, one, -one);
-    var slope = zero;
-    var rise = zero;
-    for (around) |pair| {
-        const across = (pair[1] - pair[0]) * @as(Many, @splat(0.5));
-        slope += across * across;
-        // Only the neighbors nearer to the surface count.
-        const nearer = lesser(n, side * pair[0], side * pair[1]);
-        const most = greater(n, side * value - nearer, zero);
-        rise += most * most;
-    }
-    // At an edge the slope says little.
-    const at_surface = value / lesser(n, greater(n, @sqrt(slope), @splat(0.7)), @splat(1.4)) - value;
-    const further = pullAway(n, value) * (one - @sqrt(rise));
-    return @select(f32, isNear(n, value, around), at_surface, further);
-}
-
-/// What pulls a value away from the surface if no neighbor is nearer to it.
-fn pullAway(comptime n: comptime_int, value: @Vector(n, f32)) @Vector(n, f32) {
-    return value / @sqrt(value * value + @as(@Vector(n, f32), @splat(1)));
-}
-
-/// If a voxel and all around it are at the same end of the band. A pass leaves
-/// it there if no more than pullAway is left out.
-fn isFlat(comptime n: comptime_int, value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), outside: f32, inside: f32) bool {
-    const low, const high = rangeOf(n, around);
-    const Many = @Vector(n, f32);
-    return @reduce(.And, lesser(n, low, value) >= @as(Many, @splat(outside))) or @reduce(.And, greater(n, high, value) <= @as(Many, @splat(inside)));
-}
-
 /// What a pass leaves out: the pull on the value before, by as much as the
 /// brush leaves it alone. A value at the end of the band may be any distance
 /// from there on, so only a pull to the surface counts.
@@ -120,7 +64,7 @@ pub fn restOf(comptime n: comptime_int, value: @Vector(n, f32), before: @Vector(
 }
 
 pub fn step(comptime n: comptime_int, value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), rest: @Vector(n, f32), outside: f32, inside: f32) @Vector(n, f32) {
-    const next = value + (pull(n, value, around) - rest) * @as(@Vector(n, f32), @splat(0.5));
+    const next = value + (redistance.pull(n, value, around) - rest) * @as(@Vector(n, f32), @splat(0.5));
     return lesser(n, greater(n, next, @splat(inside)), @splat(outside));
 }
 
@@ -133,27 +77,7 @@ pub fn apply(gpa: Allocator, area: *Area, melt: *Melt, jobs: Jobs, dabs: []const
     // In a flat row, a pass pulls the values away from the surface by
     // `pullAway`. If `rest` takes back no more than that, they stay at the end
     // of the band.
-    passes(area, jobs, step, outside, inside, @min(pullAway(1, @splat(outside))[0], -pullAway(1, @splat(inside))[0]));
-}
-
-/// Turns the values of the work back into distances. Each pass gives a voxel
-/// what `next_value` returns for its value, its neighbors, and its `rest`. The
-/// parameters of `next_value` are those of `step`, but what `rest` means is up
-/// to it. A row stays as it is if `isFlat` is true for it and no `rest` in it
-/// is further from 0 than `most`.
-pub fn passes(area: *Area, jobs: Jobs, comptime next_value: anytype, outside: f32, inside: f32, most: f32) void {
-    const Pull = struct {
-        outside: f32,
-        inside: f32,
-        most: f32,
-
-        pub fn next(self: @This(), value: Eight, near: *const [3][2]Eight, rest: Eight) Eight {
-            // Many rows are out of the band, and stay as they are.
-            if (isFlat(8, value, near, self.outside, self.inside) and @reduce(.And, @abs(rest) <= @as(Eight, @splat(self.most)))) return value;
-            return next_value(8, value, near, rest, self.outside, self.inside);
-        }
-    };
-    for (0..PASSES) |_| area.pass(jobs, outside, inside, Pull{ .outside = outside, .inside = inside, .most = most });
+    redistance.passes(area, jobs, step, outside, inside, @min(redistance.pullAway(1, @splat(outside))[0], -redistance.pullAway(1, @splat(inside))[0]));
 }
 
 /// Writes the smoothed values of leaves, and what the passes leave out.
@@ -177,7 +101,7 @@ const First = struct {
     /// first voxel.
     fn leaf(self: First, block: u32, wide: *const Area.Wide, origin: [3]i32, next: *Block, rest: *Block) void {
         var buffer: [16]FacingDab = undefined;
-        const dabs = dabsNear(FacingDab, self.melt.dabs.items, origin, 0, &buffer);
+        const dabs = redistance.dabsNear(FacingDab, self.melt.dabs.items, origin, 0, &buffer);
         // The leaf blended along z and y. The first row that needs this fills
         // it.
         var along_y: [10 * 8]Eight = undefined;
@@ -191,7 +115,7 @@ const First = struct {
             const value: Eight = wide[at..][0..8].*;
             next[row * 8 ..][0..8].* = value;
             rest[row * 8 ..][0..8].* = @splat(0);
-            const is_same = @min(self.outside, -self.inside) >= FURTHEST and isFlat(8, value, &Area.neighbors(wide, at), self.outside, self.inside);
+            const is_same = @min(self.outside, -self.inside) >= FURTHEST and redistance.isFlat(8, value, &Area.neighbors(wide, at), self.outside, self.inside);
             rows |= @as(u64, @intFromBool(!is_same)) << @intCast(row);
         }
         const is_wide = self.melt.isWide() and dabs.len > 0;
@@ -210,7 +134,7 @@ const First = struct {
                 if (is_wide) after = moved(8, value, after, moves.shift[row], self.outside, self.inside);
                 next[row * 8 ..][0..8].* = after;
             }
-            rest[row * 8 ..][0..8].* = restOf(8, value, pull(8, value, &around), share, self.outside, self.inside);
+            rest[row * 8 ..][0..8].* = restOf(8, value, redistance.pull(8, value, &around), share, self.outside, self.inside);
         }
     }
 
@@ -225,24 +149,9 @@ const First = struct {
     }
 };
 
-/// Returns the dabs that voxels of a leaf may be nearer to than `reach`, or all
-/// `dabs` if those are too many for the buffer. `T` is `Dab` or `FacingDab`.
-pub fn dabsNear(comptime T: type, dabs: []const T, leaf: [3]i32, reach: f32, buffer: *[16]T) []const T {
-    var middle: [3]@Vector(1, f32) = undefined;
-    for (&middle, leaf) |*to, v| to.* = @splat(@as(f32, @floatFromInt(v)) + 3.5);
-    var count: usize = 0;
-    for (dabs) |*dab| {
-        if (dab.distance(1, middle)[0] >= reach + 3.5 * @sqrt(3.0) + 0.1) continue;
-        if (count == buffer.len) return dabs;
-        buffer[count] = dab.*;
-        count += 1;
-    }
-    return buffer[0..count];
-}
-
 /// A value before the passes, from the mean around it.
 pub fn smoothed(comptime n: comptime_int, value: @Vector(n, f32), mean: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), weight: @Vector(n, f32)) @Vector(n, f32) {
-    const counts = (@abs(value) < @as(@Vector(n, f32), @splat(FURTHEST))) | isNear(n, value, around);
+    const counts = (@abs(value) < @as(@Vector(n, f32), @splat(FURTHEST))) | redistance.isNear(n, value, around);
     return @select(f32, counts, value + weight * (mean - value), value);
 }
 
@@ -366,7 +275,7 @@ test "a pass gives each voxel what step gives it" {
             values[n] = step(1, @splat(before[n]), &around, @splat(rests[n]), 3, -3)[0];
         };
     }
-    passes(area, .{}, step, 3, -3, 0);
+    redistance.passes(area, .{}, step, 3, -3, 0);
     for (area.leaves.items, area.values.items) |*place, *actual| {
         for (actual, 0..) |value, v| try testing.expectEqual(values[indexOf(place.leaf, v)], value);
     }

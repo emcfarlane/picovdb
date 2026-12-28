@@ -3,7 +3,7 @@
 //   import { Editor } from './edit.ts';
 //   const editor = await Editor.load();
 //   using model = editor.open(bytes);
-//   model.stroke({ kind: 'carve' }, [{ from, to, radius: 12 }]); // once per frame
+//   model.stroke({ kind: 'clay' }, [{ from, to, radius: 12 }]); // once per frame
 //   model.endStroke();
 //   model.undo();
 //
@@ -33,17 +33,16 @@ export const ARRAYS = ['grids', 'roots', 'uppers', 'lowers', 'leaves', 'values']
 /** sRGB from 0 to 1, and how much it covers of what is below. */
 export type Color = [number, number, number, number];
 
-const BRUSHES = ['add', 'carve', 'paint', 'smooth', 'move', 'clay', 'flatten'] as const;
+const BRUSHES = ['smooth', 'move', 'clay', 'flatten'] as const;
 
-/** What a stroke does to the surface. */
+/**
+ * What a stroke does to the surface. The brushes keep the paint that is there,
+ * and `move` takes it along. For exact shapes and for paint, see `Model.stamp`
+ * and `Model.paintDabs`.
+ */
 export interface Brush {
   /**
    * What the brush does:
-   * - `add` fills the dabs with solid, also in empty space. Use it to start a
-   *   solid or to draw a tube.
-   * - `carve` empties the dabs. Use it to cut a hole. For both, the dabs give
-   *   the exact shape.
-   * - `paint` paints the surface inside the dabs.
    * - `smooth` removes ridges and fills dents that are narrower than about half
    *   its radius, a little more with each call. With a radius of 12 voxels or
    *   less, it only evens out detail that is a few voxels wide.
@@ -61,12 +60,6 @@ export interface Brush {
    */
   kind: (typeof BRUSHES)[number];
   /**
-   * The paint of a `paint` brush, and of the new surface that `add` and `carve`
-   * make. Without it, that surface is bare. The other brushes keep the paint
-   * that is there, and `move` takes it along.
-   */
-  color?: Color;
-  /**
    * How strong the brush is, 1 by default. What it means depends on `kind`:
    * - `smooth`: how much one call smooths, from 0 to 1.
    * - `move`: how far the surface follows the brush, from 0 to 1.
@@ -75,10 +68,9 @@ export interface Brush {
    *   digs.
    * - `flatten`: how fast the surface gets flat, from 0 to 1.
    *
-   * The other brushes ignore it. The strength and the radius can change from
-   * call to call, for example with the pressure of a pen. The `clay` and
-   * `flatten` brushes work as they move. If you hold one still, it soon stops
-   * changing the surface.
+   * The strength and the radius can change from call to call, for example with
+   * the pressure of a pen. The `clay` and `flatten` brushes work as they move.
+   * If you hold one still, it soon stops changing the surface.
    */
   strength?: number;
   /**
@@ -90,8 +82,8 @@ export interface Brush {
    * Where both sides overlap and go the same way, they do about as much as one
    * side alone, and leave no crease. Where the sides of a `clay` or `flatten`
    * brush cross, each does its own part, so a `clay` stroke straight across the
-   * middle lays about twice as much. For the `add`, `carve`, `paint`, and
-   * `smooth` brushes, the result is the same as without pairs.
+   * middle lays about twice as much. For a `smooth` brush, the result is the
+   * same as without pairs.
    *
    * If the solid and the dabs are mirror images across the plane x = 0, so is
    * the result. Across another plane, the sides can differ by a small part of a
@@ -105,8 +97,8 @@ export interface Brush {
    * middle to its edge. The two numbers, each from 0 to 1, raise it in between:
    * the first mostly at about half the radius, and the second mostly at about
    * 0.7 of it. Zeros give a narrow brush that acts mostly in its middle. Ones
-   * give a wide brush that stays strong until close to its edge. The other
-   * brushes ignore the curve.
+   * give a wide brush that stays strong until close to its edge. A `smooth`
+   * brush ignores it.
    *
    * To draw the curve, let s be the square of the distance from the middle, in
    * radii, and a and b the two numbers. The part of the strength that is left
@@ -398,12 +390,37 @@ export class Model {
   }
 
   /**
+   * Fills the dabs with solid, also in empty space (`union`), or empties them
+   * (`subtract`). Use it to start a solid, to draw a tube, or to cut a hole. The
+   * dabs give the exact shape. The new surface has the color, and is bare
+   * without one.
+   *
+   * This is part of a stroke, as `stroke` is: all calls until `endStroke` are
+   * one step to undo. While the pointer moves, place the dabs on the surface
+   * from before the stroke (`beforeStroke` of `trace`). Otherwise the solid
+   * climbs up what it adds, or gets deeper with each call.
+   */
+  stamp(op: 'union' | 'subtract', dabs: Dab[], color?: Color): void {
+    using memory = new Staged(this.ex);
+    const code = this.ex.picovdb_stamp(this.ptr, op === 'union' ? 0 : 1, stageDabs(memory, dabs), dabs.length, memory.bytes(toBytes(color)));
+    check(this.ex, 'stamp', code);
+  }
+
+  /**
+   * Paints the surface inside the dabs, as a part of a stroke. Place them on the
+   * surface as it is now. To paint all of the surface, see `paint`.
+   */
+  paintDabs(dabs: Dab[], color: Color): void {
+    using memory = new Staged(this.ex);
+    check(this.ex, 'paint', this.ex.picovdb_paint_dabs(this.ptr, stageDabs(memory, dabs), dabs.length, memory.bytes(toBytes(color))));
+  }
+
+  /**
    * Applies a brush along some dabs. Call it each time the pointer moves, and
    * call `endStroke` when it lifts. All calls until then are one step to undo.
    *
-   * The `add`, `carve`, `paint`, and `smooth` brushes treat the dabs of a call
-   * as one shape. The `move`, `clay`, and `flatten` brushes take them in order
-   * and go on from the last call. So pass the path since then, and start it
+   * A `smooth` brush treats the dabs of a call as one shape. The other brushes
+   * take them in order and go on from the last call. So pass the path since then, and start it
    * exactly where the last dab ended. If you trace that point again, a `clay`
    * brush that is held still adds another layer with each call.
    *
@@ -412,10 +429,7 @@ export class Model {
    * radius, and so can the whole path of a call with a `move` brush.
    *
    * Where to place the dabs depends on the brush:
-   * - `clay`, `flatten`, `smooth`, and `paint`: on the surface as it is now.
-   * - `add` and `carve`: on the surface from before the stroke (`beforeStroke`
-   *   of `trace`). Otherwise `add` climbs up what it adds, and `carve` digs
-   *   deeper with each call.
+   * - `clay`, `flatten`, and `smooth`: on the surface as it is now.
    * - `move`: on the surface when the stroke starts. After that, keep the same
    *   distance from the camera, and the surface follows the pointer. If you
    *   trace again for each call, the brush slides along the surface instead.
@@ -435,14 +449,12 @@ export class Model {
     const floats = (values: number[]) => new Uint8Array(new Float32Array(values).buffer);
     const brushPtr = memory.bytes(new Uint8Array([
       BRUSHES.indexOf(brush.kind), 0, 0, 0,
-      ...toBytes(brush.color),
       ...floats([brush.strength ?? 1]),
       brush.pairs ? 1 : 0, 0, 0, 0,
       brush.curve ? 1 : 0, 0, 0, 0,
       ...floats(brush.curve ?? [0, 0]),
     ]));
-    const dabsPtr = memory.floats(dabs.flatMap(({ from, to, radius }) => [...from, ...(to ?? from), radius]));
-    check(this.ex, 'stroke', this.ex.picovdb_stroke(this.ptr, brushPtr, dabsPtr, dabs.length));
+    check(this.ex, 'stroke', this.ex.picovdb_stroke(this.ptr, brushPtr, stageDabs(memory, dabs), dabs.length));
   }
 
   endStroke(): void {
@@ -577,9 +589,8 @@ export class Model {
 
   /**
    * Finds the first surface along a ray, such as what is under the pointer, or
-   * null. The direction can have any length but 0. To place the dabs of an
-   * `add` or `carve` brush, set `beforeStroke`. For the other brushes, leave it
-   * out (see `stroke`). A ray that starts behind the surface hits where it
+   * null. The direction can have any length but 0. To place the dabs of
+   * `stamp`, set `beforeStroke`. For the brushes, leave it out (see `stroke`). A ray that starts behind the surface hits where it
    * comes to it.
    */
   trace(origin: Vec3, direction: Vec3, { maxDistance = Infinity, beforeStroke = false }: { maxDistance?: number; beforeStroke?: boolean } = {}): Hit | null {
@@ -721,6 +732,10 @@ function readHit(ex: Exports, at: number): Hit {
   const floats = new Float32Array(ex.memory.buffer, at, 8);
   const [, x, y, z, surface] = new Int32Array(ex.memory.buffer, at, 8);
   return { distance: floats[0], voxel: [x, y, z], surface: surface >>> 0, normal: [...floats.subarray(5)] as Vec3 };
+}
+
+function stageDabs(memory: Staged, dabs: Dab[]): number {
+  return memory.floats(dabs.flatMap(({ from, to, radius }) => [...from, ...(to ?? from), radius]));
 }
 
 function toBytes(color: Color = [0, 0, 0, 0]): Uint8Array {

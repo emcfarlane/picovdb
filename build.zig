@@ -6,6 +6,8 @@ const APPLE_VERSION: std.Target.Query.OsVersion = .{ .semver = .{ .major = 27, .
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    // The C API and the wasm module. An app with brushes of its own can do without these.
+    const has_brushes = b.option(bool, "brushes", "Have the brushes of src/sculpt.zig in the C API (default: true)") orelse true;
 
     const mod = b.addModule("picovdb", .{
         .root_source_file = b.path("src/root.zig"),
@@ -26,7 +28,7 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
 
     const test_step = b.step("test", "Run tests");
-    for ([_]*std.Build.Module{ mod, exe.root_module, cApi(b, target, optimize) }) |module| {
+    for ([_]*std.Build.Module{ mod, exe.root_module, cApi(b, target, optimize, has_brushes) }) |module| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     }
 
@@ -71,7 +73,7 @@ pub fn build(b: *std.Build) void {
     });
     const wasm = b.addExecutable(.{
         .name = "picovdb",
-        .root_module = cApi(b, wasm_target, .ReleaseSmall),
+        .root_module = cApi(b, wasm_target, .ReleaseSmall, has_brushes),
     });
     wasm.entry = .disabled; // library, no _start
     wasm.rdynamic = true; // keep `export fn` symbols
@@ -97,7 +99,7 @@ pub fn build(b: *std.Build) void {
         // symbol-table size and member-name length.
         const obj = b.addObject(.{
             .name = "picovdb",
-            .root_module = cApi(b, slice_target, .ReleaseFast),
+            .root_module = cApi(b, slice_target, .ReleaseFast, has_brushes),
         });
         const libtool = b.addSystemCommand(&.{ "libtool", "-static", "-o" });
         const lib = libtool.addOutputFileArg("libpicovdb.a");
@@ -139,7 +141,9 @@ fn cli(b: *std.Build, library: *std.Build.Module) *std.Build.Module {
 }
 
 /// The C API, with the library under it.
-fn cApi(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+fn cApi(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, has_brushes: bool) *std.Build.Module {
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "has_brushes", has_brushes);
     const is_wasm = target.result.cpu.arch.isWasm();
     return b.createModule(.{
         .root_source_file = b.path("src/c_api.zig"),
@@ -147,10 +151,10 @@ fn cApi(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.O
         .optimize = optimize,
         .link_libc = if (is_wasm) null else true, // std.heap.c_allocator requires it
         .single_threaded = if (is_wasm) true else null, // std.heap.wasm_allocator requires it
-        .imports = &.{.{ .name = "picovdb", .module = b.createModule(.{
+        .imports = &.{ .{ .name = "picovdb", .module = b.createModule(.{
             .root_source_file = b.path("src/root.zig"),
             .target = target,
             .optimize = optimize,
-        }) }},
+        }) }, .{ .name = "options", .module = build_options.createModule() } },
     });
 }

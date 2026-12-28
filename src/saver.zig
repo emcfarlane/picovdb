@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const any_brush = @import("any_brush.zig");
 const Allocator = std.mem.Allocator;
 const picovdb = @import("picovdb.zig");
 const file_format = @import("file.zig");
@@ -68,9 +69,9 @@ const Session = struct {
         errdefer body.deinit();
         var arm: Model = try .create(testing.allocator, .u8, 3);
         errdefer arm.deinit();
-        try body.stroke(.{ .kind = .add, .color = .{ 200, 90, 30, 255 } }, &.{.{ .from = .{ -120, 0, 0 }, .to = .{ 120, 10, 30 }, .radius = 25 }});
+        try any_brush.stroke(&body, .{ .kind = .add, .color = .{ 200, 90, 30, 255 } }, &.{.{ .from = .{ -120, 0, 0 }, .to = .{ 120, 10, 30 }, .radius = 25 }});
         body.endStroke();
-        try arm.stroke(.{ .kind = .add }, &.{.{ .from = .{ 0, 300, 0 }, .to = .{ 0, 330, 0 }, .radius = 9 }});
+        try any_brush.stroke(&arm, .{ .kind = .add }, &.{.{ .from = .{ 0, 300, 0 }, .to = .{ 0, 330, 0 }, .radius = 9 }});
         arm.endStroke();
         const gloss = try body.channel("gloss", .u8, 1, &.{7});
         return .{ .models = .{ body, arm }, .random = random, .gloss = gloss };
@@ -95,9 +96,9 @@ const Session = struct {
             else => {
                 var from: [3]f32 = undefined;
                 for (&from, [3]f32{ 120, 20, 20 }) |*v, most| v.* = (random.float(f32) * 2 - 1) * most;
-                const kind = random.enumValue(@import("model.zig").Brush.Kind);
+                const kind = random.enumValue(any_brush.Brush.Kind);
                 const to: [3]f32 = if (kind == .move) .{ from[0] + 3, from[1] + 2, from[2] } else from;
-                try model.stroke(.{ .kind = kind, .color = .{ random.int(u8), 0, 0, 255 }, .strength = 0.7 }, &.{.{ .from = from, .to = to, .radius = 5 + random.float(f32) * 8 }});
+                try any_brush.stroke(model, .{ .kind = kind, .color = .{ random.int(u8), 0, 0, 255 }, .strength = 0.7 }, &.{.{ .from = from, .to = to, .radius = 5 + random.float(f32) * 8 }});
                 model.endStroke();
             },
         }
@@ -163,7 +164,7 @@ test "what stays the same is not compressed again" {
     _ = try saver.write();
     try testing.expectEqual(all, Mark.count(&saver));
     // At one end of the body: its region, and what is above it.
-    try session.models[0].stroke(.{ .kind = .carve }, &.{.{ .from = .{ -140, 0, 0 }, .to = .{ -140, 0, 0 }, .radius = 6 }});
+    try any_brush.stroke(&session.models[0], .{ .kind = .carve }, &.{.{ .from = .{ -140, 0, 0 }, .to = .{ -140, 0, 0 }, .radius = 6 }});
     try session.copyTo(&saver);
     _ = try saver.write();
     try testing.expect(Mark.count(&saver) < all and Mark.count(&saver) > all / 2);

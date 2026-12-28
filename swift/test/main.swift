@@ -55,7 +55,7 @@ var copies: [Int: [UInt8]] = [:]
 follow()
 expect(copies.count == pigment + 1, "all arrays are new at first")
 expect(Set(body.takeChangedRegions().flatMap(body.surfaceLeaves).map(\.index)).count > 1, "an opened model lists its leaves")
-try body.stroke(.init(.add), [.init(from: [20, 20, 0], to: [40, 20, 0], radius: 12)])
+try body.stamp(.union, [.init(from: [20, 20, 0], to: [40, 20, 0], radius: 12)])
 follow()
 expect(body.takeChangedRegions().flatMap(body.surfaceLeaves).map(\.min.2).min()! < -11, "the ball is in a box")
 expect(try body.trace(origin: [20, 20, -50], direction: [0, 0, 1])!.distance < 39, "the ball is in the way")
@@ -172,7 +172,7 @@ let before = try PicoVDB.Model.save([("body", body)])
 let writing = DispatchGroup()
 nonisolated(unsafe) var written: Result<Data, any Error>?
 DispatchQueue.global().async(group: writing) { written = Result { try saver.write() } }
-for i in 0 ..< 10 { try body.stroke(.init(.carve), [.init(from: [20, 20, Float(i)], radius: 9)]) }
+for i in 0 ..< 10 { try body.stamp(.subtract, [.init(from: [20, 20, Float(i)], radius: 9)]) }
 body.endStroke()
 writing.wait()
 expect(try written!.get() == before, "a file that was written during a stroke")
@@ -182,7 +182,7 @@ follow()
 
 expectError(-9, "no such grid") { _ = try PicoVDB.Model(opening: file, name: "leg") }
 expectError(-8, "no file") { _ = try PicoVDB.Model(opening: Data()) }
-expectError(-5, "a bad dab") { try body.stroke(.init(.add), [.init(from: .zero, radius: .nan)]) }
+expectError(-5, "a bad dab") { try body.stamp(.union, [.init(from: .zero, radius: .nan)]) }
 expectError(-5, "a bad curve") { try body.stroke(.init(.clay, curve: [0, 2]), [.init(from: .zero, radius: 9)]) }
 expectError(-5, "half a pair") { try body.stroke(.init(.clay, pairs: true), [.init(from: .zero, radius: 9)]) }
 expectError(-5, "a bad fill") { _ = try body.channel("gloss", .u8, components: 2, fill: [1]) }

@@ -36,12 +36,19 @@ pub const Model = model.Model;
 pub const Shape = model.Shape;
 pub const Placement = model.Placement;
 pub const Paint = model.Paint;
+pub const Motion = model.Motion;
 pub const fill = @import("fill.zig");
 pub const Fill = fill.Fill;
 pub const Saver = @import("saver.zig").Saver;
 pub const ray = @import("ray.zig");
 pub const closest = @import("closest.zig").closest;
 pub const Jobs = @import("jobs.zig").Jobs;
+
+// To write brushes and other tools, with `Model.changeSurface` and `Model.moveSurface`.
+pub const Area = @import("area.zig").Area;
+pub const redistance = @import("redistance.zig");
+/// Brushes that are made of these.
+pub const sculpt = @import("sculpt.zig");
 
 pub const addLevels = @import("levels.zig").addLevels;
 

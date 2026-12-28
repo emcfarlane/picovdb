@@ -15,16 +15,18 @@
 
 const std = @import("std");
 const testing = std.testing;
+const any_brush = @import("../any_brush.zig");
 const Allocator = std.mem.Allocator;
-const picovdb = @import("picovdb.zig");
-const Jobs = @import("jobs.zig").Jobs;
-const Area = @import("area.zig").Area;
-const Eight = @import("area.zig").Eight;
+const picovdb = @import("../picovdb.zig");
+const Jobs = @import("../jobs.zig").Jobs;
+const Area = @import("../area.zig").Area;
+const Eight = @import("../area.zig").Eight;
 const lesser = picovdb.lesser;
 const greater = picovdb.greater;
 const smooth = @import("smooth.zig");
+const redistance = @import("../redistance.zig");
 const clay = @import("clay.zig");
-const Dab = @import("model.zig").Dab;
+const Dab = @import("../model.zig").Dab;
 
 /// How far the means around a patch reach, in radii. This is their standard deviation
 /// along an axis. A larger WIDTH melts wider ridges and dents, and takes more passes.
@@ -33,7 +35,7 @@ const WIDTH = 0.25;
 /// starts from nothing and grows with the radius, so that there is no jump.
 const LEAST = 12;
 /// The most that melting moves the surface in one call, in voxels. It is small because
-/// `smooth.passes` has to turn the values back into distances after the move, and those
+/// `redistance.passes` has to turn the values back into distances after the move, and those
 /// passes reach only a few voxels.
 const MOST = 0.5;
 /// The least dot product of a voxel's normal and `FacingDab.up` with which the voxel
@@ -636,7 +638,7 @@ const Gather = struct {
             if (@reduce(.Or, @abs(@as(Eight, values[row * 8 ..][0..8].*)) < @as(Eight, @splat(1)))) break;
         } else return;
         var buffer: [16]FacingDab = undefined;
-        const dabs = smooth.dabsNear(FacingDab, self.melt.dabs.items, origin, 0, &buffer);
+        const dabs = redistance.dabsNear(FacingDab, self.melt.dabs.items, origin, 0, &buffer);
         if (dabs.len == 0) return;
         const ends: Area.Sides = .{ @splat(self.outside), @splat(self.inside) };
         var wide: Area.Wide = undefined;
@@ -797,9 +799,9 @@ const Settle = struct {
     }
 };
 
-const Model = @import("model.zig").Model;
-const Op = @import("model.zig").Op;
-const Shape = @import("solid.zig").Shape;
+const Model = @import("../model.zig").Model;
+const Op = @import("../model.zig").Op;
+const Shape = @import("../solid.zig").Shape;
 
 /// A solid to use a smooth brush on.
 const Piece = struct {
@@ -833,7 +835,7 @@ const Piece = struct {
 
     /// Holds a smooth brush at one point for some calls.
     fn rub(self: *Piece, at: [3]f32, radius: f32, strength: f32, calls: usize) !void {
-        for (0..calls) |_| try self.model.stroke(.{ .kind = .smooth, .strength = strength }, &.{.{ .from = at, .to = at, .radius = radius }});
+        for (0..calls) |_| try any_brush.stroke(&self.model, .{ .kind = .smooth, .strength = strength }, &.{.{ .from = at, .to = at, .radius = radius }});
     }
 
     /// Returns how far the surface is from a point along a ray.
@@ -1085,7 +1087,7 @@ test "a long dab over a thin wall that bends moves the side that it is on" {
     const z = @sqrt(@as(f32, radius * radius - x * x)) - radius;
     // The middle of the dab is beyond the wall.
     try testing.expect(z < -thickness);
-    for (0..15) |_| try piece.model.stroke(.{ .kind = .smooth, .strength = 1 }, &.{.{ .from = .{ -x, 0, z }, .to = .{ x, 0, z }, .radius = 36 }});
+    for (0..15) |_| try any_brush.stroke(&piece.model, .{ .kind = .smooth, .strength = 1 }, &.{.{ .from = .{ -x, 0, z }, .to = .{ x, 0, z }, .radius = 36 }});
     try testing.expect(try piece.heightAt(0, 0) < 1);
     try testing.expectApproxEqAbs(radius - thickness, try piece.along(.{ 0, 0, -radius }, .{ 0, 0, 1 }), 0.3);
 }

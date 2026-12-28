@@ -13,20 +13,13 @@
 const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
-const picovdb = @import("picovdb.zig");
-const smooth = @import("smooth.zig");
-const windows = @import("window.zig");
+const picovdb = @import("../picovdb.zig");
+const backtrack = @import("../backtrack.zig");
 const curves = @import("curve.zig");
 const Curve = curves.Curve;
 const lesser = picovdb.lesser;
 const greater = picovdb.greater;
-const Dab = @import("model.zig").Dab;
-const Block = @import("area.zig").Block;
-
-/// No voxel that valueAt reads is further from the point.
-pub const STENCIL = 2 * @sqrt(3.0);
-
-pub const PASSES = smooth.PASSES;
+const Dab = @import("../model.zig").Dab;
 
 /// The way that a brush went, in legs that are short next to its radius. With
 /// two sides, each leg of the first side is followed by the leg of the second
@@ -277,64 +270,6 @@ fn areaBetween(a: *const Dab, b: *const Dab) f32 {
         sum += across * across;
     }
     return @sqrt(sum) / 2;
-}
-
-/// The value at a point between voxels. `source.rowsAt(first)` returns the rows of
-/// the 4³ around it, for windows.between.
-pub fn valueAt(source: anytype, point: [3]f32, outside: f32, inside: f32) f32 {
-    const v: @Vector(4, f32) = point ++ .{0};
-    const below = @floor(v);
-    const cell: @Vector(4, i32) = @intFromFloat(below);
-    return windows.between(source.rowsAt(.{ cell[0] - 1, cell[1] - 1, cell[2] - 1 }), v - below, outside, inside);
-}
-
-/// How much of a pass a voxel needs. One that only moved is still a distance.
-pub fn shareOf(comptime n: comptime_int, stretch: @Vector(n, f32)) @Vector(n, f32) {
-    return lesser(n, stretch * @as(@Vector(n, f32), @splat(4)), @splat(1));
-}
-
-/// Returns the values after a pass, for `smooth.passes`. A voxel stays at the
-/// end of the band if all voxels around it are there too, whatever its share
-/// is.
-pub fn step(comptime n: comptime_int, value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), share: @Vector(n, f32), outside: f32, inside: f32) @Vector(n, f32) {
-    const next = value + smooth.pull(n, value, around) * share * @as(@Vector(n, f32), @splat(0.5));
-    return lesser(n, greater(n, next, @splat(inside)), @splat(outside));
-}
-
-/// About where the surface is in the cell of a voxel, from the voxel, going by
-/// the values of its leaf.
-pub fn surfaceIn(values: *const Block, voxel: usize) [3]f32 {
-    var rises: [3]f32 = undefined;
-    var middle = values[voxel];
-    var steepness: f32 = 0;
-    for (&rises, [3]usize{ 64, 8, 1 }) |*rise, away| {
-        rise.* = if (voxel / away % 8 < 7) values[voxel + away] - values[voxel] else values[voxel] - values[voxel - away];
-        middle += rise.* / 2;
-        steepness += rise.* * rise.*;
-    }
-    var at: [3]f32 = undefined;
-    for (&at, rises) |*v, rise| v.* = std.math.clamp(0.5 - rise * middle / @max(steepness, 0.25), 0, 1);
-    return at;
-}
-
-/// The voxel whose data a point has: the one of those that have some that is
-/// nearest to it. The data of surface voxels is in the middle of their cells.
-pub fn sourceOf(voxels: anytype, point: [3]f32, on: picovdb.Voxels) @TypeOf(voxels.indexAt(.{ 0, 0, 0 }, on)) {
-    const middle: f32 = if (on == .surface) 0.5 else 0;
-    var at: [3]i32 = undefined;
-    for (&at, point) |*to, v| to.* = @intFromFloat(@floor(v - middle + 0.5));
-    if (voxels.indexAt(at, on)) |index| return index;
-    var source: @TypeOf(voxels.indexAt(at, on)) = null;
-    var least = std.math.inf(f32);
-    for (0..27) |n| {
-        const other = picovdb.slotOrigin(.{ at[0] - 1, at[1] - 1, at[2] - 1 }, @intCast(n / 9 * 16 + n / 3 % 3 * 4 + n % 3), 0, 2);
-        var away: f32 = 0;
-        for (other, point) |v, to| away += (@as(f32, @floatFromInt(v)) + middle - to) * (@as(f32, @floatFromInt(v)) + middle - to);
-        if (away >= least) continue;
-        source = voxels.indexAt(other, on) orelse continue;
-        least = away;
-    }
-    return source;
 }
 
 const One = @Vector(1, f32);
@@ -593,7 +528,7 @@ test "values between voxels follow a curve through them" {
                 return out;
             }
         };
-        fn rowsAt(_: @This(), first: [3]i32) Rows {
+        pub fn rowsAt(_: @This(), first: [3]i32) Rows {
             return .{ .first = first };
         }
     };
@@ -603,10 +538,10 @@ test "values between voxels follow a curve through them" {
         var p: [3]f32 = undefined;
         for (&p) |*v| v.* = 8 * random.float(f32) - 4;
         if (@abs(Bent.at(p)) > 2) continue;
-        try testing.expectApproxEqAbs(Bent.at(p), valueAt(Bent{}, p, 3, -3), 1e-4);
+        try testing.expectApproxEqAbs(Bent.at(p), backtrack.valueAt(Bent{}, p, 3, -3), 1e-4);
     }
     // On a voxel it is that of the voxel, and further out the end of the band.
-    try testing.expectEqual(Bent.at(.{ 2, -1, 3 }), valueAt(Bent{}, .{ 2, -1, 3 }, 3, -3));
-    try testing.expectEqual(3, valueAt(Bent{}, .{ 20.5, 0.5, 0.5 }, 3, -3));
-    try testing.expectEqual(-3, valueAt(Bent{}, .{ -20.5, 0.5, 0.5 }, 3, -3));
+    try testing.expectEqual(Bent.at(.{ 2, -1, 3 }), backtrack.valueAt(Bent{}, .{ 2, -1, 3 }, 3, -3));
+    try testing.expectEqual(3, backtrack.valueAt(Bent{}, .{ 20.5, 0.5, 0.5 }, 3, -3));
+    try testing.expectEqual(-3, backtrack.valueAt(Bent{}, .{ -20.5, 0.5, 0.5 }, 3, -3));
 }

@@ -15,20 +15,22 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const testing = std.testing;
-const picovdb = @import("picovdb.zig");
-const Jobs = @import("jobs.zig").Jobs;
-const areas = @import("area.zig");
+const any_brush = @import("../any_brush.zig");
+const picovdb = @import("../picovdb.zig");
+const Jobs = @import("../jobs.zig").Jobs;
+const areas = @import("../area.zig");
 const Area = areas.Area;
 const Block = areas.Block;
 const Eight = areas.Eight;
 const lesser = picovdb.lesser;
 const greater = picovdb.greater;
 const smooth = @import("smooth.zig");
+const redistance = @import("../redistance.zig");
 const move = @import("move.zig");
 const melt = @import("melt.zig");
 const curves = @import("curve.zig");
 const Curve = curves.Curve;
-const Dab = @import("model.zig").Dab;
+const Dab = @import("../model.zig").Dab;
 
 /// The height of a stroke of full strength in its middle, in radii.
 const RISE = 0.3;
@@ -558,7 +560,7 @@ pub fn shareOf(comptime n: comptime_int, curve: Curve, tips: []const Tip, planes
         const near = greater(n, @sqrt(away) - @as(Many, @splat(outside)), zero) / @as(Many, @splat(tip.radius));
         shares[i % 2] += @abs(@as(Many, @splat(tip.amount))) * curve.at(n, near * near);
     };
-    return move.shareOf(n, shares[0] + shares[1]);
+    return redistance.shareOf(n, shares[0] + shares[1]);
 }
 
 /// Returns which values are distances. A value at an end of the band only says that the
@@ -608,11 +610,11 @@ pub fn moved(comptime n: comptime_int, part: *const Part, tips: []const Tip, pla
     return .{ lesser(n, greater(n, next, @splat(inside)), @splat(outside)), share };
 }
 
-/// Returns the values of n voxels after a pass, for `smooth.passes`. Next to the surface
+/// Returns the values of n voxels after a pass, for `redistance.passes`. Next to the surface
 /// a pass only scales values that differ too much from their neighbors, which happens
 /// where two surfaces have met. The other values there have moved with the surface. To
 /// scale them too would wear off small detail with each call. Further out the pass is
-/// that of `move.step`.
+/// that of `redistance.step`.
 pub fn step(comptime n: comptime_int, value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), share: @Vector(n, f32), outside: f32, inside: f32) @Vector(n, f32) {
     const Many = @Vector(n, f32);
     var rise: Many = @splat(STEEPEST);
@@ -620,7 +622,7 @@ pub fn step(comptime n: comptime_int, value: @Vector(n, f32), around: *const [3]
         rise = greater(n, rise, @abs(other - value));
     };
     const near = value + (value * @as(Many, @splat(STEEPEST)) / rise - value) * share;
-    return @select(f32, smooth.isNear(n, value, around), near, move.step(n, value, around, share, outside, inside));
+    return @select(f32, redistance.isNear(n, value, around), near, redistance.step(n, value, around, share, outside, inside));
 }
 
 /// Applies a part to the work of an area. `brush` is this file or flatten.zig. Its
@@ -633,7 +635,7 @@ pub fn apply(comptime brush: type, area: *Area, jobs: Jobs, part: *const Part, f
         const planes = brush.planesOf(tips, part.sides, facing, Surface{ .area = area, .jobs = jobs, .outside = outside, .inside = inside });
         jobs.each(area.work.items.len, Area.PART, Round(brush){ .area = area, .part = part, .tips = tips, .planes = planes[0..tips.len], .outside = outside, .inside = inside });
         std.mem.swap(std.ArrayList(Block), &area.values, &area.next);
-        smooth.passes(area, jobs, step, outside, inside, 1);
+        redistance.passes(area, jobs, step, outside, inside, 1);
     }
 }
 
@@ -757,7 +759,7 @@ fn Round(comptime brush: type) type {
     };
 }
 
-const Model = @import("model.zig").Model;
+const Model = @import("../model.zig").Model;
 
 /// A wall with its front at z = 0. The strokes on it go along x.
 const Wall = struct {
@@ -779,7 +781,7 @@ const Wall = struct {
     /// Taps the middle of the front.
     fn tap(self: *Wall, strength: f32, radius: f32) !void {
         const at = [3]f32{ 0, 0, try self.heightAt(0, 0) };
-        try self.model.stroke(.{ .kind = .clay, .strength = strength }, &.{.{ .from = at, .to = at, .radius = radius }});
+        try any_brush.stroke(&self.model, .{ .kind = .clay, .strength = strength }, &.{.{ .from = at, .to = at, .radius = radius }});
         self.model.endStroke();
     }
 
@@ -790,7 +792,7 @@ const Wall = struct {
         for (0..dabs + 1) |i| {
             const x = -40 + 80 * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(dabs));
             const to = [3]f32{ x, 0, try self.heightAt(x, 0) };
-            if (from) |a| try self.model.stroke(.{ .kind = .clay, .strength = strength }, &.{.{ .from = a, .to = to, .radius = RADIUS }});
+            if (from) |a| try any_brush.stroke(&self.model, .{ .kind = .clay, .strength = strength }, &.{.{ .from = a, .to = to, .radius = RADIUS }});
             from = to;
         }
         self.model.endStroke();
@@ -858,7 +860,7 @@ test "two sides that go the same way lay one layer, and two that cross lay two" 
                     var pair: [2]Dab = @splat(.{ .from = from, .to = to, .radius = Wall.RADIUS });
                     pair[1].from[0] = -from[0];
                     pair[1].to[0] = -to[0];
-                    try wall.model.stroke(.{ .kind = .clay, .strength = 0.5, .pairs = pairs }, pair[0..if (pairs) 2 else 1]);
+                    try any_brush.stroke(&wall.model, .{ .kind = .clay, .strength = 0.5, .pairs = pairs }, pair[0..if (pairs) 2 else 1]);
                 }
                 last = to;
             }
@@ -903,7 +905,7 @@ test "strokes at an angle across the plane between two sides leave no marks" {
                         pair[1].from[0] = -from[0];
                         pair[1].to[0] = -to[0];
                         const strength = sign * (0.4 + 0.2 * @sin(@as(f32, @floatFromInt(i)) * 0.8));
-                        try wall.model.stroke(.{ .kind = .clay, .strength = strength, .pairs = pairs }, pair[0..if (pairs) 2 else 1]);
+                        try any_brush.stroke(&wall.model, .{ .kind = .clay, .strength = strength, .pairs = pairs }, pair[0..if (pairs) 2 else 1]);
                     }
                     last = to;
                 }
@@ -972,7 +974,7 @@ test "each face of something thin between two sides gets a whole layer" {
             if (last) |from| {
                 const dab: Dab = .{ .from = from, .to = to, .radius = 16 };
                 const other: Dab = .{ .from = .{ -from[0], from[1], from[2] }, .to = .{ -to[0], to[1], to[2] }, .radius = 16 };
-                try model.stroke(.{ .kind = .clay, .strength = 0.5, .pairs = pairs }, if (pairs) &.{ dab, other } else &.{dab});
+                try any_brush.stroke(&model, .{ .kind = .clay, .strength = 0.5, .pairs = pairs }, if (pairs) &.{ dab, other } else &.{dab});
             }
             last = to;
         }
@@ -1005,7 +1007,7 @@ test "two sides that cross move the surface as evenly as two strokes" {
                 pair[1].from[0] = -from[0];
                 pair[1].to[0] = -to[0];
                 pair[1].radius = case.other_radius;
-                try wall.model.stroke(.{ .kind = .clay, .strength = case.strength, .pairs = true }, &pair);
+                try any_brush.stroke(&wall.model, .{ .kind = .clay, .strength = case.strength, .pairs = true }, &pair);
             }
             last = to;
         }
@@ -1037,7 +1039,7 @@ test "two sides lay one layer also if the hand trembles" {
                 const to = [3]f32{ x, y, try wall.heightAt(x, y) };
                 if (last) |from| {
                     const pair = [2]Dab{ .{ .from = from, .to = to, .radius = Wall.RADIUS }, .{ .from = .{ -from[0], from[1], from[2] }, .to = .{ -x, y, to[2] }, .radius = Wall.RADIUS } };
-                    try wall.model.stroke(.{ .kind = .clay, .strength = 0.25, .pairs = sides == 2 }, pair[0..sides]);
+                    try any_brush.stroke(&wall.model, .{ .kind = .clay, .strength = 0.25, .pairs = sides == 2 }, pair[0..sides]);
                 }
                 last = to;
             }
@@ -1060,7 +1062,7 @@ test "at a corner between two sides the number of dabs makes little difference" 
                 pair[0].to[axis] = a[axis] + (b[axis] - a[axis]) * @as(f32, @floatFromInt(i + 1)) / @as(f32, @floatFromInt(dabs));
             }
             pair[1] = .{ .from = .{ -pair[0].from[0], pair[0].from[1], 0 }, .to = .{ -pair[0].to[0], pair[0].to[1], 0 }, .radius = Wall.RADIUS };
-            try wall.model.stroke(.{ .kind = .clay, .strength = 0.3, .pairs = true }, &pair);
+            try any_brush.stroke(&wall.model, .{ .kind = .clay, .strength = 0.3, .pairs = true }, &pair);
         };
     }
     for (0..11) |a| for (0..13) |b| {
@@ -1075,8 +1077,8 @@ test "a tap on two sides is as high as one" {
         var walls: [2]Wall = .{ try .init(20), try .init(20) };
         defer for (&walls) |*wall| wall.deinit();
         const pair = [2]Dab{ .{ .from = .{ x, 0, 0 }, .to = .{ x, 0, 0 }, .radius = Wall.RADIUS }, .{ .from = .{ -x, 0, 0 }, .to = .{ -x, 0, 0 }, .radius = Wall.RADIUS } };
-        try walls[0].model.stroke(.{ .kind = .clay, .strength = 0.5 }, pair[0..1]);
-        try walls[1].model.stroke(.{ .kind = .clay, .strength = 0.5, .pairs = true }, &pair);
+        try any_brush.stroke(&walls[0].model, .{ .kind = .clay, .strength = 0.5 }, pair[0..1]);
+        try any_brush.stroke(&walls[1].model, .{ .kind = .clay, .strength = 0.5, .pairs = true }, &pair);
         const one = try walls[0].heightAt(x, 0);
         try testing.expectApproxEqAbs(one, try walls[1].heightAt(x, 0), 0.1 * one);
     }
@@ -1093,7 +1095,7 @@ test "a curve changes how wide a stroke is, and not how high" {
             for (0..21) |i| {
                 const x = @as(f32, @floatFromInt(i)) * 4 - 40;
                 const to = [3]f32{ x, 0, try wall.heightAt(x, 0) };
-                if (from) |a| try wall.model.stroke(.{ .kind = .clay, .strength = sign, .curve = points }, &.{.{ .from = a, .to = to, .radius = Wall.RADIUS }});
+                if (from) |a| try any_brush.stroke(&wall.model, .{ .kind = .clay, .strength = sign, .curve = points }, &.{.{ .from = a, .to = to, .radius = Wall.RADIUS }});
                 from = to;
             }
             const height = sign * try wall.heightAt(0, 0);
@@ -1104,7 +1106,7 @@ test "a curve changes how wide a stroke is, and not how high" {
             last = half;
             var level: Wall = try .init(40);
             defer level.deinit();
-            try level.model.stroke(.{ .kind = .clay, .strength = sign, .curve = points }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = Wall.RADIUS }});
+            try any_brush.stroke(&level.model, .{ .kind = .clay, .strength = sign, .curve = points }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = Wall.RADIUS }});
             tap = tap orelse try level.heightAt(0, 0);
             try testing.expectApproxEqAbs(tap.?, try level.heightAt(0, 0), 0.2 * @abs(tap.?));
         }
@@ -1162,7 +1164,7 @@ test "a strong tap leaves what is behind something thin, or over it" {
     var wall: Wall = try .init(30);
     defer wall.deinit();
     try wall.model.combineShape(&.box(.{ 0, 0, 13 }, .{ 60, 40, 10 }, 0), @splat(0), .@"union", 0);
-    try wall.model.stroke(.{ .kind = .clay, .strength = -1 }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 30 }});
+    try any_brush.stroke(&wall.model, .{ .kind = .clay, .strength = -1 }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 30 }});
     const up = (try wall.model.trace(.{ 0, 0, 1 }, .{ 0, 0, 1 }, 1000, .now)).?.distance + 1;
     const down = (try wall.model.trace(.{ 0, 0, 1 }, .{ 0, 0, -1 }, 1000, .now)).?.distance - 1;
     try testing.expectApproxEqAbs(3, up, 0.05);
@@ -1176,7 +1178,7 @@ test "a pen that is held still adds nothing" {
     var first: f32 = 0;
     for (0..30) |i| {
         const at = [3]f32{ 0, 0, try wall.heightAt(0, 0) };
-        try wall.model.stroke(.{ .kind = .clay, .strength = 0.5 }, &.{.{ .from = last orelse at, .to = at, .radius = Wall.RADIUS }});
+        try any_brush.stroke(&wall.model, .{ .kind = .clay, .strength = 0.5 }, &.{.{ .from = last orelse at, .to = at, .radius = Wall.RADIUS }});
         last = at;
         if (i == 0) first = try wall.heightAt(0, 0);
     }
@@ -1200,7 +1202,7 @@ test "one long dab does as much as many short ones" {
             const x = way * @as(f32, @floatFromInt(i)) - 300;
             dab.* = .{ .from = .{ x, 0, 0 }, .to = .{ x + way, 0, 0 }, .radius = 16 };
         }
-        try model.stroke(.{ .kind = .clay }, dabs[0..count]);
+        try any_brush.stroke(&model, .{ .kind = .clay }, dabs[0..count]);
         height.* = 100 - (try model.trace(.{ 40, 0, 100 }, .{ 0, 0, -1 }, 1000, .now)).?.distance;
     }
     try testing.expectApproxEqAbs(RISE * 16.0, heights[1], 0.5);
@@ -1212,7 +1214,7 @@ test "the paint comes along, however far the surface goes" {
         var wall: Wall = try .init(40);
         defer wall.deinit();
         try wall.model.combineShape(&.box(.{ 0, 0, -20 }, .{ 60, 40, 20 }, 0), .{ 200, 10, 10, 255 }, .@"union", 0);
-        try wall.model.stroke(.{ .kind = .paint, .color = .{ 200, 10, 10, 255 } }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 100 }});
+        try any_brush.stroke(&wall.model, .{ .kind = .paint, .color = .{ 200, 10, 10, 255 } }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 100 }});
         try wall.tap(strength, 60);
         try testing.expect(@abs(try wall.heightAt(0, 0)) > 11);
         var x: f32 = -58;
@@ -1236,7 +1238,7 @@ test "a gap closes without a hollow in it" {
         const down = try wall.model.trace(.{ 0, 0, 5.9 }, .{ 0, 0, -1 }, 5.9, .now);
         const at = [3]f32{ 0, 0, if (down) |hit| 5.9 - hit.distance else last };
         last = at[2];
-        try wall.model.stroke(.{ .kind = .clay }, &.{.{ .from = at, .to = at, .radius = Wall.RADIUS }});
+        try any_brush.stroke(&wall.model, .{ .kind = .clay }, &.{.{ .from = at, .to = at, .radius = Wall.RADIUS }});
         wall.model.endStroke();
     }
     var accessor: picovdb.Accessor = .init(&wall.model.file, &wall.model.file.grids.items[0]);
@@ -1249,7 +1251,7 @@ test "a thin band has no holes after strong clay" {
     try model.combineShape(&.box(.{ 0, 0, -20 }, .{ 60, 40, 20 }, 0), @splat(0), .@"union", 0);
     for (0..10) |i| {
         const x = @as(f32, @floatFromInt(i)) * 6 - 30;
-        try model.stroke(.{ .kind = .clay }, &.{.{ .from = .{ x, 0, 0 }, .to = .{ x + 6, 0, 0 }, .radius = 16 }});
+        try any_brush.stroke(&model, .{ .kind = .clay }, &.{.{ .from = .{ x, 0, 0 }, .to = .{ x + 6, 0, 0 }, .radius = 16 }});
     }
     var x: f32 = -50;
     while (x <= 50) : (x += 2.5) {
@@ -1285,7 +1287,7 @@ test "small dabs wear off no detail but what they fill" {
     // First the surface goes out, and then back in.
     for (0..40) |i| {
         const z = (try wall.heightAt(0, 0) + try wall.heightAt(4, 0)) / 2;
-        try wall.model.stroke(.{ .kind = .clay, .strength = if (i < 20) 0.05 else -0.05 }, &.{.{ .from = .{ -2, 0, z }, .to = .{ 2, 0, z }, .radius = 100 }});
+        try any_brush.stroke(&wall.model, .{ .kind = .clay, .strength = if (i < 20) 0.05 else -0.05 }, &.{.{ .from = .{ -2, 0, z }, .to = .{ 2, 0, z }, .radius = 100 }});
     }
     const after = try wall.heightAt(0, 0) - try wall.heightAt(4, 0);
     try testing.expectApproxEqAbs(before, after, 0.15 * before);
