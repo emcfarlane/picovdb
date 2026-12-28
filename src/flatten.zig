@@ -10,7 +10,8 @@
 //!
 //! The plane bends along the stroke as the surface does. A flat plane would lower the
 //! back of a limb with each stroke, without end. With the bend, strokes over the same
-//! place stop once the strip under them is flat across its width.
+//! place stop once the strip under them is flat across its width. They also hardly dig a
+//! hollow deeper, as a tip leaves alone what is below it. See HOLLOW.
 //!
 //! Next to a ridge or a step, the surface has two levels. One plane through both would be
 //! tilted and cut into the lower one. So each tip fits its plane twice, and the second
@@ -68,8 +69,16 @@ const ONE_SIDE = 0.2;
 /// surface. Up to the first the surface stays, and between the two it goes down slower
 /// the steeper it is. The border of a plate and the sides of a bump are in between.
 const OTHER_FACE = [2]f32{ 0.5, 0.8 };
-/// On a slope between the two cosines of OTHER_FACE, small waves would grow into steps,
-/// as their steeper sides go down slower. The normals of the voxels show too little of
+/// How far the middle of a tip can be over a place of the surface, along the normal of
+/// that place, in radii. From the first number on the place stays, and up to the second
+/// it goes down at full speed. The plane of a tip on the wall of a hollow runs below the
+/// bottom, but the tip is over the bottom, so the bottom stays. Without this, each stroke
+/// would dig the hollow deeper. The top of a bump is over the tips next to it, so it goes
+/// down. With a smaller first number, the walls of a flat valley go down too slowly, and
+/// its floor sinks a little with each stroke.
+const HOLLOW = [2]f32{ 0.35, 0 };
+/// Where OTHER_FACE or HOLLOW slows a tip down, small waves would grow into steps, as
+/// their steeper sides go down slower. The normals of the voxels show too little of
 /// such short waves. So a voxel that goes down there also moves toward the mean of its
 /// six neighbors. It moves by up to this, times how far it goes down, times the sum of
 /// its differences to them.
@@ -238,7 +247,7 @@ const Measure = struct {
         const over = self.near.heightOf(n, foot);
         const rest = greater(n, one - over * over / @as(Many, @splat(self.window * self.window)), zero);
         const inside = rest * rest;
-        const left_out = weight * @select(f32, over > zero, (one - faces) * (one - inside) * turned(n, cosine), zero);
+        const left_out = weight * @select(f32, over > zero, (one - faces) * (one - inside) * ramp(n, cosine, OTHER_FACE) * cosine, zero);
         fit.left_out += clay.Sums.sumOf(n, left_out);
         const terms = self.near.axes.termsOf(n, foot);
         for (&fit.left_out_at, terms[1..3]) |*sum, away| sum.* += clay.Sums.sumOf(n, left_out * away);
@@ -341,21 +350,15 @@ pub fn planesOf(tips: []const Tip, sides: usize, facing: *[2]?[3]f32, surface: a
     return planes;
 }
 
-/// Returns how much of its amount a tip does where the surface is turned from its plane.
-/// `faces` is the cosine of the angle between them.
-fn turned(comptime n: comptime_int, faces: @Vector(n, f32)) @Vector(n, f32) {
-    return ramp(n, faces, OTHER_FACE) * faces;
-}
-
 /// What some tips do to some voxels.
 fn Lowering(comptime n: comptime_int) type {
     const zero: @Vector(n, f32) = @splat(0);
     return struct {
         /// How far the surface goes down, in voxels.
         down: @Vector(n, f32) = zero,
-        /// Like `down`, but what each tip adds is multiplied by how steep the surface is
-        /// for that tip: 0 at the second cosine of OTHER_FACE, and 1 at the first.
-        tilted: @Vector(n, f32) = zero,
+        /// Like `down`, but what each tip adds is multiplied by how much OTHER_FACE and
+        /// HOLLOW slow that tip down there, from 0 to 1.
+        slowed: @Vector(n, f32) = zero,
         /// Sums of the `up` of the planes, and of how high the surface is over them, each
         /// times what the tip does.
         up: [3]@Vector(n, f32) = @splat(zero),
@@ -378,23 +381,25 @@ pub fn moved(comptime n: comptime_int, part: *const Part, tips: []const Tip, pla
     var first: usize = 0;
     while (first < tips.len) : (first += part.sides) {
         const found = planes[first..][0..part.sides];
-        // What the tip of each side does, how high the surface is over its plane, and the
-        // cosine of the angle to it.
+        // What the tip of each side does, how high the surface is over its plane, and
+        // how much of its speed is left by OTHER_FACE and HOLLOW.
         var own: [2]Many = @splat(zero);
         var over: [2]Many = @splat(zero);
-        var faces: [2]Many = @splat(zero);
+        var speed: [2]Many = @splat(zero);
         for (tips[first..][0..part.sides], found, 0..) |*tip, plane, i| {
             const to = &(plane orelse continue);
             const foot = clay.footOf(n, tip, at, value, &normal);
             over[i] = to.heightOf(n, foot) * @as(Many, @splat(tip.radius));
-            faces[i] = clay.dot(n, normal, clay.splat(n, to.up));
-            own[i] = @as(Many, @splat(tip.amount * to.share)) * ramp(n, over[i], .{ 0, @max(LEAST_HIGHEST, HIGHEST * tip.radius) }) * part.curve.at(n, clay.dot(n, foot, foot)) * turned(n, faces[i]);
+            const faces = clay.dot(n, normal, clay.splat(n, to.up));
+            const middle_over = faces * @as(Many, @splat(to.factors[0])) - clay.dot(n, normal, foot);
+            speed[i] = ramp(n, faces, OTHER_FACE) * ramp(n, middle_over, HOLLOW);
+            own[i] = @as(Many, @splat(tip.amount * to.share)) * ramp(n, over[i], .{ 0, @max(LEAST_HIGHEST, HIGHEST * tip.radius) }) * part.curve.at(n, clay.dot(n, foot, foot)) * faces * speed[i];
         }
         const shares = curves.sharesOf(n, own, tips[first].as_one);
         for (sides[0..part.sides], found, 0..) |*side, plane, i| {
             const down = own[i] * shares[i];
             side.down += down;
-            side.tilted += down * (one - ramp(n, faces[i], OTHER_FACE));
+            side.slowed += down * (one - speed[i]);
             side.over += down * over[i];
             for (&side.up, (plane orelse continue).up) |*to, v| to.* += down * @as(Many, @splat(v));
         }
@@ -444,14 +449,14 @@ pub fn moved(comptime n: comptime_int, part: *const Part, tips: []const Tip, pla
     // faces neither way, and gets nearer to a side that goes down. With its old distance
     // the part would look thicker than it is.
     const stays = is_known & (down == zero) & (tells > zero);
-    const tilted = (sides[0].tilted + sides[1].tilted) / greater(n, all, @splat(1e-9));
+    const slowed = (sides[0].slowed + sides[1].slowed) / greater(n, all, @splat(1e-9));
     var bend = @as(Many, @splat(-6)) * value;
     for (around) |pair| bend += pair[0] + pair[1];
     bend = lesser(n, greater(n, bend, @splat(-WAVE)), @splat(WAVE));
     // Only voxels next to the surface count. Further off, a voxel on one side of a mirror
     // plane may have a neighbor with a distance where its mirror image has none.
     const next_to = lesser(n, greater(n, @as(Many, @splat(2)) - @abs(value), zero), @splat(1));
-    down += lesser(n, down * tilted * @as(Many, @splat(SMOOTHING)), @splat(1.0 / 6.0)) * bend * next_to;
+    down += lesser(n, down * slowed * @as(Many, @splat(SMOOTHING)), @splat(1.0 / 6.0)) * bend * next_to;
     return .{ lesser(n, value + down, @splat(outside)), @select(f32, stays, zero, share) };
 }
 
@@ -889,6 +894,16 @@ test "a high ridge goes down, and the floor next to it stays" {
     for (0..10) |_| try stroke(&model, .{ .kind = .flatten }, 15, 0, 24, 24);
     const ends = try heightsAcross(&model, 15);
     try testing.expect(ends[0] > -5);
+    try testing.expect(ends[1] < 0);
+}
+
+test "strokes over a place where a ridge was don't dig" {
+    // The strokes that lower the ridge leave a shallow hollow in the floor next to it.
+    var model = try plateWithBox(.{ 0, 0, 0 }, .{ 4, 50, 8 });
+    defer model.deinit();
+    for (0..12) |_| try stroke(&model, .{ .kind = .flatten }, 15, 0, 24, 24);
+    const ends = try heightsAcross(&model, 15);
+    try testing.expect(ends[0] > -4);
     try testing.expect(ends[1] < 0);
 }
 
