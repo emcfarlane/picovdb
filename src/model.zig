@@ -3810,10 +3810,9 @@ const Slow = struct {
         } else if (self.way) |way| way.path.clear();
         if (brush.kind != .paint) {
             for (self.voxels, 0..) |*voxel, n| {
-                const d = nearest(1, dabs, pointOf(self.position(n)))[0];
                 const after = std.math.clamp(switch (brush.kind) {
-                    .add => @min(voxel.value, d),
-                    .carve => @max(voxel.value, -d),
+                    .add => @min(voxel.value, nearest(1, dabs, pointOf(self.position(n)))[0]),
+                    .carve => @max(voxel.value, -nearest(1, dabs, pointOf(self.position(n)))[0]),
                     .smooth, .move, .clay, .flatten => smoothed[n],
                     .paint => unreachable,
                 }, grid.inside, grid.outside);
@@ -4354,8 +4353,10 @@ const Slow = struct {
         pub fn total(own: @This(), comptime Total: type, tip: *const clay.Tip, _: f32, measure: anytype) Total {
             var sums: Total = .{};
             for (own.values, 0..) |value, n| {
+                // No measure counts voxels that aren't next to the surface.
+                if (@abs(value) >= 1 or isAtEnd(n)) continue;
                 const under: Under = .{ .values = own.values, .n = n, .outside = own.grid.outside, .inside = own.grid.inside };
-                if (!isAtEnd(n)) measure.add(1, &sums, tip, pointOf(own.slow.position(n)), @splat(value), &around(own.values, n), under);
+                measure.add(1, &sums, tip, pointOf(own.slow.position(n)), @splat(value), &around(own.values, n), under);
             }
             return sums;
         }
@@ -4402,7 +4403,7 @@ const Slow = struct {
             for (0..smooth.PASSES) |_| {
                 @memcpy(values, out);
                 for (values, out, shares, 0..) |value, *to, share, n| {
-                    if (!isAtEnd(n)) to.* = clay.step(1, @splat(value), &around(values, n), @splat(share), grid.outside, grid.inside)[0];
+                    if (share > 0 and !isAtEnd(n)) to.* = clay.step(1, @splat(value), &around(values, n), @splat(share), grid.outside, grid.inside)[0];
                 }
             }
         }
