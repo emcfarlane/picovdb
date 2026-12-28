@@ -90,9 +90,10 @@ export interface Brush {
    * a dab with a radius of 0. The other dab of the pair needs a radius. The
    * default is false.
    *
-   * Where both sides reach, the brush does about as much as one side alone.
-   * With a clay or flatten brush, that is so even if one side gets there later
-   * in the stroke than the other. A move, clay or flatten brush also leaves no
+   * Where both sides reach and go the same way, the brush does about as much as
+   * one side alone. Where the sides of a clay or flatten brush cross, each does
+   * its own part, as two strokes would. So a clay stroke straight across the
+   * middle lays about twice as much. A move, clay or flatten brush leaves no
    * crease where the two sides meet.
    *
    * If the solid and the dabs are the same on both sides of the plane x = 0,
@@ -101,6 +102,15 @@ export interface Brush {
    * by up to a voxel after one stroke, and by more after several.
    */
   pairs?: boolean;
+  /**
+   * How the strength of a move, clay or flatten brush falls from 1 in its
+   * middle to 0 at its end. The first number raises it around half the radius,
+   * and the second around 0.7 of the radius. Both are from 0 to 1. With 0 and 0
+   * the brush is the sharpest, and with 1 and 1 the flattest. By default, a
+   * clay or flatten brush has the curve 1 and 2/3, and a move brush has 1/2 and
+   * 1/6. The others don't read it.
+   */
+  curve?: [number, number];
 }
 
 /** A ball, or one moved from one point to another, in voxels. */
@@ -383,8 +393,15 @@ export class Model {
    */
   stroke(brush: Brush, dabs: Dab[]): void {
     using memory = new Staged(this.ex);
-    const strength = new Uint8Array(new Float32Array([brush.strength ?? 1]).buffer);
-    const brushPtr = memory.bytes(new Uint8Array([BRUSHES.indexOf(brush.kind), 0, 0, 0, ...toBytes(brush.color), ...strength, brush.pairs ? 1 : 0, 0, 0, 0]));
+    const floats = (values: number[]) => new Uint8Array(new Float32Array(values).buffer);
+    const brushPtr = memory.bytes(new Uint8Array([
+      BRUSHES.indexOf(brush.kind), 0, 0, 0,
+      ...toBytes(brush.color),
+      ...floats([brush.strength ?? 1]),
+      brush.pairs ? 1 : 0, 0, 0, 0,
+      brush.curve ? 1 : 0, 0, 0, 0,
+      ...floats(brush.curve ?? [0, 0]),
+    ]));
     const dabsPtr = memory.floats(dabs.flatMap(({ from, to, radius }) => [...from, ...(to ?? from), radius]));
     check(this.ex, 'stroke', this.ex.picovdb_stroke(this.ptr, brushPtr, dabsPtr, dabs.length));
   }

@@ -641,7 +641,13 @@ throws, the model can keep a part of what the call did.
 
 To mirror a stroke, set `pairs: true` in the brush and give the dabs in pairs. The first dab of each
 pair is for one side, and the second is for the other. If a side has nothing to do, give it a dab
-with a radius of 0. Where both sides reach, the brush does about as much as one side alone.
+with a radius of 0. Where both sides reach and go the same way, the brush does about as much as one
+side alone. A clay stroke straight across the middle lays about twice as much, as each side goes
+over the whole of it.
+
+The `curve` of a `clay`, `flatten` or `move` brush says how its strength falls from its middle to its
+end. It has two numbers from 0 to 1, for about half the radius and 0.7 of it. `curve: [0, 0]` is the
+sharpest, and `curve: [1, 1]` is the flattest.
 
 Sculpt with `u16` values, the default for new models. In the bunny, `u8` values are 0.02 voxels
 apart. That is too coarse for a gentle smooth or clay brush. To sculpt a `u8` file, open it with

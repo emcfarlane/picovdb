@@ -116,10 +116,12 @@ pub const Brush = extern struct {
     color: picovdb.Color,
     strength: f32,
     pairs: u32 = 0,
+    has_curve: u32 = 0,
+    curve: [2]f32 = @splat(0),
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Brush) == 16);
+    std.debug.assert(@sizeOf(Brush) == 28);
     std.debug.assert(@sizeOf(picovdb.model.Dab) == 28);
     std.debug.assert(@sizeOf(picovdb.ray.Hit) == 32);
     std.debug.assert(@sizeOf(picovdb.Placement) == 32);
@@ -432,7 +434,7 @@ export fn picovdb_saver_write(saver: *picovdb.Saver, out: *?[*]const u8, out_len
 export fn picovdb_stroke(model: *picovdb.Model, brush: *const Brush, dabs: [*]const picovdb.model.Dab, count: u32) i32 {
     if (model.fills_open > 0) return ERROR_IN_USE;
     const kind = std.enums.fromInt(picovdb.model.Brush.Kind, brush.kind) orelse return ERROR_BAD_OPTIONS;
-    model.stroke(.{ .kind = kind, .color = brush.color, .strength = brush.strength, .pairs = brush.pairs != 0 }, dabs[0..count]) catch |err| return mapError(err);
+    model.stroke(.{ .kind = kind, .color = brush.color, .strength = brush.strength, .pairs = brush.pairs != 0, .curve = if (brush.has_curve != 0) brush.curve else null }, dabs[0..count]) catch |err| return mapError(err);
     return 0;
 }
 

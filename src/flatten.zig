@@ -17,6 +17,8 @@ const lesser = picovdb.lesser;
 const greater = picovdb.greater;
 const clay = @import("clay.zig");
 const melt = @import("melt.zig");
+const curves = @import("curve.zig");
+const Curve = curves.Curve;
 const Tip = clay.Tip;
 const Part = clay.Part;
 const Dab = @import("model.zig").Dab;
@@ -70,9 +72,9 @@ const SPARE = 6;
 const REACH = 7;
 
 /// The parts of a flatten brush, as `clay.partsOf`.
-pub fn partsOf(dabs: []const Dab, sides: usize, strength: f32, outside: f32, last: [2]?[3]f32) clay.Parts {
+pub fn partsOf(dabs: []const Dab, sides: usize, curve: Curve, strength: f32, outside: f32, last: [2]?clay.End) clay.Parts {
     const amount: clay.Amount = .{ .of_radius = strength * RATE * HIGHEST, .least = strength * RATE * LEAST_HIGHEST };
-    return .{ .dabs = dabs, .sides = sides, .amount = amount, .most = clay.mostOf(outside), .last = last };
+    return .{ .dabs = dabs, .sides = sides, .curve = curve, .amount = amount, .most = clay.mostOf(outside), .last = last };
 }
 
 /// What a tip flattens the surface to: a plane that can bend along the stroke. Lengths
@@ -177,7 +179,7 @@ const Measure = struct {
         const normal = clay.normalOf(n, around);
         const foot = clay.footOf(n, tip, at, value, &normal);
         const faces = ramp(n, clay.dot(n, normal, clay.splat(n, self.up)), .{ SAME_FACE, 1 });
-        var weight = greater(n, here, @splat(0)) * clay.falloff(n, clay.dot(n, foot, foot)) * faces * steepness(n, around);
+        var weight = greater(n, here, @splat(0)) * Curve.wide.at(n, clay.dot(n, foot, foot)) * faces * steepness(n, around);
         if (@reduce(.Max, weight) <= 0) return;
         // A part that is too thin to go down doesn't count. It would stay rough, and the
         // plane next to it would get lower with each stroke.
@@ -266,11 +268,11 @@ pub fn planesOf(tips: []const Tip, sides: usize, facing: *[2]?[3]f32, surface: a
 
 /// How much of its amount a tip does where the surface is turned from its plane. `faces`
 /// is the cosine of the angle.
-pub fn turned(comptime n: comptime_int, faces: @Vector(n, f32)) @Vector(n, f32) {
+fn turned(comptime n: comptime_int, faces: @Vector(n, f32)) @Vector(n, f32) {
     return ramp(n, faces, OTHER_FACE) * faces;
 }
 
-/// What the tips of a side do to some voxels.
+/// What some tips do to some voxels.
 fn Lowering(comptime n: comptime_int) type {
     const zero: @Vector(n, f32) = @splat(0);
     return struct {
@@ -286,27 +288,39 @@ fn Lowering(comptime n: comptime_int) type {
 }
 
 /// The values of n voxels after a round, and how much a pass does there, as `clay.moved`.
-pub fn moved(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane, laid: ?*const clay.Laid, at: [3]@Vector(n, f32), value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), under: anytype, outside: f32, inside: f32) [2]@Vector(n, f32) {
+pub fn moved(comptime n: comptime_int, part: *const Part, tips: []const Tip, planes: []const ?Plane, at: [3]@Vector(n, f32), value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), under: anytype, outside: f32, inside: f32) [2]@Vector(n, f32) {
     const Many = @Vector(n, f32);
     const zero: Many = @splat(0);
     const one: Many = @splat(1);
-    const share = clay.shareOf(n, tips, planes, laid != null, at, outside);
+    const share = clay.shareOf(n, part.curve, tips, planes, at, outside);
     const is_known = clay.isKnown(n, value, outside, inside);
     if (!@reduce(.Or, is_known)) return .{ value, share };
     const normal = clay.normalOf(n, around);
     // Adds up each side on its own, so that rounding does the same to both.
     var sides: [2]Lowering(n) = @splat(.{});
-    for (tips, planes, 0..) |*tip, found, i| {
-        const plane = found orelse continue;
-        const side = &sides[i % 2];
-        const foot = clay.footOf(n, tip, at, value, &normal);
-        const over = plane.heightOf(n, foot) * @as(Many, @splat(tip.radius));
-        const faces = clay.dot(n, normal, clay.splat(n, plane.up));
-        const own = @as(Many, @splat(tip.amount)) * ramp(n, over, .{ 0, @max(LEAST_HIGHEST, HIGHEST * tip.radius) }) * clay.falloff(n, clay.dot(n, foot, foot)) * turned(n, faces);
-        side.down += own;
-        side.tilted += own * (@as(Many, @splat(1)) - ramp(n, faces, OTHER_FACE));
-        side.over += own * over;
-        for (&side.up, plane.up) |*to, v| to.* += own * @as(Many, @splat(v));
+    var first: usize = 0;
+    while (first < tips.len) : (first += part.sides) {
+        const found = planes[first..][0..part.sides];
+        // What the tip of each side does, how high the surface is over its plane, and the
+        // cosine of the angle to it.
+        var own: [2]Many = @splat(zero);
+        var over: [2]Many = @splat(zero);
+        var faces: [2]Many = @splat(zero);
+        for (tips[first..][0..part.sides], found, 0..) |*tip, plane, i| {
+            const to = &(plane orelse continue);
+            const foot = clay.footOf(n, tip, at, value, &normal);
+            over[i] = to.heightOf(n, foot) * @as(Many, @splat(tip.radius));
+            faces[i] = clay.dot(n, normal, clay.splat(n, to.up));
+            own[i] = @as(Many, @splat(tip.amount)) * ramp(n, over[i], .{ 0, @max(LEAST_HIGHEST, HIGHEST * tip.radius) }) * part.curve.at(n, clay.dot(n, foot, foot)) * turned(n, faces[i]);
+        }
+        const shares = curves.sharesOf(n, own, tips[first].as_one);
+        for (sides[0..part.sides], found, 0..) |*side, plane, i| {
+            const down = own[i] * shares[i];
+            side.down += down;
+            side.tilted += down * (one - ramp(n, faces[i], OTHER_FACE));
+            side.over += down * over[i];
+            for (&side.up, (plane orelse continue).up) |*to, v| to.* += down * @as(Many, @splat(v));
+        }
     }
     const all = sides[0].down + sides[1].down;
     var down = @select(f32, is_known, all, zero);
@@ -347,8 +361,6 @@ pub fn moved(comptime n: comptime_int, tips: []const Tip, planes: []const ?Plane
             free = @select(f32, is_burr, greater(n, free, freeOf(n, depthAt(n, below[1], under), over, outside)), free);
         }
         down *= tells * free;
-        // What the other side has already taken off here is not taken off again.
-        if (laid) |both| down *= both.partAt(@This(), n, at, &normal);
     }
     // Where the surface stays, the distances stay too. More passes would only round the
     // edges of what is flat already. The middle of a thin part does need the passes: it
@@ -756,6 +768,22 @@ test "the number of dabs makes little difference, and a weaker brush does less" 
     try testing.expect(heights[4] > heights[2] + 0.3 and heights[2] > heights[5] + 0.1);
 }
 
+test "a sharper brush flattens a narrower strip" {
+    // With more strength each of them gets down to its plane, over about the same width.
+    var last: f32 = 0;
+    for ([_]?[2]f32{ .{ 0, 0 }, .{ 0.5, 1.0 / 6.0 }, null }) |points| {
+        var model: Model = try .create(testing.allocator, .u16, 3);
+        defer model.deinit();
+        try model.combineShape(&.capsule(.{ -80, 0, 0 }, .{ 80, 0, 0 }, 40), @splat(0), .@"union", 0);
+        try stroke(&model, .{ .kind = .flatten, .strength = 0.1, .curve = points }, 20, 0, 60, 40);
+        var width: f32 = 0;
+        while (@sqrt(1600 - width * width) - try heightAt(&model, 0, width) > 0.1) width += 0.5;
+        try testing.expect(40 - try heightAt(&model, 0, 0) > 0.3);
+        try testing.expect(width > last);
+        last = width;
+    }
+}
+
 test "a flat side stays as it is, up to its border" {
     var model: Model = try .create(testing.allocator, .u16, 3);
     defer model.deinit();
@@ -809,7 +837,7 @@ test "a wide brush leaves no groove between two strokes" {
     for (heights[0..61], heights[20..81], heights[40..]) |a, middle, b| try testing.expect((a + b) / 2 - middle < 0.05);
 }
 
-test "two sides flatten as much as one, wherever they meet" {
+test "two sides flatten about as much as one, and more where they cross" {
     const radius = 60;
     // The path of one side, from and to an x and a y. The plane between the sides is at
     // x = 0. The paths go along it, next to it, across it, and only up to it.
@@ -854,7 +882,8 @@ test "two sides flatten as much as one, wherever they meet" {
             try testing.expect(height - one < 0.2);
             for (&most, [2]f32{ one, height }) |*to, v| to.* = @max(to.*, round - v);
         };
-        // Two sides that cross each make a facet, so they can take off a little more.
-        try testing.expect(most[0] > 1 and most[1] < 1.3 * most[0]);
+        // Sides that cross come by twice, but go no deeper than their planes.
+        const crosses = way[0][0] != way[1][0];
+        try testing.expect(most[0] > 1 and most[1] < @as(f32, if (crosses) 1.7 else 1.3) * most[0]);
     }
 }

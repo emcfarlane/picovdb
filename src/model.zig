@@ -18,6 +18,7 @@ const room = @import("room.zig");
 const smooth = @import("smooth.zig");
 const melt = @import("melt.zig");
 const clay = @import("clay.zig");
+const Curve = @import("curve.zig").Curve;
 const flatten = @import("flatten.zig");
 const move = @import("move.zig");
 const ray = @import("ray.zig");
@@ -107,11 +108,18 @@ pub const Brush = struct {
     /// to do, give it a dab with a radius of 0. The other dab of the pair needs a
     /// radius.
     ///
-    /// Where both sides reach, the brush does about as much as on one side. For
-    /// clay and flatten brushes that is also so if one side gets there later in the
-    /// stroke than the other. Add, carve, paint and smooth brushes take all dabs of
-    /// a call as one shape, with or without pairs.
+    /// Where both sides reach and go the same way, a brush does about as much as on
+    /// one side. Where the sides of a clay or flatten brush cross, each does its own
+    /// part, as two strokes would. So a clay stroke straight across the middle lays
+    /// about twice as much. Add, carve, paint and smooth brushes take all dabs
+    /// of a call as one shape, with or without pairs.
     pairs: bool = false,
+    /// How the strength of a move, clay or flatten brush falls from 1 in its middle to
+    /// 0 at its end. The first number raises it around half the radius, and the second
+    /// around 0.7 of the radius. Both are from 0 to 1. With 0 and 0 the brush is the
+    /// sharpest, and with 1 and 1 the flattest. Null stands for 1 and 2/3 with a clay
+    /// or flatten brush, and for 1/2 and 1/6 with a move brush. The others don't read it.
+    curve: ?[2]f32 = null,
 
     /// A smooth brush takes off ridges and fills dents that are narrower than
     /// about half its radius. With a radius of 12 voxels or less, it does so only with those
@@ -133,7 +141,17 @@ pub const Brush = struct {
         return if (self.pairs) 2 else 1;
     }
 
+    fn curveOf(self: *const Brush) Curve {
+        return if (self.curve) |points| .init(points) else if (self.kind == .move) .round else .wide;
+    }
+
     fn isValid(self: *const Brush) bool {
+        if (self.curve) |points| switch (self.kind) {
+            .move, .clay, .flatten => for (points) |v| {
+                if (!(v >= 0 and v <= 1)) return false;
+            },
+            .add, .carve, .paint, .smooth => {},
+        };
         const least: f32 = if (self.kind == .clay) -1 else 0;
         return !self.keepsPaint() or (self.strength >= least and self.strength <= 1);
     }
@@ -235,12 +253,9 @@ pub const Model = struct {
     /// before the path.
     path: move.Path = .{},
     past: Area = .{},
-    /// Where the last dab of a clay or flatten brush in this stroke ended on each
-    /// side, or null if there is none.
-    tip_ends: [2]?[3]f32 = @splat(null),
-    /// How much the two sides of such a brush have moved the surface in this
-    /// stroke.
-    laid: clay.Laid = .{},
+    /// How far a clay or flatten brush has got in this stroke on each side, or null
+    /// if it isn't on that side.
+    tip_ends: [2]?clay.End = @splat(null),
     /// Bytes that only the steps need, and how many they may.
     kept: usize = 0,
     undo_limit: usize = UNDO_LIMIT,
@@ -310,7 +325,6 @@ pub const Model = struct {
         for (self.steps.items) |*step| step.deinit(gpa);
         self.steps.deinit(gpa);
         self.path.deinit(gpa);
-        self.laid.deinit(gpa);
         self.past.deinit(gpa);
         self.edit.deinit(gpa);
         self.* = undefined;
@@ -338,7 +352,7 @@ pub const Model = struct {
             if (!dab.isValid()) return error.BadDab;
             if (has_tips and !(move.lengthOf(dab) <= clay.FURTHEST * dab.radius)) return error.BadDab;
         }
-        if (brush.kind != .move or self.path.isOver(sides)) self.endPath();
+        if (brush.kind != .move or self.path.isOver(sides, brush.curveOf())) self.endPath();
         errdefer self.endPath();
         defer self.edit.clear();
         errdefer self.abandon();
@@ -357,10 +371,9 @@ pub const Model = struct {
                 inline .clay, .flatten => |kind| {
                     const tips = TipBrush(kind);
                     var facing: [2]?[3]f32 = @splat(null);
-                    var parts = tips.partsOf(dabs, sides, brush.strength, self.band(), self.tip_ends);
+                    var parts = tips.partsOf(dabs, sides, brush.curveOf(), brush.strength, self.band(), self.tip_ends);
                     while (parts.next()) |*part| {
                         const places = part.places();
-                        errdefer self.laid.clear(self.gpa);
                         try self.changeSurface(f, places, Tipping(tips){ .model = self, .part = part, .facing = &facing });
                         try self.resurface(f, brush, places, null);
                         try self.commit(true);
@@ -369,7 +382,10 @@ pub const Model = struct {
                     self.tip_ends = parts.last;
                 },
                 .move => {
-                    if (self.path.legs.items.len == 0) self.splitStroke();
+                    if (self.path.legs.items.len == 0) {
+                        self.splitStroke();
+                        self.path.curve = brush.curveOf();
+                    }
                     const swept = &self.edit.swept;
                     var length: f32 = 0;
                     for (0..dabs.len / sides) |i| {
@@ -415,9 +431,10 @@ pub const Model = struct {
 
     /// Gives the last step another blend. That step has to be a `combine`, or this
     /// returns error.NotCombined. `other` has to be the model of that step, as it
-    /// was then. A model with another `Extent` gets that error too. The result is the same as if `combine` had been given this blend,
-    /// and it stays one step to undo. Only the leaves that the seam can change are
-    /// made again. When the blend changes, steps that were undone can't be redone.
+    /// was then. A model with another `Extent` gets that error too. The result is the
+    /// same as if `combine` had been given this blend, and it stays one step to undo.
+    /// Only the leaves that the seam can change are made again. When the blend changes,
+    /// steps that were undone can't be redone.
     ///
     /// Returns false if the step would change nothing with this blend. Then, and
     /// after an error, the model is as it was before the call.
@@ -542,7 +559,6 @@ pub const Model = struct {
         self.endPath();
         self.endStep();
         self.tip_ends = @splat(null);
-        self.laid.clear(self.gpa);
         self.splits = false;
         self.edit.release(self.gpa);
         if (self.past.leaves.capacity >= 2048) self.past.clearAndFree(self.gpa);
@@ -1448,7 +1464,7 @@ pub const Model = struct {
             }
 
             fn apply(self: @This(), area: *Area, jobs: Jobs, outside: f32, inside: f32) Allocator.Error!void {
-                try clay.apply(tips, self.model.gpa, area, jobs, self.part, self.facing, &self.model.laid, outside, inside);
+                clay.apply(tips, area, jobs, self.part, self.facing, outside, inside);
             }
         };
     }
@@ -3436,13 +3452,11 @@ const Slow = struct {
         before: []Voxel = &.{},
         middle: [3]i32 = undefined,
         /// For clay and flatten brushes, as in Model.
-        tip_ends: [2]?[3]f32 = @splat(null),
-        laid: clay.Laid = .{},
+        tip_ends: [2]?clay.End = @splat(null),
 
         fn deinit(self: *Way) void {
             self.path.deinit(testing.allocator);
             self.swept.deinit(testing.allocator);
-            self.laid.deinit(testing.allocator);
             testing.allocator.free(self.before);
         }
 
@@ -3616,7 +3630,7 @@ const Slow = struct {
         const way = self.way orelse &once;
         var facing: [2]?[3]f32 = @splat(null);
         var parts = switch (brush.kind) {
-            inline .clay, .flatten => |kind| TipBrush(kind).partsOf(dabs, brush.sides(), brush.strength, grid.outside, way.tip_ends),
+            inline .clay, .flatten => |kind| TipBrush(kind).partsOf(dabs, brush.sides(), brush.curveOf(), brush.strength, grid.outside, way.tip_ends),
             else => {
                 // A dab with a radius of 0 does what the other one of its pair
                 // does.
@@ -3625,11 +3639,11 @@ const Slow = struct {
                 return self.strokeWith(grid, brush, both[0..dabs.len], fill, null);
             },
         };
-        while (parts.next()) |*part| try self.strokeWith(grid, brush, part.places(), fill, .{ .part = part, .facing = &facing, .laid = &way.laid });
+        while (parts.next()) |*part| try self.strokeWith(grid, brush, part.places(), fill, .{ .part = part, .facing = &facing });
         way.tip_ends = parts.last;
     }
 
-    const Tipping = struct { part: *const clay.Part, facing: *[2]?[3]f32, laid: *clay.Laid };
+    const Tipping = struct { part: *const clay.Part, facing: *[2]?[3]f32 };
 
     fn strokeWith(self: Slow, grid: *const picovdb.Grid, brush: Brush, dabs: []const Dab, fill: [2]u8, tipping: ?Tipping) !void {
         const before = try testing.allocator.dupe(Voxel, self.voxels);
@@ -4214,11 +4228,10 @@ const Slow = struct {
             const tips = part.round(i);
             @memcpy(values, out);
             const planes = brush.planesOf(tips, part.sides, with.facing, Surface{ .slow = self, .values = values, .grid = grid });
-            if (part.sides == 2) try with.laid.add(gpa, tips, planes[0..tips.len], grid.outside);
             for (values, out, shares, 0..) |value, *to, *share, n| {
                 if (isAtEnd(n)) continue;
                 const under: Under = .{ .values = values, .n = n, .outside = grid.outside, .inside = grid.inside };
-                const next, const own = brush.moved(1, tips, planes[0..tips.len], if (part.sides == 2) with.laid else null, pointOf(self.position(n)), @splat(value), &around(values, n), under, grid.outside, grid.inside);
+                const next, const own = brush.moved(1, part, tips, planes[0..tips.len], pointOf(self.position(n)), @splat(value), &around(values, n), under, grid.outside, grid.inside);
                 to.* = next[0];
                 share.* = own[0];
             }
@@ -4236,8 +4249,9 @@ const Slow = struct {
         const gpa = testing.allocator;
         const way = self.way.?;
         const sides = brush.sides();
-        if (way.path.isOver(sides)) way.path.clear();
+        if (way.path.isOver(sides, brush.curveOf())) way.path.clear();
         if (way.path.legs.items.len == 0) {
+            way.path.curve = brush.curveOf();
             gpa.free(way.before);
             way.before = &.{};
             way.before = try gpa.dupe(Voxel, self.voxels);
@@ -4585,6 +4599,7 @@ fn randomBrush(random: std.Random) Brush {
     var brush: Brush = .{ .kind = kinds[random.uintLessThan(usize, kinds.len)] };
     if (random.boolean()) brush.strength = random.float(f32);
     if (brush.kind == .clay and random.boolean()) brush.strength = -brush.strength;
+    if (random.boolean()) brush.curve = .{ random.float(f32), random.float(f32) };
     if (random.boolean()) {
         random.bytes(&brush.color);
         brush.color[3] |= 1;
@@ -4626,7 +4641,6 @@ fn testEdits(format: Format, seed: u64) !void {
         if (action < 3) {
             way.path.clear();
             way.tip_ends = @splat(null);
-            way.laid.clear(testing.allocator);
         }
         switch (action) {
             0 => {
@@ -4659,8 +4673,8 @@ fn testEdits(format: Format, seed: u64) !void {
                 // on one.
                 for (way.tip_ends[0..brush.sides()], dabs[0..brush.sides()]) |last, *dab| if (last) |end| {
                     var is_inside = random.boolean();
-                    for (end, middle) |v, m| is_inside = is_inside and @abs(v - @as(f32, @floatFromInt(m))) <= Slow.SIDE / 2 - 5 - dab.radius;
-                    if (is_inside) dab.from = end;
+                    for (end.at, middle) |v, m| is_inside = is_inside and @abs(v - @as(f32, @floatFromInt(m))) <= Slow.SIDE / 2 - 5 - dab.radius;
+                    if (is_inside) dab.from = end.at;
                 };
                 if (brush.pairs and random.uintLessThan(u32, 4) == 0) dabs[random.uintLessThan(usize, 2)].radius = 0;
                 random.bytes(&fill);
@@ -5622,6 +5636,11 @@ test "bad dabs, brushes and grids are refused" {
     for ([_]f32{ -0.1, 1.1, std.math.nan(f32) }) |bad| {
         for ([_]Brush.Kind{ .smooth, .move, .flatten }) |kind| try testing.expectError(error.BadBrush, model.stroke(.{ .kind = kind, .strength = bad }, &.{good}));
         try testing.expectError(error.BadBrush, model.stroke(.{ .kind = .clay, .strength = bad * 11 }, &.{good}));
+    }
+    for ([_][2]f32{ .{ -0.1, 0 }, .{ 0, 1.1 }, .{ std.math.nan(f32), 0 }, .{ 0, std.math.inf(f32) } }) |bad| {
+        for ([_]Brush.Kind{ .move, .clay, .flatten }) |kind| try testing.expectError(error.BadBrush, model.stroke(.{ .kind = kind, .curve = bad }, &.{good}));
+        // The others don't read it.
+        try model.stroke(.{ .kind = .paint, .curve = bad }, &.{good});
     }
     var far = good;
     far.to[0] += 257 * far.radius;

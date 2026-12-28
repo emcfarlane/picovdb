@@ -82,6 +82,12 @@ try threaded.stroke(.init(.clay, strength: 0.5, pairs: true), [dab, .init(from: 
 try alone.stroke(.init(.clay, strength: 0.5), [dab])
 expect(threaded.bytes(of: 5)!.elementsEqual(alone.bytes(of: 5)!), "a pair with nothing on one side")
 
+// A curve changes what a brush does.
+let sharp = try PicoVDB.Model(opening: PicoVDB.Model.save([("", alone)]))
+try sharp.stroke(.init(.clay, strength: 0.5, curve: [0, 0]), [dab])
+try alone.stroke(.init(.clay, strength: 0.5), [dab])
+expect(!sharp.bytes(of: 5)!.elementsEqual(alone.bytes(of: 5)!), "a sharper brush")
+
 // Whole models.
 let peg = try PicoVDB.Model()
 let red = SIMD4<UInt8>(200, 30, 10, 255)
@@ -177,6 +183,7 @@ follow()
 expectError(-9, "no such grid") { _ = try PicoVDB.Model(opening: file, name: "leg") }
 expectError(-8, "no file") { _ = try PicoVDB.Model(opening: Data()) }
 expectError(-5, "a bad dab") { try body.stroke(.init(.add), [.init(from: .zero, radius: .nan)]) }
+expectError(-5, "a bad curve") { try body.stroke(.init(.clay, curve: [0, 2]), [.init(from: .zero, radius: 9)]) }
 expectError(-5, "half a pair") { try body.stroke(.init(.clay, pairs: true), [.init(from: .zero, radius: 9)]) }
 expectError(-5, "a bad fill") { _ = try body.channel("gloss", .u8, components: 2, fill: [1]) }
 expectError(-5, "a bad offset") { try peg.offset(.nan) }

@@ -210,16 +210,25 @@ typedef struct {
      * side, and the second is for the other. If a side has nothing to do, give it a
      * dab with a radius of 0. The other dab of the pair needs a radius.
      *
-     * Where both sides reach, the brush does about as much as one side alone. With
-     * a clay or flatten brush, that is so even if one side gets there later in the
-     * stroke than the other. A move, clay or flatten brush also leaves no crease
-     * where the two sides meet.
+     * Where both sides reach and go the same way, the brush does about as much as
+     * one side alone. Where the sides of a clay or flatten brush cross, each does
+     * its own part, as two strokes would. So a clay stroke straight across the
+     * middle lays about twice as much. A move, clay or flatten brush leaves no
+     * crease where the two sides meet.
      *
      * If the solid and the dabs are the same on both sides of the plane x = 0, the
      * solid stays the same on both sides. The exception is a smooth brush with a
      * radius over 12 voxels. Next to small detail its two sides can differ by up to
      * a voxel after one stroke, and by more after several. */
     uint32_t pairs;
+    /* Not 0 to use `curve`. If it is 0, a clay or flatten brush has the curve 1
+     * and 2/3, and a move brush has 1/2 and 1/6. The others don't read it. */
+    uint32_t has_curve;
+    /* How the strength of a move, clay or flatten brush falls from 1 in its
+     * middle to 0 at its end. The first number raises it around half the radius,
+     * and the second around 0.7 of the radius. Both are from 0 to 1. With 0 and 0
+     * the brush is the sharpest, and with 1 and 1 the flattest. */
+    float curve[2];
 } picovdb_brush;
 
 /* A ball moved from one point to another, which can be the same. */

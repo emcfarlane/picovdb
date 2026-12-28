@@ -175,10 +175,11 @@ extension PicoVDB {
         /// nothing to do, give it a dab with a radius of 0. The other dab of
         /// the pair needs a radius.
         ///
-        /// Where both sides reach, the brush does about as much as one side
-        /// alone. With a clay or flatten brush, that is so even if one side
-        /// gets there later in the stroke than the other. A move, clay or
-        /// flatten brush also leaves no crease where the two sides meet.
+        /// Where both sides reach and go the same way, the brush does about as
+        /// much as one side alone. Where the sides of a clay or flatten brush
+        /// cross, each does its own part, as two strokes would. So a clay
+        /// stroke straight across the middle lays about twice as much. A move,
+        /// clay or flatten brush leaves no crease where the two sides meet.
         ///
         /// If the solid and the dabs are the same on both sides of the plane
         /// x = 0, the solid stays the same on both sides. The exception is a
@@ -186,12 +187,20 @@ extension PicoVDB {
         /// two sides can differ by up to a voxel after one stroke, and by more
         /// after several.
         public var pairs: Bool
+        /// How the strength of a move, clay or flatten brush falls from 1 in
+        /// its middle to 0 at its end. The first number raises it around half
+        /// the radius, and the second around 0.7 of the radius. Both are from 0
+        /// to 1. With 0 and 0 the brush is the sharpest, and with 1 and 1 the
+        /// flattest. If it is nil, a clay or flatten brush has the curve 1 and
+        /// 2/3, and a move brush has 1/2 and 1/6. The others don't read it.
+        public var curve: SIMD2<Float>?
 
-        public init(_ kind: Kind, color: SIMD4<UInt8> = .zero, strength: Float = 1, pairs: Bool = false) {
+        public init(_ kind: Kind, color: SIMD4<UInt8> = .zero, strength: Float = 1, pairs: Bool = false, curve: SIMD2<Float>? = nil) {
             self.kind = kind
             self.color = color
             self.strength = strength
             self.pairs = pairs
+            self.curve = curve
         }
     }
 
@@ -396,7 +405,8 @@ extension PicoVDB {
         /// move brush takes them one after the other: give it the way since the
         /// last call. All calls until endStroke are one step to undo.
         public func stroke(_ brush: Brush, _ dabs: [Dab]) throws {
-            var own = picovdb_brush(kind: brush.kind.rawValue, color: (brush.color.x, brush.color.y, brush.color.z, brush.color.w), strength: brush.strength, pairs: brush.pairs ? 1 : 0)
+            let curve = brush.curve ?? .zero
+            var own = picovdb_brush(kind: brush.kind.rawValue, color: (brush.color.x, brush.color.y, brush.color.z, brush.color.w), strength: brush.strength, pairs: brush.pairs ? 1 : 0, has_curve: brush.curve == nil ? 0 : 1, curve: (curve.x, curve.y))
             let list = dabs.map { picovdb_dab(from: ($0.from.x, $0.from.y, $0.from.z), to: ($0.to.x, $0.to.y, $0.to.z), radius: $0.radius) }
             try check(picovdb_stroke(model, &own, list, UInt32(list.count)))
         }

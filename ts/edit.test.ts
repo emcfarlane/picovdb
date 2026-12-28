@@ -1,7 +1,7 @@
 // The editor: brushes, undo and files, and arrays that shaders can draw while
 // they are edited.
 import { expect, test } from 'bun:test';
-import { ARRAYS, Editor, sphere, type Dab, type Hit, type Model, type Vec3 } from './edit.ts';
+import { ARRAYS, box, Editor, sphere, type Dab, type Hit, type Model, type Vec3 } from './edit.ts';
 import { around, ballField, capsuleField, checkField, hasWebGPU, mulberry32, requestDevice, traceFile, traceRays, wasm, type Field, type Ray } from './gpu/test_util.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
 import { decodePicoVDB, gridType } from './picovdb.ts';
@@ -169,6 +169,7 @@ test.skipIf(!wasm)('models of one editor are saved together', async () => {
   expect(() => arm.stroke({ kind: 'move' }, [{ from: [0, 0, 0], to: [600, 0, 0], radius: 2 }])).toThrow('invalid options');
   expect(() => arm.stroke({ kind: 'smooth', strength: 2 }, [{ from: [0, 0, 0], radius: 1 }])).toThrow('invalid options');
   expect(() => arm.stroke({ kind: 'clay', pairs: true }, [{ from: [530, 0, -500], radius: 3 }])).toThrow('invalid options');
+  expect(() => arm.stroke({ kind: 'clay', curve: [0, 2] }, [{ from: [530, 0, -500], radius: 3 }])).toThrow('invalid options');
   expect(() => arm.array(99)).toThrow('no array');
   const other = (await Editor.load()).create();
   expect(() => editor.save({ other })).toThrow('another editor');
@@ -191,6 +192,20 @@ test.skipIf(!wasm)('a brush on two sides does as much as one where the other has
   twice.stroke({ kind: 'move', pairs: true }, [dab, { from: [0, 0, 0], radius: 0 }]);
   const bytes = (model: Model) => Buffer.from(editor.save({ '': model }));
   expect(bytes(twice).equals(bytes(once))).toBe(true);
+});
+
+test.skipIf(!wasm)('a sharper brush lays a narrower stroke', async () => {
+  const editor = await Editor.load();
+  /** How high a stroke of clay is at some distance from its middle. */
+  const height = (away: number, curve?: [number, number]) => {
+    using model = editor.create();
+    model.union(box([0, 0, 0], [60, 40, 20]));
+    model.stroke({ kind: 'clay', curve }, [{ from: [-40, 0, 20], to: [40, 0, 20], radius: 16 }]);
+    return 80 - model.trace([0, away, 100], [0, 0, -1])!.distance;
+  };
+  expect(height(10, [0, 0])).toBeLessThan(height(10) - 0.5);
+  expect(height(10, [1, 2 / 3])).toBeCloseTo(height(10), 2);
+  expect(height(10, [1, 1])).toBeGreaterThan(height(10));
 });
 
 test.skipIf(!wasm)('steps to undo keep to their limit', async () => {
