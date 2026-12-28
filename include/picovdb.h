@@ -137,7 +137,8 @@ int32_t picovdb_model_copy(const picovdb_model *model, picovdb_model **out);
 
 /* A copy of the model from before its last step, with nothing to undo. That
  * step must be a picovdb_combine, and undo must still have it. Otherwise
- * this returns PICOVDB_ERROR_BAD_OPTIONS. The call ends the stroke. */
+ * this returns PICOVDB_ERROR_BAD_OPTIONS. While a picovdb_fill uses the
+ * model, it returns PICOVDB_ERROR_IN_USE. The call ends the stroke. */
 int32_t picovdb_model_copy_before_combine(picovdb_model *model, picovdb_model **out);
 
 void picovdb_model_free(picovdb_model *model);
@@ -181,7 +182,7 @@ typedef enum {
     PICOVDB_CARVE = 1,
     /* Paints the surface inside the dabs. */
     PICOVDB_PAINT = 2,
-    /* Wears down ridges and dents that are narrower than about half its
+    /* Removes ridges and fills dents that are narrower than about half its
      * radius, a little more with each call. With a radius of 12 voxels or
      * less, it only evens out detail that is a few voxels wide. */
     PICOVDB_SMOOTH = 3,
@@ -189,14 +190,16 @@ typedef enum {
     PICOVDB_MOVE = 4,
     /* Adds a layer to the surface, or digs one off if the strength is
      * negative. It fills hollows before it raises what is already high, and
-     * layers build up with each stroke. Use it to sculpt. */
+     * adds another layer each time it passes. Use it to sculpt. */
     PICOVDB_CLAY = 5,
-    /* Lowers what is above a plane through the surface under the brush, and
-     * never fills a hollow. The plane bends along the stroke as the surface
-     * does, so a stroke on a ball leaves a strip that is flat across its
-     * width. Clear edges stay sharp. Where the surface has two levels, the
-     * brush works on one of them: a stroke along the top of a high ridge
-     * keeps the ridge, and strokes across it take it down. */
+    /* Lowers what stands out from the surface under the brush, and never
+     * fills a hollow. A stroke leaves a strip that is flat across its width
+     * and follows the surface along its length. On a ball, the strip is
+     * still round from end to end. Clear edges stay sharp. Next to a step or
+     * a high ridge, the brush flattens only one of the two levels. So a
+     * stroke along the top of a high ridge keeps the ridge. Strokes across
+     * it take it down, unless it is about as high as the radius of the
+     * brush. */
     PICOVDB_FLATTEN = 6
 } picovdb_brush_kind;
 
@@ -209,36 +212,48 @@ typedef struct {
     /* How strong the brush is. What it means depends on the kind:
      * - Smooth: how much one call smooths, from 0 to 1.
      * - Move: how far the surface follows the brush, from 0 to 1.
-     * - Clay: how thick the layer is, from -1 to 1. At 1, one stroke over a
-     *   flat surface adds 0.3 of the radius in its middle. Below 0, the
-     *   brush digs.
+     * - Clay: how thick the layer is, from -1 to 1. At 1, each pass over a
+     *   flat surface adds about 0.3 of the radius along its middle. Below 0,
+     *   the brush digs.
      * - Flatten: how fast the surface gets flat, from 0 to 1.
      *
-     * The other brushes ignore it. */
+     * The other brushes ignore it. The strength and the radius can change
+     * from call to call, for example with the pressure of a pen. The clay
+     * and flatten brushes work as they move. If you hold one still, it soon
+     * stops changing the surface. */
     float strength;
     /* 1 if the dabs come in pairs, as for a mirrored stroke, or 0. The first
-     * dab of each pair is for one side, and the second is for the other. If
-     * one side has nothing to do, give its dab a radius of 0.
+     * dab of each pair is for one side, and the second is for the other.
+     * Work out the mirrored dabs yourself. The plane between the sides can
+     * be anywhere. If one side has nothing to do, give its dab a radius of
+     * 0.
      *
      * Where both sides overlap and go the same way, they do about as much as
      * one side alone, and leave no crease. Where the sides of a clay or
      * flatten brush cross, each does its own part, so a clay stroke straight
-     * across the middle lays about twice as much. The add, carve, paint, and
-     * smooth brushes do the same with pairs as without.
+     * across the middle lays about twice as much. For the add, carve, paint,
+     * and smooth brushes, the result is the same as without pairs.
      *
      * If the solid and the dabs are mirror images across the plane x = 0, so
-     * is the result. A smooth brush with a radius over 12 voxels is the
+     * is the result. Across another plane, the sides can differ by a small
+     * part of a voxel. A smooth brush with a radius over 12 voxels is an
      * exception: next to small detail, its sides can differ by about a voxel
      * after one call, and by more after many. */
     uint32_t pairs;
     /* 1 to use `curve`, or 0 for the default: 1 and 2/3 for clay and
      * flatten, and 1/2 and 1/6 for move. */
     uint32_t has_curve;
-    /* How the strength falls from the middle of a move, clay, or flatten
-     * brush to its edge. The two numbers are the inner control points of a
-     * Bézier curve, each from 0 to 1. The first acts most at about half the
-     * radius, and the second at about 0.7 of it. Zeros give the sharpest
-     * brush, and ones give the flattest. The other brushes ignore it. */
+    /* How the strength of a move, clay, or flatten brush falls from its
+     * middle to its edge. The two numbers, each from 0 to 1, raise it in
+     * between: the first mostly at about half the radius, and the second
+     * mostly at about 0.7 of it. Zeros give a narrow brush that acts mostly
+     * in its middle. Ones give a wide brush that stays strong until close to
+     * its edge. The other brushes ignore the curve.
+     *
+     * To draw the curve, let s be the square of the distance from the
+     * middle, in radii, and a and b the two numbers. The part of the
+     * strength that is left there is
+     * (1 - s)^4 + 4 a s (1 - s)^3 + 6 b s^2 (1 - s)^2. */
     float curve[2];
 } picovdb_brush;
 
@@ -255,20 +270,33 @@ typedef struct {
  *
  * The add, carve, paint, and smooth brushes treat the dabs of a call as one
  * shape. The move, clay, and flatten brushes take them in order and go on
- * from the last call, so pass the path since then. The number of dabs that a
- * path is cut into makes little difference. A dab of a clay or flatten brush
- * can be at most 256 times as long as its radius, and so can the whole path
- * of a call with a move brush.
+ * from the last call. So pass the path since then, and start it exactly
+ * where the last dab ended. If you trace that point again, a clay brush that
+ * is held still adds another layer with each call.
  *
- * Place the dabs of a clay or flatten brush on the surface as it is now.
- * Place those of an add or carve brush on the surface from before the stroke
- * (PICOVDB_BEFORE_STROKE). Otherwise add climbs up what it adds, and carve
- * digs deeper with each call.
+ * The number of dabs that a path is cut into makes little difference. A dab
+ * of a clay or flatten brush can be at most 256 times as long as its radius,
+ * and so can the whole path of a call with a move brush.
+ *
+ * Where to place the dabs depends on the brush:
+ * - Clay, flatten, smooth, and paint: on the surface as it is now.
+ * - Add and carve: on the surface from before the stroke
+ *   (PICOVDB_BEFORE_STROKE). Otherwise add climbs up what it adds, and carve
+ *   digs deeper with each call.
+ * - Move: on the surface when the stroke starts. After that, keep the same
+ *   distance from the camera, and the surface follows the pointer. If you
+ *   trace again for each call, the brush slides along the surface instead.
+ *
+ * The call returns PICOVDB_ERROR_BAD_OPTIONS if the strength or the curve is
+ * out of its range, or if a dab is too long or has no radius. With pairs,
+ * the number of dabs must be even, and only one dab of each pair needs a
+ * radius.
  *
  * If a call fails, the model stays as it was, with one exception. A clay or
  * flatten call that fails partway, such as when memory runs out, can leave a
- * part of its changes. They belong to the stroke, so picovdb_undo takes them
- * back. */
+ * part of its changes. They belong to the stroke, so picovdb_undo takes back
+ * the whole stroke. If the stroke has changed nothing yet, picovdb_undo
+ * takes back the step before it. */
 int32_t picovdb_stroke(picovdb_model *model, const picovdb_brush *brush,
                        const picovdb_dab *dabs, uint32_t count);
 void picovdb_stroke_end(picovdb_model *model);
@@ -298,15 +326,22 @@ typedef struct {
  * left out: add it with picovdb_channel first.
  *
  * `blend` is the radius of the round seam between the two solids, in voxels.
- * It can be up to 64, and 0 leaves a sharp edge. The seam has exactly this
- * radius where the surfaces meet at a right angle. It reaches at most this
- * far from each surface, so surfaces that are further apart get no seam. A
- * voxel on the seam takes the paint and the channels of the nearer surface,
- * or those of the model if both are equally near.
+ * It can be up to 64, and 0 leaves a sharp edge. A union fills the corner
+ * where the surfaces meet. A cut or an intersection rounds off the edge
+ * there. The seam has exactly this radius where the surfaces meet at a right
+ * angle, and it reaches at most this far from each of them. A voxel on the
+ * seam takes the paint and the channels of the nearer surface, or those of
+ * the model if both are equally near.
  *
- * Thin walls change too. A cut removes a wall that it would leave thinner
- * than about 0.6 of the blend, even if the other solid only comes near it. A
- * union thickens the back of a wall that is thinner than the blend. */
+ * In a union, the solids don't have to touch. Where the gap between them is
+ * smaller than the blend, their surfaces bulge toward each other. Where it
+ * is less than about 0.6 of the blend, they join.
+ *
+ * Thin walls change too. A cut or an intersection thins a wall that it would
+ * leave thinner than the blend, and removes one that it would leave thinner
+ * than about 0.6 of the blend. A wall that the other solid only comes near
+ * can also get thinner or go away. A union thickens the back of a wall that
+ * is thinner than the blend. */
 int32_t picovdb_combine(picovdb_model *model, const picovdb_model *other,
                         const picovdb_placement *placement, uint32_t op, float blend);
 
@@ -317,12 +352,18 @@ int32_t picovdb_combine(picovdb_model *model, const picovdb_model *other,
  *
  * The last step must be a picovdb_combine, and undo must still have it. Pass
  * the same model as `other`, unchanged since then. This returns
- * PICOVDB_ERROR_BAD_OPTIONS if there is no such step, or if `other` has
- * another size, but it can't see smaller changes.
+ * PICOVDB_ERROR_BAD_OPTIONS if there is no such step, or if the bounds or
+ * the number of surface voxels of `other` changed. It doesn't notice other
+ * changes, and the result can then be wrong.
  *
- * Returns 1 if the step now has this blend, or an error. Returns 0 if the
- * step would change nothing with it, and keeps the old blend. After a
- * change, steps that were undone can't be redone. */
+ * A picovdb_combine that changes nothing makes no step, so the last step is
+ * then an earlier one. To find out, compare `current` of picovdb_get_history
+ * before and after the picovdb_combine. If it is the same, call
+ * picovdb_combine again with the new blend instead of this.
+ *
+ * Returns 1 if the step now has this blend, 0 if the step would change
+ * nothing with it, or an error. With 0 or an error, the step keeps the old
+ * blend. After a change, steps that were undone can't be redone. */
 int32_t picovdb_reblend(picovdb_model *model, const picovdb_model *other, float blend);
 
 typedef struct picovdb_shape picovdb_shape;
@@ -416,6 +457,8 @@ typedef struct {
 } picovdb_fill_batch;
 
 int32_t picovdb_fill_offset(picovdb_model *model, float amount, picovdb_fill **out);
+/* This has no blend, so it leaves sharp edges. picovdb_reblend and
+ * picovdb_model_copy_before_combine don't work after it. */
 int32_t picovdb_fill_combine(picovdb_model *model, picovdb_model *other,
                              const picovdb_placement *placement, uint32_t op,
                              picovdb_fill **out);
@@ -478,11 +521,12 @@ typedef struct {
     float normal[3];   /* out of the surface, with a length of 1 */
 } picovdb_hit;
 
-/* Finds the first surface along a ray, no further than so many voxels, such as
- * what is under the pointer. The direction can have any length but 0. A brush
- * that adds should follow the surface from before its stroke (picovdb_when), or
- * it climbs up what it adds. A ray that starts behind the surface hits where it
- * comes to it. Returns 1, or 0 if there is nothing, or an error. */
+/* Finds the first surface along a ray, no further than so many voxels, such
+ * as what is under the pointer. The direction can have any length but 0. To
+ * place the dabs of an add or carve brush, pass PICOVDB_BEFORE_STROKE. For
+ * the other brushes, pass PICOVDB_NOW (see picovdb_stroke). A ray that
+ * starts behind the surface hits where it comes to it. Returns 1, or 0 if
+ * there is nothing, or an error. */
 int32_t picovdb_trace(const picovdb_model *model, const float origin[3],
                       const float direction[3], float max_distance,
                       uint32_t when, picovdb_hit *out);
