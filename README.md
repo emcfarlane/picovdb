@@ -471,7 +471,7 @@ model.undo(); // takes back the last call. The model is solid again
 // A knob with a round seam. Its radius is 8 voxels where the surfaces meet at a right angle.
 using knob = editor.create().union(sphere([0, 70, 0], 15));
 model.union(knob, { blend: 8 });
-model.blendAgain(knob, 4); // another blend for the last call. It is quicker than undo and union
+model.blendAgain(knob, 4); // gives the last union another blend. It stays one step to undo
 
 const file = editor.save({ model, bolt }); // one file with two grids and their coarser levels
 ```
@@ -670,6 +670,7 @@ textures.updateModel(model, model.takeChangedRegions());
 
 Mesh imports and edits of a whole model can take seconds. `FillKernels` does most of the work on the
 GPU for mesh imports, `offset`, and edits with another model. The results differ only by rounding.
+`FillKernels` makes no round seams.
 
 ```ts
 import { FillKernels } from '@emcfarlane/picovdb/kernels';

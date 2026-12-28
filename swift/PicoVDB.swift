@@ -433,16 +433,16 @@ extension PicoVDB {
         }
 
         /// Gives the last step another blend. That step has to be a `combine`
-        /// with another model that can be undone, or this throws. `other` has
-        /// to be the model of that step, as it was then. A `combine` that
-        /// changed nothing made no step, so the last step is then an earlier
-        /// one. Whether it made one shows in `history.current`.
+        /// with another model that can be undone, and `other` has to be the
+        /// model of that step, as it was then. Without such a step, or with a
+        /// model of another size, this throws. A `combine` that changed nothing
+        /// made no step, and one larger than the undo limit can't be undone.
         ///
         /// The result is the same as if `combine` had been given this blend,
         /// and it stays one step to undo. Only the leaves near the seam are
-        /// made again, so this is quicker than to undo the step and combine
-        /// again. When the blend changes, steps that were undone can't be
-        /// redone.
+        /// made again. That is quicker than to undo the step and combine again
+        /// if the solids are large and the seam is small. When the blend
+        /// changes, steps that were undone can't be redone.
         ///
         /// Returns false if the step would change nothing with this blend. Then
         /// the step keeps the blend it had.

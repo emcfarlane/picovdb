@@ -289,15 +289,15 @@ int32_t picovdb_combine(picovdb_model *model, const picovdb_model *other,
                         const picovdb_placement *placement, uint32_t op, float blend);
 
 /* Gives the last step another blend. That step has to be a picovdb_combine that can
- * be undone, or this returns PICOVDB_ERROR_BAD_OPTIONS. The other model has to be
- * the one of that step, as it was then. A picovdb_combine that changed nothing made
- * no step, so the last step is then an earlier one. Whether it made one shows in
- * `current` of picovdb_get_history.
+ * be undone, and the other model has to be the one of that step, as it was then.
+ * Without such a step, or with a model of another size, this returns
+ * PICOVDB_ERROR_BAD_OPTIONS. A picovdb_combine that changed nothing made no step,
+ * and one larger than the undo limit can't be undone.
  *
  * The result is the same as if picovdb_combine had been given this blend, and it
- * stays one step to undo. Only the leaves near the seam are made again, so this is
- * quicker than to undo the step and combine again. When the blend changes, steps
- * that were undone can't be redone.
+ * stays one step to undo. Only the leaves near the seam are made again. That is
+ * quicker than to undo the step and combine again if the solids are large and the
+ * seam is small. When the blend changes, steps that were undone can't be redone.
  *
  * Returns 1, or 0 if the step would change nothing with this blend, or an error. On
  * 0, the step keeps the blend it had. */

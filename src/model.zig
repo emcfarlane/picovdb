@@ -402,20 +402,20 @@ pub const Model = struct {
         var placed: solids.Placed = undefined;
         try placed.init(self.gpa, self.jobs, &other.file, placement);
         defer placed.deinit();
-        try self.combineWith(.{ .grid = &placed }, @splat(0), op, blend);
+        try self.combineWith(.{ .grid = &placed }, @splat(0), op, blend, .{ .placement = placement.*, .op = op, .blend = blend, .other = other.extent() });
     }
 
     /// The same with a shape. The surface that it makes gets one color.
     pub fn combineShape(self: *Model, shape: *const Shape, with: picovdb.Color, op: Op, blend: f32) CombineError!void {
         self.endStroke();
-        try self.combineWith(.{ .shape = shape }, if (with[3] == 0) @splat(0) else with, op, blend);
+        try self.combineWith(.{ .shape = shape }, if (with[3] == 0) @splat(0) else with, op, blend, null);
     }
 
     pub const CombineError = solids.Error || error{BadBlend};
 
     /// Gives the last step another blend. That step has to be a `combine`, or this
     /// returns error.NotCombined. `other` has to be the model of that step, as it
-    /// was then. The result is the same as if `combine` had been given this blend,
+    /// was then. A model with another `Extent` gets that error too. The result is the same as if `combine` had been given this blend,
     /// and it stays one step to undo. Only the leaves that the seam can change are
     /// made again. When the blend changes, steps that were undone can't be redone.
     ///
@@ -425,6 +425,7 @@ pub const Model = struct {
         self.endStroke();
         if (!isBlend(blend)) return error.BadBlend;
         const last = try self.lastCombined();
+        if (!std.meta.eql(last.other, other.extent())) return error.NotCombined;
         if (blend == last.blend) return true;
         var placed: solids.Placed = undefined;
         try placed.init(self.gpa, self.jobs, &other.file, &last.placement);
@@ -2251,12 +2252,12 @@ pub const Model = struct {
         }
     }
 
-    fn combineWith(self: *Model, what: Solid.What, new_color: picovdb.Color, op: Op, blend: f32) CombineError!void {
+    fn combineWith(self: *Model, what: Solid.What, new_color: picovdb.Color, op: Op, blend: f32, combined: ?Combined) CombineError!void {
         if (!isBlend(blend)) return error.BadBlend;
         var join: Join = undefined;
         try join.init(self, what, new_color, op);
         defer join.deinit();
-        if (what == .grid) join.combined = .{ .placement = what.grid.placement, .op = op, .blend = blend };
+        join.combined = combined;
         if (blend > 0) try join.reshapeRound(blend) else try join.reshape(&join.solid, join.regions.keys());
         try join.finish();
     }
@@ -2965,7 +2966,24 @@ pub const Model = struct {
         }
     };
 
-    const Combined = struct { placement: Placement, op: Op, blend: f32 };
+    const Combined = struct { placement: Placement, op: Op, blend: f32, other: Extent };
+
+    /// Tells a model from most others, whatever its paint: the box around its
+    /// voxels, and how many leaves and surface voxels it has.
+    const Extent = struct { bounds: picovdb.Box, leaves: usize = 0, surface: usize = 0 };
+
+    fn extent(self: *const Model) Extent {
+        const own = &self.file.grids.items[0];
+        var found: Extent = .{ .bounds = .{ .min = own.bounds_min, .max = own.bounds_max } };
+        for (self.file.lowers.items[0..self.lower_count]) |*lower| {
+            const leaves = self.file.leaves.items[lower.leaf_base..][0..childCount(lower)];
+            found.leaves += leaves.len;
+            for (leaves) |*leaf| for (codecs.surfaceOf(leaf)) |plane| {
+                found.surface += @popCount(plane);
+            };
+        }
+        return found;
+    }
 
     /// What a region doesn't have now: the slots that a step changed as they
     /// were before it, or as they were after it once the step is undone.
@@ -6790,6 +6808,21 @@ test "only a step that combined a model gets another blend" {
     try expectSameModel(&round, &box);
     try testing.expectEqual(history, box.history());
     try checkModel(&box);
+
+    // A join that changes nothing makes no step. The one before it still has the
+    // other model, but not once that has changed.
+    try testing.expect(try box.undo());
+    try box.combine(&bar, &at, .@"union", 2);
+    try box.combine(&pearl, &.{ .move = .{ 4090, -12, -4093 } }, .@"union", 0);
+    try testing.expectError(error.NotCombined, box.blendAgain(&pearl, 14));
+    try expectSameModel(&joined, &box);
+    var same = try bar.copy();
+    defer same.deinit();
+    try same.paint(&.one(&.{ 9, 9, 9, 255 }));
+    try testing.expect(try box.blendAgain(&same, 9) and try box.blendAgain(&bar, 2));
+    try expectSameModel(&joined, &box);
+    try same.stroke(.{ .kind = .carve }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 9 }});
+    try testing.expectError(error.NotCombined, box.blendAgain(&same, 9));
 }
 
 test "another blend that fails changes nothing" {
