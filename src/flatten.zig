@@ -14,8 +14,9 @@
 //!
 //! Next to a ridge or a step, the surface has two levels. One plane through both would be
 //! tilted and cut into the lower one. So each tip fits its plane twice, and the second
-//! time only to the surface near the first plane. That leaves one of the levels. A tip
-//! also does less if much of what it would lower isn't part of its fit.
+//! time only to the surface near the first plane. That leaves one of the levels. If there
+//! is too little surface near the first plane, the tip keeps that plane. A tip also does
+//! less if much of what it would lower isn't part of its fit and lies on one side of it.
 
 const std = @import("std");
 const testing = std.testing;
@@ -52,10 +53,17 @@ const WINDOWS = [2]f32{ 0.8, 0.16 };
 /// The least that a window can be, in voxels, for a small brush.
 const LEAST_WINDOW = 4;
 /// How much of the surface under a tip its plane has to fit. This is the weight of the
-/// fit, divided by the sum of that weight and `Fit.left_out`. Up to the first number the
-/// tip does nothing, and from the second on it does its full amount. At the foot of a
-/// wall, a plane halfway between floor and wall fits little, and would cut into both.
+/// fit, divided by the sum of that weight and the part of `Fit.left_out` that counts by
+/// ONE_SIDE. Up to the first number the tip does nothing, and from the second on it does
+/// its full amount. At the foot of a wall, a plane halfway between floor and wall fits
+/// little, and would cut into both.
 const FITTED = [2]f32{ 0.4, 0.7 };
+/// Surface that the fit left out counts in full for FITTED if its mean place is at least
+/// this far from the middle of the tip, in radii. The nearer that place is to the middle,
+/// the less the surface counts. A wall lies on one side of the tip, so it counts. The
+/// bumps of a rough plate lie all around the tip, and the walls of a valley on both sides
+/// of it. They have to go down, so they count little or not at all.
+const ONE_SIDE = 0.2;
 /// Two values of the cosine that SAME_FACE explains, for how much a tip lowers the
 /// surface. Up to the first the surface stays, and between the two it goes down slower
 /// the steeper it is. The border of a plate and the sides of a bump are in between.
@@ -163,6 +171,9 @@ const Fit = struct {
     /// The weight of the surface that the tip would lower although it is neither level
     /// with the plane nor near it. See FITTED.
     left_out: i64 = 0,
+    /// The sums of how far that surface is along and across from the middle of the tip,
+    /// in radii, each times its weight. Its mean place follows from them. See ONE_SIDE.
+    left_out_at: [2]i64 = @splat(0),
 
     /// A plane through the middle of the surface, and how rough the surface is: the root
     /// of the mean square of its heights over the plane, in radii.
@@ -191,7 +202,10 @@ const Fit = struct {
             factor.* = @floatCast(own);
             if (i > 0) squares -= STIFFNESS * weight * own * own;
         }
-        const left_out = @as(f64, @floatFromInt(self.left_out)) / clay.Sums.ONE;
+        const along: f64 = @floatFromInt(self.left_out_at[0]);
+        const across: f64 = @floatFromInt(self.left_out_at[1]);
+        const on_one_side = @sqrt(along * along + across * across) / ONE_SIDE;
+        const left_out = @min(@as(f64, @floatFromInt(self.left_out)), on_one_side) / clay.Sums.ONE;
         const share = ramp(1, @splat(@floatCast(weight / (weight + left_out))), FITTED)[0];
         return .{
             .plane = .{ .up = up, .axes = axes, .factors = factors, .share = share },
@@ -224,17 +238,19 @@ const Measure = struct {
         const over = self.near.heightOf(n, foot);
         const rest = greater(n, one - over * over / @as(Many, @splat(self.window * self.window)), zero);
         const inside = rest * rest;
-        const left_out = @select(f32, over > zero, (one - faces) * (one - inside) * turned(n, cosine), zero);
-        fit.left_out += clay.Sums.sumOf(n, weight * left_out);
+        const left_out = weight * @select(f32, over > zero, (one - faces) * (one - inside) * turned(n, cosine), zero);
+        fit.left_out += clay.Sums.sumOf(n, left_out);
+        const terms = self.near.axes.termsOf(n, foot);
+        for (&fit.left_out_at, terms[1..3]) |*sum, away| sum.* += clay.Sums.sumOf(n, left_out * away);
         // A part that is too thin to go down doesn't count. It would stay rough, and the
         // plane next to it would get lower with each stroke.
         var below: [3]Many = undefined;
         for (&below, normal) |*to, v| to.* = -(v * (value + @as(Many, @splat(melt.THIN))));
         const counted = weight * faces * inside * freeOf(n, depthAt(n, below, under), one, under.outside);
         if (@reduce(.Max, counted) <= 0) return;
-        const terms = self.near.axes.termsOf(n, foot) ++ .{clay.dot(n, foot, clay.splat(n, self.near.up))};
-        for (&fit.products, terms, 0..) |*sums, a, i| {
-            for (sums[i..], terms[i..]) |*sum, b| sum.* += clay.Sums.sumOf(n, counted * a * b);
+        const numbers = terms ++ .{clay.dot(n, foot, clay.splat(n, self.near.up))};
+        for (&fit.products, numbers, 0..) |*sums, a, i| {
+            for (sums[i..], numbers[i..]) |*sum, b| sum.* += clay.Sums.sumOf(n, counted * a * b);
         }
     }
 };
@@ -309,12 +325,15 @@ pub fn planesOf(tips: []const Tip, sides: usize, facing: *[2]?[3]f32, surface: a
         const level = found orelse continue;
         var fitted: Plane = .{ .up = level.up, .axes = .init(level.up, tip.direction), .factors = .{ level.height / tip.radius, 0, 0, 0 } };
         var rough: f32 = 0;
-        plane.* = for (WINDOWS) |window| {
+        // The first plane can lie between two levels, with too little surface near it for
+        // the second fit. The tip then keeps the first plane.
+        for (WINDOWS) |window| {
             const measure: Measure = .{ .near = fitted, .window = @max(window, LEAST_WINDOW / tip.radius) };
-            const result = surface.total(Fit, tip, tip.radius, measure).result(fitted.up, fitted.axes) orelse break null;
+            const result = surface.total(Fit, tip, tip.radius, measure).result(fitted.up, fitted.axes) orelse break;
             fitted = result.plane;
             rough = result.rough;
-        } else fitted;
+            plane.* = fitted;
+        }
         // The rougher the surface is, the lower the plane goes. Otherwise the last bumps
         // would take many strokes.
         if (plane.*) |*to| to.factors[0] += RAISE - rough;
@@ -995,4 +1014,39 @@ test "two sides flatten about as much as one, and more where they cross" {
         const crosses = way[0][0] != way[1][0];
         try testing.expect(most[0] > 1 and most[1] < @as(f32, if (crosses) 1.7 else 1.3) * most[0]);
     }
+}
+
+test "steep bumps go down" {
+    // The sides of these bumps are so steep that little surface counts for a plane.
+    for ([_]f32{ 0.25, 0.6 }, [_]f32{ 5, 3 }) |bumps, rough| {
+        const plate: Body = .{ .planes = &.{ .{ 0, 0, 1, 0 }, .{ 0, 0, -1, 20 }, .{ 1, 0, 0, 60 }, .{ -1, 0, 0, 60 }, .{ 0, 1, 0, 40 }, .{ 0, -1, 0, 40 } }, .rough = rough, .rough_count = 1, .bumps = bumps };
+        var model = try plate.model(.{ 60, 40, 24 });
+        defer model.deinit();
+        const before = try rangeOf(&model, .{ 12, 10 });
+        for (0..4) |_| try stroke(&model, .{ .kind = .flatten, .strength = 0.5 }, 25, 0, 28, 12);
+        try testing.expect(try rangeOf(&model, .{ 12, 10 }) < 0.5 * before);
+    }
+}
+
+test "a stroke along a valley lowers both of its walls" {
+    const slope = 30 * std.math.pi / 180.0;
+    const valley: Body = .{ .planes = &.{ .{ 0, @sin(slope), @cos(slope), 0 }, .{ 0, -@sin(slope), @cos(slope), 0 }, .{ 0, 0, -1, 20 }, .{ 1, 0, 0, 50 }, .{ -1, 0, 0, 50 }, .{ 0, 1, 0, 40 }, .{ 0, -1, 0, 40 } }, .has_corner = true };
+    var model = try valley.model(.{ 50, 40, 30 });
+    defer model.deinit();
+    const before = [2]f32{ try heightAt(&model, 0, -5), try heightAt(&model, 0, 5) };
+    try stroke(&model, .{ .kind = .flatten, .strength = 0.5 }, 20, 0, 24, 16);
+    for ([2]f32{ -5, 5 }, before) |y, height| try testing.expect(height - try heightAt(&model, 0, y) > 1);
+}
+
+test "taps take a knob off a plate" {
+    var model: Model = try .create(testing.allocator, .u16, 3);
+    defer model.deinit();
+    try model.combineShape(&.box(.{ 0, 0, -15 }, .{ 50, 50, 15 }, 0), @splat(0), .@"union", 0);
+    try model.combineShape(&.sphere(@splat(0), 12.5), @splat(0), .@"union", 0);
+    for (0..4) |_| {
+        const at = [3]f32{ 0, 0, try heightAt(&model, 0, 0) };
+        try model.stroke(.{ .kind = .flatten, .strength = 0.5 }, &.{.{ .from = at, .to = at, .radius = 25 }});
+        model.endStroke();
+    }
+    try testing.expectApproxEqAbs(0, try heightAt(&model, 0, 0), 1);
 }
