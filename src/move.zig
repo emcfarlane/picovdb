@@ -171,6 +171,7 @@ pub const Path = struct {
     /// time.
     fn traceSides(self: *const Path, comptime n: comptime_int, comptime sides: usize, points: [3]@Vector(n, f32)) Before(n) {
         const none: @Vector(n, f32) = @splat(0);
+        const one: @Vector(n, f32) = @splat(1);
         var before: Before(n) = .{ .at = points, .stretch = none };
         var i = self.legs.items.len;
         while (i > 0) {
@@ -184,7 +185,7 @@ pub const Path = struct {
                 to.* = squaredFrom(n, leg.end, leg.radius, before.at);
                 // A point may be under the brush only at the end of the leg, or only
                 // halfway.
-                is.* = @reduce(.Min, to.*) < 1 or @reduce(.Min, squaredFrom(n, leg.half, leg.radius + further, before.at)) < 1;
+                is.* = @reduce(.Or, to.* < one) or @reduce(.Or, squaredFrom(n, leg.half, leg.radius + further, before.at) < one);
             }
             if (sides == 2 and is_under[0] != is_under[1]) {
                 // Most points that one side moves are out of reach of the other.

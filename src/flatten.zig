@@ -228,11 +228,11 @@ const Measure = struct {
         const zero: Many = @splat(0);
         const one: Many = @splat(1);
         const here = one - @abs(value);
-        if (@reduce(.Max, here) <= 0) return;
+        if (!@reduce(.Or, here > zero)) return;
         const normal = clay.normalOf(n, around);
         const foot = clay.footOf(n, tip, at, value, &normal);
         const weight = greater(n, here, zero) * Curve.wide.at(n, clay.dot(n, foot, foot)) * steepness(n, around);
-        if (@reduce(.Max, weight) <= 0) return;
+        if (!@reduce(.Or, weight > zero)) return;
         const cosine = clay.dot(n, normal, clay.splat(n, self.near.up));
         const faces = ramp(n, cosine, .{ SAME_FACE, 1 });
         const over = self.near.heightOf(n, foot);
@@ -247,7 +247,7 @@ const Measure = struct {
         var below: [3]Many = undefined;
         for (&below, normal) |*to, v| to.* = -(v * (value + @as(Many, @splat(melt.THIN))));
         const counted = weight * faces * inside * freeOf(n, depthAt(n, below, under), one, under.outside);
-        if (@reduce(.Max, counted) <= 0) return;
+        if (!@reduce(.Or, counted > zero)) return;
         const numbers = terms ++ .{clay.dot(n, foot, clay.splat(n, self.near.up))};
         for (&fit.products, numbers, 0..) |*sums, a, i| {
             for (sums[i..], numbers[i..]) |*sum, b| sum.* += clay.Sums.sumOf(n, counted * a * b);

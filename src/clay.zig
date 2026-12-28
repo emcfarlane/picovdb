@@ -502,7 +502,7 @@ const Measure = struct {
         // With `1 - |value|` as the weight, equal areas of the surface count the same,
         // wherever they are between voxels.
         const here = one - @abs(value);
-        if (@reduce(.Max, here) <= 0) return;
+        if (!@reduce(.Or, here > zero)) return;
         const normal = normalOf(n, around);
         const foot = footOf(n, tip, at, value, &normal);
         const squared = dot(n, foot, foot);
