@@ -8,7 +8,7 @@ import { read, write, type Type } from './laze.ts';
 import { groundFile, hasWebGPU, mulberry32, readBackU32, requestDevice, traceGround, traceGroundPlainly, uploadFile, type Ground, type GroundHit, type Ray } from './gpu/test_util.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
 import { importHeights, type HeightsImportOptions } from './heights.ts';
-import { check, instantiate, stage } from './wasm.ts';
+import { check, instantiate, stage, type Exports } from './wasm.ts';
 import { PicoVDBSequence } from './sequence.ts';
 import { PicoVDBStream, frustumPlanes, type View } from './stream.ts';
 
@@ -170,7 +170,25 @@ async function rewrite(bytes: Uint8Array<ArrayBuffer>, change: (parts: Parts) =>
   return out;
 }
 
+/** The table and the pages that the library reads from a file, or null for an error. */
+function readWithLibrary(ex: Exports, file: Uint8Array<ArrayBuffer>): Pick<PicoVDBFile, 'values' | 'heights'> | null {
+  const [ptr, out] = [stage(ex, file), stage(ex, new Uint8Array(4))];
+  const word = () => new DataView(ex.memory.buffer).getUint32(out, true);
+  const code = ex.picovdb_heights_open(ptr, file.length, out);
+  ex.picovdb_free(ptr, file.length);
+  const heights = word();
+  const [values, pages] = [1, 2].map((array) => {
+    if (code !== 0) return new ArrayBuffer(0);
+    const start = ex.picovdb_heights_get_array(heights, array, out);
+    return ex.memory.buffer.slice(start, start + word());
+  });
+  if (code === 0) ex.picovdb_heights_free(heights);
+  ex.picovdb_free(out, 4);
+  return code === 0 ? { values: new Uint8Array(values), heights: new Uint16Array(pages) } : null;
+}
+
 test('broken files of heights are rejected', async () => {
+  const ex = await instantiate();
   const { bytes } = await makeHills(400, 170);
   expect((await decodePicoVDB(await rewrite(bytes, () => {}))).heights).toEqual((await decodePicoVDB(bytes)).heights);
   const last = ({ levels }: Parts) => levels.at(-1)!;
@@ -183,6 +201,8 @@ test('broken files of heights are rejected', async () => {
     ['the bounds of level 1', ({ head }) => head.grids[0].levels[1].boundsMax[1]++],
     ["heights can't have the bounds", ({ head }) => head.grids[0].levels.forEach((level) => (level.boundsMax[1] = level.boundsMin[1] - 1))],
     ["heights can't have the bounds", ({ head }) => head.grids[0].levels.forEach((level) => (level.boundsMin[1] = -(2 ** 30) - 1))],
+    ["heights can't have the bounds", ({ head }) => head.grids[0].levels.forEach((level) => (level.boundsMax[1] = 2 ** 30 + 1))],
+    ['2097153 x 2 tiles, expected at most', ({ head }) => head.grids[0].levels.forEach((level, n) => (level.boundsMax[0] = 2 ** 28 >> n))],
     ['tiles, expected at most', ({ head }) => head.grids[0].levels.forEach((level, n) => ((level.boundsMax[0] = (2 ** 30) >> n), (level.boundsMax[2] = (2 ** 30) >> n)))],
     ['32 levels', ({ head }) => (head.grids[0].levels = Array.from({ length: 32 }, () => head.grids[0].levels[2]))],
     ['is not in the bounds', ({ head }) => (head.grids[0].levels[0].uppers[0].origin[1] = 4096)],
@@ -196,6 +216,7 @@ test('broken files of heights are rejected', async () => {
     ['the coarsest level has 0 of 1 tiles', ({ head }) => (head.grids[0].levels[2].uppers = [])],
     ['something else than tiles', (parts) => (last(parts).uppers[0].channels = [])],
     ['something else than tiles', (parts) => (last(parts).uppers[0].channels[0] = new Uint8Array(3))],
+    ['something else than tiles', (parts) => (last(parts).uppers[0].channels[0] = new Uint8Array([...last(parts).uppers[0].channels[0], 0, 0, 0, 0]))],
     ['something else than tiles', (parts) => (last(parts).uppers[0].masks[7] = 1)], // inside
     ['something else than tiles', (parts) => (last(parts).uppers[0].masks[1024 + 7] = 1)], // a constant
     ["doesn't have 17161 heights", (parts) => last(parts).uppers[0].regions[0].values--],
@@ -209,13 +230,57 @@ test('broken files of heights are rejected', async () => {
     ['bytes of heights', (parts) => (last(parts).regions[0][0].leaves = new Uint32Array(32))],
     ['256 mask words, expected 0', (parts) => (last(parts).regions[0][0].masks = new Uint32Array(256))],
   ];
-  for (const [error, change] of cases) await expect(rewrite(bytes, change).then(decodePicoVDB)).rejects.toThrow(error);
+  for (const [error, change] of cases) {
+    const broken = await rewrite(bytes, change);
+    await expect(decodePicoVDB(broken)).rejects.toThrow(error);
+    if (readWithLibrary(ex, broken)) throw new Error(`the library reads a file that has the error: ${error}`);
+  }
   // Channels that this reader doesn't know are skipped.
   const more = await rewrite(bytes, ({ head, levels }) => {
     head.grids[0].channels.push({ ...head.grids[0].channels[0], name: 'color', coding: 'raw' });
     for (const { uppers, regions } of levels) for (const block of [...uppers, ...regions.flat()]) block.channels.push(new Uint8Array(5));
   });
   expect((await decodePicoVDB(more)).heights).toEqual((await decodePicoVDB(bytes)).heights);
+  expect(readWithLibrary(ex, more)).toEqual(readWithLibrary(ex, bytes)!);
+});
+
+test('the library and this reader take the same broken files', async () => {
+  const { bytes } = await makeHills(300, 150, {}, 5 * 300 + 131); // the finest level lacks a tile
+  const whole = await rewrite(bytes, () => {});
+  // Where the bytes are that aren't heights: the head, the upper nodes, and the start of each tile. The heights end a tile.
+  const { size, grids } = await readHead(memoryRange(whole));
+  const spots = [[0, size]];
+  for (const upper of grids[0].levels.flatMap(({ uppers }) => uppers)) {
+    spots.push([Number(upper.offset), upper.size]);
+    let at = Number(upper.regions);
+    for (const region of read(pvdb.UpperBlock, whole.slice(Number(upper.offset), Number(upper.offset) + upper.size)).regions) {
+      spots.push([at, region.size - PAGE * 2]);
+      at += region.size;
+    }
+  }
+
+  const ex = await instantiate();
+  /** The tiles of all levels, with their heights. Pages can be in any order. */
+  const tilesOf = (file: PicoVDBFile) => file.grids.map((_, level) => tableOf(file, level).tiles.map(({ page, ...range }) => ({ ...range, heights: page === NONE ? null : Bun.hash(file.heights.slice(page * PAGE, (page + 1) * PAGE)) })));
+
+  const random = mulberry32(11);
+  const pick = (count: number) => Math.floor(random() * count);
+  const found = { good: 0, broken: 0 };
+  for (let i = 0; i < 500; i++) {
+    const broken = whole.slice();
+    const [start, length] = spots[i % 3 ? pick(spots.length) : 0];
+    const at = start + pick(length);
+    broken[at] = [pick(256), broken[at] ^ (1 << pick(8)), broken[at] + 1, broken[at] - 1][i % 4];
+    const theirs = readWithLibrary(ex, broken);
+    const ours = await decodePicoVDB(broken).catch((error: Error) => error.message);
+    // The library doesn't look into channels that it skips, and has no heights to read without a grid.
+    if (typeof ours === 'string' ? theirs && ours.includes('out of bounds') : ours.grids.length === 0) continue;
+    if ((typeof ours === 'string') !== (theirs === null)) throw new Error(`byte ${at} as ${broken[at]}: this reader says ${typeof ours === 'string' ? ours : 'nothing'}, the library ${theirs ? 'nothing' : 'that it is broken'}`);
+    if (typeof ours !== 'string') expect(tilesOf({ ...ours, ...theirs! })).toEqual(tilesOf(ours));
+    found[typeof ours === 'string' ? 'broken' : 'good']++;
+  }
+  expect(found.good).toBeGreaterThan(50);
+  expect(found.broken).toBeGreaterThan(200);
 });
 
 // Rays
@@ -429,6 +494,28 @@ test.skipIf(!gpu)('the light has no lines between tiles and levels', async () =>
   device.destroy();
 });
 
+test.skipIf(!gpu)('the light gets flat as cells get smaller than four pixels', async () => {
+  const device = await requestDevice();
+  const file = groundFile({ size: [300, 280], first: [-20, 30], height: (x, z) => 10 * noise(x, z) });
+  const random = mulberry32(9);
+  const places = Array.from({ length: 300 }, () => [random() * 298 - 20, random() * 278 + 30]);
+  /** From above, with pixels that are as wide everywhere. */
+  const look = (width: number) => traceFile(device, file, places.map(([x, z]) => ({ origin: [x, 100, z], dir: [0, -1, 0], tmin: 0, tmax: 1e4, width })));
+  const near = await look(0);
+  for (const [width, flat] of [[0.25, 0], [0.3125, 0.15625], [0.375, 0.5], [0.5, 1], [1.9, 1], [2, 1]]) {
+    const hits = await look(width);
+    let most = 0;
+    hits.forEach(({ grid, smooth, normal }, i) => {
+      expect(grid).toBe(width < 2 ? 0 : 1);
+      smooth.forEach((v, a) => (most = Math.max(most, Math.abs(v - (flat === 1 ? normal[a] : near[i].smooth[a] * (1 - flat) + normal[a] * flat)))));
+    });
+    expect(most).toBeLessThan(0.001);
+  }
+  // Or there would be nothing to fade.
+  expect(Math.max(...near.map(({ smooth, normal }) => Math.abs(smooth[0] - normal[0])))).toBeGreaterThan(2);
+  device.destroy();
+});
+
 // Streams
 
 /** Rays through each pixel of a picture, and its view for a stream. */
@@ -524,6 +611,35 @@ test.skipIf(!gpu)('a stream has the picture of the whole file in a small budget,
   expect(stream.status.loaded).toBeLessThan(18);
   stream.destroy();
   await expect(PicoVDBStream.open(device, read, { budget: 40_000 })).rejects.toThrow('over the budget');
+  device.destroy();
+});
+
+test.skipIf(!gpu)('a stream takes whole layers of tiles, and no more than its budget', async () => {
+  const device = await requestDevice();
+  const [width, depth] = [3, 40_000]; // over 600 tiles in a long strip
+  const { bytes } = await makeHills(width, depth);
+  for (const [tiles, layers] of [[300, 1], [600, 2]]) {
+    const budget = tiles * 45_242;
+    const stream = await PicoVDBStream.open(device, memoryRange(bytes), { budget });
+    expect(stream.status.total).toBeGreaterThan(600);
+    expect(stream.textures.heights.depthOrArrayLayers).toBe(layers);
+    expect(stream.textures.size).toBeGreaterThanOrEqual(layers * 256 * 45_242);
+    expect(stream.textures.size).toBeLessThan(budget);
+    stream.update([{ eye: [1, 50, 0], spread: 1e-9 }]);
+    await stream.settled();
+    expect(stream.status.loaded).toBe(layers * 256);
+    // Each tile is where the table says, in any layer.
+    const places = Array.from({ length: 1000 }, (_, i) => [1, i * 39 + 0.5]);
+    const hits = await traceGround(device, Object.values(stream.buffers), stream.textures, places.map(([x, z]) => ({ origin: [x, 100, z], dir: [0, -1, 0], tmin: 0, tmax: 200 })));
+    let finest = 0;
+    hits.forEach(({ distance, grid }, i) => {
+      const [x, z] = places[i];
+      if (grid === 0) expect(Math.abs(100 - distance - (hill(x, z - 0.5) + hill(x, z + 0.5)) / 2)).toBeLessThan(0.005);
+      finest += Number(grid === 0);
+    });
+    expect(finest).toBeGreaterThan(100);
+    stream.destroy();
+  }
   device.destroy();
 });
 

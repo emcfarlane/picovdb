@@ -692,6 +692,59 @@ test "a column without a height makes its tile coarser, or is an error" {
     try testing.expectEqual(.{ 7, -3 }, missing);
 }
 
+test "where sources of a level overlap, the first one that has a height counts" {
+    const gpa = testing.allocator;
+    const nan = std.math.nan(f32);
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    // They have the columns 0 to 2 and 1 to 3. The first one has no height at column 2.
+    try heightsToGrid(gpa, .{}, &file, "a", &.{
+        .{ .heights = &.{ 1, 1, nan, 1, 1, nan }, .width = 3, .depth = 2 },
+        .{ .heights = &.{ 2, 3, 4, 2, 3, 4 }, .width = 3, .depth = 2, .x = 1 },
+    }, .{ .voxel_size = 1, .step = 1 }, null);
+    for ([_]u16{ 0, 0, 2, 3 }, 0..) |stored, x| for (0..2) |z| try testing.expectEqual(stored, storedAt(&file, 0, @intCast(x), @intCast(z)));
+}
+
+test "a coarse source has no heights between its columns, and none in finer levels" {
+    const gpa = testing.allocator;
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    const coarse: Source = .{ .heights = &.{ 1, 2, 3, 4 }, .width = 2, .depth = 2, .level = 3 };
+    try heightsToGrid(gpa, .{}, &file, "a", &.{coarse}, .{ .voxel_size = 1, .step = 1 }, null);
+    try testing.expectEqual(4, file.grids.items.len);
+    for (0..3) |level| try testing.expectEqual(null, storedAt(&file, level, 0, 0));
+    for ([_]u16{ 0, 1, 2, 3 }, 0..) |stored, i| try testing.expectEqual(stored, storedAt(&file, 3, @intCast(i % 2), @intCast(i / 2)));
+
+    // The ground ends at column 3, where the first source has no height. The other one has columns 0 and 2.
+    const nan = std.math.nan(f32);
+    var none: picovdb.File = .{};
+    defer none.deinit(gpa);
+    var missing: [2]i32 = undefined;
+    try testing.expectError(error.NoHeight, heightsToGrid(gpa, .{}, &none, "a", &.{
+        .{ .heights = &.{ 1, 1, 1, nan, 1, 1, 1, nan, 1, 1, 1, nan }, .width = 4, .depth = 3 },
+        .{ .heights = &.{ 1, 1, 1, 1 }, .width = 2, .depth = 2, .level = 1 },
+    }, .{ .voxel_size = 1 }, &missing));
+    try testing.expectEqual(.{ 3, 0 }, missing);
+}
+
+test "the columns around a tile repeat its own where there is no height" {
+    const gpa = testing.allocator;
+    const Hole = struct {
+        fn at(x: i64, z: i64) bool {
+            return x > 128 and z < 200; // the tile at 0 ends right before it
+        }
+    };
+    const fine = try hills(gpa, 0, 0, 300, 300, 0, Hole.at);
+    defer gpa.free(fine.heights);
+    const coarse = try hills(gpa, 0, 0, 151, 151, 1, null);
+    defer gpa.free(coarse.heights);
+    var file: picovdb.File = .{};
+    defer file.deinit(gpa);
+    try heightsToGrid(gpa, .{}, &file, "a", &.{ fine, coarse }, .{ .voxel_size = 1 }, null);
+    const page = file.pageOf(file.tableOf(&file.grids.items[0])[0].page);
+    for (1..picovdb.PAGE_COLUMNS - 1) |row| try testing.expectEqual(page[row * picovdb.PAGE_COLUMNS + 129], page[row * picovdb.PAGE_COLUMNS + 130]);
+}
+
 /// A single cell with two heights.
 fn cellOf(file: *picovdb.File, low: f32, high: f32, options: Options) Error!void {
     return heightsToGrid(testing.allocator, .{}, file, "cell", &.{.{ .heights = &.{ low, low, low, high }, .width = 2, .depth = 2 }}, options, null);
