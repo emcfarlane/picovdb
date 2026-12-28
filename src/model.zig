@@ -168,10 +168,10 @@ pub const Brush = struct {
         /// fills a hollow. A stroke leaves a strip that is flat across its
         /// width and follows the surface along its length. On a ball, the strip
         /// is still round from end to end. Clear edges stay sharp. Next to a
-        /// step or a high ridge, the brush flattens only one of the two levels.
-        /// So a stroke along the top of a high ridge keeps the ridge. Strokes
-        /// across it take it down, unless it is about as high as the radius of
-        /// the brush.
+        /// step or a high ridge, the brush flattens only one of the two levels,
+        /// so a stroke along the top of the ridge leaves it as it is. To take
+        /// it down, stroke across it with a radius of at least twice its width
+        /// and twice its height.
         flatten,
     };
 
