@@ -34,8 +34,9 @@ pub const Reach = struct {
 };
 
 /// Works out the distances of an area, going outward from the voxels that have
-/// one: each pass goes one voxel further. Those have a 1 in `rest`. The others
-/// have a 0 there, and the limit as their value, on the side that they are on.
+/// one. Each pass goes one voxel further. A voxel that has a distance has a
+/// `rest` other than 0, and keeps its value. The others have to start with a
+/// `rest` of 0 and a value of `limit` outside or `-limit` inside.
 pub fn widen(gpa: Allocator, jobs: Jobs, area: *Area, limit: f32, passes: i32) Allocator.Error!void {
     const has_changed = try gpa.alloc(bool, area.leaves.items.len);
     defer gpa.free(has_changed);

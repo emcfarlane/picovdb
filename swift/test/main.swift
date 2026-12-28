@@ -135,8 +135,8 @@ let inner = try shell.trace(origin: [24, 0, 0], direction: [0, 1, 0])!
 expect(abs(inner.distance - Float(28).squareRoot()) < 0.1, "there is room inside of it: \(inner)")
 expect(shell.history.newest == 2, "an offset is one step: \(shell.history)")
 
-// A post on a flat top, with a round seam. The ray goes down next to the post, 3
-// voxels away from it. There the seam is `above` voxels higher than the top.
+// A post on a flat floor, with a round seam. The ray goes down 3 voxels away from
+// the post, where the seam is `above` voxels higher than the floor.
 let blended = try PicoVDB.Model()
 try blended.combine(.union, .box(center: [0, -30, 0], half: [60, 30, 60]))
 try blended.combine(.union, .cylinder(from: .zero, to: [0, 40, 0], radius: 20), color: red, blend: 10)

@@ -78,7 +78,7 @@ pub const Area = struct {
         block.* = @intCast(self.leaves.items.len - 1);
     }
 
-    /// Removes the leaves that were added last, until `count` are left.
+    /// Removes the leaves that were added last, so that `count` are left.
     pub fn shrink(self: *Area, count: usize) void {
         for (self.leaves.items[count..]) |*place| self.blocks.items[place.region][picovdb.lowerCoordToOffset(place.leaf)] = NOTHING;
         self.leaves.shrinkRetainingCapacity(count);
@@ -153,9 +153,9 @@ pub const Area = struct {
         for (self.leaves.items, 0..) |*place, block| if (place.is_work) self.work.appendAssumeCapacity(@intCast(block));
     }
 
-    /// Of the leaves that `is_work`, makes those the work that have a change in them,
-    /// or in one that shares a side with them. The others would get nothing new from
-    /// another pass.
+    /// Lists the work for another pass: the leaves with `is_work` that have a
+    /// change in them, or in a leaf that shares a side with them. The others
+    /// would get nothing new. `has_changed` has a value for each block.
     pub fn listChanged(self: *Area, has_changed: []const bool) void {
         self.work.clearRetainingCapacity();
         for (self.leaves.items, 0..) |*place, block| {

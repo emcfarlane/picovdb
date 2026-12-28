@@ -1,21 +1,18 @@
-//! A round seam where a model and another solid are joined. The seam is an arc
-//! that touches both surfaces. Where they meet at a right angle, its radius is the
-//! blend.
+//! Joins a model and another solid with a round seam. In cross section the seam is an arc
+//! that touches both surfaces. Where they meet at a right angle, its radius is the blend.
 //!
-//!   1. Find the leaves that are near to both surfaces.
-//!   2. Work out how far their voxels are from each surface. Our own shapes know
-//!      all their distances. A grid has them only in its band, and other shapes can
-//!      give some that are too near to zero. For a grid or another shape, each
-//!      voxel finds its way, which is the vector to the nearest point of the surface
-//!      (ways.zig).
-//!   3. Join the two distances to one value that is zero on the arc (`rounded`).
-//!   4. That value is a distance only near its zero. Work out the distances further
-//!      out from there (band.zig), for the leaves that the arc is in and those
-//!      around them.
+//!   1. `Blend.find` lists the leaves that are near both surfaces.
+//!   2. `Blend.make` works out how far their voxels are from each surface. The library's
+//!      own shapes know all their distances. For a grid or a caller's shape, each voxel
+//!      looks for the nearest place on the surface instead (ways.zig).
+//!   3. `rounded` joins the two distances to one value that is zero on the arc.
+//!   4. That value is a distance only near its zero, so `bands.widen` works out the
+//!      distances further away.
 //!
-//! Every edit is done as a union. To cut a solid off, join it with the outside of
-//! the model: the result is what is outside of that union. What is in both solids
-//! is what is outside of the union of their outsides.
+//! Every edit is worked out as a union. A subtraction is the outside of the union of the
+//! other solid and the outside of the model. An intersection is the outside of the union
+//! of both outsides. The joined side of a solid is the one that goes into the union, and
+//! the distances in this file are negative there.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -41,89 +38,115 @@ const Ways = ways.Ways;
 const greater = picovdb.greater;
 const lesser = picovdb.lesser;
 
-/// The largest blend, in voxels. The work on a region only reads the regions next
-/// to it, and they are 128 voxels wide.
+/// The largest blend, in voxels. The work on a region reads only the regions next to it,
+/// which are 128 voxels wide.
 pub const FURTHEST = 64;
 
-/// The most leaves that `make` puts in `area`. There are more only if one region
-/// needs them. A leaf takes about 7 KB, or 10 KB if the other solid doesn't know
-/// all its distances either. The limit is low in the tests, so that they need many
-/// calls.
+/// The most leaves that one call of `make` puts in `area`, which limits its memory. A
+/// leaf takes about 7 KB, or 10 KB if the other solid doesn't know all its distances
+/// either. A region that needs more leaves gets a call of its own. The limit is low in
+/// the tests, so that they need many calls.
 const MOST_LEAVES = if (@import("builtin").is_test) 64 else 16384;
 
-/// The joined distances are right up to this far from the new surface, in voxels.
+/// How far from the new surface, in voxels, the joined values give the distances.
+/// `bands.widen` works out those further away.
 const NEAR = 1;
 
-/// Distances that `Voxels.correct` hasn't corrected can be too small by up to this
-/// much, in voxels.
+/// How much too small a distance can be, in voxels, before `Voxels.correct` corrects it.
 const MOST_LESS = 0.1;
 
-/// How much nearer the surface of the other solid has to be, in voxels, for a voxel
-/// to get the data of that solid. Where both surfaces are the same, the model keeps
-/// its own data.
+/// How much nearer the surface of the other solid has to be, in voxels, for a voxel to
+/// get the data of that solid. So the model keeps its own data where both surfaces are
+/// the same.
 const NEARER = 0.1;
 
-/// The leaves around a leaf that its work reads, as numbers in `Area.Place.around`:
-/// those that share a side with it, for the passes, and those that have corners of
-/// its cells, for the surface.
+/// The leaves around a leaf that its work reads, as indices into `Area.Place.around`.
+/// `bands.widen` reads the six that share a side with it. The search for its surface
+/// voxels reads those that hold corners of its cells.
 const READ = [_]usize{ 4, 10, 12, 14, 16, 17, 22, 23, 25, 26 };
 
-/// In `Area.rest`, this stands for a voxel that the seam doesn't change. It isn't
-/// 0, so `bands.widen` leaves the value of the voxel as it is.
+/// Marks a voxel in `Area.rest` that the seam doesn't change. As it isn't 0,
+/// `bands.widen` keeps the value of the voxel.
 const PLAIN = -1;
 
+/// The round seam of one edit, and the work that makes it.
+///
+/// Call `init` and `find` once. Then call `make` until all `regions` are done, as each
+/// call does only some of them. `leavesIn`, `apply`, and `numberOf` are for the regions
+/// of the last call. `seamAt` and `findSources` are for the seams of all calls so far.
 pub const Blend = struct {
     gpa: Allocator,
     jobs: Jobs,
+    /// The blend, in voxels.
     radius: f32,
     /// The end of the model's band, in voxels.
     band: f32,
-    /// For the model and the other solid: -1 if its outside is joined, else 1.
+    /// -1 for a solid whose outside is joined, else 1. Here and below, the model is at
+    /// index 0 and the other solid at index 1.
     signs: [2]f32,
-    /// -1 if the result is what is outside of the union, else 1.
+    /// -1 if the result is the outside of the union, else 1.
     sign: f32,
-    /// The model before the edit, and both solids: the model and the other one.
+    /// The model before the edit, which `both[0]` points to.
     own: Placed,
+    /// The model and the other solid.
     both: [2]Solid,
+    /// One for each job that runs at the same time.
     lanes: []Lane,
-    /// The regions that both solids reach, and the leaves of each that are near to
-    /// both surfaces.
+    /// The regions that both solids reach.
     regions: solids.Regions,
+    /// For each of `regions`, its leaves that are near both surfaces.
     close: []Close,
-    /// The leaves of the regions that `make` works on, with those around them.
+    /// The leaves that `make` works on, and those around them that their ways go through.
     area: Area,
-    /// For each solid the distances that it knows. If it doesn't know all of them,
-    /// `ways` has the ways of the voxels to the surface of that solid.
+    /// The distances that each solid knows, for the leaves of `area`.
     known: [2]std.ArrayList(Block),
+    /// The ways to the surface of each solid that doesn't know all its distances.
     ways: [2]std.ArrayList(Ways),
+    /// How many parts a voxel is divided into in `ways`.
     parts: i16,
-    /// If the arc may be in each leaf of `area`, and later in each leaf of `seam`.
+    /// True for a leaf that the arc may be in. The entries are for the leaves of `area`
+    /// at first, and for those of `seam` after `findSeam`.
     has_arc: std.ArrayList(bool),
-    /// The leaves that the seam changes, and those around them. The first `count`
-    /// are those that it changes in the regions that `make` works on.
+    /// The leaves that the seam changes, and those around them.
     seam: Area,
+    /// How many leaves the seam changes in the regions that `make` works on. They come
+    /// first in `seam`.
     count: usize,
+    /// Which voxels are inside the union, for each leaf of `seam`.
     planes: std.ArrayList(Planes),
+    /// The steps of the first `count` leaves of `seam`, before `kept` gets those it
+    /// needs.
     steps: std.ArrayList([512]Step),
-    /// Where the voxels of all seams so far get their data from. The last ones are
-    /// those of the first `count` leaves of `seam`. `kept` has the steps of all.
+    /// An entry for each leaf that the seam changed in any call of `make` so far, with
+    /// those of the last call at the end. Empty if no voxel needs data.
     seams: std.ArrayList(Seam),
+    /// The steps of all `seams`.
     kept: std.ArrayList(Step),
     needs: Needs,
 
-    /// Which voxels need data: none, those with the surface in their cells, or all.
+    /// Which voxels need data (paint and channels): none, those with the surface in their
+    /// cells, or all.
     pub const Needs = enum { nothing, surface, all };
 
+    /// The memory of one job at a time.
     const Lane = struct {
         both: [2]solids.Lane,
-        /// A lower bound for how far each leaf of a region is from each surface.
+        /// For each solid, a lower bound for how far each leaf of a region is from its
+        /// surface, in voxels.
         least: [2][16 * 16 * 16]f32,
+        /// The error of a job that failed, for `each`.
         failed: ?solids.Error,
     };
 
+    /// The leaves of a region that are near both surfaces, or the error from finding
+    /// them.
     const Close = struct { leaves: LowerMask, failed: ?solids.Error };
 
-    /// `self` must not move after this, as it refers to itself.
+    /// Prepares to join the model in `file` with `what`. `band` is the end of the model's
+    /// band and `radius` is the blend, both in voxels.
+    ///
+    /// `self` must not move after this, as it refers to itself. It also refers to `file`
+    /// and to the solid in `what`.
     pub fn init(self: *Blend, gpa: Allocator, jobs: Jobs, file: *const picovdb.File, band: f32, what: Solid.What, op: Op, radius: f32, needs: Needs) solids.Error!void {
         self.* = .{
             .gpa = gpa,
@@ -153,8 +176,8 @@ pub const Blend = struct {
         self.parts = ways.partsFor(self.furthest());
         try self.own.init(gpa, jobs, file, &.{});
         errdefer self.own.deinit();
-        // `make` works out the distances that the solids don't know, so they need
-        // no margin.
+        // `make` works out the distances that the solids don't know, so no margin is
+        // needed.
         for (&self.both, [2]Solid.What{ .{ .grid = &self.own }, what }) |*solid, of| solid.* = .{ .what = of, .limit = radius + band, .has_surface = false, .margin = 0 };
         self.lanes = try gpa.alloc(Lane, jobs.count);
         for (self.lanes) |*lane| {
@@ -163,6 +186,7 @@ pub const Blend = struct {
         }
     }
 
+    /// Frees all memory of the blend.
     pub fn deinit(self: *Blend) void {
         const gpa = self.gpa;
         for (self.lanes) |*lane| for (&lane.both) |*own| own.deinit(gpa);
@@ -174,15 +198,17 @@ pub const Blend = struct {
         self.own.deinit();
     }
 
-    /// The most that both distances of a voxel add up to, if the voxel matters. On
-    /// the arc the sum is the radius at most, and in the band around the arc it is
-    /// more. From there along the way to a surface it doesn't grow. The 2 is for
-    /// the points that the ways lead to, which are a little off.
+    /// Returns the largest sum of its two distances that a voxel can have and still
+    /// matter, in voxels. The sum is at most the radius on the arc, and more in the band
+    /// around the arc. It doesn't grow along the way from a voxel to a surface, so the
+    /// voxels that pass that way on are within this limit too. The 2 is there because
+    /// ways can be a little off.
     fn furthest(self: *const Blend) f32 {
         return self.radius + self.band + 2;
     }
 
-    /// Finds the leaves that are near to both surfaces.
+    /// Finds the regions that both solids reach, and their leaves that are near both
+    /// surfaces.
     pub fn find(self: *Blend) solids.Error!void {
         try self.both[0].addRegions(self.gpa, &self.regions);
         var i: usize = 0;
@@ -194,6 +220,7 @@ pub const Blend = struct {
         for (self.close) |*close| if (close.failed) |err| return err;
     }
 
+    /// A job that finds the leaves of some regions that are near both surfaces.
     const Find = struct {
         blend: *Blend,
 
@@ -214,27 +241,26 @@ pub const Blend = struct {
             }
             for (&lane.least[0], &lane.least[1], 0..) |a, b, slot| {
                 if (a + b > blend.furthest()) continue;
-                // This leaf is all inside what is joined of the model. The way of a
-                // voxel outside to the surface of the model never goes through it.
-                // A way to the surface of the other solid can, but there are none
-                // if that solid knows all its distances.
+                // A leaf deep on the joined side of the model gets no seam. No way to the
+                // surface of the model goes through it from the other side. A way to the
+                // surface of the other solid can, but a solid that knows all its
+                // distances needs no ways.
                 if (blend.isExact(1) and blend.isDeep(&lane.both[0], picovdb.slotOrigin(region, @intCast(slot), 3, 4))) continue;
                 leaves.set(slot);
             }
         }
     };
 
-    /// If a leaf has no values and is all inside the model, or all outside if the
-    /// outside of the model is joined.
+    /// Returns true if a leaf has no values and is all on the joined side of the model.
     fn isDeep(self: *const Blend, lane: *solids.Lane, leaf: [3]i32) bool {
         const accessor = &lane.leaves.accessor;
         const index = accessor.get(leaf);
         return accessor.leaf == picovdb.NONE and (index == 1) == (self.signs[0] > 0);
     }
 
-    /// Works out the seams of some of the `regions`, from number `first` on.
-    /// Returns the number of the first region that is left. `leavesIn`, `apply` and
-    /// `numberOf` are for the regions of the last call.
+    /// Works out the seam in some of the `regions`, from index `first` on. Returns the
+    /// index of the first region that is left, which is the count of `regions` once all
+    /// are done.
     pub fn make(self: *Blend, first: usize) solids.Error!usize {
         const gpa = self.gpa;
         const area = &self.area;
@@ -263,9 +289,9 @@ pub const Blend = struct {
         return end;
     }
 
-    /// Lists the leaves of as many regions as MOST_LEAVES allows, and those around
-    /// them that the ways of their voxels go through. Returns the number of the
-    /// region after these.
+    /// Adds the leaves of as many regions to `area` as `MOST_LEAVES` allows, from index
+    /// `first` on, and those around them that their ways can go through. Returns the
+    /// index of the first region that is left.
     fn addLeaves(self: *Blend, first: usize) Allocator.Error!usize {
         const reach: i32 = @intFromFloat(@ceil(self.radius) + 8);
         var own = first;
@@ -290,8 +316,9 @@ pub const Blend = struct {
         return own;
     }
 
-    /// Runs jobs that can fail. If lanes have different errors, it returns the one
-    /// with the lowest number, so that the order of the lanes makes no difference.
+    /// Runs jobs that put their error in their lane if they fail. If lanes have different
+    /// errors, this returns the one with the lowest number, so that the result doesn't
+    /// depend on which lane had which leaves.
     fn each(self: *Blend, things: usize, work: anytype) solids.Error!void {
         self.jobs.each(things, Area.PART, work);
         var failed: ?solids.Error = null;
@@ -304,7 +331,8 @@ pub const Blend = struct {
         if (failed) |err| return err;
     }
 
-    /// Reads the distances that the solids know.
+    /// A job that finds what is around some leaves of `area`, and reads the distances
+    /// that the solids know there.
     const Load = struct {
         blend: *Blend,
 
@@ -320,7 +348,8 @@ pub const Blend = struct {
         }
     };
 
-    /// Tells `Area.findAround` about the leaves that the area doesn't have.
+    /// The side of the model that a leaf missing from `area` is on, for
+    /// `Area.findAround`.
     const Deep = struct {
         blend: *const Blend,
         lane: *solids.Lane,
@@ -330,9 +359,9 @@ pub const Blend = struct {
         }
     };
 
-    /// Reads how far the voxels of a leaf are from one of the surfaces, negative
-    /// inside what is joined. Those that the solid doesn't know are at least as far
-    /// from zero as its limit.
+    /// Reads how far the voxels of a leaf are from one of the surfaces, negative on the
+    /// joined side. Distances that the solid doesn't know are at least as far from zero
+    /// as its limit.
     fn load(self: *const Blend, lane: *Lane, which: usize, leaf: [3]i32, values: *Block) solids.Error!void {
         try self.both[which].measure(&lane.both[which], leaf, values);
         if (self.signs[which] < 0) for (values) |*value| {
@@ -340,8 +369,9 @@ pub const Blend = struct {
         };
     }
 
-    /// If a solid knows all its distances. Only our own shapes do, as other shapes
-    /// can give some that are too near to zero.
+    /// Returns true if a solid knows all its distances. Only the library's own shapes do.
+    /// A grid knows those in its band, and a caller's shape can give some that are too
+    /// near to zero.
     fn isExact(self: *const Blend, which: usize) bool {
         return switch (self.both[which].what) {
             .shape => |shape| for ([_]*const solids.Shape.Distances{ &solids.boxDistance, &solids.capsuleDistance, &solids.cylinderDistance }) |own| {
@@ -351,7 +381,7 @@ pub const Blend = struct {
         };
     }
 
-    /// Gives the voxels near a surface their ways to it.
+    /// A job that gives the voxels near a surface their ways to it.
     const Start = struct {
         blend: *Blend,
         which: usize,
@@ -365,6 +395,7 @@ pub const Blend = struct {
         }
     };
 
+    /// The distances of a leaf and of those around it, for `Ways.init`.
     const Around = struct {
         area: *const Area,
         values: []const Block,
@@ -383,7 +414,7 @@ pub const Blend = struct {
         }
     };
 
-    /// How long the ways to a surface can get.
+    /// How long the ways to a surface can get, for `ways.passOn`.
     const Longest = struct {
         blend: *const Blend,
         which: usize,
@@ -391,26 +422,29 @@ pub const Blend = struct {
         pub fn furthest(self: Longest, block: usize, row: usize, is_inside: @Vector(8, bool)) Eight {
             const blend = self.blend;
             const most = splat(blend.furthest());
+            // The ways to the other surface come next. They can go deep into the joined
+            // side of the model, and how long they can get depends on the distances found
+            // here. So the limit is the same on both sides.
             if (self.which == 0 and !blend.isExact(1)) return most;
             const left = most - @abs(blend.farFrom(1 - self.which, block, row));
-            // Inside what is joined of a solid, only the band matters for the ways
-            // to its own surface. The ways to the surface of the other solid go
-            // further in.
+            // On the joined side of a solid, only voxels in the band need a way to its
+            // surface.
             return @select(f32, is_inside, lesser(8, left, splat(blend.band + 1)), left);
         }
     };
 
-    /// How far a row of voxels is from one of the surfaces.
+    /// Returns how far a row of voxels is from one of the surfaces, negative on the
+    /// joined side.
     fn farFrom(self: *const Blend, which: usize, block: usize, row: usize) Eight {
         if (self.isExact(which)) return self.known[which].items[block][row * 8 ..][0..8].*;
         return self.ways[which].items[block].distances(row, self.parts, self.both[which].limit);
     }
 
-    /// Lists the leaves that the seam changes, and those around them.
+    /// Adds the leaves that the seam changes to `seam`, and then those around them.
     fn findSeam(self: *Blend, first: usize, end: usize) Allocator.Error!void {
         const area = &self.area;
         try self.has_arc.resize(self.gpa, area.leaves.items.len);
-        self.jobs.each(area.leaves.items.len, Area.PART, Look{ .blend = self });
+        self.jobs.each(area.leaves.items.len, Area.PART, FindArc{ .blend = self });
         for (area.leaves.items, 0..) |*place, block| {
             const index = self.regions.getIndex(area.regions.keys()[place.region]).?;
             if (index >= first and index < end and self.changes(@intCast(block))) try self.seam.add(self.gpa, place.leaf, true);
@@ -420,7 +454,8 @@ pub const Blend = struct {
             const place = self.seam.leaves.items[i]; // a copy, as `add` can move the list
             for (self.seam.around(&place), 0..) |near, n| {
                 if (near != Area.NOTHING) continue;
-                // The seam can go on in a region that this call doesn't work on.
+                // The seam can go on into a region that this call of `make` doesn't work
+                // on.
                 const leaf = Area.nextTo(place.leaf, n);
                 const is_work = self.changes(area.blockAt(leaf));
                 if (is_work or std.mem.findScalar(usize, &READ, n) != null) try self.seam.add(self.gpa, leaf, is_work);
@@ -428,23 +463,25 @@ pub const Blend = struct {
         }
     }
 
-    /// If a leaf of the area may get other distances or other surface voxels. The
-    /// cells of its last voxels end in the leaves next to it.
+    /// Returns true if the seam may change the distances or the surface voxels of a leaf
+    /// of `area`. An arc in the next leaf is enough, as the cells of a leaf's last voxels
+    /// end there.
     fn changes(self: *const Blend, block: u32) bool {
         return block != Area.NOTHING and isNear(&self.area.leaves.items[block], self.has_arc.items);
     }
 
-    /// If the arc may be in a leaf or in one next to it.
+    /// Returns true if the arc may be in a leaf or in one next to it.
     fn isNear(place: *const Area.Place, has_arc: []const bool) bool {
         return for (place.around) |near| {
             if (near < Area.INSIDE and has_arc[near]) break true;
         } else false;
     }
 
-    const Look = struct {
+    /// A job that finds the leaves of `area` that the arc may be in.
+    const FindArc = struct {
         blend: *Blend,
 
-        pub fn run(self: Look, _: usize, first: usize, end: usize) void {
+        pub fn run(self: FindArc, _: usize, first: usize, end: usize) void {
             const blend = self.blend;
             const radius = splat(blend.radius);
             for (blend.has_arc.items[first..end], first..) |*has_arc, block| {
@@ -455,7 +492,7 @@ pub const Blend = struct {
         }
     };
 
-    /// Joins the distances of both solids.
+    /// A job that joins the distances of both solids, for some leaves of `seam`.
     const Join = struct {
         blend: *Blend,
 
@@ -463,7 +500,8 @@ pub const Blend = struct {
             const blend = self.blend;
             const seam = &blend.seam;
             for (seam.leaves.items[first..end], blend.has_arc.items[first..end], first..) |*place, *has_arc, block| {
-                // A leaf that stays as it is has the distances of a plain union.
+                // First work out the distances of a plain union. A leaf that the seam
+                // doesn't change keeps them.
                 const own = blend.area.blockAt(place.leaf);
                 var known: [2]Block = undefined;
                 for (&known, 0..) |*to, which| {
@@ -479,12 +517,13 @@ pub const Blend = struct {
                 }
                 has_arc.* = false;
                 if (!place.is_work) continue;
-                seam.findAround(place, Nowhere{});
+                seam.findAround(place, AllOutside{});
                 has_arc.* = self.join(block, own);
             }
         }
 
-        /// Joins the distances of a leaf. Returns true if the arc may be in it.
+        /// Joins the distances of a leaf with a round seam. Returns true if the arc may
+        /// be in the leaf.
         fn join(self: Join, block: usize, own: u32) bool {
             const blend = self.blend;
             const radius = splat(blend.radius);
@@ -495,15 +534,15 @@ pub const Blend = struct {
             for (0..64) |row| {
                 var far: [2]Eight = .{ blend.farFrom(0, own, row), blend.farFrom(1, own, row) };
                 var value = rounded(far[0], far[1], blend.radius);
-                // Exact distances only matter next to the new surface.
+                // Only the voxels next to the new surface need corrected distances.
                 const is_next = @abs(value) < splat(2 * NEAR);
                 var steepness = splat(1);
                 if (@reduce(.Or, is_next)) {
                     var slopes: [2][3]Eight = undefined;
                     for (&far, &slopes, &both) |*to, *slope, *voxels| to.*, slope.* = voxels.correct(row, to.*, is_next);
                     value = rounded(far[0], far[1], blend.radius);
-                    // How steep the joined value is, from the angle between both
-                    // slopes.
+                    // How steep the joined value is, which depends on the angle between
+                    // the two slopes.
                     var along = splat(0);
                     for (slopes[0], slopes[1]) |x, y| along += x * y;
                     const p = greater(8, radius - far[0], splat(0));
@@ -513,8 +552,8 @@ pub const Blend = struct {
                 }
                 const sure = @select(f32, is_next, radius, radius - splat(MOST_LESS));
                 has_arc = has_arc or @reduce(.Or, isOnArc(far[0], far[1], sure, blend.band));
-                // There is no arc this far from one of the surfaces, so the plain
-                // union stays.
+                // There is no arc this far from one of the surfaces, so the plain union
+                // stays.
                 const is_plain = greater(8, far[0], far[1]) >= radius;
                 const distance = value / steepness;
                 const is_known = is_next & (@abs(distance) <= splat(NEAR));
@@ -528,13 +567,14 @@ pub const Blend = struct {
         }
     };
 
-    /// Works out exact distances and slopes for the voxels of a leaf and one of the
-    /// surfaces.
+    /// The corrected distances of the voxels of a leaf from one of the surfaces, their
+    /// slopes, and their ways.
     const Voxels = struct {
         blend: *const Blend,
         which: usize,
         block: u32,
-        /// The distances with a border of one voxel, if the solid knows them all.
+        /// The distances with a border of one voxel. Undefined if the solid doesn't know
+        /// all its distances.
         wide: Area.Wide,
         surface: Surface,
 
@@ -542,16 +582,15 @@ pub const Blend = struct {
             const limit = blend.both[which].limit;
             const known = blend.known[which].items;
             self.* = .{ .blend = blend, .which = which, .block = block, .wide = undefined, .surface = .{ .area = &blend.area, .values = known, .limit = limit } };
-            // For a leaf that isn't in the area, `around` has the side of the model
-            // and not of the shape. So on both sides it counts as far from the
-            // shape. Voxels next to it aren't next to the arc, so their slopes
-            // don't matter.
+            // Where `area` has no leaf, `around` tells the side of the model and not that
+            // of the shape. So give both sides the same distance. The slopes next to such
+            // a leaf are wrong, but they don't matter, as the arc isn't near.
             if (blend.isExact(which)) blend.area.widen(known, block, &.{ @splat(limit), @splat(limit) }, &self.wide);
         }
 
-        /// The distances of a row of voxels, and their slopes. `about` has the
-        /// distances from `farFrom`. If those are from ways, only the voxels in
-        /// `which` are corrected and have a slope.
+        /// Returns the corrected distances of a row of voxels, and their slopes. `about`
+        /// has the distances from `farFrom`. If those come from ways, this corrects only
+        /// the voxels in `which`, and the others have a slope of 0.
         fn correct(self: *const Voxels, row: usize, about: Eight, which: @Vector(8, bool)) struct { Eight, [3]Eight } {
             if (self.blend.isExact(self.which)) return .{ about, slopesOf(&Area.neighbors(&self.wide, Area.rowOf(row))) };
             const own = &self.blend.ways[self.which].items[self.block];
@@ -569,8 +608,8 @@ pub const Blend = struct {
             return .{ distances, .{ slopes[0], slopes[1], slopes[2] } };
         }
 
-        /// The ways from a row of voxels to the surface, or 0 for a voxel without
-        /// one.
+        /// Returns the ways from a row of voxels to the surface, in voxels, with 0 for a
+        /// voxel that has none.
         fn waysFrom(self: *const Voxels, row: usize) [3]Eight {
             var all: [3]Eight = undefined;
             if (self.blend.isExact(self.which)) {
@@ -588,8 +627,8 @@ pub const Blend = struct {
         }
     };
 
-    /// With the corrected distances, some leaves turn out to have no arc near them.
-    /// They are no longer work, and get the distances of a plain union.
+    /// A job that gives leaves the distances of a plain union if the corrected distances
+    /// show that no arc is near them. They are no longer work.
     const Settle = struct {
         blend: *Blend,
 
@@ -603,13 +642,16 @@ pub const Blend = struct {
         }
     };
 
-    const Nowhere = struct {
-        pub fn isInside(_: Nowhere, _: [3]i32) bool {
+    /// For `Area.findAround`, this counts every leaf missing from `seam` as outside.
+    /// `findSeam` adds all leaves that the changed ones read, so this makes no difference
+    /// to them.
+    const AllOutside = struct {
+        pub fn isInside(_: AllOutside, _: [3]i32) bool {
             return false;
         }
     };
 
-    /// The leaves of a region that the seam changes.
+    /// Returns the leaves of a region that the seam changes.
     pub fn leavesIn(self: *const Blend, region: [3]i32) LowerMask {
         var leaves: LowerMask = .empty;
         const index = self.seam.regions.getIndex(region) orelse return leaves;
@@ -619,8 +661,9 @@ pub const Blend = struct {
         return leaves;
     }
 
-    /// Gives the voxels of a leaf from `leavesIn` their new distances. A voxel that
-    /// the seam doesn't change keeps its value.
+    /// Puts the new distances of a leaf from `leavesIn` in `values`. A voxel that the
+    /// seam doesn't change keeps its value, so `values` has to hold the result without a
+    /// blend.
     pub fn apply(self: *const Blend, leaf: [3]i32, values: *Block) void {
         const block = self.seam.blockAt(leaf);
         for (values, &self.seam.values.items[block], &self.seam.rest.items[block]) |*value, new, rest| {
@@ -628,22 +671,26 @@ pub const Blend = struct {
         }
     }
 
-    /// The number of the seam in a leaf from `leavesIn`, for `seamAt`. It is NONE
-    /// if no voxel needs data.
+    /// Returns the number of the seam in a leaf from `leavesIn`, for `seamAt`. Returns
+    /// `NONE` if no voxel needs data.
     pub fn numberOf(self: *const Blend, leaf: [3]i32) u32 {
         if (self.needs == .nothing) return NONE;
         return @intCast(self.seams.items.len - self.planes.items.len + self.seam.blockAt(leaf));
     }
 
+    /// Returns the seam with a number from `numberOf`. Its steps are valid until the next
+    /// call of `make`.
     pub fn seamAt(self: *const Blend, number: u32) Seam {
         var seam = self.seams.items[number];
         seam.steps = self.kept.items[seam.first..];
         return seam;
     }
 
-    /// Finds the voxels of the model that the voxels on a seam get their data from,
-    /// where the surface of the model is nearer. `from` has an entry for each voxel
-    /// of `now`, and only entries that are NONE get a new one.
+    /// Finds where the voxels of a leaf on a seam get their data from, if the surface of
+    /// the model is the nearer one. `now` has a bit for each voxel that needs data, and
+    /// `origin` is the first voxel of the leaf. `from` has an entry for each voxel in
+    /// `now`, in their order. An entry that is `NONE` gets the index of the data in the
+    /// model before the edit, or stays `NONE` if there is none near the foot.
     pub fn findSources(self: *const Blend, seam: *const Seam, from: *[512]u32, now: *const [8]u64, origin: [3]i32, on: picovdb.Voxels) void {
         var accessor: picovdb.Accessor = .init(self.own.file, self.own.grid);
         var count: usize = 0;
@@ -658,7 +705,8 @@ pub const Blend = struct {
         }
     }
 
-    /// Finds which surface is nearer to the voxels on the seam, and the way to it.
+    /// Finds which surface is nearer to each voxel that needs data, and the step to it.
+    /// Adds them to `seams` and `kept`.
     fn listSteps(self: *Blend) Allocator.Error!void {
         const gpa = self.gpa;
         const seam = &self.seam;
@@ -680,6 +728,7 @@ pub const Blend = struct {
         }
     }
 
+    /// A job that fills the seams of some leaves, and the steps of their voxels.
     const Steps = struct {
         blend: *Blend,
         seams: []Seam,
@@ -709,23 +758,26 @@ pub const Blend = struct {
     };
 };
 
-/// The way from a voxel to its point on the surface, in whole voxels.
+/// The vector from a voxel to its foot, in whole voxels.
 const Step = packed struct(u32) { x: i10, y: i10, z: i10, _: u2 = 0 };
 
-/// Where the voxels of a leaf on a round seam get their data from, which is the
-/// surface that is nearer.
+/// Where the voxels of a leaf on a round seam get their data from. Each voxel gets the
+/// data at its foot on the nearer one of the two surfaces.
 pub const Seam = struct {
-    /// The voxels that have a step, and those that are nearer to the surface of the
-    /// other solid, with a bit for each.
+    /// The voxels that have a step. There is one word for each x, with a byte for each y
+    /// and a bit for each z.
     voxels: [8]u64,
+    /// The voxels that are nearer to the surface of the other solid than to that of the
+    /// model. The bit of a voxel without a step means nothing.
     others: [8]u64,
-    /// The number of the first step among those of all seams, and the steps from
-    /// there on.
+    /// The index of the first step of this leaf among those of all seams.
     first: u32,
+    /// The steps of `voxels`, in their order. Those of later seams follow. `Blend.seamAt`
+    /// sets this.
     steps: []const Step = &.{},
 
-    /// The voxel on the surface that a voxel gets its data from, or the same voxel
-    /// if it has no step.
+    /// Returns the voxel at the foot of a voxel of the leaf, or the same voxel if it has
+    /// no step.
     pub fn foot(self: *const Seam, ijk: [3]i32) [3]i32 {
         const n = picovdb.leafCoordToOffset(ijk);
         const bit = @as(u64, 1) << @intCast(n % 64);
@@ -737,10 +789,10 @@ pub const Seam = struct {
     }
 };
 
-/// Joins two distances to a value that is zero on the surface of the union, with a
-/// round seam. The seam is an arc that touches both surfaces, and its center is as
-/// far as the radius from each. That is as far as the distances have to be known.
-/// Other smooth minimums need them further out for a seam of the same size.
+/// Joins the distances from two solids to a value that is zero on the surface of their
+/// union with a round seam. The center of the arc is `radius` away from both surfaces, so
+/// the distances have to be right only up to there. Other smooth minimums need them from
+/// further out for a seam of the same size.
 pub fn rounded(a: Eight, b: Eight, radius: f32) Eight {
     const zero = splat(0);
     const p = greater(8, splat(radius) - a, zero);
@@ -748,13 +800,14 @@ pub fn rounded(a: Eight, b: Eight, radius: f32) Eight {
     return greater(8, splat(radius), lesser(8, a, b)) - @sqrt(p * p + q * q);
 }
 
-/// If the arc may be near to a voxel. There is an arc only where the surfaces are
-/// nearer to each other than its radius, also if one solid is all inside the other.
+/// Returns true for each voxel that the arc may be near. An arc needs two surfaces that
+/// are less than `radius` apart, even if one solid is all inside the other.
 fn isOnArc(a: Eight, b: Eight, radius: Eight, band: f32) @Vector(8, bool) {
     return (@abs(a) + @abs(b) < radius) & (lesser(8, a, b) > splat(-band));
 }
 
-/// The slope of distances on each axis, with a length of 1.
+/// Returns the slope of the distances along each axis, scaled to a length of 1. `near`
+/// has the distances below and above eight voxels, from `Area.neighbors`.
 fn slopesOf(near: *const [3][2]Eight) [3]Eight {
     var slope: [3]Eight = undefined;
     var length = splat(1e-12);
@@ -766,8 +819,8 @@ fn slopesOf(near: *const [3][2]Eight) [3]Eight {
     return slope;
 }
 
-/// Sets the length of a list. What was in the list is lost. The items are large, so
-/// it reserves memory for no more than `count`.
+/// Sets the length of a list. Its items are undefined after this. They are large, so new
+/// memory is for exactly `count` of them.
 fn resize(comptime T: type, gpa: Allocator, list: *std.ArrayList(T), count: usize) Allocator.Error!void {
     list.clearRetainingCapacity();
     if (list.capacity < count) {

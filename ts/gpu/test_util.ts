@@ -406,9 +406,10 @@ export async function traceFile(device: GPUDevice, file: PicoVDBFile, rays: Ray[
 /**
  * The distances of the hits of rays through the leaves of a file with one grid, or -1, without
  * leaps. Not for the arrays of a Model, as those also have leaves that it no longer uses. The
- * side is 1 for rays that start outside of the solid, and -1 for those from inside. `off` moves
- * the rays by so many voxels along each axis, but only for the exact hits. It stands for how ray
- * hardware rounds a ray: it can find a leaf that the ray is just beside.
+ * side is 1 for rays that start outside of the solid, and -1 for those from inside.
+ *
+ * `off` moves the rays by this many voxels along each axis, but only to work out the exact hits.
+ * It stands for the rounding of ray hardware, which can find a leaf that the ray misses by a little.
  */
 export async function traceLeaves(device: GPUDevice, file: PicoVDBFile, rays: Ray[], side: 1 | -1 = 1, off = 0): Promise<number[]> {
   const arrays = uploadFile(device, file);

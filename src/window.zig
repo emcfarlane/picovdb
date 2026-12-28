@@ -22,7 +22,7 @@ pub inline fn between(rows: anytype, part: Four, outside: f32, inside: f32) f32 
     if (high[1] <= inside and high[2] <= inside) return inside;
     // How much each of four values along an axis counts, for all axes. Both
     // sides of the point are worked out and added up in the same way, so that
-    // rounding does the same if the order is reversed.
+    // rounding is the same for a mirrored solid.
     const rest = splat(1) - part;
     const weights: [4]Four = .{ outerWeight(part), innerWeight(part), innerWeight(rest), outerWeight(rest) };
     var by_x: [4]Four = undefined;
@@ -36,13 +36,14 @@ pub inline fn between(rows: anytype, part: Four, outside: f32, inside: f32) f32 
     return if (value < inside) inside else if (value > outside) outside else value;
 }
 
-/// How much a voxel next to the point counts on an axis. `part` is how far the
-/// voxel is from the point, from 0 to 1.
+/// Returns how much a voxel next to the point counts on each axis. `part` is how
+/// far the voxel is from the point, from 0 to 1.
 inline fn innerWeight(part: Four) Four {
     return (splat(1.5) * part - splat(2.5)) * part * part + splat(1);
 }
 
-/// How much the voxel behind that one counts, for the same `part`.
+/// Returns how much the next voxel out counts, which is 1 + `part` from the
+/// point.
 inline fn outerWeight(part: Four) Four {
     return ((splat(-0.5) * part + splat(1)) * part - splat(0.5)) * part;
 }

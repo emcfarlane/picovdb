@@ -636,7 +636,8 @@ fn picovdbFind(scale: PicoVDBBrickScale, brick: u32, first: vec3i, ray: PicoVDBR
 
 // Works out the exact hit from the arrays, as samples have only 8 bits. The distance is from
 // picovdbFind, and the ray is the whole one, not only its part in the leaf. It has to go through the
-// leaf. The accessor has to be at the leaf, where picovdbReadAccessorInitLeaf starts it.
+// leaf, or miss it only by rounding. The accessor has to be at the leaf, where
+// picovdbReadAccessorInitLeaf starts it.
 fn picovdbSolve(acc: ptr<function, PicoVDBReadAccessor>, brick: u32, ray: PicoVDBRay, distance: f32) -> PicoVDBHit {
     // Avoids a division by 0. The sides along such an axis are far away.
     let direction = select(ray.direction, vec3f(1e-20), ray.direction == vec3f(0.0));
@@ -653,7 +654,7 @@ fn picovdbSolve(acc: ptr<function, PicoVDBReadAccessor>, brick: u32, ray: PicoVD
     let local = clamp(ray.origin + (ray.direction * start) - vec3f(voxel), vec3f(0.0), vec3f(1.0));
     let stencil = picovdbSampleStencil(acc, voxel);
     let hit = picovdbVoxelIntersect(local, ray.direction, end - start, stencil);
-    // By rounding, a ray along the side of the leaf can be just beside the leaf. Such a ray isn't
+    // Rounding can put a ray along the side of the leaf a little outside of it. Such a ray isn't
     // in the voxel, and start is greater than end.
     if (start <= end && hit.hit && !picovdbStencilIsUnknown(stencil)) {
         result.distance = start + hit.t;

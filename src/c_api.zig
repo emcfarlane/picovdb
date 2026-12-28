@@ -23,6 +23,8 @@ const gpa: std.mem.Allocator = if (builtin.target.cpu.arch.isWasm())
 else
     std.heap.c_allocator; // requires link_libc (set in build.zig)
 
+/// The version of this interface, which goes up when a change breaks older
+/// callers. It has to be the same as in include/picovdb.h and ts/wasm.ts.
 pub const ABI_VERSION: u32 = 5;
 
 /// For savers and imports. They take and give back many large blocks. The malloc
@@ -111,11 +113,15 @@ pub const Buffer = extern struct {
     stats: GridStats,
 };
 
+/// `picovdb.model.Brush` for C.
 pub const Brush = extern struct {
     kind: u32,
     color: picovdb.Color,
     strength: f32,
+    /// Whether the dabs come in pairs. Any value but 0 means yes.
     pairs: u32 = 0,
+    /// Whether `curve` counts. Any value but 0 means yes. With 0 the brush has
+    /// the default curve of its kind.
     has_curve: u32 = 0,
     curve: [2]f32 = @splat(0),
 };
@@ -312,6 +318,7 @@ fn encodeMesh(jobs: picovdb.Jobs, file: *picovdb.File, stats: picovdb.mesh_to_gr
     return 0;
 }
 
+/// Returns the error code for an error of the library.
 fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadPoint, BadShape, BadPlacement, BadBlend, NotCombined, BadAmount, BadImage, BadOrder, BandTooWide, NoActiveVoxels, NonFiniteVertex, VertexOutOfRange, TriangleIndexOutOfRange, Stopped, InvalidFormat, UnsupportedPolygon, InvalidCharacter }) i32 {
     return switch (err) {
         error.OutOfMemory => ERROR_OOM,
@@ -351,6 +358,7 @@ export fn picovdb_model_copy(model: *const picovdb.Model, out: *?*picovdb.Model)
     return give(model.copy(), out);
 }
 
+/// Fails while a fill is open, as this changes the tree for a moment.
 export fn picovdb_model_copy_before_combine(model: *picovdb.Model, out: *?*picovdb.Model) i32 {
     out.* = null;
     if (model.fills_open > 0) return ERROR_IN_USE;
@@ -449,12 +457,14 @@ export fn picovdb_combine(model: *picovdb.Model, other: *const picovdb.Model, pl
     return 0;
 }
 
-/// Returns 1, or 0 if the step would change nothing with this blend.
+/// Returns 1 if the step has the new blend, 0 if it would change nothing with
+/// it, or an error code.
 export fn picovdb_reblend(model: *picovdb.Model, other: *const picovdb.Model, blend: f32) i32 {
     if (model.fills_open > 0) return ERROR_IN_USE;
     return @intFromBool(model.reblend(other, blend) catch |err| return mapError(err));
 }
 
+/// Like `picovdb_combine`, with a shape. Surface that it makes gets `color`.
 export fn picovdb_combine_shape(model: *picovdb.Model, shape: *const picovdb.Shape, color: *const picovdb.Color, op: u32, blend: f32) i32 {
     if (model.fills_open > 0) return ERROR_IN_USE;
     model.combineShape(shape, color.*, std.enums.fromInt(Op, op) orelse return ERROR_BAD_OPTIONS, blend) catch |err| return mapError(err);
@@ -1017,8 +1027,8 @@ test "a post melts into a plate through C" {
     try std.testing.expectEqual(0, picovdb_model_create(0, .u16, &tool));
     defer picovdb_model_free(tool);
     try std.testing.expectEqual(0, picovdb_combine_shape(tool.?, &post, &red, @backingInt(Op.@"union"), 0));
-    // At x = 11 the arc of the seam is this far above the top of the plate, or
-    // below it where the post is cut out of the plate.
+    // The seam is an arc with a radius of 6. At x = 11 it is this far above the
+    // top of the plate, or below it if the post is cut out of the plate.
     const above = 6 - @sqrt(@as(f32, 36 - 9));
     for ([_]Op{ .@"union", .subtract }, [_]f32{ above, -above }) |op, height| for ([_]bool{ false, true }) |is_model| {
         var plate: ?*picovdb.Model = null;

@@ -181,7 +181,7 @@ test.skipIf(!wasm)('models of one editor are saved together', async () => {
   expect(() => other.undo()).toThrow('freed');
 });
 
-test.skipIf(!wasm)('a brush on two sides does as much as one where the other has nothing', async () => {
+test.skipIf(!wasm)('a pair with nothing on one side does the same as a single dab', async () => {
   const editor = await Editor.load();
   using once = editor.create();
   once.stroke({ kind: 'add' }, [{ from: [0, 0, 0], radius: 30 }]);
@@ -196,7 +196,7 @@ test.skipIf(!wasm)('a brush on two sides does as much as one where the other has
 
 test.skipIf(!wasm)('a sharper brush lays a narrower stroke', async () => {
   const editor = await Editor.load();
-  /** How high a stroke of clay is at some distance from its middle. */
+  /** How high a clay stroke is over the box, in voxels, at some distance from the middle of the stroke. */
   const height = (away: number, curve?: [number, number]) => {
     using model = editor.create();
     model.union(box([0, 0, 0], [60, 40, 20]));

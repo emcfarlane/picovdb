@@ -181,7 +181,7 @@ test.skipIf(!gpu)('rays hit what is thinner than a voxel', async () => {
   expect(hits.filter(({ distance }) => distance >= 0).length).toBeGreaterThan(rays.length * 0.999);
 });
 
-test.skipIf(!gpu)('rays along the side of a leaf hit, also if they are beside it by rounding', async () => {
+test.skipIf(!gpu)('rays along the side of a leaf hit, even if rounding puts them beside it', async () => {
   const file = await makeFile((model) => model.union(box([0, 0, 0], [40, 4.4, 40])));
   for (const side of [1, -1]) {
     const rays = [0, 1e-12, 1e-9, 1e-7].flatMap((slope) => [slope, -slope].map((x): Ray => (

@@ -348,7 +348,7 @@ pub const Placed = struct {
         }
     }
 
-    /// Marks the leaves of the lane that may have voxels in the band.
+    /// Marks the leaves of the lane that may have voxels within `limit` of the surface.
     fn findLeaves(self: *const Placed, lane: *Lane, limit: f32) void {
         const accessor = &lane.leaves.accessor;
         const reach = self.around(limit);
@@ -585,7 +585,7 @@ pub const Lane = struct {
     first: [3]i32,
     side: usize,
     states: std.ArrayList(State),
-    /// The squares of how far leaves are from the surface, for `findLeast`.
+    /// For `Solid.findLeast`: the square of how far each leaf is from the surface.
     squares: std.ArrayList(f32),
     leaves: windows.Leaves,
     window: windows.Window(Placed.SIDE),
@@ -649,7 +649,8 @@ pub const Lane = struct {
 /// A solid that is ready to be joined with a model.
 pub const Solid = struct {
     what: What,
-    /// The end of the model's band.
+    /// How far from the surface distances matter, in voxels: to the end of the
+    /// model's band, or further for a round seam.
     limit: f32,
     /// If the lanes have to say where the surface is.
     has_surface: bool,
@@ -687,7 +688,7 @@ pub const Solid = struct {
         } };
     }
 
-    /// The box in the model that has all voxels in the band.
+    /// The box in the model that has all voxels within the limit.
     fn box(self: *const Solid) [2][3]f64 {
         switch (self.what) {
             .grown => unreachable, // it takes the place of the model
@@ -703,7 +704,7 @@ pub const Solid = struct {
         }
     }
 
-    /// If a region can have voxels inside of it or in its band.
+    /// Returns true if a region can have voxels inside the solid or within the limit.
     pub fn reaches(self: *const Solid, region: [3]i32) bool {
         const low, const high = self.box();
         for (low, high, region) |a, b, v| if (@as(f64, @floatFromInt(v)) + 127 < a or @as(f64, @floatFromInt(v)) > b) return false;
@@ -799,9 +800,9 @@ pub const Solid = struct {
         for (lane.planes.items, area.values.items) |*planes, *values| planes.* = .of(values);
     }
 
-    /// Fills the distances of a leaf. A grid gives them from -limit to limit,
-    /// and those that it doesn't know are -limit inside and limit outside. A
-    /// shape can give distances past the limit.
+    /// Fills `values` with the distances of a leaf from the surface. A grid gives
+    /// `-limit` or `limit` for those that it doesn't know or that are further out.
+    /// A shape can give distances past the limit. The solid can't be `grown`.
     pub fn measure(self: *const Solid, lane: *Lane, leaf: [3]i32, values: *Block) Error!void {
         switch (self.what) {
             .shape => |shape| {
@@ -815,9 +816,9 @@ pub const Solid = struct {
         }
     }
 
-    /// Finds a lower bound for how far the voxels of each leaf of a region are
-    /// from the surface. The bound is infinite only if all of them are further
-    /// away than the limit.
+    /// Finds a lower bound for how far each leaf of a region is from the surface,
+    /// in voxels. It is infinite only if all voxels of the leaf are further away
+    /// than the limit. The solid can't be `grown`.
     pub fn findLeast(self: *const Solid, gpa: Allocator, lane: *Lane, region: [3]i32, least: *[16 * 16 * 16]f32) Error!void {
         const inf = std.math.inf(f32);
         const grid = switch (self.what) {
@@ -837,8 +838,7 @@ pub const Solid = struct {
                 return;
             },
         };
-        // First, the leaves that may have voxels no more than 1 voxel from the
-        // surface.
+        // First find the leaves that may have voxels within 1 voxel of the surface.
         const around: usize = @intFromFloat(@ceil(self.limit / 8));
         const side = 16 + 2 * around;
         lane.side = side;
@@ -848,17 +848,17 @@ pub const Solid = struct {
         grid.findLeaves(lane, 1);
         least.* = @splat(inf);
         if (std.mem.findScalar(Lane.State, lane.states.items, .near) == null) return;
-        // The square of a distance between leaves is a sum over the axes, so
-        // each pass does one axis. After it, only the leaves of the region are
-        // left along that axis.
+        // Then find how far each leaf of the region is from the nearest of those.
+        // The square of a distance is a sum over the axes, so each pass adds one
+        // axis. After it, only the leaves of the region are left along that axis.
         try lane.squares.resize(gpa, 2 * side * side * side);
         var from = lane.squares.items[0 .. side * side * side];
         var to = lane.squares.items[side * side * side ..];
         for (from, lane.states.items) |*square, state| square.* = if (state == .near) 0 else inf;
         var rows = side * side;
         for (0..3) |axis| {
-            // Reads along the first axis and writes it as the last one. After
-            // three passes the order is the same again.
+            // A pass reads along the first axis and writes that axis as the last
+            // one. After three passes the order is the same again.
             @memset(to, inf);
             for (0..2 * around + 1) |j| {
                 const away: f32 = @floatFromInt(@max(8 * (@max(j, around) - @min(j, around)), 7) - 7);
@@ -876,7 +876,7 @@ pub const Solid = struct {
         }
     }
 
-    /// If a leaf has voxels in a box.
+    /// Returns true if a leaf has voxels in a box.
     fn isIn(leaf: [3]i32, corners: [2][3]f64) bool {
         for (leaf, corners[0], corners[1]) |v, low, high| if (@as(f64, @floatFromInt(v)) + 7 < low or @as(f64, @floatFromInt(v)) > high) return false;
         return true;

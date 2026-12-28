@@ -79,7 +79,7 @@ test.skipIf(!wasm)('models and shapes join and cut one after the other', async (
 test.skipIf(!wasm)('a blend makes the seam round, and leaves the rest as it is', async () => {
   const editor = await Editor.load();
   const blend = 6;
-  // The middle of the ball is level with the top of the box, so they meet at a right angle.
+  // The middle of the ball is level with the top of the box, so the surfaces meet at a right angle.
   const [center, half]: Vec3[] = [[0, -9.7, 0], [30, 20, 30]];
   const middle: Vec3 = [0.4, 10.3, -0.3];
   const ball = sphere(middle, 12);
@@ -96,6 +96,7 @@ test.skipIf(!wasm)('a blend makes the seam round, and leaves the rest as it is',
     let changed = 0;
     for (const [key, { value }] of after) {
       const at = key.split(',').map(Number) as Vec3;
+      // How far the voxel is from both surfaces. A subtraction joins the ball with the outside of the box.
       const [x, y] = [sign * a(at), b(at)];
       expect(Math.abs((again.get(key)?.value ?? 3 * Math.sign(value)) - value)).toBeLessThan(0.1);
       if (Math.max(x, y) > blend + 0.1) {
@@ -111,6 +112,7 @@ test.skipIf(!wasm)('a blend makes the seam round, and leaves the rest as it is',
     expect(editor.save({ round })).toEqual(editor.save({ round: base }));
     using none = base.copy()[what](ball, { blend: 0 });
     expect(editor.save({ none })).toEqual(editor.save({ none: plain }));
+    // Each new blend gives the same model as a new union or subtraction with that blend.
     for (const next of [2, 0, blend]) {
       expect(same.reblend(other, next)).toBe(true);
       using fresh = base.copy()[what](other, { blend: next });

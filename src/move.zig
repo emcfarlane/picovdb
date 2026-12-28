@@ -28,15 +28,18 @@ pub const STENCIL = 2 * @sqrt(3.0);
 
 pub const PASSES = smooth.PASSES;
 
-/// The way that a brush went, in legs that are short next to its radius. With two
-/// sides the legs come in pairs, one for each side, and both legs of a pair move the
-/// surface at the same time.
+/// The way that a brush went, in legs that are short next to its radius. With
+/// two sides, each leg of the first side is followed by the leg of the second
+/// side. Both legs of such a pair move the surface at the same time.
 pub const Path = struct {
     legs: std.ArrayList(Leg) = .empty,
+    /// 1, or 2 for a mirrored brush.
     sides: usize = 1,
-    /// It has to stay the same for all legs.
+    /// How the strength falls from the middle of the brush to its end. Set it
+    /// only while the path has no legs.
     curve: Curve = .round,
-    /// The dab that the last leg of each side is from, if the next dab may join it.
+    /// The dab that the last leg of each side is from. The next dab may join
+    /// it.
     last: ?[2]Dab = null,
     strength: f32 = 0,
     /// The area between the last leg of each side and the dabs that it stands for.
@@ -45,8 +48,8 @@ pub const Path = struct {
     /// Following a path takes longer the more legs it has. From here on it is
     /// better to start another one.
     const MANY = 32;
-    /// How far a path can go on a side, in radii. No hand moves a brush that far in a
-    /// call.
+    /// How far a path can go on each side, in radii. No hand moves a brush that
+    /// far in a call.
     const FURTHEST = 256;
     /// How far off a voxel may be because dabs were joined to a leg.
     const TOLERANCE = 0.02;
@@ -60,8 +63,8 @@ pub const Path = struct {
         radius: f32,
         /// The length of the shift, in radii.
         length: f32,
-        /// With two sides, how much both legs of a pair count as one, for
-        /// `curves.sharesOf`. Only the first leg has it.
+        /// How much the two legs of a pair count as one, for `curves.sharesOf`.
+        /// Only the first leg of a pair has it.
         as_one: f32 = 0,
     };
 
@@ -74,18 +77,23 @@ pub const Path = struct {
         self.last = null;
     }
 
-    /// If the next dabs need a new path: this one has at least MANY legs on a side,
-    /// or another number of sides or another curve.
+    /// Returns whether the next dabs need a new path. They do if they have
+    /// another number of sides or another curve, or if this path has at least
+    /// `MANY` legs on each side.
     pub fn isOver(self: *const Path, sides: usize, curve: Curve) bool {
         return self.sides != sides or !std.meta.eql(self.curve, curve) or self.legs.items.len >= MANY * self.sides;
     }
 
-    /// Goes on along a dab, or along one dab for each side. Adds to `swept` the
-    /// dabs that the new legs stand for. If these dabs join the last legs, the
-    /// joined dabs take the place of the last ones in `swept`. A point that a leg
-    /// moves comes from inside its dab: at the end of the brush it moves by next to
-    /// nothing. Returns false if the path would have more legs than it takes to go
-    /// FURTHEST.
+    /// Adds a dab to the path, or one dab for each side. All of them need a
+    /// radius above 0. Does nothing if all of them stay where they are.
+    ///
+    /// Also appends to `swept` the dabs that the new legs stand for. Each point
+    /// that a new leg moves comes from inside one of these dabs, as points at
+    /// the end of the brush hardly move. If the dabs are short enough to join
+    /// the last legs, the joined dabs replace the last ones in `swept`.
+    ///
+    /// Returns false if the path would have more legs than it takes to go
+    /// `FURTHEST`. After that, or after an error, clear the path.
     pub fn add(self: *Path, gpa: Allocator, dabs: []const Dab, strength: f32, swept: *std.ArrayList(Dab)) Allocator.Error!bool {
         if (furthest(dabs) == 0) return true;
         if (self.legs.items.len == 0) self.sides = dabs.len;
@@ -124,15 +132,16 @@ pub const Path = struct {
         return true;
     }
 
-    /// How long a leg can be, in radii. Most curves are steeper than the own one of the
-    /// brush. With legs as long as for that one, two sides that go apart would move two
-    /// places between them to the same one.
+    /// Returns how long a leg can be, in radii. Most other curves are steeper
+    /// than `Curve.round`, and need shorter legs. With longer ones, two sides
+    /// that go apart would move two places between them to the same one.
     fn longest(self: *const Path) f32 {
         return if (std.meta.eql(self.curve, .round)) 1.0 / 4.0 else 1.0 / 8.0;
     }
 
-    /// If one leg on each side can stand for the last dabs and these, the area
-    /// between each leg and its dabs. Null if these dabs need legs of their own.
+    /// Returns null if these dabs need legs of their own. Otherwise one leg on
+    /// each side can stand for the last dabs and these, and this returns the
+    /// area between each leg and its dabs.
     fn join(self: *const Path, last: *const [2]Dab, dabs: []const Dab, strength: f32) ?[2]f32 {
         var areas = self.area;
         if (self.strength != strength) return null;
@@ -152,10 +161,14 @@ pub const Path = struct {
         return if (self.sides == 1) self.traceSides(n, 1, points) else self.traceSides(n, 2, points);
     }
 
+    /// What `trace` returns: where n points were, and how much the surface was
+    /// stretched.
     fn Before(comptime n: comptime_int) type {
         return struct { at: [3]@Vector(n, f32), stretch: @Vector(n, f32) };
     }
 
+    /// Does the work of `trace` for a number of sides that is known at compile
+    /// time.
     fn traceSides(self: *const Path, comptime n: comptime_int, comptime sides: usize, points: [3]@Vector(n, f32)) Before(n) {
         const none: @Vector(n, f32) = @splat(0);
         var before: Before(n) = .{ .at = points, .stretch = none };
@@ -182,8 +195,11 @@ pub const Path = struct {
         return before;
     }
 
-    /// Where points were before a leg of each side. `ends` has the values of squaredFrom
-    /// at the ends of the legs.
+    /// Returns where points were before a leg of each side, and adds the
+    /// stretch of these legs. The strength changes along a leg. So this first
+    /// goes half a leg back, and then the whole leg with the strength from
+    /// there. `ends` has the `squaredFrom` of the points at the end of each
+    /// leg.
     fn beforeLegs(self: *const Path, comptime n: comptime_int, comptime sides: usize, legs: *const [sides]Leg, ends: [sides]@Vector(n, f32), after: Before(n)) Before(n) {
         const Many = @Vector(n, f32);
         const halfway = back(n, sides, legs, self.strengthsAt(n, sides, legs, ends), 0.5, after.at);
@@ -195,12 +211,14 @@ pub const Path = struct {
         return .{ .at = back(n, sides, legs, strengths, 1, after.at), .stretch = after.stretch + stretched };
     }
 
-    /// How much of its shift a leg gives to points, and how much of that counts next to
-    /// the other side.
+    /// How much of its shift a leg gives to n points, and how much of that
+    /// counts next to the other side.
     fn Strength(comptime n: comptime_int) type {
         return struct { there: @Vector(n, f32), share: @Vector(n, f32) };
     }
 
+    /// Returns the strength of each leg at n points. `squared` has the
+    /// `squaredFrom` of the points for each leg.
     fn strengthsAt(self: *const Path, comptime n: comptime_int, comptime sides: usize, legs: *const [sides]Leg, squared: [sides]@Vector(n, f32)) [sides]Strength(n) {
         var out: [sides]Strength(n) = undefined;
         for (&out, squared) |*to, own| to.* = .{ .there = self.curve.at(n, own), .share = @splat(1) };
@@ -210,8 +228,8 @@ pub const Path = struct {
         return out;
     }
 
-    /// Where points were before the last `part` of each leg. A `part` of 1 is the
-    /// whole leg.
+    /// Returns where points were before the last `part` of each leg. A `part`
+    /// of 1 is the whole leg.
     fn back(comptime n: comptime_int, comptime sides: usize, legs: *const [sides]Leg, strengths: [sides]Strength(n), part: f32, at: [3]@Vector(n, f32)) [3]@Vector(n, f32) {
         var out = at;
         for (&out, 0..) |*v, axis| {
@@ -222,7 +240,8 @@ pub const Path = struct {
         return out;
     }
 
-    /// The square of how far points are from the middle of a brush, in radii.
+    /// Returns the square of the distance of points from the middle of a brush,
+    /// in radii.
     fn squaredFrom(comptime n: comptime_int, middle: [3]f32, radius: f32, at: [3]@Vector(n, f32)) @Vector(n, f32) {
         const Many = @Vector(n, f32);
         var sum: Many = @splat(0);
@@ -234,7 +253,7 @@ pub const Path = struct {
     }
 };
 
-/// The length of the longest of some dabs.
+/// Returns the length of the longest of some dabs, in voxels.
 pub fn furthest(dabs: []const Dab) f32 {
     var most: f32 = 0;
     for (dabs) |*dab| most = @max(most, lengthOf(dab));
@@ -273,8 +292,9 @@ pub fn shareOf(comptime n: comptime_int, stretch: @Vector(n, f32)) @Vector(n, f3
     return lesser(n, stretch * @as(@Vector(n, f32), @splat(4)), @splat(1));
 }
 
-/// A pass, for smooth.passes. With any share, a voxel stays at the end of the band
-/// if all voxels around it are there too.
+/// Returns the values after a pass, for `smooth.passes`. A voxel stays at the
+/// end of the band if all voxels around it are there too, whatever its share
+/// is.
 pub fn step(comptime n: comptime_int, value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), share: @Vector(n, f32), outside: f32, inside: f32) @Vector(n, f32) {
     const next = value + smooth.pull(n, value, around) * share * @as(@Vector(n, f32), @splat(0.5));
     return lesser(n, greater(n, next, @splat(inside)), @splat(outside));
@@ -347,7 +367,7 @@ test "the middle of a brush takes the surface along" {
     try testing.expect(!try path.add(gpa, &.{.{ .from = from, .to = .{ 1e4, 0, 0 }, .radius = 2 }}, 1, &swept));
 }
 
-/// The curve of a move brush, or any other.
+/// Returns the default curve of a move brush, or a random one.
 fn someCurve(random: std.Random) Curve {
     return if (random.boolean()) .round else .init(.{ random.float(f32), random.float(f32) });
 }
@@ -507,12 +527,13 @@ test "two sides that go apart don't fold what is between them" {
         path.clear();
         path.curve = curve;
         swept.clearRetainingCapacity();
-        // A quarter of a radius, which is one leg with the own curve of the brush.
+        // The dabs are a quarter of a radius long. That is one leg with
+        // `Curve.round`, and two with the others.
         const x = @as(f32, @floatFromInt(i)) / 5;
         const dab: Dab = .{ .from = .{ x, 0, 0 }, .to = .{ x + 5, 0, 0 }, .radius = 20 };
         const other: Dab = .{ .from = .{ -x, 0, 0 }, .to = .{ -x - 5, 0, 0 }, .radius = 20 };
         try testing.expect(try path.add(gpa, &.{ dab, other }, 1, &swept));
-        // Places in a row stay in a row.
+        // The points along x keep their order.
         var last = traceOne(&path, @splat(0))[0];
         for (1..200) |j| {
             const next = traceOne(&path, .{ @as(f32, @floatFromInt(j)) / 5, 0, 0 })[0];
