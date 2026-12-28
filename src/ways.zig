@@ -1,8 +1,10 @@
-//! The way from each voxel to the nearest point of a surface, for distances that
-//! are much longer than a band. The voxels near the surface know their point. The
-//! others try those of the voxels next to them, one after the other, until none
-//! finds a nearer one. Such a point is a little to the side of the nearest one,
-//! which matters less the further away it is. Where it does, `Surface` corrects it.
+//! Finds how far voxels are from a surface, much further out than a band reaches.
+//! The way of a voxel is the vector from it to a point of the surface, the nearest
+//! one found so far. The voxels near the surface find their points from the
+//! distances that are known there. The others take the points of the voxels next to
+//! them, until none finds a nearer one. Such a point can be a little to the side of
+//! the nearest one, so the way can be a little too long. The further away the voxel
+//! is, the smaller this error is. `Surface` corrects it.
 
 const std = @import("std");
 const picovdb = @import("picovdb.zig");
@@ -18,15 +20,17 @@ const Short = @Vector(8, i16);
 const Squares = @Vector(8, u32);
 const Which = @Vector(8, bool);
 
-/// The ways of a leaf.
+/// The ways of the voxels of a leaf.
 pub const Ways = struct {
-    /// How far the point is along each axis, in parts of a voxel. A voxel without
-    /// one has the largest number, which is further than all others.
+    /// How far the point is from the voxel along each axis, in parts of a voxel
+    /// (`partsFor`). A voxel without a point has NOTHING, which is further than all
+    /// others.
     along: [3][512]i16,
-    /// The voxels inside: one word per x, with 8 bits per y.
+    /// Which voxels are inside: one word for each x, with a byte for each y and a
+    /// bit for each z.
     inside: [8]u64,
-    /// Rows with ways that the leaves next to it haven't seen, and those that may
-    /// find nearer points.
+    /// The rows with new ways that the leaves next to this one haven't read, and the
+    /// rows that may find nearer points, with a bit for each.
     fresh: u64,
     due: u64,
 
@@ -35,10 +39,11 @@ pub const Ways = struct {
     /// Stands for a leaf that isn't there.
     const none: Ways = .{ .along = @splat(@splat(NOTHING)), .inside = @splat(0), .fresh = 0, .due = 0 };
 
-    /// Finds the points of the voxels near the surface, from the values of a field
-    /// that is zero there. `near` tells the block and the voxels around it, and
-    /// `near.isInside(ijk)` which side those next to it are on, counted from its first
-    /// one. Leaves that aren't there have to be infinitely far.
+    /// Finds the points of the voxels near the surface from the distances of the
+    /// leaf. `near.widen(wide)` gives these with a border of one voxel, which has to
+    /// be infinite where there is no leaf, and negative inside. `near.isInside(ijk)`
+    /// tells the side of a voxel in this leaf or one next to it, counted from the
+    /// first voxel of this one.
     pub fn init(self: *Ways, values: *const Block, parts: i16, near: anytype) void {
         self.* = none;
         var has_near = false;
@@ -62,14 +67,15 @@ pub const Ways = struct {
         self.due = rowsNear(self.fresh);
     }
 
-    /// How far the voxels of a row are from the surface, below zero inside.
+    /// How far the voxels of a row are from the surface, in voxels and at most the
+    /// limit. Negative inside.
     pub fn distances(self: *const Ways, row: usize, parts: i16, limit: f32) Eight {
         const length = @sqrt(@as(Eight, @floatFromInt(squaresOf(self.rowAt(row * 8))))) / splat(@floatFromInt(parts));
         const far = lesser(8, length, splat(limit));
         return @select(f32, self.insideOf(row), -far, far);
     }
 
-    /// The way of a voxel, or null if it has none.
+    /// The way of a voxel, in voxels, or null if it has none.
     pub fn wayOf(self: *const Ways, n: usize, parts: i16) ?[3]f32 {
         if (self.along[0][n] == NOTHING) return null;
         var way: [3]f32 = undefined;
@@ -86,21 +92,24 @@ pub const Ways = struct {
     }
 };
 
-/// Voxels up to this far from the surface start with a point.
+/// Voxels that are at most this many voxels from the surface can find their points
+/// from the distances.
 const KNOWN = 2;
 
-/// How much the slope of a field may be off from 1 for its values to be distances.
-/// Near an edge it is lower between voxels.
+/// Values count as distances if their slope is no further from 1 than this. Near an
+/// edge the slope between voxels is lower.
 const SLACK = 0.2;
 
-/// Parts of a voxel, so many that ways of this length fit.
+/// How many parts to divide a voxel into, so that ways of up to `furthest` voxels
+/// fit in an i16: 256, or fewer for long ways.
 pub fn partsFor(furthest: f32) i16 {
     var parts: i16 = 256;
     while ((furthest + 2) * @as(f32, @floatFromInt(parts)) > Ways.NOTHING and parts > 1) parts = @divExact(parts, 2);
     return parts;
 }
 
-/// The points for a row of voxels, and which of them have one.
+/// The ways of a row of voxels near the surface, in voxels, and which of them have
+/// one.
 fn pointsOf(wide: *const Area.Wide, row: usize, near: anytype) struct { [3]Eight, Which } {
     const zero = splat(0);
     const one = splat(1);
@@ -108,7 +117,8 @@ fn pointsOf(wide: *const Area.Wide, row: usize, near: anytype) struct { [3]Eight
     const value: Eight = wide[at..][0..8].*;
     const is_inside = value < zero;
     const pairs = Area.neighbors(wide, at);
-    // How often the way along each axis to the surface fits in a voxel.
+    // How often the distance to the surface along each axis fits in a voxel,
+    // negative if the surface is below. 0 if it isn't within a voxel there.
     var steep: [3]Eight = undefined;
     var slope: [3]Eight = undefined;
     var sum = zero;
@@ -126,8 +136,10 @@ fn pointsOf(wide: *const Area.Wide, row: usize, near: anytype) struct { [3]Eight
         half.* = (pair[1] - pair[0]) * splat(0.5);
         steepness += half.* * half.*;
     }
-    // Next to the surface, the plane through these points. In a corner it is in
-    // front of both sides: there only the nearest point counts.
+    // Next to the surface, take the nearest point of the plane through the places
+    // where the axes meet the surface. In a corner that plane is in front of both
+    // sides, so take the nearest of those places. It is a corner if the value is
+    // closer to the distance of that place than to the distance of the plane.
     const is_next = sum > zero;
     const flat = one / @sqrt(greater(8, sum, one));
     const single = one / greater(8, most, one);
@@ -137,7 +149,8 @@ fn pointsOf(wide: *const Area.Wide, row: usize, near: anytype) struct { [3]Eight
         to.* = @select(f32, is_corner, @select(f32, @abs(times) == most, one / times, zero), times * flat * flat);
     }
 
-    // The slope leads others there. Only these find the points on an edge.
+    // Other voxels, and those that are more than 0.5 from the surface, follow the
+    // slope to it. Only the slope leads to the points on an edge.
     const length = @sqrt(greater(8, steepness, splat(1e-6)));
     const is_known = (@abs(value) <= splat(KNOWN)) & (@abs(length - one) < splat(SLACK)) & (~is_next | (@abs(value) > splat(0.5)));
     if (!@reduce(.Or, is_known)) return .{ way, is_next };
@@ -152,8 +165,9 @@ fn pointsOf(wide: *const Area.Wide, row: usize, near: anytype) struct { [3]Eight
     var has_way: [8]bool = is_next;
     for (@as([8]bool, is_known), &has_way, 0..) |is_one, *has, z| {
         if (!is_one) continue;
-        // Where solids were joined, some are nearer to a surface that is gone. Where
-        // it is there, a cell right below the point has voxels on both sides of it.
+        // Where solids were joined, some values are the distance to a surface that
+        // is gone. So half a voxel past the point there has to be a cell with voxels
+        // on both sides.
         var cell: [3]i32 = undefined;
         for (&cell, &below, [3]usize{ row / 8, row % 8, z }) |*to, *along, from| to.* = @as(i32, @intCast(from)) + @as(i32, @intFromFloat(@floor(along[z])));
         if (!hasSurface(near, cell)) continue;
@@ -171,7 +185,7 @@ fn hasSurface(near: anytype, cell: [3]i32) bool {
     } else false;
 }
 
-/// Those rows, and the ones next to them in a leaf.
+/// The given rows of a leaf and the ones next to them, a bit for each.
 fn rowsNear(rows: u64) u64 {
     const last: u64 = 0x8080_8080_8080_8080; // y = 7
     return rows | rows << 8 | rows >> 8 | (rows & ~last) << 1 | (rows & ~(last >> 7)) >> 1;
@@ -186,11 +200,13 @@ fn squaresOf(way: [3]Short) Squares {
     return sum;
 }
 
-/// Passes the points on, to all voxels that they are near enough to.
-/// `with.furthest(block, row, inside)` is the longest that the ways of a row can be.
+/// Passes the points on from voxel to voxel, until none finds a nearer one.
+/// `with.furthest(block, row, inside)` returns the longest that the ways of a row
+/// can be, in voxels. Voxels further away get no point.
 ///
-/// A leaf only reads the sides of the six next to it. So every other one can change
-/// in its place at the same time, and the result doesn't depend on the jobs.
+/// A leaf only reads the six that share a side with it. So every other leaf, as on a
+/// checkerboard, can change in place at the same time, and the result doesn't depend
+/// on the jobs.
 pub fn passOn(jobs: Jobs, area: *const Area, ways: []Ways, parts: i16, with: anytype) void {
     var front: f32 = 0;
     var is_first = true;
@@ -205,8 +221,8 @@ pub fn passOn(jobs: Jobs, area: *const Area, ways: []Ways, parts: i16, with: any
     }
 }
 
-/// How much longer the ways get in a pass. Without this many voxels get points that
-/// others then replace.
+/// How much longer the ways can get in each pass, in voxels. Without this limit many
+/// voxels would get points that nearer ones then replace.
 const STEP = 8;
 
 fn Pass(comptime With: type) type {
@@ -215,7 +231,7 @@ fn Pass(comptime With: type) type {
         ways: []Ways,
         parts: i16,
         with: With,
-        /// No way is longer than this yet.
+        /// No way can be longer than this yet, in voxels.
         front: f32,
         parity: i32,
         is_first: bool,
@@ -245,13 +261,14 @@ fn Pass(comptime With: type) type {
                     else => fresh,
                 };
             }
-            // All have seen what is from the pass before.
+            // After the first pass, the leaves next to this one have read all that
+            // is in `fresh`.
             if (!self.is_first) own.fresh = 0;
             var later = own.due;
             if (later == 0) return;
             own.due = 0;
-            // Up and down in turn, until no row changes. Those that wait for the
-            // front stay due.
+            // Go through the rows up and down in turn, until none changes. Those
+            // with ways that are longer than `front` stay due.
             var is_up = true;
             while (later != 0) : (is_up = !is_up) {
                 var now = later;
@@ -273,8 +290,8 @@ fn Pass(comptime With: type) type {
             if (own.due | own.fresh != 0) self.is_open.store(true, .monotonic);
         }
 
-        /// Lets a row try the points of the voxels next to it. Returns if it took one,
-        /// and if one has to wait.
+        /// Lets a row try the points of the voxels next to it. Returns if it took
+        /// one, and if one has to wait for a later pass.
         fn row(self: *const Self, own: *Ways, near: *const [6]*const Ways, block: usize, n: usize) [2]bool {
             const at = n * 8;
             var best = own.rowAt(at);
@@ -300,7 +317,7 @@ fn Pass(comptime With: type) type {
             return .{ true, waits };
         }
 
-        /// The voxels next to each other in a row, as far as a point gets.
+        /// Passes the points on along the row, until none finds a nearer one.
         inline fn alongZ(self: *const Self, best: *[3]Short, least: *Squares, near: *const [6]*const Ways, at: usize) void {
             while (true) {
                 const before = least.*;
@@ -329,20 +346,24 @@ fn Pass(comptime With: type) type {
     };
 }
 
-/// A surface with the distances around it, which say where exactly it is.
+/// Corrects the distances that the ways give, by those that are known near the
+/// surface.
 pub const Surface = struct {
     area: *const Area,
-    /// Distances that are right, and where not at least as far as the limit.
+    /// The distances of each block. Those that aren't known are at least as far from
+    /// zero as the limit.
     values: []const Block,
     limit: f32,
 
-    /// How far a voxel is, below zero inside, and the slope there.
+    /// How far a voxel is from the surface, negative inside, and the slope there.
     pub const Far = struct { distance: f32, slope: [3]f32 };
 
-    /// The way leads to a point near the nearest one. Two voxels right above the
-    /// surface there tell where it is, which way it faces and how much it is bent,
-    /// and so how far it is where it is nearest. In a corner it is no such surface,
-    /// and the way has to do.
+    /// The corrected distance of a voxel, and the slope there. `way` leads to a
+    /// point of the surface near the nearest one. One or two voxels near that point,
+    /// about a voxel from the surface, tell where the surface is, which direction it
+    /// faces and how much it bends. The distance to the nearest point follows from
+    /// these. If the way is shorter than KNOWN, the voxel tells it by itself. Where
+    /// that fails, as in a corner, the distance is the length of `way`.
     pub fn from(self: *const Surface, ijk: [3]i32, way: [3]f32, is_inside: bool) Far {
         const side: f32 = if (is_inside) -1 else 1;
         const length = @sqrt(dot(way, way));
@@ -366,12 +387,14 @@ pub const Surface = struct {
             if (dot(first.slope, second.slope) < 0.9) return far;
             const moved = minus(second.at, first.at);
             const gained = minus(first.aside, second.aside);
-            // The same on a plane. Over a ball more is gained the higher up it is.
+            // On a plane both are the same. Outside of a ball `gained` is longer,
+            // and more so the further out the voxel is. In a hollow it is shorter.
             flat = std.math.clamp(dot(moved, gained) / @max(dot(gained, gained), 1e-6), 0, 2);
             if (dot(second.aside, second.aside) < aside * aside) foot = second;
         }
-        // Past an edge there is only what the surface would be without one. Where it
-        // is there, the voxel below the nearest point is on the other side of it.
+        // Past an edge this gives a point where the surface would be without the
+        // edge. If the surface does go through the point, the voxel right below it
+        // is on the other side.
         var below: [3]f32 = undefined;
         for (&below, foot.at, foot.aside, foot.slope) |*to, a, off, b| to.* = a + off * flat - side * b;
         const deeper = nearestTo(ijk, below);
@@ -383,17 +406,19 @@ pub const Surface = struct {
         return far;
     }
 
-    /// A point of the surface, seen from a voxel.
+    /// A point of the surface, with `at` counted from a voxel.
     const Foot = struct {
         at: [3]f32,
         slope: [3]f32,
-        /// How far the voxel is above it along the slope, and how far aside.
+        /// The vector from the point to the voxel: how far it goes along the slope,
+        /// negative inside, and the rest of it.
         height: f32,
         aside: [3]f32,
     };
 
-    /// The point of the surface below the voxel that is nearest to `at`, seen from
-    /// the first voxel.
+    /// The point of the surface that is nearest to the voxel at `at`. Both are
+    /// counted from the voxel `first`. Null if the distances there aren't known, or
+    /// their slope is further from 1 than SLACK.
     fn footBelow(self: *const Surface, first: [3]i32, at: [3]f32) ?Foot {
         const ijk = nearestTo(first, at);
         const block = self.area.blockAt(picovdb.leafOrigin(ijk));
@@ -417,14 +442,16 @@ pub const Surface = struct {
         return foot;
     }
 
-    /// The voxel that is nearest to a point, which is seen from another one.
+    /// The voxel that is nearest to a point, which is counted from the voxel
+    /// `first`.
     fn nearestTo(first: [3]i32, at: [3]f32) [3]i32 {
         var ijk: [3]i32 = undefined;
         for (&ijk, first, at) |*to, a, b| to.* = a + @as(i32, @intFromFloat(@round(b)));
         return ijk;
     }
 
-    /// The value of a voxel of a block, if both are there and it is known.
+    /// The distance of a voxel of a block, or null if the block isn't there or the
+    /// distance isn't known.
     fn valueAt(self: *const Surface, block: u32, n: usize) ?f32 {
         if (block >= Area.INSIDE) return null;
         const value = self.values[block][n];

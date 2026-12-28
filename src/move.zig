@@ -27,12 +27,12 @@ pub const STENCIL = 2 * @sqrt(3.0);
 pub const PASSES = smooth.PASSES;
 
 /// The way that a brush went, in legs that are short next to its radius. With two
-/// sides every leg is followed by the one on the other side, and both move the surface
-/// at the same time.
+/// sides the legs come in pairs, one for each side, and both legs of a pair move the
+/// surface at the same time.
 pub const Path = struct {
     legs: std.ArrayList(Leg) = .empty,
     sides: usize = 1,
-    /// The dab that the last leg is from on each side, if the next one may join it.
+    /// The dab that the last leg of each side is from, if the next dab may join it.
     last: ?[2]Dab = null,
     strength: f32 = 0,
     /// The area between the last leg of each side and the dabs that it stands for.
@@ -55,7 +55,9 @@ pub const Path = struct {
         radius: f32,
         /// The length of the shift, in radii.
         length: f32,
-        /// For the first of two sides, what is left of the brush halfway to the other one.
+        /// With two sides, how much of its shift a leg gives to a point halfway
+        /// between the middles of both, from 0 to 1. Only the first leg of a pair
+        /// has it.
         halfway: f32 = 0,
     };
 
@@ -68,15 +70,17 @@ pub const Path = struct {
         self.last = null;
     }
 
-    /// If another path is to follow, also one with this many sides.
+    /// If the next dabs need a new path: this one has at least MANY legs on a side,
+    /// or another number of sides.
     pub fn isOver(self: *const Path, sides: usize) bool {
         return self.sides != sides or self.legs.items.len >= MANY * self.sides;
     }
 
-    /// Goes on along a dab, or one for each side. Lists what has another way after it, with
-    /// one dab for those of a list that are joined. A point that a leg moves comes from inside
-    /// its dab: at the end of the brush it moves by next to nothing. Returns false if it is
-    /// too long.
+    /// Goes on along a dab, or along one dab for each side. Adds to `swept` the
+    /// dabs that the new legs stand for. If these dabs join the last legs, the
+    /// joined dabs take the place of the last ones in `swept`. A point that a leg
+    /// moves comes from inside its dab: at the end of the brush it moves by next to
+    /// nothing. Returns false if the path would have more than MOST legs.
     pub fn add(self: *Path, gpa: Allocator, dabs: []const Dab, strength: f32, swept: *std.ArrayList(Dab)) Allocator.Error!bool {
         if (furthest(dabs) == 0) return true;
         if (self.legs.items.len == 0) self.sides = dabs.len;
@@ -93,7 +97,7 @@ pub const Path = struct {
         self.area = joined orelse @splat(0);
         self.last = whole;
         self.strength = strength;
-        // The sides go in step, however long their dabs are.
+        // Both sides get the same number of legs, however long their dabs are.
         var count: f32 = 1;
         for (whole[0..dabs.len]) |*dab| count = @max(count, @ceil(lengthOf(dab) / (dab.radius / 4)));
         if (!(count * @as(f32, @floatFromInt(dabs.len)) <= @as(f32, @floatFromInt(MOST - @min(self.legs.items.len, MOST))))) return false;
@@ -117,8 +121,8 @@ pub const Path = struct {
         return true;
     }
 
-    /// The area between the legs that would stand for the last dabs and these, or null
-    /// if they need legs of their own.
+    /// If one leg on each side can stand for the last dabs and these, the area
+    /// between each leg and its dabs. Null if these dabs need legs of their own.
     fn join(self: *const Path, last: *const [2]Dab, dabs: []const Dab, strength: f32) ?[2]f32 {
         var areas = self.area;
         if (self.strength != strength) return null;
@@ -151,15 +155,16 @@ pub const Path = struct {
             const legs = self.legs.items[i..][0..sides];
             var rest: [sides]@Vector(n, f32) = undefined;
             var is_under: [sides]bool = undefined;
-            // One side can take a point to where the other is.
+            // One side can move a point under the brush of the other.
             const further = if (sides == 1) 0 else @max(@abs(legs[0].length) * legs[0].radius, @abs(legs[1].length) * legs[1].radius);
             for (&rest, &is_under, legs) |*to, *is, *leg| {
                 to.* = restAt(n, leg.end, leg.radius, before.at);
-                // A point may be under the brush only at one of the two.
+                // A point may be under the brush only at the end of the leg, or only
+                // halfway.
                 is.* = @reduce(.Or, to.* > none) or @reduce(.Or, restAt(n, leg.half, leg.radius + further, before.at) > none);
             }
             if (sides == 2 and is_under[0] != is_under[1]) {
-                // Most of what one side moves is out of reach of the other.
+                // Most points that one side moves are out of reach of the other.
                 const side = @intFromBool(is_under[1]);
                 before = beforeLegs(n, 1, legs[side..][0..1], rest[side..][0..1].*, before);
             } else if (is_under[0]) before = beforeLegs(n, sides, legs, rest, before);
@@ -167,8 +172,8 @@ pub const Path = struct {
         return before;
     }
 
-    /// Where points were before a leg of each side. `ends` is what restAt says at the ends of
-    /// the legs.
+    /// Where points were before a leg of each side. `ends` has the values of restAt
+    /// at the ends of the legs.
     fn beforeLegs(comptime n: comptime_int, comptime sides: usize, legs: *const [sides]Leg, ends: [sides]@Vector(n, f32), after: Before(n)) Before(n) {
         const Many = @Vector(n, f32);
         const halfway = back(n, sides, legs, ends, sharesAt(n, sides, legs, ends), 0.5, after.at);
@@ -185,7 +190,8 @@ pub const Path = struct {
         return sharesOf(n, .{ rest[0] * rest[0], rest[1] * rest[1] }, legs[0].halfway);
     }
 
-    /// Where points were before a part of a leg.
+    /// Where points were before the last `part` of each leg. A `part` of 1 is the
+    /// whole leg.
     fn back(comptime n: comptime_int, comptime sides: usize, legs: *const [sides]Leg, rest: [sides]@Vector(n, f32), shares: [sides]@Vector(n, f32), part: f32, at: [3]@Vector(n, f32)) [3]@Vector(n, f32) {
         var out = at;
         for (&out, 0..) |*v, axis| {
@@ -214,10 +220,11 @@ pub const Path = struct {
     }
 };
 
-/// How much of what each of two sides of a brush does counts at n points, by how much of
-/// each there is, and by what is left of a side halfway to the other. If they are at the
-/// same place both together do as much as one, and all if they don't meet. Between that
-/// they never do more than one does in its middle, and there is no crease.
+/// How much the shift of each of two sides counts at n points, from 0 to 1. `there`
+/// is how much of its shift each side gives to a point, and `halfway` is
+/// `Leg.halfway`. Two sides at the same place do as much together as one. Sides that
+/// don't meet count in full. In between, both together do at most a few percent more
+/// than one side does in its middle, and there is no crease.
 fn sharesOf(comptime n: comptime_int, there: [2]@Vector(n, f32), halfway: f32) [2]@Vector(n, f32) {
     const Many = @Vector(n, f32);
     const zero: Many = @splat(0);
@@ -231,7 +238,7 @@ fn sharesOf(comptime n: comptime_int, there: [2]@Vector(n, f32), halfway: f32) [
     return shares;
 }
 
-/// How far the brush goes with a dab for each side.
+/// The length of the longest of some dabs.
 pub fn furthest(dabs: []const Dab) f32 {
     var most: f32 = 0;
     for (dabs) |*dab| most = @max(most, lengthOf(dab));
@@ -270,7 +277,8 @@ pub fn shareOf(comptime n: comptime_int, stretch: @Vector(n, f32)) @Vector(n, f3
     return lesser(n, stretch * @as(@Vector(n, f32), @splat(4)), @splat(1));
 }
 
-/// A pass, for smooth.passes. What is flat stays so with any share.
+/// A pass, for smooth.passes. With any share, a voxel stays at the end of the band
+/// if all voxels around it are there too.
 pub fn step(comptime n: comptime_int, value: @Vector(n, f32), around: *const [3][2]@Vector(n, f32), share: @Vector(n, f32), outside: f32, inside: f32) @Vector(n, f32) {
     const next = value + smooth.pull(n, value, around) * share * @as(@Vector(n, f32), @splat(0.5));
     return lesser(n, greater(n, next, @splat(inside)), @splat(outside));
@@ -353,7 +361,7 @@ test "a value comes from inside what was swept" {
         var swept: std.ArrayList(Dab) = .empty;
         defer swept.deinit(gpa);
         const strength = if (r.boolean()) 1 else r.float(f32);
-        // The other side starts a little beside the first.
+        // The second side starts a little away from the first.
         var both: [2]Dab = @splat(.{ .from = @splat(0), .to = @splat(0), .radius = 10 });
         for (&both[1].to) |*v| v.* = 12 * r.float(f32) - 6;
         const dabs = both[0..if (r.boolean()) 1 else 2];
@@ -455,13 +463,15 @@ test "two sides move the surface at the same time" {
         for (0..200) |_| {
             var p: [3]f32 = undefined;
             for (&p) |*v| v.* = 40 * random.float(f32) - 20;
-            // Twice the same is the same as once.
+            // Two sides with the same dabs do the same as one side.
             try testing.expectEqual(traceOne(&one, p), traceOne(&twice, p));
-            // One side is the other in a mirror, to the last bit, and the plane between them stays.
+            // The two sides mirror each other to the last bit, and points on the
+            // plane between them stay on it.
             const back = traceOne(&sides, p);
             try testing.expectEqual([3]f32{ -back[0], back[1], back[2] }, traceOne(&sides, .{ -p[0], p[1], p[2] }));
             try testing.expectEqual(0, traceOne(&sides, .{ 0, p[1], p[2] })[0]);
-            // Neither side tears off the other: what is next to each other stays so.
+            // There is no tear between the sides: points next to each other stay
+            // close.
             const next = traceOne(&sides, .{ p[0] + 0.01, p[1], p[2] });
             for (back, next) |a, b| try testing.expect(@abs(a - b) < 0.1);
         }

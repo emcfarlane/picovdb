@@ -653,7 +653,8 @@ fn picovdbSolve(acc: ptr<function, PicoVDBReadAccessor>, brick: u32, ray: PicoVD
     let local = clamp(ray.origin + (ray.direction * start) - vec3f(voxel), vec3f(0.0), vec3f(1.0));
     let stencil = picovdbSampleStencil(acc, voxel);
     let hit = picovdbVoxelIntersect(local, ray.direction, end - start, stencil);
-    // By rounding, a ray along the side of the leaf can be just beside it, and then not in the voxel.
+    // By rounding, a ray along the side of the leaf can be just beside the leaf. Such a ray isn't
+    // in the voxel, and start is greater than end.
     if (start <= end && hit.hit && !picovdbStencilIsUnknown(stencil)) {
         result.distance = start + hit.t;
         result.normal = hit.normal;

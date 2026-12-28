@@ -30,8 +30,9 @@ PicoVDB stores only active voxels near a surface or inside fog. The rest takes a
   load where the camera looks, within a fixed memory budget.
 - **Solids and fog.** Voxels store the signed distance to a surface or the density of fog. Both use
   the same tree, file format, and shader library.
-- **Modelling and sculpting.** Solids support union, subtract, and intersect. Brushes add, carve,
-  smooth, move, and paint.
+- **Modelling and sculpting.** Solids support union, subtract, and intersect, with sharp or
+  round seams. Brushes add, carve, lay on clay, smooth, flatten, move, and paint, also on two sides
+  at once.
 - **Custom data.** Each voxel on the surface can store extra data, such as roughness.
 - **Browser and native.** The editor is a Zig library with bindings for TypeScript, Swift, and C.
 
@@ -467,16 +468,16 @@ using core = model.copy().offset(-2); // 2 voxels smaller on every side
 model.subtract(core); // leaves a shell
 model.undo(); // takes back the last call. The model is solid again
 
-// A knob that melts into the model. The seam is round, with a radius of 8 voxels.
+// A knob with a round seam. Its radius is 8 voxels where the surfaces meet at a right angle.
 using knob = editor.create().union(sphere([0, 70, 0], 15));
 model.union(knob, { blend: 8 });
-model.blendAgain(knob, 4); // half as wide. It only makes the seam again, so it's quicker than undo and union
+model.blendAgain(knob, 4); // another blend for the last call. It is quicker than undo and union
 
 const file = editor.save({ model, bolt }); // one file with two grids and their coarser levels
 ```
 
-If a call throws, the model stays as it was. Undo keeps up to 64 MiB of steps. Change that with
-`model.setUndoLimit(bytes)`.
+If a call throws, the model stays as it was, except for a stroke with a `clay` or `flatten` brush.
+Undo keeps up to 64 MiB of steps. Change that with `model.setUndoLimit(bytes)`.
 
 The editor and the STL import run in a WebAssembly module, which is in the package. Vite 8 and
 webpack find it by themselves. For the dev server of an older Vite, add
@@ -629,11 +630,18 @@ These are the other brushes. `dabs` is a list like the one above:
 ```ts
 model.stroke({ kind: 'carve', color: [0.8, 0.1, 0.1, 1] }, dabs); // cuts into the surface and paints the cut
 model.stroke({ kind: 'paint', color: [0.8, 0.1, 0.1, 1] }, dabs);
-model.stroke({ kind: 'smooth', strength: event.pressure }, dabs); // melts what is narrower than half the radius, a little more with each call
-model.stroke({ kind: 'clay', strength: 0.5 }, dabs); // lays on a soft layer, or digs one off below 0. Trace the surface as it is now
-model.stroke({ kind: 'flatten', strength: 0.5 }, dabs); // takes off what is over a plane through the surface, and keeps edges sharp. Trace it as it is now too
+model.stroke({ kind: 'smooth', strength: event.pressure }, dabs); // takes off ridges and fills dents narrower than about half the radius, a little more with each call
+model.stroke({ kind: 'clay', strength: 0.5 }, dabs); // lays a layer on the surface, or digs one off with a strength below 0
+model.stroke({ kind: 'flatten', strength: 0.5 }, dabs); // takes off what is above a plane through the surface, and keeps edges sharp
 model.stroke({ kind: 'move', strength: event.pressure }, dabs); // moves the surface from `from` to `to`
 ```
+
+For `clay` and `flatten`, trace the surface as it is now, without `beforeStroke`. If such a call
+throws, the model can keep a part of what the call did.
+
+To mirror a stroke, set `pairs: true` in the brush and give the dabs in pairs. The first dab of each
+pair is for one side, and the second is for the other. If a side has nothing to do, give it a dab
+with a radius of 0. Where both sides reach, the brush does about as much as one side alone.
 
 Sculpt with `u16` values, the default for new models. In the bunny, `u8` values are 0.02 voxels
 apart. That is too coarse for a gentle smooth or clay brush. To sculpt a `u8` file, open it with

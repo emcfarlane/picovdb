@@ -1,9 +1,12 @@
 //! Smooths distances. A voxel gets the mean of those around it, which moves the
-//! surface to where it bends less. That takes off what is a few voxels wide, and
-//! `melt` moves the surface further for a brush that is wider. The values are then
-//! no longer distances, so some passes pull them back: at the surface each value is
-//! divided by the slope, which keeps where it crosses zero, and further out it
-//! follows from the voxels nearer to the surface.
+//! surface to where it bends less. The values are then no longer distances, so
+//! some passes pull them back: at the surface each value is divided by the
+//! slope, which keeps where it crosses zero, and further out it follows from
+//! the voxels nearer to the surface.
+//!
+//! The mean only takes off what is a few voxels wide. With a radius above LEAST
+//! of melt.zig, a brush also moves the surface as `Melt` finds, before the
+//! passes.
 //!
 //! No grid holds distances exactly, and a brush smooths many times a second.
 //! To pull all voxels every time would move the surface around a brush that is
@@ -42,8 +45,9 @@ pub fn weights(comptime n: comptime_int, sides: []const Side, strength: f32, at:
     return most * @as(@Vector(n, f32), @splat(strength));
 }
 
-/// Four times the mean of a voxel and its neighbors on an axis. It counts twice. The
-/// neighbors come first, so that what is the same on both sides of a plane stays so.
+/// Four times the mean of a voxel and its neighbors on an axis. It counts
+/// twice. The neighbors are added first, so that mirrored voxels get exactly
+/// the same value.
 pub fn blend(comptime n: comptime_int, below: @Vector(n, f32), value: @Vector(n, f32), above: @Vector(n, f32)) @Vector(n, f32) {
     return (below + above) + (value + value);
 }
@@ -124,13 +128,15 @@ pub fn apply(gpa: Allocator, area: *Area, melt: *Melt, jobs: Jobs, dabs: []const
     try melt.find(gpa, area, jobs, dabs, outside, inside);
     jobs.each(area.work.items.len, Area.PART, First{ .melt = melt, .area = area, .strength = strength, .outside = outside, .inside = inside });
     std.mem.swap(std.ArrayList(Block), &area.values, &area.next);
-    // What is left out is no more than what pulls a flat voxel away.
+    // A flat voxel is pulled away by `pullAway`. With a `rest` that is no
+    // larger, it stays at the end of the band.
     passes(area, jobs, step, outside, inside, @min(pullAway(1, @splat(outside))[0], -pullAway(1, @splat(inside))[0]));
 }
 
 /// Pulls the values of the work back to distances. Each pass gives a voxel what
-/// `next_value` works out from it, its neighbors and its `rest`. Where that is no more
-/// than `most`, a pass leaves a voxel that is flat.
+/// `next_value` works out from it, its neighbors and its `rest`. A row stays as
+/// it is if `isFlat` is true for it and no `rest` in it is further from zero
+/// than `most`.
 pub fn passes(area: *Area, jobs: Jobs, comptime next_value: anytype, outside: f32, inside: f32, most: f32) void {
     const Pull = struct {
         outside: f32,
@@ -166,7 +172,7 @@ const First = struct {
     fn leaf(self: First, block: u32, wide: *const Area.Wide, origin: [3]i32, next: *Block, rest: *Block) void {
         var buffer: [16]Side = undefined;
         const sides = dabsNear(Side, self.melt.sides.items, origin, 0, &buffer);
-        // One axis after the other, for the first row that needs it.
+        // The leaf blended along z and y, once a row needs that.
         var along_y: [10 * 8]Eight = undefined;
         var is_known = false;
         // Many rows are out of the band, and stay as they are.
@@ -231,10 +237,10 @@ pub fn smoothed(comptime n: comptime_int, value: @Vector(n, f32), mean: @Vector(
     return @select(f32, counts, value + weight * (mean - value), value);
 }
 
-/// Smoothed values, with the surface moved as well.
+/// Smoothed values, with the surface moved out by `shift` as well.
 pub fn moved(comptime n: comptime_int, value: @Vector(n, f32), mild: @Vector(n, f32), shift: @Vector(n, f32), outside: f32, inside: f32) @Vector(n, f32) {
     const Many = @Vector(n, f32);
-    // One at the end of the band may be any distance from there on.
+    // A value at the end of the band may be any distance from there on.
     const is_known = (value < @as(Many, @splat(outside))) & (value > @as(Many, @splat(inside)));
     return @select(f32, is_known, lesser(n, greater(n, mild - shift, @splat(inside)), @splat(outside)), mild);
 }

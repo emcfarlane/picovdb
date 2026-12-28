@@ -76,7 +76,7 @@ for kind in [PicoVDB.Brush.Kind.move, .smooth, .clay, .flatten, .move] {
 }
 for array in 0 ... pigment { expect(threaded.bytes(of: array)!.elementsEqual(alone.bytes(of: array)!), "threads change array \(array)") }
 
-// A brush on two sides does as much as one where the other has nothing.
+// A pair with nothing on one side does the same as a single dab.
 let dab = PicoVDB.Dab(from: [24, 26, -3], to: [30, 24, -4], radius: 14)
 try threaded.stroke(.init(.clay, strength: 0.5, pairs: true), [dab, .init(from: .zero, radius: 0)])
 try alone.stroke(.init(.clay, strength: 0.5), [dab])
@@ -129,7 +129,8 @@ let inner = try shell.trace(origin: [24, 0, 0], direction: [0, 1, 0])!
 expect(abs(inner.distance - Float(28).squareRoot()) < 0.1, "there is room inside of it: \(inner)")
 expect(shell.history.newest == 2, "an offset is one step: \(shell.history)")
 
-// A post on a flat top, with a round seam: the arc is as far above it as this.
+// A post on a flat top, with a round seam. The ray goes down next to the post, 3
+// voxels away from it. There the seam is `above` voxels higher than the top.
 let blended = try PicoVDB.Model()
 try blended.combine(.union, .box(center: [0, -30, 0], half: [60, 30, 60]))
 try blended.combine(.union, .cylinder(from: .zero, to: [0, 40, 0], radius: 20), color: red, blend: 10)

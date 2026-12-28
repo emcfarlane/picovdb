@@ -121,16 +121,40 @@ extension PicoVDB {
             case add = 0
             case carve = 1
             case paint = 2
-            /// Melts ridges and dents that are narrower than half its radius. With a
-            /// radius of 12 voxels or less it only takes off what is a few voxels wide.
+            /// Takes off ridges and fills dents that are narrower than about
+            /// half its radius. With a radius of 12 voxels or less, it does
+            /// this only to those that are a few voxels wide. With a radius over
+            /// 256 voxels, that width no longer grows.
             case smooth = 3
             /// Takes the surface along from one end of a dab to the other.
             case move = 4
-            /// Lays clay on the surface, or digs it off: most where it is low, and none
-            /// where it is high over the rest.
+            /// Lays a layer on the surface, or digs one off. It lays most where
+            /// the surface is low, and nothing where the surface is high above
+            /// what is around it. When it digs, most comes off where the
+            /// surface is high. Strokes over each other build up.
+            ///
+            /// Clay and flatten brushes take the dabs one after the other. What
+            /// they do depends on how far the brush goes, so the number of dabs
+            /// makes little difference. Each dab can be at most 256 times its
+            /// radius long. A dab with the same `from` and `to` is a tap. It
+            /// does nothing if the dab before it in the stroke ended there, so
+            /// a pen that is held still changes nothing. If a call with such a
+            /// brush throws, the model can keep a part of what the call did, as
+            /// a part of the stroke.
+            ///
+            /// For clay and flatten brushes, give points on the surface as it
+            /// is now. For add and carve brushes, give points on the surface
+            /// from before the stroke (`beforeStroke` of `trace`). Otherwise an
+            /// add brush climbs up what it adds, and a carve brush digs deeper
+            /// with each call.
             case clay = 5
-            /// Takes off what is over a plane through the surface under it, as a scraper
-            /// does. Where two flat places meet the edge stays sharp.
+            /// Takes off what is above a plane through the surface under the
+            /// brush. It fills nothing. Along a stroke the plane bends as the
+            /// surface does, so a stroke on a ball leaves a strip that is flat
+            /// across its width. The edge where two flat places meet stays
+            /// sharp. Strokes over a flat place take nothing off.
+            ///
+            /// It takes the dabs as `clay` does.
             case flatten = 6
         }
 
@@ -139,16 +163,28 @@ extension PicoVDB {
         /// the paint of new surface that add and carve make.
         public var color: SIMD4<UInt8>
         /// How much a smooth brush does in one call, or how much of the way the
-        /// surface goes with a move brush, from 0 to 1. For a clay brush it is how
-        /// much a stroke lays on, up to 1, or digs off, down to -1. For one that
-        /// flattens it is how soon it gets there, from 0 to 1.
+        /// surface goes with a move brush, from 0 to 1. For a clay brush it is
+        /// how much a stroke lays on, up to 1, or digs off, down to -1. At 1, a
+        /// stroke over a level surface is 0.3 of the radius high in its middle.
+        /// For a flatten brush it is how fast the surface gets flat, from 0 to
+        /// 1. The others don't read it.
         public var strength: Float
-        /// If the dabs come in pairs, for a brush that is on two sides at the same
-        /// time: one dab for the first side, then one for the second. Where both
-        /// reach, a brush does about as much as on one side, with no crease between
-        /// them, and one for clay or that flattens also where one side comes by later
-        /// in the stroke than the other. If there is nothing on one side, give it a dab
-        /// with a radius of 0.
+        /// If the dabs come in pairs, for a brush that is on two sides at the
+        /// same time, such as in a mirrored stroke. The first dab of each pair
+        /// is for one side, and the second is for the other. If a side has
+        /// nothing to do, give it a dab with a radius of 0. The other dab of
+        /// the pair needs a radius.
+        ///
+        /// Where both sides reach, the brush does about as much as one side
+        /// alone. With a clay or flatten brush, that is so even if one side
+        /// gets there later in the stroke than the other. A move, clay or
+        /// flatten brush also leaves no crease where the two sides meet.
+        ///
+        /// If the solid and the dabs are the same on both sides of the plane
+        /// x = 0, the solid stays the same on both sides. The exception is a
+        /// smooth brush with a radius over 12 voxels. Next to small detail its
+        /// two sides can differ by up to a voxel after one stroke, and by more
+        /// after several.
         public var pairs: Bool
 
         public init(_ kind: Kind, color: SIMD4<UInt8> = .zero, strength: Float = 1, pairs: Bool = false) {
@@ -310,7 +346,8 @@ extension PicoVDB {
     public typealias SurfaceLeaf = picovdb_surface_leaf
 
     /// One grid of distances that can be edited. Use it from one thread at a
-    /// time, except for `closest`. A call that throws leaves it as it was.
+    /// time, except for `closest`. A call that throws leaves it as it was, except
+    /// for a stroke of a clay or flatten brush (see `Brush.Kind.clay`).
     public final class Model {
         fileprivate let model: OpaquePointer
 
@@ -342,8 +379,9 @@ extension PicoVDB {
             model = out!
         }
 
-        /// The same for a model as it was before it was combined with another one, if that
-        /// was its last step.
+        /// A copy of a model as it was before its last step, with nothing to
+        /// undo. That step has to be a `combine` with another model that can be
+        /// undone, or this throws. The call ends the stroke of `other`.
         public init(before other: Model) throws {
             var out: OpaquePointer?
             try check(picovdb_model_copy_before(other.model, &out))
@@ -376,33 +414,44 @@ extension PicoVDB {
         /// that cuts. A channel that only the other model has is left out: add it
         /// with `channel` first.
         ///
-        /// The blend makes the seam round, so that both melt into each other: from
-        /// 0, which leaves the edge, to 64 voxels. Where the surfaces meet at a
-        /// right angle it is the radius of the seam. On it a voxel has the paint and
-        /// the channels of the surface that is nearer, or its own where both are as
-        /// near.
+        /// The blend makes the seam round. It is a length from 0 to 64 voxels,
+        /// and 0 leaves the edge sharp. Where the surfaces meet at a right
+        /// angle, the blend is the radius of the seam. The seam never reaches
+        /// further than the blend from either surface, so surfaces that are
+        /// further apart get no seam. On the seam, a voxel has the paint and
+        /// the channels of the nearer surface. Where both are equally near, it
+        /// has those of this model.
         ///
-        /// To cut with a blend takes off more than the solid. What is left of a wall
-        /// goes too if it is thinner than about 0.6 of the blend, also if the solid
-        /// only comes near to it. A union makes the back of such a wall thicker.
+        /// A cut with a blend takes off more than the solid. It also takes off
+        /// what is left of a wall if that is thinner than about 0.6 of the
+        /// blend, even if the solid only comes near the wall. A union makes a
+        /// wall that is thinner than the blend thicker on its back.
         public func combine(_ op: Op, _ other: Model, at placement: Placement = Placement(), blend: Float = 0) throws {
             let turn = placement.rotation.vector
             var own = picovdb_placement(scale: placement.scale, rotation: (turn.x, turn.y, turn.z, turn.w), move: (placement.move.x, placement.move.y, placement.move.z))
             try withExtendedLifetime(other) { _ = try check(picovdb_combine(model, other.model, &own, op.rawValue, blend)) }
         }
 
-        /// Gives the last step another blend, if that was to combine this other model, which
-        /// has to be as it was then. All is as if it had this blend at once, and it stays one
-        /// step to undo, but only the leaves near the seam are made again. Steps that are
-        /// undone can't be redone after it.
+        /// Gives the last step another blend. That step has to be a `combine`
+        /// with another model that can be undone, or this throws. `other` has
+        /// to be the model of that step, as it was then. A `combine` that
+        /// changed nothing made no step, so the last step is then an earlier
+        /// one. Whether it made one shows in `history.current`.
         ///
-        /// Returns false if the step would change nothing any more. Then the model is as it
-        /// was before the call.
+        /// The result is the same as if `combine` had been given this blend,
+        /// and it stays one step to undo. Only the leaves near the seam are
+        /// made again, so this is quicker than to undo the step and combine
+        /// again. When the blend changes, steps that were undone can't be
+        /// redone.
+        ///
+        /// Returns false if the step would change nothing with this blend. Then
+        /// the step keeps the blend it had.
         public func blendAgain(_ other: Model, blend: Float) throws -> Bool {
             try withExtendedLifetime(other) { try check(picovdb_blend_again(model, other.model, blend)) == 1 }
         }
 
         /// Joins it with a shape. The surface that this makes gets the color.
+        /// The blend is as for another model, but `blendAgain` can't change it.
         public func combine(_ op: Op, _ shape: Shape, color: SIMD4<UInt8> = .zero, blend: Float = 0) throws {
             var own = shape.shape
             try withExtendedLifetime(shape) { _ = try check(picovdb_combine_shape(model, &own, [color.x, color.y, color.z, color.w], op.rawValue, blend)) }
@@ -480,8 +529,9 @@ extension PicoVDB {
             try check(picovdb_make_room(model)) == 1
         }
 
-        /// How many threads smooth, move and the edits of whole models share their
-        /// work between at most. The result is the same with any number.
+        /// How many threads smooth, move, clay and flatten brushes and the edits
+        /// of whole models share their work between at most. The result is the
+        /// same with any number.
         public func setThreads(_ count: Int = ProcessInfo.processInfo.activeProcessorCount) {
             picovdb_set_jobs(model, sideBySide, nil, UInt32(max(count, 1)))
         }

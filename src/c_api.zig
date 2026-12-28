@@ -447,7 +447,7 @@ export fn picovdb_combine(model: *picovdb.Model, other: *const picovdb.Model, pl
     return 0;
 }
 
-/// Returns 1, or 0 if the step would change nothing any more.
+/// Returns 1, or 0 if the step would change nothing with this blend.
 export fn picovdb_blend_again(model: *picovdb.Model, other: *const picovdb.Model, blend: f32) i32 {
     if (model.fills_open > 0) return ERROR_IN_USE;
     return @intFromBool(model.blendAgain(other, blend) catch |err| return mapError(err));
@@ -1015,7 +1015,8 @@ test "a post melts into a plate through C" {
     try std.testing.expectEqual(0, picovdb_model_create(0, .u16, &tool));
     defer picovdb_model_free(tool);
     try std.testing.expectEqual(0, picovdb_combine_shape(tool.?, &post, &red, @backingInt(Op.@"union"), 0));
-    // The arc is as far above the plate, or below it where the post is cut off.
+    // At x = 11 the arc of the seam is this far above the top of the plate, or
+    // below it where the post is cut out of the plate.
     const above = 6 - @sqrt(@as(f32, 36 - 9));
     for ([_]Op{ .@"union", .subtract }, [_]f32{ above, -above }) |op, height| for ([_]bool{ false, true }) |is_model| {
         var plate: ?*picovdb.Model = null;

@@ -79,7 +79,7 @@ test.skipIf(!wasm)('models and shapes join and cut one after the other', async (
 test.skipIf(!wasm)('a blend makes the seam round, and leaves the rest as it is', async () => {
   const editor = await Editor.load();
   const blend = 6;
-  // The ball meets the flat top at a right angle.
+  // The middle of the ball is level with the top of the box, so they meet at a right angle.
   const [center, half]: Vec3[] = [[0, -9.7, 0], [30, 20, 30]];
   const middle: Vec3 = [0.4, 10.3, -0.3];
   const ball = sphere(middle, 12);

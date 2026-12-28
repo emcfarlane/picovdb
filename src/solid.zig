@@ -586,7 +586,7 @@ pub const Lane = struct {
     first: [3]i32,
     side: usize,
     states: std.ArrayList(State),
-    /// How far each of these is from the surface, for `findLeast`.
+    /// The squares of how far leaves are from the surface, for `findLeast`.
     squares: std.ArrayList(f32),
     leaves: windows.Leaves,
     window: windows.Window(Placed.SIDE),
@@ -800,7 +800,9 @@ pub const Solid = struct {
         for (lane.planes.items, area.values.items) |*planes, *values| planes.* = .of(values);
     }
 
-    /// Fills the distances of a leaf that the solid knows. The others are at the limit.
+    /// Fills the distances of a leaf. A grid gives them from -limit to limit,
+    /// and those that it doesn't know are -limit inside and limit outside. A
+    /// shape can give distances past the limit.
     pub fn measure(self: *const Solid, lane: *Lane, leaf: [3]i32, values: *Block) Error!void {
         switch (self.what) {
             .shape => |shape| {
@@ -814,8 +816,9 @@ pub const Solid = struct {
         }
     }
 
-    /// The least that the voxels of each leaf of a region are away from the surface.
-    /// It is infinite if that is more than the limit.
+    /// Finds a lower bound for how far the voxels of each leaf of a region are
+    /// from the surface. The bound is infinite only if all of them are further
+    /// away than the limit.
     pub fn findLeast(self: *const Solid, gpa: Allocator, lane: *Lane, region: [3]i32, least: *[16 * 16 * 16]f32) Error!void {
         const inf = std.math.inf(f32);
         const grid = switch (self.what) {
@@ -835,7 +838,8 @@ pub const Solid = struct {
                 return;
             },
         };
-        // First which leaves have voxels right next to the surface.
+        // First, the leaves that may have voxels no more than 1 voxel from the
+        // surface.
         const around: usize = @intFromFloat(@ceil(self.limit / 8));
         const side = 16 + 2 * around;
         lane.side = side;
@@ -845,15 +849,17 @@ pub const Solid = struct {
         grid.findLeaves(lane, 1);
         least.* = @splat(inf);
         if (std.mem.findScalar(Lane.State, lane.states.items, .near) == null) return;
-        // The squares of the ways between leaves are sums, so an axis at a time will
-        // do. Each one leaves out what is around the region along it.
+        // The square of a distance between leaves is a sum over the axes, so
+        // each pass does one axis. After it, only the leaves of the region are
+        // left along that axis.
         try lane.squares.resize(gpa, 2 * side * side * side);
         var from = lane.squares.items[0 .. side * side * side];
         var to = lane.squares.items[side * side * side ..];
         for (from, lane.states.items) |*square, state| square.* = if (state == .near) 0 else inf;
         var rows = side * side;
         for (0..3) |axis| {
-            // The first axis goes, and comes back as the last one.
+            // Reads along the first axis and writes it as the last one. After
+            // three passes the order is the same again.
             @memset(to, inf);
             for (0..2 * around + 1) |j| {
                 const away: f32 = @floatFromInt(@max(8 * (@max(j, around) - @min(j, around)), 7) - 7);

@@ -114,7 +114,8 @@ void picovdb_buffer_free(picovdb_buffer *buf);
 
 /* A model is one grid of distances that can be edited. Use it from one thread
  * at a time, except for picovdb_closest. Positions and sizes are in voxels. A
- * call that fails leaves the model as it was. */
+ * call that fails leaves the model as it was, except for a stroke of a clay or
+ * flatten brush (see picovdb_stroke). */
 typedef struct picovdb_model picovdb_model;
 
 /* Opens a grid of a file by its name, or the first one for NULL. Coarser levels
@@ -133,7 +134,9 @@ int32_t picovdb_model_create(float half_width, uint32_t value_type,
 
 /* Another model like this one, with nothing to undo. */
 int32_t picovdb_model_copy(const picovdb_model *model, picovdb_model **out);
-/* The same for a model as it was before picovdb_combine, if that was its last step. */
+/* A copy of the model as it was before its last step, with nothing to undo. That
+ * step has to be a picovdb_combine that can be undone, or this returns
+ * PICOVDB_ERROR_BAD_OPTIONS. The call ends the stroke. */
 int32_t picovdb_model_copy_before(picovdb_model *model, picovdb_model **out);
 
 void picovdb_model_free(picovdb_model *model);
@@ -171,17 +174,22 @@ typedef enum {
     PICOVDB_ADD = 0,
     PICOVDB_CARVE = 1,
     PICOVDB_PAINT = 2,
-    /* Melts ridges and dents that are narrower than half its radius. With a radius
-     * of 12 voxels or less it only takes off what is a few voxels wide. */
+    /* Takes off ridges and fills dents that are narrower than about half its
+     * radius. With a radius of 12 voxels or less, it does this only to those that
+     * are a few voxels wide. With a radius over 256 voxels, that width no longer
+     * grows. */
     PICOVDB_SMOOTH = 3,
     /* Takes the surface along from one end of a dab to the other. */
     PICOVDB_MOVE = 4,
-    /* Lays clay on the surface, or digs it off: most where it is low, and none
-     * where it is high over the rest. Strokes over each other build up. */
+    /* Lays a layer on the surface, or digs one off. It lays most where the surface
+     * is low, and nothing where the surface is high above what is around it. When
+     * it digs, most comes off where the surface is high. Strokes over each other
+     * build up. */
     PICOVDB_CLAY = 5,
-    /* Takes off what is over a plane through the surface under it, as a scraper does.
-     * What is rough or round gets flat, and where two flat places meet the edge stays
-     * sharp. More strokes come to an end. */
+    /* Takes off what is above a plane through the surface under the brush. It fills
+     * nothing. Along a stroke the plane bends as the surface does, so a stroke on a
+     * ball leaves a strip that is flat across its width. The edge where two flat
+     * places meet stays sharp. Strokes over a flat place take nothing off. */
     PICOVDB_FLATTEN = 6
 } picovdb_brush_kind;
 
@@ -191,19 +199,26 @@ typedef struct {
      * paint of new surface that add and carve make. The others keep the paint
      * that is there, and a move brush takes it along. */
     uint8_t color[4];
-    /* How much a smooth brush does in one call, or how much of the way the
-     * surface goes with a move brush, from 0 to 1. For a clay brush it is how much
-     * a stroke lays on, up to 1, or digs off, down to -1. For one that flattens it is
-     * how soon it gets there, from 0 to 1. The others don't read it. */
+    /* How much a smooth brush does in one call, or how much of the way the surface
+     * goes with a move brush, from 0 to 1. For a clay brush it is how much a stroke
+     * lays on, up to 1, or digs off, down to -1. At 1, a stroke over a level
+     * surface is 0.3 of the radius high in its middle. For a flatten brush it is
+     * how fast the surface gets flat, from 0 to 1. The others don't read it. */
     float strength;
     /* Not 0 if the dabs come in pairs, for a brush that is on two sides at the same
-     * time: one dab for the first side, then one for the second. Where both reach, a
-     * brush does about as much as on one side, with no crease between them, and one
-     * for clay or that flattens also where one side comes by later in the stroke than
-     * the other. If there is nothing on one side, give it a dab with a radius of 0. If
-     * the solid is the same on both sides of the plane x = 0 and the dabs are too, so is
-     * what comes out, but for a smooth brush with a radius over 12: next to small detail
-     * that can be up to a voxel off after a stroke, and more after some. */
+     * time, such as in a mirrored stroke. The first dab of each pair is for one
+     * side, and the second is for the other. If a side has nothing to do, give it a
+     * dab with a radius of 0. The other dab of the pair needs a radius.
+     *
+     * Where both sides reach, the brush does about as much as one side alone. With
+     * a clay or flatten brush, that is so even if one side gets there later in the
+     * stroke than the other. A move, clay or flatten brush also leaves no crease
+     * where the two sides meet.
+     *
+     * If the solid and the dabs are the same on both sides of the plane x = 0, the
+     * solid stays the same on both sides. The exception is a smooth brush with a
+     * radius over 12 voxels. Next to small detail its two sides can differ by up to
+     * a voxel after one stroke, and by more after several. */
     uint32_t pairs;
 } picovdb_brush;
 
@@ -220,13 +235,17 @@ typedef struct {
  * step to undo. End a stroke when the hand lifts, as a move brush remembers its
  * way until then.
  *
- * A clay brush does as much as it goes, so the number of dabs makes no difference.
- * One that flattens does too, and all of this is true for it as well.
- * A dab that goes nowhere is a tap, but if the stroke is there already, as with a pen
- * that is held still, it does nothing. Its way has the same limit. Give it points on
- * the surface as it is now, and add and carve points on the one before the stroke,
- * or they climb up what they add. After an error it may have gone a part of its way,
- * and all else is as it was before the call. */
+ * Clay and flatten brushes also take the dabs one after the other. What they do
+ * depends on how far the brush goes, so the number of dabs makes little difference.
+ * Each dab can be at most 256 times its radius long. A dab with the same `from` and
+ * `to` is a tap. It does nothing if the dab before it in the stroke ended there, so
+ * a pen that is held still changes nothing. If a call with such a brush fails, the
+ * model can keep a part of what the call did, as a part of the stroke.
+ *
+ * For clay and flatten brushes, give points on the surface as it is now. For add
+ * and carve brushes, give points on the surface from before the stroke
+ * (PICOVDB_BEFORE_STROKE). Otherwise an add brush climbs up what it adds, and a
+ * carve brush digs deeper with each call. */
 int32_t picovdb_stroke(picovdb_model *model, const picovdb_brush *brush,
                        const picovdb_dab *dabs, uint32_t count);
 void picovdb_stroke_end(picovdb_model *model);
@@ -255,25 +274,33 @@ typedef struct {
  * shows the paint of the one that cuts. A channel that only the other model has is
  * left out: add it with picovdb_channel first.
  *
- * The blend makes the seam round, so that both melt into each other: from 0, which
- * leaves the edge, to 64 voxels. Where the surfaces meet at a right angle it is the
- * radius of the seam. Solids that are further apart than this stay as they are, and
- * so does all that is further than this from one of the surfaces. On the seam a
- * voxel has the paint and the channels of the surface that is nearer, or its own
- * where both are as near.
+ * The blend makes the seam round. It is a length from 0 to 64 voxels, and 0 leaves
+ * the edge sharp. Where the surfaces meet at a right angle, the blend is the radius
+ * of the seam. The seam never reaches further than the blend from either surface,
+ * so surfaces that are further apart get no seam. On the seam, a voxel has the
+ * paint and the channels of the nearer surface. Where both are equally near, it has
+ * those of the model.
  *
- * To cut with a blend takes off more than the solid. What is left of a wall goes too
- * if it is thinner than about 0.6 of the blend, also if the solid only comes near to
- * it. A union makes the back of such a wall thicker. */
+ * A cut with a blend takes off more than the solid. It also takes off what is left
+ * of a wall if that is thinner than about 0.6 of the blend, even if the solid only
+ * comes near the wall. A union makes a wall that is thinner than the blend thicker
+ * on its back. */
 int32_t picovdb_combine(picovdb_model *model, const picovdb_model *other,
                         const picovdb_placement *placement, uint32_t op, float blend);
 
-/* Gives the last step another blend, if that was picovdb_combine. The other model has
- * to be the one that it had, as it was then. All is as if it had this blend at once,
- * and it stays one step to undo, but only the leaves near the seam are made again.
- * Steps that are undone can't be redone after it. Returns 1, or an error. It returns 0
- * if the step would change nothing any more, and then the model is as it was before
- * the call. */
+/* Gives the last step another blend. That step has to be a picovdb_combine that can
+ * be undone, or this returns PICOVDB_ERROR_BAD_OPTIONS. The other model has to be
+ * the one of that step, as it was then. A picovdb_combine that changed nothing made
+ * no step, so the last step is then an earlier one. Whether it made one shows in
+ * `current` of picovdb_get_history.
+ *
+ * The result is the same as if picovdb_combine had been given this blend, and it
+ * stays one step to undo. Only the leaves near the seam are made again, so this is
+ * quicker than to undo the step and combine again. When the blend changes, steps
+ * that were undone can't be redone.
+ *
+ * Returns 1, or 0 if the step would change nothing with this blend, or an error. On
+ * 0, the step keeps the blend it had. */
 int32_t picovdb_blend_again(picovdb_model *model, const picovdb_model *other, float blend);
 
 typedef struct picovdb_shape picovdb_shape;
@@ -307,7 +334,8 @@ picovdb_shape picovdb_capsule(const float from[3], const float to[3], float radi
 picovdb_shape picovdb_cylinder(const float from[3], const float to[3], float radius);
 
 /* Joins a model with a shape. The surface that it makes gets this color, with how
- * much the paint covers at the end. The blend is that of picovdb_combine. */
+ * much the paint covers at the end. The blend is as for picovdb_combine, but
+ * picovdb_blend_again can't change it. */
 int32_t picovdb_combine_shape(picovdb_model *model, const picovdb_shape *shape,
                               const uint8_t color[4], uint32_t op, float blend);
 
@@ -481,9 +509,9 @@ void picovdb_set_undo_limit(picovdb_model *model, size_t bytes);
  * is time, and that hardly ever happens. The changes have the whole array then. */
 int32_t picovdb_make_room(picovdb_model *model);
 
-/* Lets smooth, move and the edits of whole models share their work between threads
- * of the program: at most count jobs at a time, such as one for each core. The
- * library starts no threads of its own. A NULL run, as at first, does all work in
+/* Lets smooth, move, clay and flatten brushes and the edits of whole models share
+ * their work between threads of the program: at most count jobs at a time, such as
+ * one for each core. The library starts no threads of its own. A NULL run, as at first, does all work in
  * the calling thread. The results are the same to the byte. */
 void picovdb_set_jobs(picovdb_model *model, picovdb_run run, void *context, uint32_t count);
 

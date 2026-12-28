@@ -95,24 +95,31 @@ pub const Brush = struct {
     kind: Kind,
     /// The paint of a paint brush, and of new surface that the others make.
     color: picovdb.Color = @splat(0),
-    /// How much a smooth brush does in one call, from 0 to 1. For a move brush
-    /// it is how far the surface in its middle moves: at 1 it keeps up with the
-    /// brush. A clay brush adds as much as it is, or digs if it is below 0, down
-    /// to -1. For one that flattens it is how soon the surface gets there, from 0 to
-    /// 1. All four keep the paint, and have no use for a color.
+    /// How much a smooth brush does in one call, from 0 to 1. For a move brush it
+    /// is how far the surface in its middle moves: at 1 it keeps up with the brush.
+    /// For a clay brush it is how much a stroke lays on, up to 1, or digs off, down
+    /// to -1. At 1 that is 0.3 of the radius, in the middle of a stroke over a
+    /// level surface. For a flatten brush it is how fast the surface gets flat,
+    /// from 0 to 1. These four keep the paint, and have no use for a color.
     strength: f32 = 1,
-    /// If the dabs come in pairs: every other one is for a second side, where the brush
-    /// is at the same time. Where both reach, a brush does about as much as on one side, and
-    /// no more. One for clay or that flattens does so too where one side comes by later in the
-    /// stroke than the other. A dab without a radius is for a side with nothing on it. For all
-    /// but those and the move brush the dabs of a call are one shape anyway.
+    /// If the dabs come in pairs, one dab for each side of a brush that is in two
+    /// places at the same time, such as in a mirrored stroke. If a side has nothing
+    /// to do, give it a dab with a radius of 0. The other dab of the pair needs a
+    /// radius.
+    ///
+    /// Where both sides reach, the brush does about as much as on one side. For
+    /// clay and flatten brushes that is also so if one side gets there later in the
+    /// stroke than the other. Add, carve, paint and smooth brushes take all dabs of
+    /// a call as one shape, with or without pairs.
     pairs: bool = false,
 
-    /// A smooth brush melts what is narrower than half its radius. A move brush takes
-    /// the surface along from one end of a dab to the other, one dab after the
-    /// other. A clay brush adds by the way that it goes, so it makes no difference
-    /// how many dabs that is. Nor does it for one that flattens, which takes off what
-    /// is over a plane through the surface.
+    /// A smooth brush takes off ridges and fills dents that are narrower than
+    /// about half its radius. With a radius of 12 voxels or less, it does so only with those
+    /// that are a few voxels wide. A move brush takes the surface along from one
+    /// end of a dab to the other, one dab after the other. A clay brush lays a
+    /// layer on the surface, or digs one off. A flatten brush takes off what is
+    /// above a plane through the surface. What these two do depends on how far they
+    /// go, so the number of dabs makes little difference.
     pub const Kind = enum { add, carve, paint, smooth, move, clay, flatten };
 
     fn keepsPaint(self: *const Brush) bool {
@@ -132,7 +139,8 @@ pub const Brush = struct {
     }
 };
 
-/// What a brush that goes in rounds of tips does in them.
+/// The file of a brush that acts in rounds of tips. A tip is the brush at one
+/// place.
 fn TipBrush(comptime kind: Brush.Kind) type {
     return switch (kind) {
         .clay => clay,
@@ -227,16 +235,19 @@ pub const Model = struct {
     /// before the path.
     path: move.Path = .{},
     past: Area = .{},
-    /// Where the last tip of a clay brush, or one that flattens, was in this stroke, on each
-    /// side, and what both sides have laid.
+    /// Where the last dab of a clay or flatten brush in this stroke ended on each
+    /// side, or null if there is none.
     tip_ends: [2]?[3]f32 = @splat(null),
+    /// How much the two sides of such a brush have moved the surface in this
+    /// stroke.
     laid: clay.Laid = .{},
     /// Bytes that only the steps need, and how many they may.
     kept: usize = 0,
     undo_limit: usize = UNDO_LIMIT,
 
-    /// What smooth and move share their work with. The bytes that come out are the
-    /// same however many jobs run side by side.
+    /// What brushes that go by distances and edits of the whole model share their
+    /// work with. The bytes that come out are the same however many jobs run side by
+    /// side.
     jobs: Jobs = .{},
     /// How many fills need the tree to stay as it is.
     fills_open: u32 = 0,
@@ -310,10 +321,11 @@ pub const Model = struct {
         try picovdb.copyGrid(gpa, file, &self.file, 0, name, null);
     }
 
-    /// Applies a brush along some dabs, which act as one shape together. All
-    /// strokes until endStroke are one step to undo. After an error the model
-    /// is as it was before the call, but a brush of clay or one that flattens may
-    /// have gone a part of its way.
+    /// Applies a brush along some dabs. Move, clay and flatten brushes take the
+    /// dabs one after the other. For the other brushes all dabs are one shape
+    /// together. All strokes until endStroke are one step to undo. After an error
+    /// the model is as it was before the call. Only what a clay or flatten brush
+    /// did before the error can stay, as a part of the stroke.
     pub fn stroke(self: *Model, with: Brush, given: []const Dab) (Error || error{ BadDab, BadBrush })!void {
         var brush = with;
         if (brush.color[3] == 0 or brush.keepsPaint()) brush.color = @splat(0); // bare
@@ -380,10 +392,11 @@ pub const Model = struct {
     /// Channels that only the other model has are left out. It is a step to undo
     /// of its own. After an error the model is as it was before the call.
     ///
-    /// The blend makes the seam round, in voxels: where the surfaces meet at a right
-    /// angle that is its radius. Nothing changes where they are further apart. On
-    /// the seam a voxel has the paint and the channels of the nearer surface, or its
-    /// own where both are as near.
+    /// The blend makes the seam round. It can be from 0, which leaves the edge
+    /// sharp, to 64 voxels. Where the surfaces meet at a right angle, it is the
+    /// radius of the seam. Where they are further apart than the blend, there is no
+    /// seam. On the seam a voxel has the paint and the channels of the nearer
+    /// surface, or those of the model where both are equally near.
     pub fn combine(self: *Model, other: *const Model, placement: *const Placement, op: Op, blend: f32) CombineError!void {
         self.endStroke();
         var placed: solids.Placed = undefined;
@@ -400,11 +413,14 @@ pub const Model = struct {
 
     pub const CombineError = solids.Error || error{BadBlend};
 
-    /// Gives the last step another blend, if that was to combine this other model, which
-    /// has to be as it was then. All is as if it had this blend at once, and it stays one
-    /// step. Only the leaves that the seam can change are made again. Steps that are
-    /// undone are gone after it. Returns false if the step would change nothing any
-    /// more. Then, and after an error, the model is as it was before the call.
+    /// Gives the last step another blend. That step has to be a `combine`, or this
+    /// returns error.NotCombined. `other` has to be the model of that step, as it
+    /// was then. The result is the same as if `combine` had been given this blend,
+    /// and it stays one step to undo. Only the leaves that the seam can change are
+    /// made again. When the blend changes, steps that were undone can't be redone.
+    ///
+    /// Returns false if the step would change nothing with this blend. Then, and
+    /// after an error, the model is as it was before the call.
     pub fn blendAgain(self: *Model, other: *const Model, blend: f32) (CombineError || error{NotCombined})!bool {
         self.endStroke();
         if (!isBlend(blend)) return error.BadBlend;
@@ -436,8 +452,8 @@ pub const Model = struct {
         return true;
     }
 
-    /// Another model like this one was before the last step, if that was to combine it.
-    /// It has nothing to undo.
+    /// A copy of the model as it was before the last step, with nothing to undo.
+    /// That step has to be a `combine`, or this returns error.NotCombined.
     pub fn copyBefore(self: *Model) (Error || error{NotCombined})!Model {
         self.endStroke();
         _ = try self.lastCombined();
@@ -1102,19 +1118,20 @@ pub const Model = struct {
     const Edit = struct {
         regions: std.AutoArrayHashMapUnmanaged([3]i32, Region) = .empty,
         leaves: std.ArrayList(NewLeaf) = .empty,
-        /// Pairs of dabs that all have something on both sides.
+        /// The dabs that `withBothSides` returns.
         pairs: std.ArrayList(Dab) = .empty,
         /// Dabs near to a region or a leaf.
         near: std.ArrayList(Dab) = .empty,
         /// Regions without a lower node.
         missing: std.ArrayList([3]i32) = .empty,
-        /// The leaves to smooth or to move with their values, and what they become.
+        /// The leaves that a smooth, move, clay or flatten brush changes, with their
+        /// values, and what they become.
         area: Area = .{},
         melt: melt.Melt = .{},
         results: std.ArrayList(Result) = .empty,
         /// The leaves that the surface may move to.
         close: std.AutoArrayHashMapUnmanaged([3]i32, LowerMask) = .empty,
-        /// The dabs that a move brush goes along, with one for those that are joined.
+        /// The dabs of a move brush. Those that its path joins are one dab here.
         swept: std.ArrayList(Dab) = .empty,
         /// The leaves that look for their surface voxels, and where those had
         /// their data. If active voxels have data too, a second part has theirs.
@@ -1138,8 +1155,8 @@ pub const Model = struct {
             self.* = .{};
         }
 
-        /// Has a side with nothing do what the other one does, for a brush that then does as
-        /// much as with that alone.
+        /// Replaces each dab that has a radius of 0 with the other one of its pair.
+        /// With two equal dabs, a brush that uses this does as much as with one.
         fn withBothSides(self: *Edit, gpa: Allocator, dabs: []const Dab) Allocator.Error![]const Dab {
             try self.pairs.appendSlice(gpa, dabs);
             for (self.pairs.items, 0..) |*dab, i| if (dab.radius == 0) {
@@ -1182,7 +1199,8 @@ pub const Model = struct {
         changed: LowerMask = .empty,
         look: LowerMask = .empty,
         write: LowerMask = .empty,
-        /// Those that go back to what they were before the last step.
+        /// Those that `blendAgain` takes back to what they were before the last
+        /// step.
         back: LowerMask = .empty,
         /// The node to be, and the run for its leaves.
         words: [128]picovdb.MaskWord = undefined,
@@ -1218,7 +1236,8 @@ pub const Model = struct {
         /// The voxels whose cell the surface of another solid passes through.
         crossed: [8]u64 = @splat(0),
         old: ?u32,
-        /// Where it is among the leaves with a round seam, or NONE.
+        /// Its number for Blend.seamAt, or NONE if its voxels need no data from a
+        /// round seam.
         seam: u32 = NONE,
         /// If the values, and what the surface voxels have, are in new runs.
         has_values: bool = false,
@@ -1404,7 +1423,7 @@ pub const Model = struct {
 
         const SPREAD = smooth.PASSES;
 
-        /// No voxel further from the dabs changes.
+        /// Voxels further from the dabs than this keep their values.
         fn reach(_: Smoothing, _: f32) f32 {
             return smooth.REACH;
         }
@@ -1414,7 +1433,7 @@ pub const Model = struct {
         }
     };
 
-    /// And a brush that goes in rounds of tips.
+    /// What a part of a clay or flatten brush does to an area.
     fn Tipping(comptime tips: type) type {
         return struct {
             model: *Model,
@@ -1433,7 +1452,7 @@ pub const Model = struct {
         };
     }
 
-    /// Changes the values of the leaves near the dabs.
+    /// Gives the leaves near the dabs the values that `with` makes of them.
     fn changeSurface(self: *Model, comptime f: Format, dabs: []const Dab, with: anytype) Error!void {
         const Read = struct {
             model: *Model,
@@ -1453,8 +1472,8 @@ pub const Model = struct {
         const codec: Codec(f) = .init(self.grid());
         const reach = with.reach(codec.outside);
         try self.findLeaves(dabs, reach, true);
-        // The surface may come into a leaf that is on one side so far. No voxel gets a
-        // value that is further than SPREAD from those that have one.
+        // The surface can move into a leaf that is all on one side so far. No voxel
+        // gets a value if it is further than SPREAD from those that have one.
         const SPREAD = @TypeOf(with).SPREAD;
         var first: usize = 0;
         for (0..(SPREAD + 7) / 8) |_| {
@@ -1576,8 +1595,8 @@ pub const Model = struct {
         }
     }
 
-    /// Unpacks what was near these dabs of the path before it. No voxel under
-    /// them has its value from anywhere else.
+    /// Unpacks the leaves near these dabs as they were before the path. All voxels
+    /// under the dabs get their values from there.
     fn findPast(self: *Model, comptime f: Format, codec: Codec(f), dabs: []const Dab) Error!void {
         const Unpack = struct {
             model: *Model,
@@ -1727,7 +1746,7 @@ pub const Model = struct {
                 const edit = &own.model.edit;
                 for (edit.area.work.items[first..end], edit.results.items[first..end]) |block, *result| {
                     const old = own.model.leafAt(edit.area.leaves.items[block].leaf);
-                    // Many have no surface before or after.
+                    // Many leaves have no surface before or after the edit.
                     if (old.node() == null and std.mem.allEqual(f32, &edit.area.values.items[block], if (old == .inside) own.codec.inside else own.codec.outside)) {
                         result.is = .same;
                         continue;
@@ -1852,8 +1871,9 @@ pub const Model = struct {
         }
     }
 
-    /// Has some leaves look for their surface voxels. Those after them that aren't in the
-    /// edit are as they are now.
+    /// Lets the leaves of `among` look for their surface voxels. The cells of these
+    /// voxels can end in leaves that aren't in `among`. Such a leaf is taken from
+    /// `among.tree`, as it is after the last step.
     fn lookAmong(self: *Model, comptime f: Format, codec: Codec(f), among: *const Among) Error!void {
         const edit = &self.edit;
         for (among.regions.keys(), among.regions.values()) |origin, *leaves| {
@@ -1870,7 +1890,8 @@ pub const Model = struct {
                     const index = try self.editedRegionOf(next, r);
                     const cell = &edit.regions.values()[index].cells[at];
                     if (cell.* != .unknown) continue;
-                    // The same nodes have other leaves there.
+                    // A region has the same lower node in both trees, but its
+                    // leaves can differ.
                     const lower = &among.tree.lowers.items[
                         edit.regions.values()[index].old.node() orelse {
                             cell.* = if (edit.regions.values()[index].old == .inside) .inside else .outside;
@@ -1975,7 +1996,7 @@ pub const Model = struct {
                 // and their surface passes through its cell.
                 var painted: [8]u64 = undefined;
                 for (&painted, surface, was) |*plane, now, before| plane.* = now & ~before;
-                // On a round seam the nearer surface tells.
+                // On a round seam a voxel has the paint of the nearer surface.
                 const seam: ?Seam = if (new.seam != NONE) self.join.?.blend.?.seamAt(new.seam) else null;
                 if (seam) |own| for (&painted, surface, own.others) |*plane, now, others| {
                     plane.* = now & others;
@@ -2264,11 +2285,11 @@ pub const Model = struct {
         /// Those with something to change.
         regions: solids.Regions,
         lanes: []solids.Lane,
-        /// Makes the seam round.
+        /// Makes the seam round. Null if the edit has no blend.
         blend: ?Blend = null,
-        /// The leaves to change, if not all of them.
+        /// The leaves that the edit is limited to, or null for all.
         among: ?*const Among = null,
-        /// For the step.
+        /// What the step keeps for `blendAgain`.
         combined: ?Combined = null,
 
         /// It is too large to copy.
@@ -2307,8 +2328,10 @@ pub const Model = struct {
             return wanted;
         }
 
-        /// Only changes the leaves that a seam with at most this blend can change, and
-        /// those below them: the cells of their last voxels end in them.
+        /// Limits the edit to the leaves that a seam with a blend of up to `most`
+        /// can change, and to the leaves below each of them. The cells of the last
+        /// voxels of a leaf below end in the leaf that changes. Puts all of these
+        /// leaves in `among`.
         fn keepTo(self: *Join, among: *Among, most: f32) solids.Error!void {
             const model = self.model;
             const gpa = model.gpa;
@@ -2341,7 +2364,7 @@ pub const Model = struct {
             }
         }
 
-        /// Gives all of the leaves new values, with a round seam.
+        /// Gives the leaves of all regions new values, with a blend of `radius`.
         fn reshapeRound(self: *Join, radius: f32) solids.Error!void {
             const model = self.model;
             const has_paint = self.solid.has_surface;
@@ -2352,7 +2375,10 @@ pub const Model = struct {
                 return err;
             };
             try blend.find();
-            // Those with a seam first. It can be further out than both bands.
+            // The regions with a seam come first, in the order of `blend.regions`, so
+            // that the numbers of `blend.make` are the same here. Some of them aren't
+            // in `self.regions` yet, as a seam can be further out than the bands of
+            // both solids.
             var all = try blend.regions.clone(model.gpa);
             for (self.regions.keys()) |region| all.put(model.gpa, region, {}) catch |err| {
                 all.deinit(model.gpa);
@@ -2406,10 +2432,11 @@ pub const Model = struct {
         }
     };
 
-    /// The leaves of some regions that an edit is for, and the nodes that have the others.
+    /// The leaves that `blendAgain` makes again, and the tree that has the others.
     const Among = struct {
         regions: std.AutoArrayHashMapUnmanaged([3]i32, LowerMask) = .empty,
-        /// Of the tree as it was before the last step, or as it is while that has its place.
+        /// The tree before the last step. While that one is in the model, this is
+        /// the tree after the step.
         tree: Tree,
 
         fn deinit(self: *Among, gpa: Allocator) void {
@@ -2423,7 +2450,9 @@ pub const Model = struct {
         }
     };
 
-    /// What a step changes of the tree. The values and all other data stay where they are.
+    /// The nodes and the bounds of a model before or after a step. Upper nodes
+    /// aren't here, as both have the same. The values and all other data stay in
+    /// the model.
     const Tree = struct {
         lowers: std.ArrayList(Lower) = .empty,
         leaves: std.ArrayList(Leaf) = .empty,
@@ -2434,7 +2463,7 @@ pub const Model = struct {
             self.leaves.deinit(gpa);
         }
 
-        /// Takes the place of what the model has, and has that then.
+        /// Exchanges this tree with that of the model.
         fn swap(self: *Tree, model: *Model) void {
             std.mem.swap(std.ArrayList(Lower), &self.lowers, &model.file.lowers);
             std.mem.swap(std.ArrayList(Leaf), &self.leaves, &model.file.leaves);
@@ -2443,7 +2472,7 @@ pub const Model = struct {
         }
     };
 
-    /// The tree without the last step.
+    /// The tree as it was before the last step.
     fn treeBefore(self: *Model) Error!Tree {
         const gpa = self.gpa;
         const step = &self.steps.items[self.done - 1];
@@ -2472,8 +2501,9 @@ pub const Model = struct {
         return tree;
     }
 
-    /// Of the leaves that the last step changed, those that an edit of the tree before it
-    /// leaves as they are get back to that.
+    /// Adds leaves of `among` to the edit as they were before the last step: those
+    /// that the step changed and the edit doesn't. The tree from before the step
+    /// has to be in the model.
     fn restore(self: *Model, among: *const Among) Error!void {
         const step = &self.steps.items[self.done - 1];
         for (among.regions.keys(), among.regions.values()) |origin, *leaves| {
@@ -2495,7 +2525,8 @@ pub const Model = struct {
         }
     }
 
-    /// If the last step still differs from what was before it with an edit of these leaves.
+    /// If the last step still changes anything once it has the edit of the leaves
+    /// in `among`.
     fn changesAnything(self: *const Model, among: *const Among) bool {
         for (self.edit.regions.values()) |*region| {
             if (region.changed.findFirstSet() != null or region.write.findFirstSet() != null) return true;
@@ -2511,7 +2542,9 @@ pub const Model = struct {
                     .inside => if (slotIn(&lower.words, 0, @intCast(slot)) != .inside) return true,
                     .child => |before| {
                         const now = self.leafOf(lower, @intCast(slot)) orelse return true;
-                        // No other leaf gets the same runs, and an empty one has none.
+                        // Runs with the same base have the same data, as no other
+                        // leaf gets a run that a step keeps. The base of an empty
+                        // run says nothing, so the words have to be the same too.
                         if (now.value_base != before.value_base or now.surface_base != before.surface_base or !std.meta.eql(now.words, before.words)) return true;
                     },
                 }
@@ -2520,7 +2553,8 @@ pub const Model = struct {
         return false;
     }
 
-    /// Puts an edit in the tree as a part of the last step.
+    /// Puts an edit in the tree as a part of the last step, and drops the steps
+    /// that were undone.
     fn commitAgain(self: *Model) Error!void {
         for (self.edit.regions.values()) |*region| region.write.setUnion(region.back);
         self.kept -= self.steps.items[self.done - 1].size;
@@ -2529,7 +2563,8 @@ pub const Model = struct {
         try self.commit(true);
         while (self.steps.items.len > self.done) self.forget(self.steps.items.len - 1);
         const step = &self.steps.items[self.done - 1];
-        // What was further out may be gone.
+        // The bounds can get smaller, as the edit may take away what was further
+        // out.
         var bounds: picovdb.Box = if (step.bounds.min[0] <= step.bounds.max[0]) step.bounds else .empty;
         for (step.regions.keys(), step.regions.values()) |origin, *kept| {
             const lower = &self.file.lowers.items[self.regionAt(origin).node().?];
@@ -2608,7 +2643,8 @@ pub const Model = struct {
                 const wanted = self.join.wantedIn(origin);
                 try self.solid.fill(gpa, lane, origin, &wanted);
 
-                // Leaves on a round seam get values, also if the other solid is far.
+                // Leaves on a round seam get values, even if the other solid is far
+                // away.
                 const seams: LowerMask = if (self.join.blend) |*blend| blend.leavesIn(origin) else .empty;
                 const outside = wanted.differenceWith(lane.inside).differenceWith(lane.near).differenceWith(seams);
                 const inside = lane.inside.differenceWith(seams);
@@ -2641,7 +2677,8 @@ pub const Model = struct {
                     var result = packLeaf(f, self.codec, old_leaf, &before, &after, false, &stored);
                     if (seams.isSet(slot)) result.new.seam = self.join.blend.?.numberOf(leaf);
                     switch (result.is) {
-                        // It can still get surface voxels, whose cells end in another leaf.
+                        // The leaf can still get surface voxels, as the cells of
+                        // its last voxels end in other leaves.
                         .same => if (result.new.seam != NONE and result.new.old != null) try part.leaves.append(gpa, .{ .slot = @intCast(slot), .result = result }),
                         .outside => part.outside.set(slot),
                         .inside => part.inside.set(slot),
@@ -2916,7 +2953,8 @@ pub const Model = struct {
         is_shape: bool = false,
         /// If it is of the same stroke as the one before it, and goes with it.
         goes_on: bool,
-        /// How it combined another model, if that is what it did.
+        /// What `combine` did, if this is a step of it. A step of `combineShape`
+        /// has none.
         combined: ?Combined = null,
         /// Bytes that only the step needs, once it has ended.
         size: usize = 0,
@@ -3177,12 +3215,13 @@ fn countSlots(words: []picovdb.MaskWord) u32 {
     return children;
 }
 
-/// Which voxels of a leaf and of those around it have data.
+/// Which voxels of a leaf and of the leaves around it have data.
 const Had = struct {
     /// The first voxel of the leaf.
     origin: [3]i32,
     on: picovdb.Voxels,
-    /// For each x and y of the 24 voxels from the leaf before it on, a bit for each z.
+    /// 24 voxels on each axis, from 8 below `origin` on. There is a row for each x
+    /// and y, with a bit for each z.
     rows: [24][24]u32,
 
     fn init(accessor: *picovdb.Accessor, origin: [3]i32, on: picovdb.Voxels) Had {
@@ -3200,9 +3239,11 @@ const Had = struct {
         return self;
     }
 
-    /// The neighbor that a voxel of the leaf gets its data from as the surface moves to
-    /// it: the one most along the slope, so that paint doesn't creep along the surface.
-    /// If there is none right next to it, it looks further.
+    /// The index of the data that a voxel of the leaf gets when the surface moves
+    /// to it and it has none. The data comes from the neighbor that is most along
+    /// the slope, so that paint doesn't move sideways on the surface. If no voxel
+    /// right next to it has data, this looks further, up to FURTHEST_SOURCE.
+    /// Returns NONE if there is none.
     fn nearestSource(self: *const Had, accessor: *picovdb.Accessor, voxel: u32) u32 {
         const ijk = picovdb.slotOrigin(self.origin, voxel, 0, 3);
         var slope: [3]f32 = undefined;
@@ -3249,8 +3290,10 @@ const Had = struct {
     }
 };
 
-/// How far the surface may move in a call and still find its paint, in voxels. It is no
-/// more than a leaf.
+/// How far from a voxel `nearestSource` looks for its data, in voxels. `Had` has
+/// only a leaf and the leaves around it, so this can't be more than 8, the size of
+/// a leaf. Paint gets lost if a brush moves the surface further than this at a
+/// time.
 const FURTHEST_SOURCE = 8;
 comptime {
     std.debug.assert(clay.FURTHEST_IN_PART <= FURTHEST_SOURCE);
@@ -3272,9 +3315,10 @@ fn findSources(out: *[512]u32, now: *const [8]u64, was: *const [8]u64, new: *con
     }
 }
 
-/// The first and the last voxel on each axis of those that a leaf has in `planes`.
+/// The first and the last voxel on each axis among those of a leaf that are in
+/// `planes`.
 fn boxOf(planes: *const [8]u64) [2][3]usize {
-    // A bit for each x, y and z that has some.
+    // A bit for each x, y and z that has a voxel.
     var on: [3]u8 = @splat(0);
     var all: u64 = 0;
     for (planes, 0..) |plane, x| {
@@ -3294,8 +3338,8 @@ fn boxOf(planes: *const [8]u64) [2][3]usize {
     return box;
 }
 
-/// If leaf number n around another one, as Area.nextTo counts them, may have voxels
-/// this near to a box in that one.
+/// If leaf number n around another one may have voxels within `reach` of a box in
+/// that one. Area.nextTo tells which leaf has which number.
 fn isNextTo(box: [2][3]usize, n: usize, reach: usize) bool {
     for (box[0], box[1], [3]usize{ n / 9, n / 3 % 3, n % 3 }) |first, last, side| switch (side) {
         0 => if (first >= reach) return false,
@@ -3366,12 +3410,14 @@ const Slow = struct {
     /// The corner of eight regions of one upper node.
     const REGIONS = [3]i32{ 256, 384, -128 };
 
-    /// The path of a move brush, and the box before it.
+    /// What a move, clay or flatten brush keeps for its next call, and the box
+    /// before it.
     const Way = struct {
         path: move.Path = .{},
         swept: std.ArrayList(Dab) = .empty,
         before: []Voxel = &.{},
         middle: [3]i32 = undefined,
+        /// For clay and flatten brushes, as in Model.
         tip_ends: [2]?[3]f32 = @splat(null),
         laid: clay.Laid = .{},
 
@@ -3480,8 +3526,9 @@ const Slow = struct {
             for (cells.items) |n| {
                 const first, const in_cell = self.wayIn(n, origin, unit);
                 const last = @min(in_cell, furthest, expected);
-                // From within the solid a ray may only touch a cell, at an edge of it, and
-                // meet the surface there or not.
+                // A ray from inside the solid may touch a cell only at an edge.
+                // Whether it meets the surface there depends on rounding, so the
+                // model may find a hit there or not.
                 if (last - first < 1e-9) continue;
                 for (0..33) |i| {
                     const t = first + (last - first) * @as(f64, @floatFromInt(i)) / 32;
@@ -3511,7 +3558,7 @@ const Slow = struct {
         }
     }
 
-    /// Where a ray comes into the cell of a voxel and out of it.
+    /// How far along a ray the cell of a voxel starts and ends.
     fn wayIn(self: Slow, n: usize, origin: [3]f32, direction: [3]f64) [2]f64 {
         var ends = [2]f64{ 0, std.math.inf(f64) };
         for (self.position(n), origin, direction) |v, from, along| {
@@ -3553,7 +3600,8 @@ const Slow = struct {
         var parts = switch (brush.kind) {
             inline .clay, .flatten => |kind| TipBrush(kind).partsOf(dabs, brush.sides(), brush.strength, grid.outside, way.tip_ends),
             else => {
-                // A side with nothing does what the other one does.
+                // A dab with a radius of 0 does what the other one of its pair
+                // does.
                 var both: [3]Dab = undefined;
                 for (dabs, both[0..dabs.len], 0..) |dab, *to, i| to.* = if (dab.radius > 0) dab else dabs[i ^ 1];
                 return self.strokeWith(grid, brush, both[0..dabs.len], fill, null);
@@ -3821,11 +3869,12 @@ const Slow = struct {
         }
     }
 
-    /// The leaves of the box on an axis.
+    /// How many leaves the box has along each axis.
     const LEAVES = SIDE / 8;
 
-    /// The patches of the surface that a wide smooth brush moves, as melt.Melt finds them.
-    /// The leaves of the box have to be those of the model.
+    /// The patches of the surface that a wide smooth brush moves, as melt.Melt
+    /// finds them. A patch is a connected part of the surface in one leaf. The box
+    /// has to start at the first voxel of a leaf.
     const Patches = struct {
         slow: Slow,
         sides: []const melt.Side,
@@ -3834,7 +3883,7 @@ const Slow = struct {
         /// The patch of each voxel, or NONE.
         of: []u32,
         list: std.ArrayList(Patch) = .empty,
-        /// If a patch hangs together with another one in the leaves around it, for all pairs.
+        /// For each pair of patches, if they are connected, as `meet` finds it.
         is_near: []bool = &.{},
 
         const Patch = struct { leaf: usize, sums: melt.Sums = @splat(0), means: melt.Sums = undefined, next: melt.Sums = undefined, pull: melt.Pull = undefined };
@@ -3883,8 +3932,9 @@ const Slow = struct {
                     for (&sums, 0..) |*own, voxel| {
                         const n = voxelOf(leaf, voxel);
                         if (own[0] == 0 or self.of[n] != NONE) continue;
-                        // The first that is left, and then those next to another one. The last
-                        // patch takes all.
+                        // A patch starts with the first voxel that is left, and
+                        // takes those next to its voxels. The last patch takes all
+                        // that are left.
                         var is_in = patch == self.list.items.len or i == melt.Patches.MOST_PATCHES - 1;
                         for (AWAY) |away| for ([2]usize{ n - away, n + away }) |next| {
                             is_in = is_in or (leafOf(next) == leaf and self.of[next] == patch);
@@ -3896,7 +3946,8 @@ const Slow = struct {
                     }
                 }
                 if (patch == self.list.items.len) break;
-                // By lanes of a row, as those are added up.
+                // First a sum for each z, and then the sum of these. The order is
+                // that of melt.zig, as rounding depends on it.
                 for (&sums, 0..) |*own, voxel| if (self.of[voxelOf(leaf, voxel)] == patch) for (&lanes, own) |*lane, v| {
                     lane[voxel % 8] += v;
                 };
@@ -3908,8 +3959,9 @@ const Slow = struct {
             }
         }
 
-        /// Finds which patches hang together: from one to the next that it touches, and over
-        /// each axis once at most.
+        /// Finds which patches are connected. Two are if there is a chain of
+        /// patches from one to the other in which each touches the next. Along each
+        /// axis the chain goes on to another leaf at most once.
         fn meet(self: *Patches) !void {
             const gpa = testing.allocator;
             const count = self.list.items.len;
@@ -3928,7 +3980,9 @@ const Slow = struct {
             };
         }
 
-        /// If there is a way between two patches that gets nearer with every leaf.
+        /// If there is such a chain between two patches. Each patch of it is in a
+        /// leaf that differs from the leaf of `to` on fewer axes than the one
+        /// before.
         fn hasWay(self: *const Patches, touches: []const bool, from: usize, to: usize) bool {
             if (from == to) return true;
             const target = self.list.items[to].leaf;
@@ -3940,7 +3994,8 @@ const Slow = struct {
             return false;
         }
 
-        /// Over how many axes two leaves next to each other are apart.
+        /// On how many axes two leaves differ, or null if they aren't next to each
+        /// other.
         fn apart(a: usize, b: usize) ?usize {
             var count: usize = 0;
             for ([3]usize{ LEAVES * LEAVES, LEAVES, 1 }) |step| {
@@ -3986,7 +4041,9 @@ const Slow = struct {
             for (patches) |*patch| patch.pull = melt.pullOf(patch.sums, patch.means);
         }
 
-        /// How far a voxel moves out, with the sheet that the surface next to it is on.
+        /// How far a voxel moves out, in voxels, by the patches of the sheet that
+        /// the surface next to it is on. A sheet is all patches in a leaf and the
+        /// 26 around it that are connected to each other.
         fn shiftAt(self: *const Patches, n: usize, weight: @Vector(1, f32), strength: f32, normal: *const [3]@Vector(1, f32), grid: *const picovdb.Grid) !@Vector(1, f32) {
             if (weight[0] == 0) return .{0};
             const gpa = testing.allocator;
@@ -3995,7 +4052,8 @@ const Slow = struct {
             const at = pointOf(self.slow.position(n));
             const value: @Vector(1, f32) = @splat(self.values[n]);
             const foot = melt.footOf(1, @splat(0), inLeaf(n), value, normal);
-            // The sheet of each patch around: the first one that it hangs together with there.
+            // The sheet of each patch around, by the number of the first patch in
+            // it.
             const sheets = try gpa.alloc(?usize, patches.len);
             defer gpa.free(sheets);
             for (sheets, patches, 0..) |*sheet, *patch, i| sheet.* = if (apart(leaf, patch.leaf) != null) i else null;
@@ -4019,7 +4077,7 @@ const Slow = struct {
                 if (self.of[there] == NONE) return .{0};
                 break :wanted sheets[self.of[there]].?;
             };
-            // One axis after the other.
+            // Along x first, then y and z, as in melt.zig.
             var by_z: melt.Pull = @splat(0);
             for (0..3) |z| {
                 var by_y: melt.Pull = @splat(0);
@@ -4044,14 +4102,16 @@ const Slow = struct {
         }
     };
 
-    /// How thick the solid is under a place, which is from the first voxel of a leaf.
+    /// How thick the solid is under `foot`, as melt.Melt.thicknessAt finds it.
+    /// `foot` is from the first voxel of the leaf.
     fn thicknessAt(values: []const f32, leaf: usize, foot: [3]@Vector(1, f32), normal: *const [3]@Vector(1, f32), outside: f32) @Vector(1, f32) {
         const below, const depth = melt.belowOf(1, foot, normal);
         const under = if (voxelAt(leaf, below)) |there| values[there] else outside;
         return depth - @as(@Vector(1, f32), @splat(under));
     }
 
-    /// The voxel at a place counted over the leaves around one, if it is in the box.
+    /// The voxel at a place that is counted as in melt.nearestTo, or null if it
+    /// isn't in the box.
     fn voxelAt(leaf: usize, at: [3]@Vector(1, u32)) ?usize {
         var n: usize = 0;
         for (at) |v| n = n * 3 + v[0] / 8;
@@ -4059,12 +4119,13 @@ const Slow = struct {
         return voxelOf(near, (at[0][0] % 8 * 8 + at[1][0] % 8) * 8 + at[2][0] % 8);
     }
 
-    /// Where a voxel is from the first one of its leaf, as nearestTo and belowOf count.
+    /// Where a voxel is, from the first one of its leaf.
     fn inLeaf(n: usize) [3]@Vector(1, f32) {
         return pointOf(.{ @intCast(n / SIDE / SIDE % 8), @intCast(n / SIDE % SIDE % 8), @intCast(n % SIDE % 8) });
     }
 
-    /// The leaf of the box that holds a voxel, and the first voxel of a leaf.
+    /// The number of the leaf of the box that holds a voxel. `firstOf` returns the
+    /// index of the first voxel of a leaf.
     fn leafOf(n: usize) usize {
         return (n / SIDE / SIDE / 8 * LEAVES + n / SIDE % SIDE / 8) * LEAVES + n % SIDE / 8;
     }
@@ -4073,12 +4134,13 @@ const Slow = struct {
         return ((leaf / LEAVES / LEAVES * SIDE + leaf / LEAVES % LEAVES) * SIDE + leaf % LEAVES) * 8;
     }
 
-    /// The voxels of a leaf in order.
+    /// The index in the box of a voxel that has the index `voxel` in its leaf.
     fn voxelOf(leaf: usize, voxel: usize) usize {
         return firstOf(leaf) + (voxel / 64 * SIDE + voxel / 8 % 8) * SIDE + voxel % 8;
     }
 
-    /// The leaf that is number `away` of those around one, as Area.nextTo counts them.
+    /// The leaf that is number `away` of those around one, as Area.nextTo counts
+    /// them, or null if it isn't in the box.
     fn nextLeaf(leaf: usize, away: usize) ?usize {
         var near: usize = 0;
         for ([3]usize{ leaf / LEAVES / LEAVES, leaf / LEAVES % LEAVES, leaf % LEAVES }, [3]usize{ away / 9, away / 3 % 3, away % 3 }) |at, step| {
@@ -4088,7 +4150,7 @@ const Slow = struct {
         return near;
     }
 
-    /// The voxels, for clay.planesOf and melt.Side.
+    /// The voxels of the box, as clay.Surface gives those of an area.
     const Surface = struct {
         slow: Slow,
         values: []const f32,
@@ -4104,7 +4166,8 @@ const Slow = struct {
         }
     };
 
-    /// What is under a voxel, for a brush that leaves what is thin.
+    /// The values around a voxel. The flatten brush finds out with them how thick
+    /// the solid is there.
     const Under = struct {
         values: []const f32,
         n: usize,
@@ -4120,7 +4183,7 @@ const Slow = struct {
         }
     };
 
-    /// The values that a part of a brush of tips gives all voxels.
+    /// The values that a part of a clay or flatten brush gives all voxels.
     fn tipsInto(self: Slow, comptime brush: type, grid: *const picovdb.Grid, with: Tipping, out: []f32) !void {
         const gpa = testing.allocator;
         const part = with.part;
@@ -4264,7 +4327,7 @@ const Slow = struct {
         return best;
     }
 
-    /// The voxel this far from another one, if it is in the box.
+    /// The voxel this far from another one, or null if it isn't in the box.
     fn neighborOf(n: usize, by: [3]f32) ?usize {
         var to: usize = 0;
         for ([3]usize{ n / SIDE / SIDE, n / SIDE % SIDE, n % SIDE }, by) |at, v| {
@@ -4574,7 +4637,8 @@ fn testEdits(format: Format, seed: u64) !void {
                 if (states.items.len == 1) brush.kind = .add; // nothing else does anything yet
                 const dabs = randomDabs(random, middle, &dabs_buffer);
                 brush.pairs = dabs.len == 2 and random.boolean();
-                // Some go on from the last tip, on both sides or on one.
+                // Some dabs go on from where the last one ended, on both sides or
+                // on one.
                 for (way.tip_ends[0..brush.sides()], dabs[0..brush.sides()]) |last, *dab| if (last) |end| {
                     var is_inside = random.boolean();
                     for (end, middle) |v, m| is_inside = is_inside and @abs(v - @as(f32, @floatFromInt(m))) <= Slow.SIDE / 2 - 5 - dab.radius;
@@ -4696,7 +4760,8 @@ test "what is the same on both sides of a plane stays so with a pair of dabs" {
         };
         try testing.expect(count > 1000);
     };
-    // With nothing on a side it is as with the other one alone.
+    // If one dab of a pair has a radius of 0, the brush does the same as with the
+    // other one alone.
     var once: Model = try model.copy();
     defer once.deinit();
     var twice: Model = try model.copy();
@@ -4713,7 +4778,8 @@ test "what is the same on both sides of a plane stays so with a pair of dabs" {
             try testing.expectEqual(a.getValue(at), b.getValue(at));
         };
     }
-    // One of them has to have something, and a side can't be left out.
+    // A pair has two dabs, and at least one of them needs a radius above 0. Without
+    // pairs each dab does.
     const dab: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 5 };
     for ([_][]const Dab{ &.{dab}, &.{ none, none } }) |dabs| try testing.expectError(error.BadDab, model.stroke(.{ .kind = .clay, .pairs = true }, dabs));
     try testing.expectError(error.BadDab, model.stroke(.{ .kind = .clay }, &.{ dab, none }));
@@ -4745,7 +4811,8 @@ fn fileWithChannels() !picovdb.File {
     return file;
 }
 
-/// Adds a channel of both kinds to a file with a model, without its data.
+/// Adds two channels to a file with a model, one for each kind of voxels. Their
+/// data is undefined.
 fn addChannels(file: *picovdb.File) !void {
     const gpa = testing.allocator;
     const last = file.leaves.getLast();
@@ -4774,7 +4841,7 @@ test "a smooth brush wider than a solid matches the same one voxel at a time" {
         var slow: Slow = try .read(&model, Slow.UPPERS);
         defer slow.deinit();
         for (0..3) |i| {
-            // Also some that are narrow next to one that is wide.
+            // One dab is wide, and the others keep their radius.
             const dabs = randomDabs(random, Slow.UPPERS, &buffer);
             dabs[i % dabs.len].radius = widest;
             const brush: Brush = .{ .kind = .smooth, .strength = 1 - 0.3 * @as(f32, @floatFromInt(i)) };
@@ -5323,7 +5390,8 @@ test "a leaf is next to voxels that are near its side" {
             var is_near = true;
             const to = Area.nextTo(@splat(0), n);
             for (to, least, most) |first, low, high| {
-                // From the last voxel there to the first one here, or the other way.
+                // The distance on this axis from the nearest voxel of the other
+                // leaf to the box.
                 if (first < 0 and @as(i32, @intCast(low)) - (first + 7) > reach) is_near = false;
                 if (first > 0 and first - @as(i32, @intCast(high)) > reach) is_near = false;
             }
@@ -5905,7 +5973,7 @@ test "a whole model joins with the same bytes however many jobs share it" {
     }
 }
 
-/// A ball in the flat top of a box, for joins with a round seam.
+/// A ball in the flat top of a box, for joins with a blend.
 const Sunk = struct {
     op: Op,
     blend: f32,
@@ -5914,9 +5982,9 @@ const Sunk = struct {
     radius: f32 = 14,
     what: What = .shape,
 
-    /// What the ball is: one of our shapes, a model, or a shape of a caller that only
-    /// has the right distances near its surface. Further away they stop, or are too
-    /// near to zero.
+    /// What the ball is: a shape of ours, a model, or a shape of a caller with
+    /// distances that are right only near its surface. Further away those of
+    /// `short` stop at 4 voxels, and those of `low` are too near to zero.
     const What = enum { shape, model, short, low };
 
     const TOP = 4100.3;
@@ -5925,7 +5993,7 @@ const Sunk = struct {
         return .sphere(.{ 0.4, TOP + self.height, -4096.2 }, self.radius);
     }
 
-    /// The other sides are too far from the ball to matter.
+    /// The sides of the box other than its top are too far from the ball to matter.
     fn box(self: Sunk) Shape {
         const half = self.radius + self.blend + 8;
         const depth = @max(self.radius - self.height, self.blend + 8);
@@ -5969,11 +6037,13 @@ const Sunk = struct {
     }
 
     const Distances = struct {
-        /// From the top of the box and from the ball, below zero in what is joined:
-        /// to cut off is to join with what is outside.
+        /// From the top of the box and from the ball, negative in what is joined.
+        /// For a subtraction that is the ball and what is outside of the box. For
+        /// an intersection it is what is outside of each.
         box: f32,
         ball: f32,
-        /// From what they become, and how steep that is.
+        /// The value that both of them become, which is zero on the arc, and how
+        /// steep that value is.
         round: f32,
         steepness: f32,
     };
@@ -5993,10 +6063,10 @@ const Sunk = struct {
     }
 
     const Off = struct {
-        /// How far the surface is from where it should be at most.
+        /// The furthest that the surface is from where it should be, in voxels.
         most: f32,
-        /// How much that differs between voxels next to each other. Even a small step
-        /// shows in the light.
+        /// The most that the error of a value differs from that of the voxel next
+        /// to it, in voxels. Even a small step shows when the surface is lit.
         step: f32,
         count: usize,
     };
@@ -6043,7 +6113,7 @@ const Sunk = struct {
 
 test "a round seam is an arc between both surfaces at any angle" {
     for ([_]Sunk{
-        // At a right angle.
+        // The surfaces meet at a right angle.
         .{ .op = .@"union", .blend = 4, .height = 0 },
         .{ .op = .@"union", .blend = 10, .height = 0 },
         .{ .op = .@"union", .blend = 16, .height = 0 },
@@ -6054,7 +6124,8 @@ test "a round seam is an arc between both surfaces at any angle" {
         .{ .op = .subtract, .blend = 32, .height = 0, .radius = 9 },
         .{ .op = .intersect, .blend = 4, .height = 0 },
         .{ .op = .intersect, .blend = 10, .height = 0, .radius = 20 },
-        // The ball only comes out a little, and then it only touches the box.
+        // The ball comes only a little out of the box, or goes only a little into
+        // it.
         .{ .op = .@"union", .blend = 4, .height = -11 },
         .{ .op = .@"union", .blend = 16, .height = -11 },
         .{ .op = .@"union", .blend = 32, .height = -11 },
@@ -6077,14 +6148,14 @@ test "a round seam is an arc between both surfaces at any angle" {
 }
 
 test "a round seam between models is as smooth as one between shapes" {
-    // A grid only knows distances in its band. For the others each voxel finds a
-    // point of the surface, and is easily off by where on it that is.
+    // A grid has distances only in its band. Further out each voxel finds a point
+    // of the surface, which may be a little to the side of the nearest one.
     for ([_]Sunk{
         .{ .what = .model, .op = .@"union", .blend = 4, .height = 0 },
         .{ .what = .model, .op = .@"union", .blend = 12, .height = 11 },
         .{ .what = .model, .op = .subtract, .blend = 12, .height = 0 },
         .{ .what = .model, .op = .intersect, .blend = 12, .height = 0, .radius = 20 },
-        // These get to their point through other regions.
+        // With these blends the voxels find their points through other regions.
         .{ .what = .model, .op = .@"union", .blend = 40, .height = 11 },
         .{ .what = .model, .op = .subtract, .blend = 40, .height = 0 },
         .{ .what = .model, .op = .@"union", .blend = 64, .height = 0, .radius = 9 },
@@ -6130,8 +6201,8 @@ test "a round seam goes around the edges of a model as around those of its shape
 }
 
 test "a round seam goes around a sharp edge of a model" {
-    // What two balls have in common is a lens. Near its edge the surface looks as if
-    // it went on.
+    // What two balls have in common is a lens. Near its edge the distances look as
+    // if the surface went on past the edge.
     const top = 0.3;
     const radius = 20;
     const aside = 19;
@@ -6200,9 +6271,10 @@ test "a round seam needs no more of a shape than where its surface is" {
 }
 
 test "a round seam goes into a region that neither solid is near to" {
-    // The region of this corner has nothing of a floor and a wall that end before
-    // it, but their seam fills the corner. The wide one is further from the surfaces
-    // than the leaves next to the region.
+    // A floor and a wall end before the regions that start at x = y = 4096. Nothing
+    // of them is in these regions, but their seam fills the corner. In the second
+    // case they end 12 voxels before the corner, so the leaves next to the regions
+    // have nothing of them either.
     for ([_]bool{ false, true }) |is_model| for ([_][2]f32{ .{ 5, 20 }, .{ 12, 40 } }) |case| {
         const gap, const blend = case;
         const floor: Shape = .box(.{ 4096, 4096 - gap - 30, -4096 }, .{ 60, 30, 40 }, 0);
@@ -6219,7 +6291,7 @@ test "a round seam goes into a region that neither solid is near to" {
         try checkModel(&model);
         var accessor: picovdb.Accessor = .init(&model.file, model.grid());
         var count: usize = 0;
-        // The arc is around a point that is as far as the blend from both.
+        // The middle of the arc is as far as the blend from both surfaces.
         const from: i32 = @intFromFloat(gap);
         const to: i32 = @intFromFloat(blend - gap);
         var walk: Walk = .init(.{ 4096 - from, 4096 - from, -4096 - 8 }, .{ 4096 + to, 4096 + to, -4096 + 8 }, null, 0, 1);
@@ -6236,8 +6308,8 @@ test "a round seam goes into a region that neither solid is near to" {
 }
 
 test "a round seam starts only from a surface that is there" {
-    // A ball is made and all of it cut off again. Small distances are left where it
-    // was, right above the seam.
+    // This makes a ball and cuts all of it off again. That leaves small distances
+    // where it was, right above the seam.
     const case: Sunk = .{ .op = .@"union", .blend = 16, .height = 0 };
     var models: [2]Model = undefined;
     for (&models) |*model| model.* = try case.model(.{});
@@ -6268,7 +6340,7 @@ test "a round seam changes nothing further away than the blend" {
         const case: Sunk = .{ .op = op, .blend = 7, .height = 3 };
         var first = try case.model(.{});
         defer first.deinit();
-        // All copies have their leaves in the same places.
+        // The copies have their leaves and values at the same places in the arrays.
         var before = try first.copy();
         defer before.deinit();
         var plain = try first.copy();
@@ -6291,7 +6363,8 @@ test "a round seam changes nothing further away than the blend" {
                 try testing.expectEqual(value, new);
                 const from = a.surfaceIndex();
                 const to = b.surfaceIndex();
-                // The cell of a voxel can have new surface in it if the voxel hasn't.
+                // The cell of a voxel can have new surface in it even if the voxel
+                // keeps its value.
                 if (@max(at.box, at.ball) < case.blend + 2) continue;
                 try testing.expectEqual(from == null, to == null);
                 if (from) |index| try testing.expectEqual(plain.file.colorsOf(plain.grid(), index, 1)[0], round.file.colorsOf(round.grid(), to.?, 1)[0]);
@@ -6299,7 +6372,8 @@ test "a round seam changes nothing further away than the blend" {
             }
             if (value == new) continue;
             changed += 1;
-            // What is joined only gets larger, and only between the two.
+            // The blend only adds to what is joined, and only between the two
+            // surfaces.
             const sign: f32 = if (op == .@"union") 1 else -1;
             if ((value < 0) == (new < 0)) continue;
             try testing.expect(sign * new < 0 and at.box + at.ball < case.blend + 0.1);
@@ -6307,7 +6381,8 @@ test "a round seam changes nothing further away than the blend" {
         }
         try testing.expect(changed > 1000 and filled > 300);
 
-        // Leaves that are further away are the same ones, with the same values.
+        // Leaves that are further away have the same records, so they keep their
+        // values.
         var kept: usize = 0;
         if (op != .intersect) for (before.file.lowers.items[0..before.lower_count]) |*lower| {
             const region = before.originOf(lower);
@@ -6326,7 +6401,8 @@ test "a round seam changes nothing further away than the blend" {
     }
 }
 
-/// Models with the same voxels and colors, wherever they are in the arrays.
+/// Checks that two models have the same bounds, voxels and colors, wherever these
+/// are in the arrays.
 fn expectSameValues(a: *const Model, b: *const Model) !void {
     try testing.expectEqual(a.grid().bounds_min, b.grid().bounds_min);
     try testing.expectEqual(a.grid().bounds_max, b.grid().bounds_max);
@@ -6348,7 +6424,8 @@ test "solids that are further apart than the blend stay as they are" {
     for (std.enums.values(Op)) |op| for ([_]bool{ false, true }) |is_model| {
         var plain = try case.model(.{});
         defer plain.deinit();
-        // To cut a ball off, or to keep only that, it has to be deep in the box.
+        // For the other edits the ball is in the box, and further from its top than
+        // the blend.
         var other = case.ball();
         if (op != .@"union") other = .sphere(.{ 0.4, Sunk.TOP - 9.1 - 5, -4096.2 }, 5);
         var round = try plain.copy();
@@ -6363,7 +6440,8 @@ test "solids that are further apart than the blend stay as they are" {
         }
         try expectSameValues(&plain, &round);
     };
-    // The surface of a ball right inside of another one is just as far, all around.
+    // A ball in another one that is a little larger. The surfaces are further apart
+    // than the blend all around.
     var outer: Model = try .create(gpa, .f32, 3);
     defer outer.deinit();
     try outer.combineShape(&.sphere(.{ 0.311, 0.264, 0.53 }, 8.402), @splat(0), .@"union", 0);
@@ -6375,12 +6453,12 @@ test "solids that are further apart than the blend stay as they are" {
     defer for (&both) |*model| model.deinit();
     for (&both, [2]f32{ 0, 0.295 }) |*model, blend| try model.combine(&inner, &.{}, .@"union", blend);
     try expectSameValues(&both[0], &both[1]);
-    // Nothing is left of a ball that isn't in the box, and nothing comes from it.
+    // An intersection with a ball that is outside of the box leaves nothing.
     var none = try case.model(.{});
     defer none.deinit();
     try none.combineShape(&case.ball(), @splat(0), .intersect, case.blend);
     try testing.expectEqual(0, none.leaves.used());
-    // Nor is there a seam with an empty model.
+    // A union with an empty model has no seam.
     var alone: [2]Model = undefined;
     for (&alone, [2]f32{ 0, 20 }) |*model, blend| {
         model.* = try .create(gpa, .u16, 3);
@@ -6413,7 +6491,8 @@ test "a round seam has the same bytes however many jobs share it" {
 }
 
 test "a round seam goes over walls that joins have left inside" {
-    // The box in two parts, which leave distances of zero between them.
+    // The second model has the box in two parts, which leave distances near zero
+    // where they touch.
     const case: Sunk = .{ .op = .subtract, .blend = 10, .height = 2 };
     const box = case.box();
     var models: [2]Model = undefined;
@@ -6432,7 +6511,8 @@ test "a round seam goes over walls that joins have left inside" {
     while (walk.next()) |ijk| {
         const value = one.getValue(ijk);
         const at = case.distances(solids.floatsOf(ijk, 0));
-        // Over the wall the flat top isn't quite where it was.
+        // Only the arc counts. The flat top is a little off where the two parts
+        // touch.
         if (@abs(value) >= 1 or at.box < 1.5 or at.ball < 1.5) continue;
         try testing.expectApproxEqAbs(value, two.getValue(ijk), 0.15);
         count += 1;
@@ -6450,7 +6530,7 @@ test "on a round seam a voxel has the paint and channels of the nearer surface" 
             var other: Model = try .create(testing.allocator, .u16, 3);
             defer other.deinit();
             try other.combineShape(&.sphere(@splat(0), case.radius), colors[1], .@"union", 0);
-            // No channel has zeros, as new voxels do.
+            // No channel has zeros, as those of new voxels do.
             for ([_]*Model{ &model, &other }, 1..) |own, byte| try fillChannels(own, @intCast(byte));
             try model.combine(&other, &.{ .rotation = .{ 0, 0.6, 0, 0.8 }, .move = case.ball().args[0..3].* }, op, case.blend);
         } else try model.combineShape(&case.ball(), colors[1], op, case.blend);
@@ -6477,8 +6557,8 @@ test "on a round seam a voxel has the paint and channels of the nearer surface" 
 }
 
 test "where a round seam ends the surface keeps its paint" {
-    // The floor is right on the voxels. The arcs around the post end with a leaf,
-    // whose last cells they lift the surface into.
+    // The top of the floor is exactly on voxels. The arcs around the post end about
+    // where a leaf does, and lift the surface into its last cells.
     const red: [4]u8 = .{ 255, 0, 0, 255 };
     const blue: [4]u8 = .{ 0, 0, 255, 255 };
     const post: Shape = .box(.{ 0, 0, 0 }, .{ 25, 40, 25 }, 0);
@@ -6508,7 +6588,8 @@ test "where a round seam ends the surface keeps its paint" {
 }
 
 test "a voxel of the surface has the paint of the other solid where that is nearer" {
-    // The first voxels next to the post are 0.9 below the floor and 0.6 from the post.
+    // The first voxels next to the post are 0.9 below the top of the floor and 0.6
+    // from the post.
     const colors = [2]picovdb.Color{ .{ 255, 0, 0, 255 }, .{ 0, 0, 255, 255 } };
     const post: Shape = .box(.{ 0, 0, 0 }, .{ 25.4, 40, 25.4 }, 0);
     for ([_]bool{ false, true }) |is_model| {
@@ -6535,7 +6616,8 @@ test "where both surfaces are the same a voxel keeps its paint" {
     var ends: [4][3]f32 = undefined;
     for (&ends, [4]f32{ -60, 20, -20, 60 }) |*to, at| to.* = .{ at * way[0] + 0.3, at * way[1] + 0.2, at * way[2] + 0.1 };
     const own: [4]u8 = .{ 255, 0, 0, 255 };
-    // One bar goes on in the other.
+    // The bars overlap along one line, so their surfaces are the same in the
+    // middle.
     const bars = [2]Shape{ .capsule(ends[0], ends[1], 15), .capsule(ends[2], ends[3], 15) };
     for ([_]Format{ .f32, .u16, .u8 }) |format| for ([_]f32{ 1, 6 }) |blend| for ([_]bool{ false, true }) |is_model| {
         var model: Model = try .create(testing.allocator, format, 3);
@@ -6549,20 +6631,21 @@ test "where both surfaces are the same a voxel keeps its paint" {
         } else try model.combineShape(&bars[1], .{ 0, 0, 255, 255 }, .@"union", blend);
         var accessor: picovdb.Accessor = .init(&model.file, model.grid());
         var counts: [2]usize = @splat(0);
-        // Away from the round ends, where only one of them is.
+        // Only the middle, away from the round ends of the bars.
         var walk: Walk = .init(.{ -6, -40, -40 }, .{ 6, 40, 40 }, null, 0, 1);
         while (walk.next()) |ijk| {
             const index = solids.dataAt(&accessor, ijk, .surface) orelse continue;
             counts[@intFromBool(std.mem.eql(u8, &own, &model.file.colorsOf(model.grid(), index, 1)[0]))] += 1;
         }
         errdefer std.debug.print("{t} {d} {}: {any}\n", .{ format, blend, is_model, counts });
-        // A leaf that the arc isn't near to is joined as without a blend. There the
-        // last bit of a distance tells.
+        // A leaf that isn't near the arc is joined as without a blend. There
+        // rounding decides which of two equal distances is less.
         try testing.expect(counts[1] > 2000 and counts[0] * 200 < counts[1]);
     };
 }
 
-/// Opens a model again, with channels that have the same byte everywhere.
+/// Saves a model and opens it again with two channels, which have this byte
+/// everywhere.
 fn fillChannels(model: *Model, byte: u8) !void {
     const gpa = testing.allocator;
     var file: picovdb.File = .{};
@@ -6585,8 +6668,8 @@ fn expectSameModel(a: *const Model, b: *const Model) !void {
     try testing.expectEqual(a.grid().bounds_max, b.grid().bounds_max);
 }
 
-/// A box with two channels, and a bar through one side of it, at the corner of eight
-/// upper nodes.
+/// A box at the corner of eight upper nodes, and a bar to place in one side of it.
+/// Both have two channels.
 fn boxAndBar(jobs: Jobs) ![2]Model {
     var box: Model = try .create(testing.allocator, .u16, 3);
     errdefer box.deinit();
@@ -6622,7 +6705,7 @@ test "another blend is as if it had been that at once" {
         const current = model.history().current;
         for ([_]f32{ 12, 12, 2.5, 0, 17, 0, 6 }, 0..) |blend, i| {
             errdefer std.debug.print("{t}, number {}\n", .{ op, i });
-            // The step can have been undone in between.
+            // This also works on a step that was undone and redone.
             if (i % 3 == 1) {
                 try testing.expect(try model.undo() and try model.redo());
             }
@@ -6666,7 +6749,7 @@ test "only a step that combined a model gets another blend" {
     var joined = try box.copy();
     defer joined.deinit();
 
-    // After it there is nothing to redo.
+    // Another blend drops the steps that were undone.
     try box.stroke(.{ .kind = .add }, &.{dab});
     try testing.expectError(error.NotCombined, box.blendAgain(&bar, 3));
     try testing.expect(try box.undo());
@@ -6678,7 +6761,8 @@ test "only a step that combined a model gets another blend" {
     try testing.expect(try box.undo());
     try testing.expectError(error.NotCombined, box.blendAgain(&bar, 3));
 
-    // A ball right below the surface only changes that with a blend.
+    // A ball in the box, below its surface. A union with it changes the surface
+    // only with a blend.
     var pearl: Model = try .create(testing.allocator, .u16, 3);
     defer pearl.deinit();
     try pearl.combineShape(&.sphere(@splat(0), 6), .{ 0, 0, 255, 255 }, .@"union", 0);
@@ -6739,7 +6823,7 @@ test "brushes work on a round seam, and undo goes back over it" {
         var model = try before.copy();
         defer model.deinit();
         try model.combineShape(&case.ball(), @splat(0), op, case.blend);
-        // Its distances have a slope of 1.
+        // The distances near the seam have a slope of 1.
         var accessor: picovdb.Accessor = .init(&model.file, model.grid());
         var walk = case.walk();
         while (walk.next()) |ijk| {
@@ -6758,7 +6842,7 @@ test "brushes work on a round seam, and undo goes back over it" {
             try testing.expectApproxEqAbs(1, @sqrt(slope), 0.06);
             try testing.expectApproxEqAbs(at.round / at.steepness, if (op == .@"union") value else -value, 0.15);
         }
-        // A smooth brush finds little to do there.
+        // A smooth brush changes little on the seam.
         const seam = [3]f32{ 0.4 + case.radius + 0.29 * case.blend, Sunk.TOP + 0.29 * case.blend * @as(f32, if (op == .@"union") 1 else -1), -4096.2 };
         var smoothed = try model.copy();
         defer smoothed.deinit();
@@ -7101,7 +7185,7 @@ test "an edit of a whole model that fails changes nothing" {
                 step = 0;
                 continue;
             } else |err| try testing.expectEqual(if (stops) error.Stopped else error.OutOfMemory, err);
-            step = if (edit == .grow or edit == .melt or edit == .round) 5 else 1; // they have many of them
+            step = if (edit == .grow or edit == .melt or edit == .round) 5 else 1; // they have many allocations
             if (stops) stopped += 1 else failures += 1;
             try before.expectModel(&model);
             try testing.expectEqual(used, .{ model.values.used(), model.surface.used(), model.leaves.used() });

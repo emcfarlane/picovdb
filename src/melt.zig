@@ -1,15 +1,17 @@
-//! How a wide smooth brush moves the surface, to melt ridges and dents up to a good
-//! part of its own width. The mean of the voxels next to each other, which `smooth`
-//! takes, would need thousands of calls for them.
+//! Moves the surface under a smooth brush so that, after some calls, ridges and dents
+//! narrower than about half the radius of the brush are flat. That is what "melt" means
+//! here. Only a wide brush melts: one with a radius above LEAST. The mean that `smooth`
+//! takes around each voxel can need thousands of calls for the same.
 //!
-//! The surface in a leaf is one patch, or a few if parts of it don't touch. A patch
-//! has a mean place and a mean way that it faces, and passes from leaf to leaf find
-//! the same for what is around it, as far as the brush is wide. How far a patch is off
-//! what is around it is how far it goes. That is nothing on a wall, a ball or a
-//! cylinder, so they keep their form and size.
+//! The surface in a leaf is one patch, or a few if parts of it don't touch. A patch has
+//! a mean place and a mean normal. Passes from leaf to leaf find the same means for the
+//! surface around each patch. A wider brush takes more passes, so its means reach
+//! further. A patch moves by how far it is off the surface around it. On a wall, a ball
+//! or a cylinder it isn't off, so these keep their form and size.
 //!
-//! A patch goes by those that it hangs together with, and only by what faces the brush.
-//! So it knows nothing of what is close behind a wall, below an arch or across a gap.
+//! Only patches that are connected to a patch count for it, and only surface that faces
+//! the brush. So what is close behind a wall, below an arch or across a gap makes no
+//! difference.
 
 const std = @import("std");
 const testing = std.testing;
@@ -24,35 +26,40 @@ const smooth = @import("smooth.zig");
 const clay = @import("clay.zig");
 const Dab = @import("model.zig").Dab;
 
-/// How far around it a patch goes by, as a part of the radius. The larger, the wider
-/// are the forms that melt, and the more passes it takes.
+/// How far the means around a patch reach, as a part of the radius of the brush. It is
+/// the standard deviation along an axis. A larger WIDTH melts wider forms, and takes
+/// more passes.
 const WIDTH = 0.25;
-/// A brush up to this radius only takes the mean of the voxels next to each other. A
-/// wider one does more and more besides, so that there is no jump.
+/// With a radius up to this, in voxels, a brush only takes the mean around each voxel.
+/// Above it, a brush melts more the wider it is, so that there is no jump.
 const LEAST = 12;
-/// The furthest that a call moves the surface, in voxels. The passes that make
-/// distances of the values again reach no further than a few.
+/// The furthest that melting moves the surface in one call, in voxels. It is small, as
+/// `smooth.passes` has to make the values distances again after the move, and reaches
+/// only a few voxels.
 const MOST = 0.5;
-/// How much of the way to the brush a voxel has to face to move as far as others. Those
-/// that face to the side stay, as the brush would pull them along the surface.
+/// A voxel moves all of its way if the dot product of its normal and `Side.up` is at
+/// least this, and less below it. Surface that faces to the side has a product of 0 and
+/// stays, as it would move sideways, along the surface under the brush.
 const FACING = 0.5;
-/// A solid that is thinner than this many voxels doesn't get thinner.
+/// Where a solid is no thicker than this, in voxels, melting doesn't make it thinner.
 pub const THIN = 4;
 
-/// A dab, and what it does.
+/// A dab, and the side of the solid that it is on.
 pub const Side = struct {
     dab: Dab,
-    /// The way that the surface under it faces.
+    /// The mean normal of the surface under the dab, with a length of 1, or 0 if the
+    /// brush doesn't melt.
     up: [3]f32 = @splat(0),
-    /// How much of the brush is wide: nothing up to LEAST, and nearly all from a few
-    /// times that on.
+    /// How much the brush melts, from 0 to 1. It is 0 up to a radius of LEAST, and
+    /// nearly 1 from a few times that on.
     part: f32 = 0,
 
-    /// `surface.total` adds up the voxels, as for clay.planesOf.
+    /// `surface.total` adds up the voxels, as for `clay.planesOf`.
     pub fn of(dab: *const Dab, surface: anytype) Side {
         if (dab.radius <= LEAST) return .{ .dab = dab.* };
-        // What is around the pen, as far as half of the brush. The ends are on the surface,
-        // but the middle of a long dab may be nearer to the far side of a thin wall that bends.
+        // Adds up the surface near each end, as for a tip with half the radius. The
+        // ends are on the surface, but the middle of a long dab may be nearer to the
+        // far side of a thin wall that bends.
         const ends = [2][3]f32{ dab.from, dab.to };
         var sums: clay.Sums = .{};
         for (ends[0..if (std.meta.eql(dab.from, dab.to)) 1 else 2]) |end| {
@@ -68,7 +75,7 @@ pub const Side = struct {
         return self.dab.distance(n, at);
     }
 
-    /// What is left of the brush at n points: 1 in the middle, and 0 from its end on.
+    /// How much the brush does at n points: 1 in the middle, and 0 from its end on.
     pub fn fade(self: *const Side, comptime n: comptime_int, at: [3]@Vector(n, f32)) @Vector(n, f32) {
         const one: @Vector(n, f32) = @splat(1);
         const away = lesser(n, one, one + self.distance(n, at) / @as(@Vector(n, f32), @splat(self.dab.radius)));
@@ -76,41 +83,47 @@ pub const Side = struct {
         return rest * rest;
     }
 
-    /// How much of the way that n voxels face is toward the brush.
+    /// How much n voxels face the brush: the dot product of their normals and `up`, or
+    /// 0 if it is negative.
     fn facing(self: *const Side, comptime n: comptime_int, normal: *const [3]@Vector(n, f32)) @Vector(n, f32) {
         return greater(n, clay.dot(n, normal.*, clay.splat(n, self.up)), @splat(0));
     }
 };
 
-/// Sums over the surface: how much there is, and as much times where it is, which way
-/// it faces, and one times the other. Divided by how much there is, they are means.
+/// Sums over voxels at the surface. The first is the sum of their weights. The others
+/// are sums of the foot (x, y, z), of the normal (x, y, z) and of the dot product of
+/// both, each times the weight of its voxel. Divided by the first, they are means.
+/// `footOf` says what a foot is.
 pub const Sums = Eight;
 
-/// What n voxels add to the sums, with places from an origin. Nothing for those that
-/// aren't at the surface, or that the brush doesn't reach or see.
+/// What n voxels add to the sums, with feet from an origin. It is 0 for voxels that are
+/// at least 1 voxel from the surface, that no dab with a `part` above 0 reaches, or
+/// that face away from the brush.
 pub fn sumsOf(comptime n: comptime_int, sides: []const Side, origin: [3]f32, at: [3]@Vector(n, f32), value: @Vector(n, f32), normal: *const [3]@Vector(n, f32)) [8]@Vector(n, f32) {
     const Many = @Vector(n, f32);
     const zero: Many = @splat(0);
-    // As much as there is of it for the brush that looks at it. So what melts goes as
-    // far down in one place as it comes up in others.
+    // The area of the surface counts as seen along `up`. So the surface goes down in
+    // some places by about as much as it comes up in others.
     var most = zero;
     for (sides) |*side| {
         if (side.part > 0) most = greater(n, most, @select(f32, side.distance(n, at) < zero, side.facing(n, normal), zero));
     }
-    // As much for each part of the surface, wherever it is between voxels.
+    // With `1 - |value|`, equal areas count the same, wherever they are between voxels.
     const weight = most * greater(n, @as(Many, @splat(1)) - @abs(value), zero);
     const foot = footOf(n, origin, at, value, normal);
     return .{ weight, weight * foot[0], weight * foot[1], weight * foot[2], weight * normal[0], weight * normal[1], weight * normal[2], weight * clay.dot(n, foot, normal.*) };
 }
 
-/// Where the surface is next to n voxels, from an origin.
+/// The foot of each of n voxels, from an origin. That is the place on the surface that
+/// the value and the normal of the voxel lead to.
 pub fn footOf(comptime n: comptime_int, origin: [3]f32, at: [3]@Vector(n, f32), value: @Vector(n, f32), normal: *const [3]@Vector(n, f32)) [3]@Vector(n, f32) {
     var foot: [3]@Vector(n, f32) = undefined;
     for (&foot, at, normal, origin) |*to, v, along, o| to.* = v - @as(@Vector(n, f32), @splat(o)) - value * along;
     return foot;
 }
 
-/// How much the brush does at n voxels: in all, and how much of that is wide.
+/// How much the brush does at n voxels, from 0 to 1: first in all, then how much it
+/// melts.
 pub fn weights(comptime n: comptime_int, sides: []const Side, at: [3]@Vector(n, f32), normal: *const [3]@Vector(n, f32)) [2]@Vector(n, f32) {
     const Many = @Vector(n, f32);
     var all: Many = @splat(0);
@@ -123,41 +136,45 @@ pub fn weights(comptime n: comptime_int, sides: []const Side, at: [3]@Vector(n, 
     return .{ all, wide };
 }
 
-/// What moves the voxels next to a patch: how much there is of it, and as much times how
-/// far it goes, where it is, which way it faces, and one times the other. The rest is 0.
+/// What moves the voxels near a patch. The first number is the weight of the patch. The
+/// others are times that weight: how far the patch moves out, its mean place (x, y, z),
+/// its mean normal (x, y, z), and the mean dot product of foot and normal. The last
+/// three are 0.
 pub const Pull = @Vector(12, f32);
 
 /// The pull of a patch, from its sums and the means around it.
 pub fn pullOf(sums: Sums, around: Sums) Pull {
     const own: [8]f32 = sums / @as(Sums, @splat(sums[0]));
     const far: [8]f32 = around;
-    // How high what is around it is over the patch, going by the way that the patch
-    // faces, and by the way that the others do. On a ball the one is as much below as the
-    // other is above.
+    // How high the surface around the patch is over it: `up` along the normal of the
+    // patch, and `other` along the normals around it. On a ball `up` is as far below 0
+    // as `other` is above.
     var up = -own[7];
     var other = far[7];
     for (own[1..4], own[4..7], far[1..4], far[4..7]) |place, way, far_place, far_way| {
         up += way * far_place;
         other -= place * far_way;
     }
-    // Next to an edge nothing goes on, and only the first says something. The patch
-    // never goes further than that, nor the other way, so that nothing swells.
+    // Past an edge there is no surface to count, and then only `up` can be relied on.
+    // The patch never moves further than `up`, nor in the opposite direction, so that
+    // nothing swells.
     const goes = std.math.clamp((up + other) / 2, @min(up, 0), @max(up, 0));
     const pull: Pull = .{ 1, goes, own[1], own[2], own[3], own[4], own[5], own[6], own[7], 0, 0, 0 };
     return pull * @as(Pull, @splat(sums[0]));
 }
 
-/// How far n voxels move out, by the pulls around them and how much of the brush there
-/// is wide.
+/// How far n voxels move out, in voxels. `weight` is how much the brush melts there,
+/// and `pull` has the first nine numbers of the pulls around them, added up by BLEND.
 pub fn shiftOf(comptime n: comptime_int, weight: @Vector(n, f32), strength: f32, pull: *const [9]@Vector(n, f32), origin: [3]f32, at: [3]@Vector(n, f32), value: @Vector(n, f32), normal: *const [3]@Vector(n, f32)) @Vector(n, f32) {
     const Many = @Vector(n, f32);
     const zero: Many = @splat(0);
     const one: Many = @splat(1);
     const amount = @select(f32, pull[0] > zero, pull[0], one);
-    // How far the voxels are off the patches next to them, as those are off what is around.
+    // How high the patches around are over the foot of each voxel: `up` and `other` as
+    // in `pullOf`, added up, and times the weight.
     var off = pull[8];
-    // Where there are few patches, their middle may be far to the side of a voxel. Then what
-    // the voxel is off swings with the way that it faces, and says little.
+    // Where there are few patches, their mean place may be far to the side of a voxel.
+    // Then `off` depends mostly on the normal of the voxel, so it counts for less.
     var aside = one;
     for (footOf(n, origin, at, value, normal), normal, pull[2..5], pull[5..8]) |x, along, place, way| {
         off += along * place - x * (amount * along + way);
@@ -169,8 +186,8 @@ pub fn shiftOf(comptime n: comptime_int, weight: @Vector(n, f32), strength: f32,
     return weight * shift / @sqrt(one + over * over);
 }
 
-/// How much a leaf and the two next to it count for its voxels on an axis: a
-/// quadratic spline.
+/// How much the leaf below a leaf, the leaf itself and the leaf above it count for each
+/// of its voxels along an axis: a quadratic spline.
 pub const BLEND: [3][8]f32 = blend: {
     var out: [3][8]f32 = undefined;
     for (0..8) |v| {
@@ -182,47 +199,52 @@ pub const BLEND: [3][8]f32 = blend: {
     break :blend out;
 };
 
-/// The passes that spread the means, and how much of the way to the mean of those that it
-/// touches a patch goes in each.
+/// The number of passes that spread the means, and how much of the mean of the patches
+/// around it a patch takes in each, from 0 to 1.
 pub const Passes = struct {
     count: usize,
     part: f32,
 
-    /// So that a brush that is much larger than the solid takes no longer.
+    /// The limit for `count`, so that a brush that is much larger than the solid takes
+    /// no longer. With a radius above about 257 voxels, the means reach no further.
     const MOST_PASSES = 128;
-    /// What a whole pass spreads on a flat wall, going by `nearness`.
+    /// The variance along an axis that a pass with a `part` of 1 adds on a flat wall,
+    /// in leaves squared. It follows from `nearness`.
     const IN_PASS = 0.5;
 
     pub fn of(sides: []const Side) Passes {
         var widest: f32 = 0;
         for (sides) |*side| widest = @max(widest, side.dab.radius);
-        // How far off the places are that count, squared, in leaves on an axis. The size
-        // of a leaf does 1/12 of it, and BLEND 1/4.
+        // The variance along an axis that the passes have to add, in leaves squared.
+        // The size of a leaf already gives 1/12, and BLEND gives 1/4.
         const wanted = @max(WIDTH * widest / 8 * WIDTH * widest / 8 - 1.0 / 3.0, 0);
         const count = @min(@ceil(wanted / IN_PASS), MOST_PASSES);
         return .{ .count = @intFromFloat(count), .part = @min(wanted / IN_PASS / @max(count, 1), 1) };
     }
 };
 
-/// How much two patches that touch count for each other, by how far off they are, squared.
+/// How much two connected patches count for each other, by the square of the distance
+/// between their mean places in voxels.
 pub fn nearness(squared: f32) f32 {
     const rest = @max(1 - squared / (16 * 16), 0);
     return rest * rest;
 }
 
-/// How much of its way in the surface goes where the solid is this thick: nothing at THIN
-/// and less, and all of it from about two more on.
+/// What part of a move inward is left where the solid is this thick, in voxels. The
+/// part is 0 up to THIN, and 1 from at most two voxels more on.
 pub fn freeOf(comptime n: comptime_int, thickness: @Vector(n, f32), inside: f32) @Vector(n, f32) {
     const Many = @Vector(n, f32);
     const more = thickness - @as(Many, @splat(THIN));
-    // A band is no deeper than its end, and the voxel that tells how thick it is may be one
-    // nearer to the surface.
+    // However thick the solid is, `thicknessAt` finds no more than the depth of its
+    // voxel plus that of the band. The voxel may be one less deep than THIN. So the
+    // rise from 0 to 1 is one voxel shorter than the band is deep.
     const all = @max(@min(-inside, 3) - 1, 0.1);
     return lesser(n, greater(n, more / @as(Many, @splat(all)), @splat(0)), @splat(1));
 }
 
-/// The voxel THIN below the surface next to each of n voxels, and how deep it is. The
-/// places are from the first voxel of a leaf.
+/// For each foot, the voxel nearest to the place that is THIN below it, and how far
+/// that voxel is below the foot. The feet are measured from the first voxel of a leaf,
+/// and the voxels are counted as in `nearestTo`.
 pub fn belowOf(comptime n: comptime_int, foot: [3]@Vector(n, f32), normal: *const [3]@Vector(n, f32)) struct { [3]@Vector(n, u32), @Vector(n, f32) } {
     const Many = @Vector(n, f32);
     var place = foot;
@@ -233,8 +255,9 @@ pub fn belowOf(comptime n: comptime_int, foot: [3]@Vector(n, f32), normal: *cons
     return .{ at, depth };
 }
 
-/// The voxels nearest to n places that are from the first voxel of a leaf, counted from 0
-/// to 23 over that leaf and the ones around it.
+/// The voxels nearest to n places, which are measured from the first voxel of a leaf.
+/// Along each axis the voxels are counted from 0 to 23, over that leaf and the ones
+/// around it. The first voxel of the leaf is number 8.
 pub fn nearestTo(comptime n: comptime_int, place: [3]@Vector(n, f32)) [3]@Vector(n, u32) {
     var out: [3]@Vector(n, u32) = undefined;
     for (&out, place) |*to, v| to.* = @intFromFloat(lesser(n, greater(n, @round(v + @as(@Vector(n, f32), @splat(8))), @splat(0)), @splat(23)));
@@ -247,7 +270,7 @@ const Voxels = @Vector(8, u64);
 /// The first voxel of every row.
 const FIRST: Voxels = @splat(0x0101010101010101);
 
-/// If voxels of two leaves next to each other on an axis touch.
+/// If voxels of two leaves that are next to each other on an axis touch.
 fn isTouching(below: Voxels, above: Voxels, axis: usize) bool {
     return switch (axis) {
         0 => below[7] & above[0] != 0,
@@ -256,7 +279,7 @@ fn isTouching(below: Voxels, above: Voxels, axis: usize) bool {
     };
 }
 
-/// Those of some voxels that hang together with the first of them.
+/// The first of some voxels, and those that are connected to it by their sides.
 fn partOf(all: Voxels) Voxels {
     const none: Voxels = @splat(0);
     var first: [8]u64 = none;
@@ -278,7 +301,7 @@ fn partOf(all: Voxels) Voxels {
 
 /// The patches of the surface in a leaf.
 pub const Patches = struct {
-    /// The last one takes all that is left.
+    /// The last patch takes all voxels that are left.
     pub const MOST_PATCHES = 4;
 
     count: usize = 0,
@@ -286,33 +309,35 @@ pub const Patches = struct {
     sums: [MOST_PATCHES]Sums = undefined,
 };
 
-/// A patch near another, and how much of its mean the other one takes in a pass.
+/// A patch that is connected to another one, and how much of its means the other one
+/// takes in a pass.
 const Link = struct { patch: u32, share: f32 };
 
 pub const Melt = struct {
     sides: std.ArrayList(Side) = .empty,
-    /// The patches of each block of the area, and the number of the first of them.
+    /// The patches of each block of the area, and the number of the first one in each
+    /// block.
     patches: std.ArrayList(Patches) = .empty,
     first: std.ArrayList(u32) = .empty,
     /// The block of each patch.
     blocks: std.ArrayList(u32) = .empty,
-    /// The patches in the 27 leaves around each patch that it hangs together with, a bit
-    /// for each.
+    /// For each patch, those that it is connected to in the leaves around it, with a
+    /// bit for each. Its own leaf only has the bit of the patch itself.
     near: std.ArrayList([27]u8) = .empty,
-    /// If those are all that there are.
+    /// If those are all the patches in these leaves.
     is_all: std.ArrayList(bool) = .empty,
     /// The links of all patches, and where those of each patch end.
     links: std.ArrayList(Link) = .empty,
     ends: std.ArrayList(u32) = .empty,
-    /// The means around each patch, and room for the next pass.
+    /// The means around each patch, and those that a pass writes.
     means: std.ArrayList(Sums) = .empty,
     next: std.ArrayList(Sums) = .empty,
     pulls: std.ArrayList(Pull) = .empty,
-    /// What the places in sums are from, so that they stay small.
+    /// The places in the sums are from here, so that they stay small.
     origin: [3]f32 = @splat(0),
 
     const LISTS = .{ "sides", "patches", "first", "blocks", "near", "is_all", "links", "ends", "means", "next", "pulls" };
-    /// There is little to do for a patch, so a job takes many at once.
+    /// Patches that a thread takes at a time. There is little to do for each.
     const PART = 256;
 
     pub fn deinit(self: *Melt, gpa: Allocator) void {
@@ -323,12 +348,13 @@ pub const Melt = struct {
         inline for (LISTS) |name| @field(self, name).clearRetainingCapacity();
     }
 
-    /// If the brush does more than to take the mean of the voxels next to each other.
+    /// If `find` found something to melt. Otherwise the brush only takes the mean
+    /// around each voxel.
     pub fn isWide(self: *const Melt) bool {
         return self.pulls.items.len > 0;
     }
 
-    /// Finds how the surface moves in the work of an area.
+    /// Finds how the surface moves in the work of an area, for `movesOf`.
     pub fn find(self: *Melt, gpa: Allocator, area: *const Area, jobs: Jobs, dabs: []const Dab, outside: f32, inside: f32) Allocator.Error!void {
         self.clearRetainingCapacity();
         var is_wide = false;
@@ -374,12 +400,13 @@ pub const Melt = struct {
         return self.links.items[if (patch == 0) 0 else self.ends.items[patch - 1]..self.ends.items[patch]];
     }
 
-    /// What a wide brush does to the rows of a leaf that aren't all at an end of the band.
+    /// What a wide brush does to the voxels of a leaf. Rows without a bit in the `rows`
+    /// of `movesOf` are undefined.
     pub const Moves = struct {
-        /// How far the voxels move out.
+        /// How far the voxels move out, in voxels.
         shift: [64]Eight,
-        /// How much the brush does in all, and how much of the mean of the voxels next to
-        /// each other they take.
+        /// How much the brush does in all, and how much of the mean around it a voxel
+        /// takes. Both are from 0 to 1.
         all: [64]Eight,
         mild: [64]Eight,
     };
@@ -403,8 +430,9 @@ pub const Melt = struct {
             weight[row] = @select(f32, is_in, own, zero);
             moves.shift[row] = zero;
             moves.all[row] = all * @as(Eight, @splat(strength));
-            // That mean makes round forms smaller, and takes off what is rough from one voxel to
-            // the next. Half of it is enough where the wide part moves the surface too.
+            // The mean around a voxel takes off what is rough from one voxel to the
+            // next, but makes round forms smaller. Where the brush melts, half of it is
+            // enough.
             moves.mild[row] = (all - weight[row] / @as(Eight, @splat(2))) * @as(Eight, @splat(strength));
             if (@reduce(.Or, weight[row] > zero)) moved |= @as(u64, 1) << @intCast(row);
         }
@@ -434,8 +462,9 @@ pub const Melt = struct {
         return moves;
     }
 
-    /// The pulls of a sheet around a leaf for its rows, those of the leaves below, at and
-    /// above it on z.
+    /// The pulls of a sheet for each row of a leaf, added up by BLEND along x and y.
+    /// The three of a row are left to add up along z: from the leaves below its leaf,
+    /// at the same height and above it.
     fn pullsOf(self: *const Melt, around: *const [27]u32, sheet: *const [27]u8) [64][3]Pull {
         var box: [27]Pull = @splat(@splat(0));
         for (&box, around, sheet) |*to, near, patches| {
@@ -457,8 +486,8 @@ pub const Melt = struct {
         return below * @as(Pull, @splat(BLEND[0][voxel])) + own * @as(Pull, @splat(BLEND[1][voxel])) + above * @as(Pull, @splat(BLEND[2][voxel]));
     }
 
-    /// If the surface is on a sheet at some places, which are from the first voxel of the
-    /// leaf that has the others around it.
+    /// If the voxels nearest to some feet are in a sheet. The feet are measured from
+    /// the first voxel of the leaf in the middle of `around`.
     fn isOn(self: *const Melt, around: *const [27]u32, sheet: *const [27]u8, foot: [3]Eight) @Vector(8, bool) {
         const at = nearestTo(8, foot);
         var is_on: [8]bool = @splat(false);
@@ -473,14 +502,15 @@ pub const Melt = struct {
         return is_on;
     }
 
-    /// How thick the solid is under some places, up to what the band there tells: by the
-    /// value of a voxel THIN deeper, and how deep that one is exactly.
+    /// How thick the solid is under each foot, in voxels: the depth of the voxel that
+    /// `belowOf` finds, minus its value. So it is at most that depth plus the depth of
+    /// the band.
     pub fn thicknessAt(area: *const Area, around: *const [27]u32, foot: [3]Eight, normal: *const [3]Eight, outside: f32, inside: f32) Eight {
         const at, const depth = belowOf(8, foot, normal);
         return depth - valuesAt(area, around, at, outside, inside);
     }
 
-    /// The values of some voxels, counted over a leaf and the ones around it.
+    /// The values of some voxels, which are counted as in `nearestTo`.
     pub fn valuesAt(area: *const Area, around: *const [27]u32, at: [3]@Vector(8, u32), outside: f32, inside: f32) Eight {
         var values: [8]f32 = undefined;
         for (&values, @as([8]u32, at[0]), @as([8]u32, at[1]), @as([8]u32, at[2])) |*to, x, y, z| to.* = switch (around[(x / 8 * 3 + y / 8) * 3 + z / 8]) {
@@ -492,12 +522,12 @@ pub const Melt = struct {
     }
 };
 
-/// The patches in the 27 leaves around one, sheet by sheet: a sheet is all that hang
-/// together there.
+/// Goes through the sheets in a leaf and the 26 around it. A sheet is all patches there
+/// that are connected to each other.
 const Sheets = struct {
     melt: *const Melt,
     around: *const [27]u32,
-    /// The patches that were in none yet, a bit for each.
+    /// The patches that were in no sheet yet, with a bit for each.
     left: [27]u8,
 
     fn init(melt: *const Melt, around: *const [27]u32) Sheets {
@@ -509,7 +539,7 @@ const Sheets = struct {
     }
 
     fn next(self: *Sheets) ?[27]u8 {
-        // Most leaves have one patch, which hangs together with all around it.
+        // Most leaves have one patch, which is connected to all patches around it.
         if (self.left[13] == 1 and self.melt.is_all.items[self.melt.first.items[self.around[13]]]) {
             defer self.left = @splat(0);
             return self.left;
@@ -537,7 +567,8 @@ const Sheets = struct {
         }
     }
 
-    /// The leaf that is number `away` of those around number n, if it is one of the 27.
+    /// The number of the leaf that is number `away` of those around leaf n, or null if
+    /// it isn't one of the 27.
     fn stepped(n: usize, away: usize) ?usize {
         var out: usize = 0;
         for ([3]usize{ 9, 3, 1 }) |step| {
@@ -549,7 +580,7 @@ const Sheets = struct {
     }
 };
 
-/// Finds the patches in each leaf, and adds them up.
+/// Finds the patches in each leaf, and their sums.
 const Gather = struct {
     melt: *Melt,
     area: *const Area,
@@ -584,7 +615,7 @@ const Gather = struct {
         }
     }
 
-    /// The sums of some voxels of a leaf, and those that count for them.
+    /// The sums of some voxels of a leaf, and which of these voxels count.
     fn sumsOver(self: Gather, wide: *const Area.Wide, sides: []const Side, origin: [3]i32, voxels: Voxels) struct { Sums, Voxels } {
         const zero: Eight = @splat(0);
         var lanes: [8]Eight = @splat(zero);
@@ -596,7 +627,8 @@ const Gather = struct {
             const is_wanted: @Vector(8, bool) = @bitCast(@as(u8, @truncate(@as([8]u64, voxels)[row / 8] >> byte)));
             if (!@reduce(.Or, (@abs(value) < @as(Eight, @splat(1))) & is_wanted)) continue;
             const sums = sumsOf(8, sides, self.melt.origin, Area.placesOf(origin, @splat(0), row), value, &clay.normalOf(8, &Area.neighbors(wide, at)));
-            // Next to nothing can't be divided by.
+            // The sums are divided by the weight, so voxels with a weight close to 0
+            // don't count.
             const is_there = is_wanted & (sums[0] > @as(Eight, @splat(1e-6)));
             for (&lanes, sums) |*to, v| to.* += @select(f32, is_there, v, zero);
             counts[row / 8] |= @as(u64, @as(u8, @bitCast(is_there))) << byte;
@@ -609,8 +641,9 @@ const Gather = struct {
     }
 };
 
-/// Finds which patches hang together: those that touch, and in the leaves across an edge or
-/// a corner those that touch one in between that does.
+/// Finds which patches are connected. A patch is connected to those that touch it in
+/// the leaves that share a side with its own. In the leaves across an edge or a corner,
+/// it is connected to those that touch a connected patch of a leaf in between.
 const Meet = struct {
     melt: *Melt,
     area: *const Area,
@@ -636,7 +669,8 @@ const Meet = struct {
         }
     }
 
-    /// If voxels of leaf n touch those of `near` in a leaf that is nearer to the middle.
+    /// If voxels of leaf n touch a patch of `near` in a leaf that is one step nearer to
+    /// the middle.
     fn isNext(self: Meet, around: *const [27]u32, near: *const [27]u8, n: usize, voxels: Voxels) bool {
         for ([3]usize{ 9, 3, 1 }, 0..) |step, axis| {
             const at = n / step % 3;
@@ -651,7 +685,8 @@ const Meet = struct {
         return false;
     }
 
-    /// The leaves around one: those that share a side with it, then an edge, then a corner.
+    /// The leaves around one: first those that share a side with it, then an edge, then
+    /// a corner.
     const ORDER: [26]u8 = order: {
         var out: [26]u8 = undefined;
         var count = 0;
@@ -664,7 +699,7 @@ const Meet = struct {
     };
 };
 
-/// Makes means of the sums, and finds how much of those around it each patch takes in a pass.
+/// Makes means of the sums, and finds the links of each patch.
 const Weigh = struct {
     melt: *Melt,
     area: *const Area,
@@ -701,7 +736,7 @@ const Weigh = struct {
     }
 };
 
-/// Gives each patch the mean of those around it.
+/// Runs a pass. Each patch gets the mean of the patches in its links, by their shares.
 const Spread = struct {
     melt: *Melt,
 
@@ -714,7 +749,7 @@ const Spread = struct {
     }
 };
 
-/// Finds how far each patch goes.
+/// Finds the pull of each patch.
 const Settle = struct {
     melt: *Melt,
 
@@ -727,7 +762,7 @@ const Model = @import("model.zig").Model;
 const Op = @import("model.zig").Op;
 const Shape = @import("solid.zig").Shape;
 
-/// A solid that a brush is held still on, or moved over.
+/// A solid to use a smooth brush on.
 const Piece = struct {
     model: Model,
 
@@ -742,7 +777,7 @@ const Piece = struct {
         try self.model.combineShape(shape, @splat(0), op, 0);
     }
 
-    /// A wall with its front at 0, and ridges on it at every `apart` voxels.
+    /// A wall with its front at 0, and a ridge on it every `apart` voxels.
     fn ridges(apart: f32) !Piece {
         var shapes: [12]Shape = undefined;
         shapes[0] = .box(.{ 0, 0, -12 }, .{ 60, 60, 12 }, 0);
@@ -761,7 +796,7 @@ const Piece = struct {
         for (0..calls) |_| try self.model.stroke(.{ .kind = .smooth, .strength = strength }, &.{.{ .from = at, .to = at, .radius = radius }});
     }
 
-    /// How far the first surface is from a point, some way along a ray.
+    /// How far the surface is from a point along a ray.
     fn along(self: *const Piece, from: [3]f32, way: [3]f32) !f32 {
         return (try self.model.trace(from, way, 1000, .now)).?.distance;
     }
@@ -791,14 +826,15 @@ test "the wider a brush is, the more it melts, without a jump" {
         try testing.expect(before > 2.5);
         try piece.rub(@splat(0), radius, 1, 12);
         const left = try piece.heightOfRidge(apart) / before;
-        // One that is narrow hardly changes them, and the widest leaves next to nothing.
+        // The narrowest brush hardly changes the ridges, and the widest leaves nearly
+        // nothing of them.
         if (i == 0) try testing.expect(left > 0.7);
         if (i == 1 or i == 2) try testing.expect(left < last + 0.01 and last - left < 0.08);
         if (i > 2) try testing.expect(left < last);
         if (i == 5) try testing.expect(@abs(left) < 0.12);
         last = left;
     }
-    // Ridges twice as far apart take a brush that is wider too.
+    // Ridges twice as far apart need a wider brush.
     var others: [2]f32 = undefined;
     for (&others, [_]f32{ 24, 50 }) |*left, radius| {
         var piece: Piece = try .ridges(2 * apart);
@@ -828,11 +864,12 @@ test "a patch goes nowhere on a wall, a ball or a cylinder, and not up beside an
     var prng: std.Random.DefaultPrng = .init(4);
     const random = prng.random();
     const Round = struct {
-        /// The axes that it bends around: none for a wall, one for a cylinder, two for a ball.
+        /// 1 for each axis that it bends along: none for a wall, one for a cylinder,
+        /// two for a ball.
         bends: [2]f32,
         falls: bool = false,
 
-        /// The sums of a square on it.
+        /// The sums of a square part of the surface.
         fn sumsOf(self: @This(), middle: [2]f32, half: f32) Sums {
             var sums: Sums = @splat(0);
             for (0..400) |n| {
@@ -843,7 +880,7 @@ test "a patch goes nowhere on a wall, a ball or a cylinder, and not up beside an
                 var place = [3]f32{ at[0], at[1], down };
                 var normal = [3]f32{ away[0] / radius, away[1] / radius, down / radius };
                 if (self.falls and at[0] > 8) {
-                    // At 45 degrees from there on.
+                    // From here on the surface falls at 45 degrees.
                     place[2] -= at[0] - 8;
                     normal = .{ @sqrt(0.5), 0, @sqrt(0.5) };
                 }
@@ -858,7 +895,8 @@ test "a patch goes nowhere on a wall, a ball or a cylinder, and not up beside an
         const around = round.sumsOf(@splat(0), 15);
         const pull = pullOf(round.sumsOf(middle, 4), around / @as(Sums, @splat(around[0])));
         try testing.expectApproxEqAbs(0, pull[1] / pull[0], 1e-3);
-        // And so do the voxels next to it, at any distance from the surface.
+        // The voxels near the patch don't move either, at any distance from the
+        // surface.
         const radius = 40;
         const value = 4 * random.float(f32) - 2;
         var normal: [3]@Vector(1, f32) = .{ .{bends[0] * middle[0] / radius}, .{bends[1] * middle[1] / radius}, undefined };
@@ -900,7 +938,7 @@ test "a ball stays round and as large under a brush that is held still" {
         const angle = @as(f32, @floatFromInt(i)) * 0.05;
         const way = [3]f32{ @sin(angle), 0, @cos(angle) };
         const off = 100 - try piece.along(.{ 100 * way[0], 0, 100 * way[2] }, .{ -way[0], 0, -way[2] }) - radius;
-        // The mean of the voxels next to each other alone takes 30 * 0.5 / 60.
+        // The mean around each voxel alone would take off 30 * 0.5 / 60 voxels.
         try testing.expect(@abs(off) < 0.2);
         if (i > 0) try testing.expect(@abs(off - last) < 0.05);
         last = off;
@@ -914,7 +952,7 @@ test "a ball much smaller than the brush stays round and gets no folds" {
     defer piece.deinit();
     try piece.rub(.{ 0.3, 0.2, radius }, 100, 1, 25);
     for (0..16) |i| {
-        // On circles around the way to the brush.
+        // On circles around the line from the middle of the ball to the brush.
         const angle = @as(f32, @floatFromInt(i)) * 0.1;
         var low: f32 = radius;
         var high: f32 = 0;
@@ -951,14 +989,14 @@ test "it makes no difference how a piece lies on the leaves" {
 }
 
 test "no step or fold shows where one leaf ends" {
-    // Something wide and round on a wall, so that the leaves around it move by different
-    // amounts, and nothing in it bends much.
+    // A wide, low dome on a wall. The leaves around it move by different amounts, and
+    // nothing in it bends much.
     var piece: Piece = try .init(&.{ .box(.{ 0, 0, -12 }, .{ 60, 60, 12 }, 0), .sphere(.{ 0, 0, -76 }, 80) });
     defer piece.deinit();
     try piece.rub(@splat(0), 40, 1, 12);
     var heights: [64]f32 = undefined;
     for (&heights, 0..) |*height, i| height.* = try piece.heightAt(@as(f32, @floatFromInt(i)) - 32, 3);
-    // How much more or less it bends from one voxel to the next.
+    // How much the bend of the surface changes from one voxel to the next.
     var worst: f32 = 0;
     for (heights[0..61], heights[1..62], heights[2..63], heights[3..]) |a, b, c, d| worst = @max(worst, @abs(d - 3 * c + 3 * b - a));
     try testing.expect(worst < 0.012);
@@ -969,7 +1007,7 @@ test "a flat top narrower than the brush keeps from rising" {
         var piece: Piece = try .init(&.{.box(.{ 0, 0, -30 }, .{ 20, 50, 30 }, 0)});
         defer piece.deinit();
         for (0..6) |_| {
-            // Held on the middle, or rubbed to and fro.
+            // The brush is held on the middle, or rubbed to and fro.
             for (0..5) |k| try piece.rub(.{ by * @as(f32, @floatFromInt(k % 2)), 0, 0 }, 50, 1, 1);
             var highest: f32 = -100;
             for (0..19) |x| highest = @max(highest, try piece.heightAt(@as(f32, @floatFromInt(x)) - 9, 0));
@@ -1004,7 +1042,7 @@ test "a long dab over a thin wall that bends moves the side that it is on" {
     try piece.combine(&.cylinder(.{ 0, -50, -radius }, .{ 0, 50, -radius }, radius - thickness), .subtract);
     const x = 18;
     const z = @sqrt(@as(f32, radius * radius - x * x)) - radius;
-    // Its middle is beyond the wall.
+    // The middle of the dab is beyond the wall.
     try testing.expect(z < -thickness);
     for (0..15) |_| try piece.model.stroke(.{ .kind = .smooth, .strength = 1 }, &.{.{ .from = .{ -x, 0, z }, .to = .{ x, 0, z }, .radius = 36 }});
     try testing.expect(try piece.heightAt(0, 0) < 1);
@@ -1015,7 +1053,7 @@ test "nothing shows on a floor where something above it ends" {
     var piece: Piece = try .init(&.{ .box(.{ 0, 0, -10 }, .{ 50, 50, 10 }, 0), .capsule(.{ 0, -50, -3 }, .{ 0, 50, -3 }, 6), .box(.{ 0, 30, 20 }, .{ 50, 30, 4 }, 0) });
     defer piece.deinit();
     try piece.rub(@splat(0), 40, 1, 8);
-    // Along the ridge, from outside to under it.
+    // Along the ridge, from outside the upper box to under it.
     var heights: [40]f32 = undefined;
     for (&heights, 0..) |*height, i| height.* = 10 - try piece.along(.{ 0, @as(f32, @floatFromInt(i)) - 19.5, 10 }, .{ 0, 0, -1 });
     try testing.expect(heights[19] < 2);
@@ -1036,7 +1074,7 @@ test "a brush that is much larger than the solid takes no longer" {
 test "a solid gives way the more the thicker it is, and not at all if it is thin" {
     for ([_]f32{ 1, 3 }) |band| for (2..16) |i| {
         const thickness: f32 = @floatFromInt(i);
-        // The surface between two voxels, and the wall along an axis.
+        // The surface is between two voxels, and the wall faces along an axis.
         const normal = [3]@Vector(1, f32){ .{0}, .{0}, .{1} };
         const foot = [3]@Vector(1, f32){ .{3}, .{3}, .{5.3} };
         const at, const depth = belowOf(1, foot, &normal);
@@ -1071,7 +1109,7 @@ test "a wall and what is close behind it stay apart" {
         const before = try piece.heightAt(0, 0) - by;
         try piece.rub(.{ 0, 0, by }, 34, 1, 20);
         try testing.expect(try piece.heightAt(0, 0) - by < 0.5 * before);
-        // The front of the wall, then down from the middle of the gap, and up.
+        // The front of the wall, then both sides of the gap from its middle.
         const middle = by - thickness - gap / 2;
         for ([_]f32{ 0, 10, 20 }) |x| {
             try testing.expect(try piece.heightAt(x, 0) > by - 0.5);
@@ -1086,7 +1124,7 @@ test "a finger thinner than the brush keeps its length" {
     defer piece.deinit();
     try piece.rub(@splat(0), 40, 1, 30);
     try testing.expect(try piece.along(.{ 100, 0, -8 }, .{ -1, 0, 0 }) < 75);
-    // It is a bit thinner, and whole.
+    // The finger gets a bit thinner, and stays whole.
     for (0..20) |i| {
         const x = @as(f32, @floatFromInt(i)) * 4 - 56;
         const top = try piece.heightAt(x, 0);
@@ -1102,7 +1140,7 @@ test "what a wide brush leaves are distances, and nothing past its end changes" 
     const count = 100;
     const before = try testing.allocator.alloc(f32, count * count);
     defer testing.allocator.free(before);
-    // On the front and in it, across the ridges.
+    // A slice across the ridges, at y = 0.
     const slice = struct {
         fn at(n: usize) [3]i32 {
             return .{ @as(i32, @intCast(n / count)) - count / 2, 0, @as(i32, @intCast(n % count)) - count / 2 };
