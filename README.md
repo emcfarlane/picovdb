@@ -134,10 +134,10 @@ holes do no harm. In your own app, use `importSTL` from `@emcfarlane/picovdb/stl
 
 For NanoVDB files, use the command `picovdb`. It reads uncompressed files with `float` values or
 colors, and STL meshes too. Each [release](https://github.com/emcfarlane/picovdb/releases/latest)
-has it for macOS, Linux, and Windows:
+has it for macOS, Linux, and Windows. On a Mac, it needs macOS 27 and Apple silicon:
 
 ```bash
-# For other systems, put x86_64-macos, aarch64-linux, x86_64-linux, or x86_64-windows.
+# For other systems, put aarch64-linux, x86_64-linux, or x86_64-windows.
 curl -LO https://github.com/emcfarlane/picovdb/releases/latest/download/picovdb-aarch64-macos.tar.gz
 tar -xzf picovdb-aarch64-macos.tar.gz
 ```
@@ -720,8 +720,8 @@ const file = saver.save({ model }); // after each stroke, for example
 
 ### Use it from Swift and C
 
-Build the library for Apple platforms with `zig build xcframework`. Add it to your app together
-with [`swift/PicoVDB.swift`](swift/PicoVDB.swift):
+Build the library for Apple platforms with `zig build xcframework`. It needs iOS 27, or macOS 27 on
+Apple silicon. Add it to your app together with [`swift/PicoVDB.swift`](swift/PicoVDB.swift):
 
 ```swift
 let model = try PicoVDB.Model(opening: Data(contentsOf: url), valueType: .u16)

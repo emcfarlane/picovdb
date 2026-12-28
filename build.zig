@@ -1,5 +1,8 @@
 const std = @import("std");
 
+/// The oldest macOS and iOS that the library and the CLI run on.
+const APPLE_VERSION: std.Target.Query.OsVersion = .{ .semver = .{ .major = 27, .minor = 0, .patch = 0 } };
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -29,10 +32,8 @@ pub fn build(b: *std.Build) void {
 
     // The CLI for each system, packed for a GitHub release.
     const release_step = b.step("release", "Build the CLI for macOS, Linux and Windows, and pack each");
-    const macos: std.Target.Query.OsVersion = .{ .semver = .{ .major = 13, .minor = 0, .patch = 0 } };
     for ([_]std.Target.Query{
-        .{ .cpu_arch = .aarch64, .os_tag = .macos, .os_version_min = macos },
-        .{ .cpu_arch = .x86_64, .os_tag = .macos, .os_version_min = macos },
+        .{ .cpu_arch = .aarch64, .os_tag = .macos, .os_version_min = APPLE_VERSION },
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl },
         .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl },
         .{ .cpu_arch = .x86_64, .os_tag = .windows },
@@ -84,9 +85,9 @@ pub fn build(b: *std.Build) void {
     const apple_slices = [_]std.Target.Query{
         // The `zig build-lib -target aarch64-ios` CLI mis-tags Mach-O as macOS;
         // an explicit os_version_min here makes LC_BUILD_VERSION correct.
-        .{ .cpu_arch = .aarch64, .os_tag = .ios, .abi = .none, .os_version_min = .{ .semver = .{ .major = 16, .minor = 0, .patch = 0 } } },
-        .{ .cpu_arch = .aarch64, .os_tag = .ios, .abi = .simulator, .os_version_min = .{ .semver = .{ .major = 16, .minor = 0, .patch = 0 } } },
-        .{ .cpu_arch = .aarch64, .os_tag = .macos, .os_version_min = .{ .semver = .{ .major = 13, .minor = 0, .patch = 0 } } },
+        .{ .cpu_arch = .aarch64, .os_tag = .ios, .abi = .none, .os_version_min = APPLE_VERSION },
+        .{ .cpu_arch = .aarch64, .os_tag = .ios, .abi = .simulator, .os_version_min = APPLE_VERSION },
+        .{ .cpu_arch = .aarch64, .os_tag = .macos, .os_version_min = APPLE_VERSION },
     };
     for (apple_slices) |query| {
         const slice_target = b.resolveTargetQuery(query);
