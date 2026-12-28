@@ -55,7 +55,7 @@ export class FillKernels {
     await this.edit([model], 'offset', (ex, out) => ex.picovdb_fill_offset(model.ptr, amount, out));
   }
 
-  /** Adds another model. The seam is sharp, as with the two below: they have no blend. */
+  /** Adds another model. This and the two below make sharp edges only. They have no `blend`. */
   async union(model: Model, other: Model, placement?: Placement): Promise<void> {
     await this.combine('union', model, other, placement);
   }

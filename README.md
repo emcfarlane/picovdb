@@ -30,9 +30,9 @@ PicoVDB stores only active voxels near a surface or inside fog. The rest takes a
   load where the camera looks, within a fixed memory budget.
 - **Solids and fog.** Voxels store the signed distance to a surface or the density of fog. Both use
   the same tree, file format, and shader library.
-- **Modelling and sculpting.** Solids support union, subtract, and intersect, with sharp or
-  round seams. Brushes add, carve, lay on clay, smooth, flatten, move, and paint, also on two sides
-  at once.
+- **Modelling and sculpting.** Solids support union, subtract, and intersect, with sharp edges or
+  round seams. Brushes add, carve, build up clay, flatten, smooth, move, and paint. Each can work on
+  two mirrored sides at once.
 - **Custom data.** Each voxel on the surface can store extra data, such as roughness.
 - **Browser and native.** The editor is a Zig library with bindings for TypeScript, Swift, and C.
 
@@ -468,15 +468,16 @@ using core = model.copy().offset(-2); // 2 voxels smaller on every side
 model.subtract(core); // leaves a shell
 model.undo(); // takes back the last call. The model is solid again
 
-// A knob with a round seam. Its radius is 8 voxels where the surfaces meet at a right angle.
 using knob = editor.create().union(sphere([0, 70, 0], 15));
-model.union(knob, { blend: 8 });
-model.reblend(knob, 4); // gives the last union another blend. It stays one step to undo
+model.union(knob, { blend: 8 }); // rounds the seam with a radius of 8 voxels
+model.reblend(knob, 4); // changes that radius to 4, in the same step to undo
 
 const file = editor.save({ model, bolt }); // one file with two grids and their coarser levels
 ```
 
-If a call throws, the model stays as it was, except for a stroke with a `clay` or `flatten` brush.
+If a call throws, the model stays as it was. The exception is a `clay` or `flatten` stroke that fails
+partway, such as when memory runs out. `undo` takes back what it left.
+
 Undo keeps up to 64 MiB of steps. Change that with `model.setUndoLimit(bytes)`.
 
 The editor and the STL import run in a WebAssembly module, which is in the package. Vite 8 and
@@ -625,29 +626,35 @@ canvas.onpointerup = () => {
 };
 ```
 
-These are the other brushes. `dabs` is a list like the one above:
+The other brushes work the same way. `dabs` is a list like the one above:
 
 ```ts
-model.stroke({ kind: 'carve', color: [0.8, 0.1, 0.1, 1] }, dabs); // cuts into the surface and paints the cut
+model.stroke({ kind: 'carve', color: [0.8, 0.1, 0.1, 1] }, dabs); // cuts into the solid and paints the cut
 model.stroke({ kind: 'paint', color: [0.8, 0.1, 0.1, 1] }, dabs);
-model.stroke({ kind: 'smooth', strength: event.pressure }, dabs); // takes off ridges and fills dents narrower than about half the radius, a little more with each call
-model.stroke({ kind: 'clay', strength: 0.5 }, dabs); // lays a layer on the surface, or digs one off with a strength below 0
-model.stroke({ kind: 'flatten', strength: 0.5 }, dabs); // takes off what is above a plane through the surface, and keeps edges sharp
-model.stroke({ kind: 'move', strength: event.pressure }, dabs); // moves the surface from `from` to `to`
+model.stroke({ kind: 'clay', strength: 0.5 }, dabs); // adds a layer to the surface
+model.stroke({ kind: 'clay', strength: -0.5 }, dabs); // digs a layer off
+model.stroke({ kind: 'flatten', strength: 0.5 }, dabs); // lowers what stands out, and keeps edges sharp
+model.stroke({ kind: 'smooth', strength: event.pressure }, dabs); // smooths a little more with each call
+model.stroke({ kind: 'move', strength: event.pressure }, dabs); // drags the surface from `from` to `to`
 ```
 
-For `clay` and `flatten`, trace the surface as it is now, without `beforeStroke`. If such a call
-throws, the model can keep a part of what the call did.
+Use `add` and `carve` for exact shapes, such as a tube or a hole. Use `clay` to sculpt: it follows the
+surface, fills hollows first, and builds up with each stroke.
 
-To mirror a stroke, set `pairs: true` in the brush and give the dabs in pairs. The first dab of each
-pair is for one side, and the second is for the other. If a side has nothing to do, give it a dab
-with a radius of 0. Where both sides reach and go the same way, the brush does about as much as one
-side alone. A clay stroke straight across the middle lays about twice as much, as each side goes
-over the whole of it.
+For `clay` and `flatten`, trace the surface as it is now, without `beforeStroke`.
 
-The `curve` of a `clay`, `flatten` or `move` brush says how its strength falls from its middle to its
-end. It has two numbers from 0 to 1, for about half the radius and 0.7 of it. `curve: [0, 0]` is the
-sharpest, and `curve: [1, 1]` is the flattest.
+To mirror a stroke, set `pairs: true` and pass the dabs two at a time, one for each side. Where both
+sides overlap, they leave no crease and no double layer:
+
+```ts
+model.stroke({ kind: 'clay', pairs: true }, [
+	{ from: lastLeft, to: left, radius: 12 },
+	{ from: lastRight, to: right, radius: 12 },
+]);
+```
+
+Set `curve` to change how the strength of a `clay`, `flatten`, or `move` brush falls from its middle to
+its edge. `[0, 0]` gives the sharpest brush, and `[1, 1]` gives the flattest.
 
 Sculpt with `u16` values, the default for new models. In the bunny, `u8` values are 0.02 voxels
 apart. That is too coarse for a gentle smooth or clay brush. To sculpt a `u8` file, open it with
@@ -676,7 +683,7 @@ textures.updateModel(model, model.takeChangedRegions());
 
 Mesh imports and edits of a whole model can take seconds. `FillKernels` does most of the work on the
 GPU for mesh imports, `offset`, and edits with another model. The results differ only by rounding.
-`FillKernels` makes no round seams.
+It makes sharp edges only.
 
 ```ts
 import { FillKernels } from '@emcfarlane/picovdb/kernels';

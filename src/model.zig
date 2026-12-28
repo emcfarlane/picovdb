@@ -92,43 +92,73 @@ pub const Dab = extern struct {
     }
 };
 
+/// What a stroke does to the surface.
 pub const Brush = struct {
     kind: Kind,
-    /// The paint of a paint brush, and of new surface that the others make.
+    /// The paint of a `paint` brush, and of the new surface that `add` and
+    /// `carve` make. The other brushes keep the paint that is there, and `move`
+    /// takes it along.
     color: picovdb.Color = @splat(0),
-    /// How much a smooth brush does in one call, from 0 to 1. For a move brush it
-    /// is how far the surface in its middle moves: at 1 it keeps up with the brush.
-    /// For a clay brush it is how much a stroke lays on, up to 1, or digs off, down
-    /// to -1. At 1 that is 0.3 of the radius, in the middle of a stroke over a
-    /// level surface. For a flatten brush it is how fast the surface gets flat,
-    /// from 0 to 1. These four keep the paint, and have no use for a color.
-    strength: f32 = 1,
-    /// If the dabs come in pairs, one dab for each side of a brush that is in two
-    /// places at the same time, such as in a mirrored stroke. If a side has nothing
-    /// to do, give it a dab with a radius of 0. The other dab of the pair needs a
-    /// radius.
+    /// How strong the brush is. What it means depends on `kind`:
+    /// - `smooth`: how much one call smooths, from 0 to 1.
+    /// - `move`: how far the surface follows the brush, from 0 to 1.
+    /// - `clay`: how thick the layer is, from -1 to 1. At 1, one stroke over a
+    ///   flat surface adds 0.3 of the radius in its middle. Below 0, the brush
+    ///   digs.
+    /// - `flatten`: how fast the surface gets flat, from 0 to 1.
     ///
-    /// Where both sides reach and go the same way, a brush does about as much as on
-    /// one side. Where the sides of a clay or flatten brush cross, each does its own
-    /// part, as two strokes would. So a clay stroke straight across the middle lays
-    /// about twice as much. Add, carve, paint and smooth brushes take all dabs
-    /// of a call as one shape, with or without pairs.
+    /// The other brushes ignore it.
+    strength: f32 = 1,
+    /// Whether the dabs come in pairs, as for a mirrored stroke. The first dab
+    /// of each pair is for one side, and the second is for the other. If one
+    /// side has nothing to do, give its dab a radius of 0.
+    ///
+    /// Where both sides overlap and go the same way, they do about as much as
+    /// one side alone, and leave no crease. Where the sides of a `clay` or
+    /// `flatten` brush cross, each does its own part, so a `clay` stroke
+    /// straight across the middle lays about twice as much. The `add`, `carve`,
+    /// `paint`, and `smooth` brushes do the same with pairs as without.
+    ///
+    /// If the solid and the dabs are mirror images across the plane x = 0, so
+    /// is the result. A `smooth` brush with a radius over 12 voxels is the
+    /// exception: next to small detail, its sides can differ by about a voxel
+    /// after one call, and by more after many.
     pairs: bool = false,
-    /// How the strength of a move, clay or flatten brush falls from 1 in its middle to
-    /// 0 at its end. The first number raises it around half the radius, and the second
-    /// around 0.7 of the radius. Both are from 0 to 1. With 0 and 0 the brush is the
-    /// sharpest, and with 1 and 1 the flattest. Null stands for 1 and 2/3 with a clay
-    /// or flatten brush, and for 1/2 and 1/6 with a move brush. The others don't read it.
+    /// How the strength falls from the middle of a `move`, `clay`, or `flatten`
+    /// brush to its edge. The two numbers are the inner control points of a
+    /// Bézier curve, each from 0 to 1. The first acts most at about half the
+    /// radius, and the second at about 0.7 of it. Zeros give the sharpest
+    /// brush, and ones give the flattest.
+    ///
+    /// If it is null, `clay` and `flatten` use 1 and 2/3, and `move` uses 1/2
+    /// and 1/6. The other brushes ignore it.
     curve: ?[2]f32 = null,
 
-    /// A smooth brush takes off ridges and fills dents that are narrower than
-    /// about half its radius. With a radius of 12 voxels or less, it does so only with those
-    /// that are a few voxels wide. A move brush takes the surface along from one
-    /// end of a dab to the other, one dab after the other. A clay brush lays a
-    /// layer on the surface, or digs one off. A flatten brush takes off what is
-    /// above a plane through the surface. What these two do depends on how far they
-    /// go, so the number of dabs makes little difference.
-    pub const Kind = enum { add, carve, paint, smooth, move, clay, flatten };
+    pub const Kind = enum {
+        /// Fills the dabs with solid, also in empty space. Use it to start a
+        /// solid or to draw a tube.
+        add,
+        /// Empties the dabs. Use it to cut a hole. As with `add`, the dabs give
+        /// the exact shape.
+        carve,
+        /// Paints the surface inside the dabs.
+        paint,
+        /// Wears down ridges and dents that are narrower than about half its
+        /// radius, a little more with each call. With a radius of 12 voxels or
+        /// less, it only evens out detail that is a few voxels wide.
+        smooth,
+        /// Drags the surface from one end of a dab to the other.
+        move,
+        /// Adds a layer to the surface, or digs one off if `strength` is
+        /// negative. It fills hollows before it raises what is already high,
+        /// and layers build up with each stroke. Use it to sculpt.
+        clay,
+        /// Lowers what is above a plane through the surface under the brush,
+        /// and never fills a hollow. The plane bends along the stroke as the
+        /// surface does, so a stroke on a ball leaves a strip that is flat
+        /// across its width. Clear edges stay sharp.
+        flatten,
+    };
 
     fn keepsPaint(self: *const Brush) bool {
         return switch (self.kind) {
@@ -335,11 +365,26 @@ pub const Model = struct {
         try picovdb.copyGrid(gpa, file, &self.file, 0, name, null);
     }
 
-    /// Applies a brush along some dabs. Move, clay and flatten brushes take the
-    /// dabs one after the other. For the other brushes all dabs are one shape
-    /// together. All strokes until endStroke are one step to undo. After an error
-    /// the model is as it was before the call. Only what a clay or flatten brush
-    /// did before the error can stay, as a part of the stroke.
+    /// Applies a brush along some dabs. Call it each time the pointer moves,
+    /// and call `endStroke` when it lifts. All calls until then are one step to
+    /// undo.
+    ///
+    /// The `add`, `carve`, `paint`, and `smooth` brushes treat the dabs of a
+    /// call as one shape. The `move`, `clay`, and `flatten` brushes take them
+    /// in order and go on from the last call, so pass the path since then. The
+    /// number of dabs that a path is cut into makes little difference. A dab of
+    /// a `clay` or `flatten` brush can be at most 256 times as long as its
+    /// radius, and so can the whole path of a call with a `move` brush.
+    ///
+    /// Place the dabs of a `clay` or `flatten` brush on the surface as it is
+    /// now. Place those of an `add` or `carve` brush on the surface from before
+    /// the stroke (`.before_stroke`). Otherwise `add` climbs up what it adds,
+    /// and `carve` digs deeper with each call.
+    ///
+    /// After an error the model is as it was before the call, with one
+    /// exception. A `clay` or `flatten` call that fails partway, such as when
+    /// memory runs out, can leave a part of its changes. They belong to the
+    /// stroke, so `undo` takes them back.
     pub fn stroke(self: *Model, with: Brush, given: []const Dab) (Error || error{ BadDab, BadBrush })!void {
         var brush = with;
         if (brush.color[3] == 0 or brush.keepsPaint()) brush.color = @splat(0); // bare
@@ -403,16 +448,22 @@ pub const Model = struct {
         try self.commit(brush.kind != .paint);
     }
 
-    /// Joins the model with another one, cuts it off, or keeps only what is in
-    /// both. New surface has the paint and the channels of the one that made it.
-    /// Channels that only the other model has are left out. It is a step to undo
-    /// of its own. After an error the model is as it was before the call.
+    /// Joins the model with another one, cuts the other one off, or keeps only
+    /// what is in both. New surface has the paint and the channels of the solid
+    /// that made it. A channel that only the other model has is left out. The
+    /// call ends the stroke, and is one step to undo. After an error the model
+    /// is as it was before the call.
     ///
-    /// The blend makes the seam round. It can be from 0, which leaves the edge
-    /// sharp, to 64 voxels. Where the surfaces meet at a right angle, it is the
-    /// radius of the seam. Where they are further apart than the blend, there is no
-    /// seam. On the seam a voxel has the paint and the channels of the nearer
-    /// surface, or those of the model where both are equally near.
+    /// `blend` is the radius of the round seam between the two solids, in
+    /// voxels. It can be up to 64, and 0 leaves a sharp edge. The seam has
+    /// exactly this radius where the surfaces meet at a right angle. It reaches
+    /// at most this far from each surface, so surfaces that are further apart
+    /// get no seam. A voxel on the seam takes the paint and the channels of the
+    /// nearer surface, or those of the model if both are equally near.
+    ///
+    /// Thin walls change too. A cut removes a wall that it would leave thinner
+    /// than about 0.6 of the blend, even if the other solid only comes near it.
+    /// A union thickens the back of a wall that is thinner than the blend.
     pub fn combine(self: *Model, other: *const Model, placement: *const Placement, op: Op, blend: f32) CombineError!void {
         self.endStroke();
         var placed: solids.Placed = undefined;
@@ -421,23 +472,30 @@ pub const Model = struct {
         try self.combineWith(.{ .grid = &placed }, @splat(0), op, blend, .{ .placement = placement.*, .op = op, .blend = blend, .other = other.extent() });
     }
 
-    /// The same with a shape. The surface that it makes gets one color.
+    /// Does the same as `combine` with a shape. The surface that it makes gets
+    /// one color. `reblend` can't change the blend of such a step.
     pub fn combineShape(self: *Model, shape: *const Shape, with: picovdb.Color, op: Op, blend: f32) CombineError!void {
         self.endStroke();
         try self.combineWith(.{ .shape = shape }, if (with[3] == 0) @splat(0) else with, op, blend, null);
     }
 
+    /// `BadBlend` is for a blend that isn't from 0 to 64.
     pub const CombineError = solids.Error || error{BadBlend};
 
-    /// Gives the last step another blend. That step has to be a `combine`, or this
-    /// returns error.NotCombined. `other` has to be the model of that step, as it
-    /// was then. A model with another `Extent` gets that error too. The result is the
-    /// same as if `combine` had been given this blend, and it stays one step to undo.
-    /// Only the leaves that the seam can change are made again. When the blend changes,
-    /// steps that were undone can't be redone.
+    /// Changes the blend of the last step, for example while the user drags a
+    /// slider. The result is the same as if that `combine` had used this blend,
+    /// and it stays one step to undo. Only the seam is computed again, so this
+    /// is faster than an undo and a new join if the solids are large.
     ///
-    /// Returns false if the step would change nothing with this blend. Then, and
-    /// after an error, the model is as it was before the call.
+    /// The last step must be a `combine`, and undo must still have it. Pass the
+    /// same model as `other`, unchanged since then. This returns
+    /// `error.NotCombined` if there is no such step, or if `other` has another
+    /// `Extent`, but it can't see smaller changes. After an error the model is
+    /// as it was before the call.
+    ///
+    /// Returns true if the step now has this blend. Returns false if the step
+    /// would change nothing with it, and keeps the old blend. After a change,
+    /// steps that were undone can't be redone.
     pub fn reblend(self: *Model, other: *const Model, blend: f32) (CombineError || error{NotCombined})!bool {
         self.endStroke();
         if (!isBlend(blend)) return error.BadBlend;
@@ -470,8 +528,9 @@ pub const Model = struct {
         return true;
     }
 
-    /// A copy of the model as it was before the last step, with nothing to undo.
-    /// That step has to be a `combine`, or this returns error.NotCombined.
+    /// Returns a copy of the model from before its last step, with nothing to
+    /// undo. That step must be a `combine`, and undo must still have it.
+    /// Otherwise this returns `error.NotCombined`. The call ends the stroke.
     pub fn copyBeforeCombine(self: *Model) (Error || error{NotCombined})!Model {
         self.endStroke();
         _ = try self.lastCombined();

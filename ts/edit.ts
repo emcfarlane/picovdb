@@ -35,80 +35,72 @@ export type Color = [number, number, number, number];
 
 const BRUSHES = ['add', 'carve', 'paint', 'smooth', 'move', 'clay', 'flatten'] as const;
 
+/** What a stroke does to the surface. */
 export interface Brush {
   /**
-   * A smooth brush takes off ridges and fills dents that are narrower than
-   * about half its radius. With a radius of 12 voxels or less, it does this
-   * only to those that are a few voxels wide. With a radius over 256 voxels,
-   * that width no longer grows.
-   *
-   * A clay brush lays a layer on the surface, or digs one off. It lays most
-   * where the surface is low, and nothing where the surface is high above what
-   * is around it. When it digs, most comes off where the surface is high.
-   * Strokes over each other build up.
-   *
-   * A flatten brush takes off what is above a plane through the surface under
-   * the brush. It fills nothing. Along a stroke the plane bends as the surface
-   * does, so a stroke on a ball leaves a strip that is flat across its width.
-   * The edge where two flat places meet stays sharp. Strokes over a flat place
-   * take nothing off.
-   *
-   * Clay and flatten brushes take the dabs one after the other. What they do
-   * depends on how far the brush goes, so the number of dabs makes little
-   * difference. Each dab can be at most 256 times its radius long. A dab with
-   * the same `from` and `to` is a tap. It does nothing if the dab before it in
-   * the stroke ended there, so a pen that is held still changes nothing. If a
-   * call with such a brush throws, the model can keep a part of what the call
-   * did, as a part of the stroke.
-   *
-   * For clay and flatten brushes, give points on the surface as it is now. For
-   * add and carve brushes, give points on the surface from before the stroke
-   * (`beforeStroke` of `trace`). Otherwise an add brush climbs up what it adds,
-   * and a carve brush digs deeper with each call.
+   * What the brush does:
+   * - `add` fills the dabs with solid, also in empty space. Use it to start a
+   *   solid or to draw a tube.
+   * - `carve` empties the dabs. Use it to cut a hole. For both, the dabs give
+   *   the exact shape.
+   * - `paint` paints the surface inside the dabs.
+   * - `smooth` wears down ridges and dents that are narrower than about half
+   *   its radius, a little more with each call. With a radius of 12 voxels or
+   *   less, it only evens out detail that is a few voxels wide.
+   * - `move` drags the surface from one end of a dab to the other.
+   * - `clay` adds a layer to the surface, or digs one off if `strength` is
+   *   negative. It fills hollows before it raises what is already high, and
+   *   layers build up with each stroke. Use it to sculpt.
+   * - `flatten` lowers what is above a plane through the surface under the
+   *   brush, and never fills a hollow. The plane bends along the stroke as the
+   *   surface does, so a stroke on a ball leaves a strip that is flat across
+   *   its width. Clear edges stay sharp.
    */
   kind: (typeof BRUSHES)[number];
   /**
-   * sRGB from 0 to 1, and how much the paint covers: what a paint brush paints,
-   * and the paint of new surface that add and carve make. They leave it bare by
-   * default. The others keep the paint that is there, and a move brush takes
-   * it along.
+   * The paint of a `paint` brush, and of the new surface that `add` and `carve`
+   * make. Without it, that surface is bare. The other brushes keep the paint
+   * that is there, and `move` takes it along.
    */
   color?: Color;
   /**
-   * How much a smooth brush does in one call, or how much of the way the
-   * surface goes with a move brush, from 0 to 1. For a clay brush it is how
-   * much a stroke lays on, up to 1, or digs off, down to -1. At 1, a stroke
-   * over a level surface is 0.3 of the radius high in its middle. For a flatten
-   * brush it is how fast the surface gets flat, from 0 to 1. The others don't
-   * read it. The default is 1.
+   * How strong the brush is, 1 by default. What it means depends on `kind`:
+   * - `smooth`: how much one call smooths, from 0 to 1.
+   * - `move`: how far the surface follows the brush, from 0 to 1.
+   * - `clay`: how thick the layer is, from -1 to 1. At 1, one stroke over a
+   *   flat surface adds 0.3 of the radius in its middle. Below 0, the brush
+   *   digs.
+   * - `flatten`: how fast the surface gets flat, from 0 to 1.
+   *
+   * The other brushes ignore it.
    */
   strength?: number;
   /**
-   * If the dabs come in pairs, for a brush that is on two sides at the same
-   * time, such as in a mirrored stroke. The first dab of each pair is for one
-   * side, and the second is for the other. If a side has nothing to do, give it
-   * a dab with a radius of 0. The other dab of the pair needs a radius. The
-   * default is false.
+   * Whether the dabs come in pairs, as for a mirrored stroke. The default is
+   * false. The first dab of each pair is for one side, and the second is for
+   * the other. If one side has nothing to do, give its dab a radius of 0.
    *
-   * Where both sides reach and go the same way, the brush does about as much as
-   * one side alone. Where the sides of a clay or flatten brush cross, each does
-   * its own part, as two strokes would. So a clay stroke straight across the
-   * middle lays about twice as much. A move, clay or flatten brush leaves no
-   * crease where the two sides meet.
+   * Where both sides overlap and go the same way, they do about as much as one
+   * side alone, and leave no crease. Where the sides of a `clay` or `flatten`
+   * brush cross, each does its own part, so a `clay` stroke straight across the
+   * middle lays about twice as much. The `add`, `carve`, `paint`, and `smooth`
+   * brushes do the same with pairs as without.
    *
-   * If the solid and the dabs are the same on both sides of the plane x = 0,
-   * the solid stays the same on both sides. The exception is a smooth brush
-   * with a radius over 12 voxels. Next to small detail its two sides can differ
-   * by up to a voxel after one stroke, and by more after several.
+   * If the solid and the dabs are mirror images across the plane x = 0, so is
+   * the result. A `smooth` brush with a radius over 12 voxels is the exception:
+   * next to small detail, its sides can differ by about a voxel after one call,
+   * and by more after many.
    */
   pairs?: boolean;
   /**
-   * How the strength of a move, clay or flatten brush falls from 1 in its
-   * middle to 0 at its end. The first number raises it around half the radius,
-   * and the second around 0.7 of the radius. Both are from 0 to 1. With 0 and 0
-   * the brush is the sharpest, and with 1 and 1 the flattest. By default, a
-   * clay or flatten brush has the curve 1 and 2/3, and a move brush has 1/2 and
-   * 1/6. The others don't read it.
+   * How the strength falls from the middle of a `move`, `clay`, or `flatten`
+   * brush to its edge. The two numbers are the inner control points of a Bézier
+   * curve, each from 0 to 1. The first acts most at about half the radius, and
+   * the second at about 0.7 of it. Zeros give the sharpest brush, and ones give
+   * the flattest.
+   *
+   * The default is `[1, 2 / 3]` for `clay` and `flatten`, and `[1 / 2, 1 / 6]`
+   * for `move`. The other brushes ignore it.
    */
   curve?: [number, number];
 }
@@ -137,19 +129,19 @@ export interface Placement {
   move?: Vec3;
 }
 
-/** The seam between two solids that are joined. */
+/** How a model is joined with another solid. */
 export interface Blend {
   /**
-   * The blend makes the seam round. It is a length from 0 to 64 voxels, and 0
-   * leaves the edge sharp. Where the surfaces meet at a right angle, the blend
-   * is the radius of the seam. The seam never reaches further than the blend
-   * from either surface, so surfaces that are further apart get no seam. The
-   * default is 0.
+   * The radius of the round seam between the two solids, in voxels. The default
+   * is 0. It can be up to 64. With 0, the edge stays sharp. The seam has
+   * exactly this radius where the surfaces meet at a right angle. It reaches at
+   * most this far from each surface, so surfaces that are further apart get no
+   * seam. A voxel on the seam takes the paint and the channels of the nearer
+   * surface, or those of the model if both are equally near.
    *
-   * A cut with a blend takes off more than the solid. It also takes off what is
-   * left of a wall if that is thinner than about 0.6 of the blend, even if the
-   * solid only comes near the wall. A union makes a wall that is thinner than
-   * the blend thicker on its back.
+   * Thin walls change too. A cut removes a wall that it would leave thinner
+   * than about 0.6 of the blend, even if the other solid only comes near it. A
+   * union thickens the back of a wall that is thinner than the blend.
    */
   blend?: number;
 }
@@ -341,8 +333,8 @@ export class Saver {
 }
 
 /**
- * One grid of distances. A call that throws leaves it as it was, except for a
- * stroke of a clay or flatten brush (see `kind` of `Brush`).
+ * One grid of distances that you can edit. A call that throws leaves it as it
+ * was, except for a `clay` or `flatten` stroke (see `stroke`).
  */
 export class Model {
   /** @internal */
@@ -376,20 +368,35 @@ export class Model {
   }
 
   /**
-   * A copy of this model as it was before its last step, with nothing to undo.
-   * That step has to be a `union`, `subtract` or `intersect` with another model
-   * that can be undone, or this throws. The call ends the stroke.
+   * Returns a copy of this model from before its last step, with nothing to
+   * undo. That step must be a `union`, `subtract`, or `intersect` with another
+   * model, and undo must still have it, or this throws. The call ends the
+   * stroke.
    */
   copyBeforeCombine(): Model {
     return new Model(this.ex, (out) => check(this.ex, 'copy', this.ex.picovdb_model_copy_before_combine(this.ptr, out)));
   }
 
   /**
-   * Applies a brush along some dabs, which act as one shape together. A move
-   * brush takes them one after the other: give it the way since the last call,
-   * which can be at most 256 times the radius. All calls until endStroke are
-   * one step to undo. End a stroke when the hand lifts, as a move brush
-   * remembers its way until then.
+   * Applies a brush along some dabs. Call it each time the pointer moves, and
+   * call `endStroke` when it lifts. All calls until then are one step to undo.
+   *
+   * The `add`, `carve`, `paint`, and `smooth` brushes treat the dabs of a call
+   * as one shape. The `move`, `clay`, and `flatten` brushes take them in order
+   * and go on from the last call, so pass the path since then. The number of
+   * dabs that a path is cut into makes little difference. A dab of a `clay` or
+   * `flatten` brush can be at most 256 times as long as its radius, and so can
+   * the whole path of a call with a `move` brush.
+   *
+   * Place the dabs of a `clay` or `flatten` brush on the surface as it is now.
+   * Place those of an `add` or `carve` brush on the surface from before the
+   * stroke (`beforeStroke` of `trace`). Otherwise `add` climbs up what it adds,
+   * and `carve` digs deeper with each call.
+   *
+   * If a call throws, the model stays as it was, with one exception. A `clay`
+   * or `flatten` call that fails partway, such as when memory runs out, can
+   * leave a part of its changes. They belong to the stroke, so `undo` takes
+   * them back.
    */
   stroke(brush: Brush, dabs: Dab[]): void {
     using memory = new Staged(this.ex);
@@ -420,9 +427,7 @@ export class Model {
    * without one. A channel that only the other model has is left out: add it with
    * `channel` first.
    *
-   * A blend makes the seam round. On the seam, a voxel has the paint and the
-   * channels of the nearer surface. Where both are equally near, it has those
-   * of this model.
+   * With a `blend`, the seam between the two is round.
    */
   union(other: Model, options?: Placement & Blend): this;
   union(shape: Shape, options?: { color?: Color } & Blend): this;
@@ -445,20 +450,20 @@ export class Model {
   }
 
   /**
-   * Gives the last step another blend. That step has to be a `union`,
-   * `subtract` or `intersect` with another model that can be undone, and `other`
-   * has to be the model of that step, as it was then. Without such a step, or
-   * with a model of another size, this throws. A call that changed nothing made
-   * no step, and one larger than the undo limit can't be undone.
+   * Changes the blend of the last step, for example while the user drags a
+   * slider. The result is the same as if that `union`, `subtract`, or
+   * `intersect` had used this blend, and it stays one step to undo. Only the
+   * seam is computed again, so this is faster than an undo and a new join if
+   * the solids are large.
    *
-   * The result is the same as if that call had been given this blend, and it
-   * stays one step to undo. Only the leaves near the seam are made again. That
-   * is quicker than to undo the step and join again if the solids are large and
-   * the seam is small. When the blend changes, steps that were undone can't be
-   * redone.
+   * The last step must be a `union`, `subtract`, or `intersect` with another
+   * model, and undo must still have it. Pass the same model as `other`,
+   * unchanged since then. This throws if there is no such step, or if `other`
+   * has another size, but it can't see smaller changes.
    *
-   * Returns false if the step would change nothing with this blend. Then the
-   * step keeps the blend it had.
+   * Returns true if the step now has this blend. Returns false if the step
+   * would change nothing with it, and keeps the old blend. After a change,
+   * steps that were undone can't be redone.
    */
   reblend(other: Model, blend: number): boolean {
     if (other.ex !== this.ex) throw new Error('a model of another editor');
