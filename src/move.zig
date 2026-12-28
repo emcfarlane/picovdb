@@ -41,7 +41,8 @@ pub const Path = struct {
     /// Following a path takes longer the more legs it has. From here on it is
     /// better to start another one.
     const MANY = 32;
-    /// The most legs of a path. No hand moves a brush by 256 of its radii in a call.
+    /// The most legs of a path on a side. No hand moves a brush by 256 of its radii in
+    /// a call.
     const MOST = 1024;
     /// How far off a voxel may be because dabs were joined to a leg.
     const TOLERANCE = 0.02;
@@ -80,7 +81,7 @@ pub const Path = struct {
     /// dabs that the new legs stand for. If these dabs join the last legs, the
     /// joined dabs take the place of the last ones in `swept`. A point that a leg
     /// moves comes from inside its dab: at the end of the brush it moves by next to
-    /// nothing. Returns false if the path would have more than MOST legs.
+    /// nothing. Returns false if the path would have more than MOST legs on a side.
     pub fn add(self: *Path, gpa: Allocator, dabs: []const Dab, strength: f32, swept: *std.ArrayList(Dab)) Allocator.Error!bool {
         if (furthest(dabs) == 0) return true;
         if (self.legs.items.len == 0) self.sides = dabs.len;
@@ -100,7 +101,7 @@ pub const Path = struct {
         // Both sides get the same number of legs, however long their dabs are.
         var count: f32 = 1;
         for (whole[0..dabs.len]) |*dab| count = @max(count, @ceil(lengthOf(dab) / (dab.radius / 4)));
-        if (!(count * @as(f32, @floatFromInt(dabs.len)) <= @as(f32, @floatFromInt(MOST - @min(self.legs.items.len, MOST))))) return false;
+        if (!(count <= @as(f32, @floatFromInt(MOST - @min(self.legs.items.len / dabs.len, MOST))))) return false;
         try self.legs.ensureUnusedCapacity(gpa, @as(usize, @intFromFloat(count)) * dabs.len);
         for (0..@intFromFloat(count)) |i| {
             const end = @as(f32, @floatFromInt(i + 1)) / count;

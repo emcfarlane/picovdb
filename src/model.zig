@@ -5607,7 +5607,16 @@ test "bad dabs, brushes and grids are refused" {
     }
     var far = good;
     far.to[0] += 257 * far.radius;
-    for ([_]Brush.Kind{ .move, .clay, .flatten }) |kind| try testing.expectError(error.BadDab, model.stroke(.{ .kind = kind }, &.{ good, far }));
+    for ([_]Brush.Kind{ .move, .clay, .flatten }) |kind| {
+        try testing.expectError(error.BadDab, model.stroke(.{ .kind = kind }, &.{ good, far }));
+        try testing.expectError(error.BadDab, model.stroke(.{ .kind = kind, .pairs = true }, &.{ good, far }));
+    }
+    // On two sides a brush can go as far as on one.
+    far.to[0] -= 2 * far.radius;
+    for ([_]Brush.Kind{ .move, .clay, .flatten }) |kind| {
+        try model.stroke(.{ .kind = kind }, &.{far});
+        try model.stroke(.{ .kind = kind, .pairs = true }, &.{ far, far });
+    }
     try testing.expectEqual(0, model.steps.items.len);
     try model.stroke(.{ .kind = .add }, &.{});
     try testing.expect(!try model.undo());

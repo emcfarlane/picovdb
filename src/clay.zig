@@ -164,13 +164,11 @@ pub const Parts = struct {
         /// at one place. So the number of dabs makes little difference.
         fn join(self: *Leg, dabs: []const Dab) bool {
             var ways = self.ways;
-            for (self.dabs[0..dabs.len], self.goes_on[0..dabs.len], dabs, ways[0..dabs.len]) |*own, goes_on, *dab, *way| {
+            for (self.dabs[0..dabs.len], dabs, ways[0..dabs.len]) |*own, *dab, *way| {
                 if (own.radius != dab.radius) return false;
                 if (dab.radius == 0) continue;
                 way.* += move.lengthOf(dab);
                 if (way.* > dab.radius * SPACING or !std.meta.eql(own.to, dab.from)) return false;
-                // A tap where the stroke hasn't been.
-                if (way.* == 0 and !goes_on) return false;
             }
             self.ways = ways;
             for (self.dabs[0..dabs.len], dabs) |*own, *dab| own.to = dab.to;
