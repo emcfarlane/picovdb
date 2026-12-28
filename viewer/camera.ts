@@ -7,14 +7,21 @@ const START = { turn: Math.PI / 6, tilt: 0.25 };
 /** How far it can tilt. */
 const MAX_TILT = Math.PI / 2;
 
-const dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+/** Where the pointers are, in pixels of the page: their middle, from that of the picture and with y down, how far apart they are, and which way the second one is from the first, in radians. */
+export interface Span { x: number; y: number; size: number; angle: number }
+const MIDDLE: Span = { x: 0, y: 0, size: 0, angle: 0 };
+/** The size of the picture on the page. */
+export type Page = Pick<HTMLCanvasElement, 'clientWidth' | 'clientHeight'>;
+
+export const dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
 /** The tangents of half the angle of view, along the width and the height. */
-const tangents = (aspect: number) => [HALF_VIEW * Math.max(aspect, 1), HALF_VIEW * Math.max(1 / aspect, 1)];
+export const tangents = (aspect: number) => [HALF_VIEW * Math.max(aspect, 1), HALF_VIEW * Math.max(1 / aspect, 1)];
 
 export class Camera {
-  protected turn = START.turn;
-  protected tilt = START.tilt;
+  protected readonly start: { turn: number; tilt: number } = START;
+  protected turn = 0;
+  protected tilt = 0;
   /** How far it is from what it looks at. */
   protected distance = 1;
   protected target = [0, 0, 0];
@@ -42,11 +49,6 @@ export class Camera {
     return this.target.map((v, a) => v - forward[a] * this.distance);
   }
 
-  /** How far away the things are that follow the pointers of a pan. */
-  protected get reach(): number {
-    return this.distance;
-  }
-
   /** Looks at all of a box, in a picture with this width for a height of 1. */
   fit(min: number[], max: number[], aspect: number): void {
     Object.assign(this, { min, max, aspect });
@@ -64,7 +66,7 @@ export class Camera {
 
   /** Goes back to the start. */
   reset(): void {
-    Object.assign(this, START);
+    Object.assign(this, this.start);
     this.target = this.min.map((v, a) => (v + this.max[a]) / 2);
     const { right, up, forward } = this.axes;
     const [across, along] = tangents(this.aspect);
@@ -89,28 +91,33 @@ export class Camera {
     return { eye, spread: (2 * along) / height, right: right.map((v) => v * across), up: up.map((v) => v * along), forward, radius: this.radius, planes };
   }
 
-  // What the pointer, the wheel and the keys do. x and y are pixels of the page.
+  // What the pointers, the wheel and the keys do.
+
+  /** Takes hold of what is under the pointers. They are down from now on, or one more or one less is. */
+  grab(_at: Span, _page: Page): void {}
 
   /** Turns around the model, for a drag with one pointer. */
-  drag(x: number, y: number): void {
-    this.turn -= x * 0.007;
-    this.tilt = Math.min(Math.max(this.tilt + y * 0.007, -MAX_TILT), MAX_TILT);
+  drag(from: Span, to: Span, _page: Page): void {
+    this.turn -= (to.x - from.x) * 0.007;
+    this.tilt = Math.min(Math.max(this.tilt + (to.y - from.y) * 0.007, -MAX_TILT), MAX_TILT);
   }
 
-  /** Moves along the picture, for a drag with two. The picture has this size on the page. */
-  pan(x: number, y: number, width: number, height: number): void {
-    const { right, up } = this.view(width, height);
-    this.target = this.target.map((v, a) => v + 2 * this.reach * ((up[a] * y) / height - (right[a] * x) / width));
+  /** Moves along the picture, for a drag with Shift or the right button. */
+  pan(from: Span, to: Span, page: Page): void {
+    const { right, up } = this.view(page.clientWidth, page.clientHeight);
+    const [x, y] = [(to.x - from.x) / page.clientWidth, (to.y - from.y) / page.clientHeight];
+    this.target = this.target.map((v, a) => v + 2 * this.distance * (up[a] * y - right[a] * x));
   }
 
-  /** Gets closer if `by` is less than 1, for a pinch. */
-  zoom(by: number): void {
+  /** For two fingers. */
+  pinch(from: Span, to: Span, page: Page): void {
+    this.pan(from, to, page);
+    if (from.size > 0 && to.size > 0) this.zoom(from.size / to.size, to, page);
+  }
+
+  /** Gets closer if `by` is less than 1. */
+  zoom(by: number, _at: Span, _page: Page): void {
     this.distance = Math.min(Math.max(this.distance * by, this.radius / 100), this.radius * 100);
-  }
-
-  /** For the wheel. Down is more than 0. */
-  scroll(pixels: number): void {
-    this.zoom(Math.exp(pixels * 0.002));
   }
 
   /** Starts to move while a key is held, if it is one of those that do. */
@@ -130,37 +137,39 @@ export class Camera {
 /** Lets the pointer, the wheel and the keys of a canvas move the camera that it has at the time. */
 export function steer(canvas: HTMLCanvasElement, current: () => Camera, onchange: () => void): void {
   const pointers = new Map<number, { x: number; y: number }>();
-  /** The middle of the pointers, and how far apart they are. */
-  const spanOf = () => {
+  const placeOf = (event: MouseEvent) => ({ x: event.offsetX - canvas.clientWidth / 2, y: event.offsetY - canvas.clientHeight / 2 });
+  const spanOf = (): Span => {
     const [a, b = a] = pointers.values();
-    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, size: Math.hypot(a.x - b.x, a.y - b.y) };
-  };
-  const move = (x: number, y: number, isPan: boolean) => {
-    if (isPan) current().pan(x, y, canvas.clientWidth, canvas.clientHeight);
-    else current().drag(x, y);
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, size: Math.hypot(b.x - a.x, b.y - a.y), angle: Math.atan2(b.y - a.y, b.x - a.x) };
   };
   canvas.addEventListener('pointerdown', (event) => {
     canvas.setPointerCapture(event.pointerId);
-    if (pointers.size < 2) pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pointers.size > 1) return;
+    pointers.set(event.pointerId, placeOf(event));
+    current().grab(spanOf(), canvas);
   });
   canvas.addEventListener('pointermove', (event) => {
     if (!pointers.has(event.pointerId)) return;
     const from = spanOf();
-    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    pointers.set(event.pointerId, placeOf(event));
     const to = spanOf();
-    move(to.x - from.x, to.y - from.y, pointers.size > 1 || event.shiftKey || event.buttons > 1);
-    if (from.size > 0 && to.size > 0) current().zoom(from.size / to.size);
+    if (pointers.size > 1) current().pinch(from, to, canvas);
+    else if (event.shiftKey || event.buttons > 1) current().pan(from, to, canvas);
+    else current().drag(from, to, canvas);
     onchange();
   });
-  for (const type of ['pointerup', 'pointercancel']) canvas.addEventListener(type, (event) => pointers.delete((event as PointerEvent).pointerId));
-  canvas.addEventListener('contextmenu', (event) => event.preventDefault()); // the right button pans
+  for (const type of ['pointerup', 'pointercancel'] as const) {
+    canvas.addEventListener(type, (event) => {
+      if (pointers.delete(event.pointerId) && pointers.size > 0) current().grab(spanOf(), canvas);
+    });
+  }
+  canvas.addEventListener('contextmenu', (event) => event.preventDefault()); // or the right button can't drag
 
   canvas.addEventListener('wheel', (event) => {
     event.preventDefault();
     const pixels = Math.min(Math.max(event.deltaY * (event.deltaMode === 0 ? 1 : 16), -100), 100);
     // A pinch on a trackpad comes as a wheel with ctrlKey and small steps.
-    if (event.ctrlKey) current().zoom(Math.exp(pixels * 0.01));
-    else current().scroll(pixels);
+    current().zoom(Math.exp(pixels * (event.ctrlKey ? 0.01 : 0.002)), { ...MIDDLE, ...placeOf(event) }, canvas);
     onchange();
   }, { passive: false });
 
@@ -178,15 +187,18 @@ export function steer(canvas: HTMLCanvasElement, current: () => Camera, onchange
   canvas.addEventListener('keydown', (event) => {
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     const arrow = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[event.key];
-    if (current().hold(event.code)) {
+    if (!event.shiftKey && current().hold(event.code)) {
       if (!isAdvancing) {
         isAdvancing = true;
         last = performance.now();
         requestAnimationFrame(advance);
       }
-    } else if (arrow) move(arrow[0] * 20, arrow[1] * 20, event.shiftKey);
-    else if (event.key === '+' || event.key === '=') current().scroll(-50);
-    else if (event.key === '-') current().scroll(50);
+    } else if (arrow) {
+      const to = { ...MIDDLE, x: arrow[0] * 20, y: arrow[1] * 20 };
+      if (event.shiftKey) current().pan(MIDDLE, to, canvas);
+      else current().drag(MIDDLE, to, canvas);
+    } else if (event.key === '+' || event.key === '=') current().zoom(Math.exp(-0.1), MIDDLE, canvas);
+    else if (event.key === '-') current().zoom(Math.exp(0.1), MIDDLE, canvas);
     else if (event.key === 'Home') current().reset();
     else return;
     event.preventDefault(); // or the page scrolls

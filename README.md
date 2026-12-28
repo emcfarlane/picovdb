@@ -347,7 +347,8 @@ that is loaded there:
 eye[1] = Math.max(eye[1], (stream.heightAt(0, eye[0], eye[2]) ?? -Infinity) + 2);
 ```
 
-The [viewer](https://emcfarlane.github.io/picovdb/viewer/) opens files of heights too, and flies over them.
+The [viewer](https://emcfarlane.github.io/picovdb/viewer/) opens files of heights too. It moves over
+them as a map app does: the ground follows the pointer, also while it zooms.
 
 ### Color the fog
 

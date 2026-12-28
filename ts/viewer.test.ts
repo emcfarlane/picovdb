@@ -4,8 +4,8 @@ import { afterEach, expect, jest, test } from 'bun:test';
 import { Camera, steer } from '../viewer/camera.ts';
 import { boxOfClips, createFigure } from '../viewer/figure.ts';
 import { createFire } from '../viewer/fire.ts';
-import { Flight } from '../viewer/flight.ts';
 import { readGlb } from '../viewer/glb.ts';
+import { GroundCamera } from '../viewer/ground.ts';
 import { Loop, type Picture } from '../viewer/loop.ts';
 import { Player } from '../viewer/player.ts';
 import { Renderer, type View } from '../viewer/renderer.ts';
@@ -388,31 +388,31 @@ test.skipIf(!(await hasWebGPU()))('a mountain in a plain, on a device that has o
 test.skipIf(!(await hasWebGPU()))('the sky over the ground, and haze that hides its end only from below', async () => {
   const device = await requestDevice();
   // Dark rock all around a plain, as steep ground is rock.
-  const file = groundFile({ size: [4001, 4001], first: [0, 0], height: (x, z) => 100 * ((x + z) % 2) });
+  const file = groundFile({ size: [1001, 1001], first: [0, 0], height: (x, z) => 25 * ((x + z) % 2) });
   const buffers = uploadFile(device, file);
   const renderer = await Renderer.create(device, 'rgba8unorm');
   renderer.setGrids(buffers, PicoVDBTextures.fromFile(device, buffers, file), await renderer.ground());
   const toKey = [0, 0.6, -0.8];
   const draw = async (eye: number[], forward: number[]) => {
     const up = [0, forward[2] === 0 ? 0 : -forward[2], forward[2] === 0 ? -1 : forward[1]];
-    const view: View = { eye, spread: 0.6 / SIZE, right: [0.3, 0, 0], up: up.map((v) => v * 0.3), forward, radius: 2000, floor: -1e9, extinction: 1, toKey, show: 'light', grids: [0, 1] };
+    const view: View = { eye, spread: 0.6 / SIZE, right: [0.3, 0, 0], up: up.map((v) => v * 0.3), forward, radius: 500, floor: -1e9, extinction: 1, toKey, show: 'light', grids: [0, 1] };
     renderer.setView(SIZE, SIZE, view);
     renderer.drawMoving();
     return pixelsOf(device, renderer);
   };
   const middle = SIZE / 2;
-  // Ahead from low over the ground. The sky is blue high up and paler at the horizon, where the end of the ground is lost in it.
-  const low = await draw([2000, 130, 3990], [0, 0, -1]);
-  const [high, horizon, end, near] = [low(5, 0), low(5, middle - 2), low(5, middle + 1), low(5, SIZE - 1)];
+  // Ahead from low over the ground. The sky is blue high up and paler at the horizon, also where the ground has ended. The haze makes the ground before it as pale.
+  const low = await draw([500, 32.5, 997.5], [0, 0, -1]);
+  const [high, horizon, end, far, near] = [low(5, 0), low(5, middle - 2), low(5, middle + 1), low(5, middle + 3), low(5, SIZE - 1)];
   expect(high[2]).toBeGreaterThan(high[0] + 20);
   expect(horizon[0]).toBeGreaterThan(high[0] + 5);
   end.forEach((v, i) => expect(Math.abs(v - horizon[i])).toBeLessThan(25));
-  expect(near[2]).toBeLessThan(end[2] - 40);
+  expect(far[2]).toBeGreaterThan(near[2] + 60);
   // From high above, the haze is thin.
-  const above = (await draw([2000, 6000, 2000], [0, -1, 0]))(middle, middle);
-  expect(above[2]).toBeLessThan(end[2] - 40);
+  const above = (await draw([500, 1500, 500], [0, -1, 0]))(middle, middle);
+  expect(above[2]).toBeLessThan(far[2] - 60);
   // The sun is where the light comes from.
-  const sun = await draw([2000, 200, 2000], toKey);
+  const sun = await draw([500, 50, 500], toKey);
   expect(Math.min(...sun(middle, middle))).toBeGreaterThan(245);
   expect(sun(5, middle)[0]).toBeLessThan(235);
 });
@@ -591,54 +591,185 @@ test('a pinch that opens comes closer, on a trackpad and on a screen', () => {
   send('keydown', { key: 'Home' });
 
   // One finger turns it at the same distance, and two that move apart come closer.
-  send('pointerdown', { pointerId: 1, clientX: 40, clientY: 50 });
-  send('pointermove', { pointerId: 1, clientX: 45, clientY: 50, buttons: 1 });
+  send('pointerdown', { pointerId: 1, offsetX: 40, offsetY: 50 });
+  send('pointermove', { pointerId: 1, offsetX: 45, offsetY: 50, buttons: 1 });
   expect(Math.hypot(...at())).toBeCloseTo(far, 4);
   expect(at()[0]).not.toBeCloseTo(start[0], 1);
-  send('pointerdown', { pointerId: 2, clientX: 55, clientY: 50 });
-  send('pointermove', { pointerId: 2, clientX: 65, clientY: 50, buttons: 1 });
-  send('pointermove', { pointerId: 1, clientX: 35, clientY: 50, buttons: 1 });
+  send('pointerdown', { pointerId: 2, offsetX: 55, offsetY: 50 });
+  send('pointermove', { pointerId: 2, offsetX: 65, offsetY: 50, buttons: 1 });
+  send('pointermove', { pointerId: 1, offsetX: 35, offsetY: 50, buttons: 1 });
   expect(Math.hypot(...at())).toBeLessThan(0.4 * far);
   for (const pointerId of [1, 2]) send('pointerup', { pointerId });
   const before = changes;
-  send('pointermove', { pointerId: 1, clientX: 90, clientY: 90 });
+  send('pointermove', { pointerId: 1, offsetX: 90, offsetY: 90 });
   expect(changes).toBe(before);
 });
 
-test('a camera flies over the ground, and never below it', () => {
+// --- The camera over the ground ---
+
+/** A plain at 100 with a step to 300 in the middle, in a picture of 100 x 100 pixels. */
+function overGround(onchange = () => {}) {
+  const heightAt = (x: number, z: number) => (x < 0 || x > 1000 || z < 0 || z > 1000 ? null : x > 500 ? 300 : 100);
+  const camera = new GroundCamera(heightAt);
+  camera.fit([0, 0, 0], [1000, 300, 1000], 1);
+  const send = steered(camera, onchange);
+  const touch = (type: string, pointerId: number, offsetX: number, offsetY: number, values = {}) => send(type, { pointerId, offsetX, offsetY, buttons: 1, ...values });
+  return {
+    camera, send, touch,
+    eye: () => camera.view(100, 100).eye,
+    place: (target: number[], turn: number, tilt: number) => Object.assign(camera, { target, turn, tilt }),
+    /** The pixel where a place is in the picture. */
+    pixelOf(place: number[]) {
+      const { eye, right, up, forward } = camera.view(100, 100);
+      const dot = (a: number[], b: number[]) => a.reduce((sum, v, i) => sum + v * b[i], 0);
+      const way = place.map((v, a) => v - eye[a]);
+      return [50 + (50 * dot(way, right)) / dot(right, right) / dot(way, forward), 50 - (50 * dot(way, up)) / dot(up, up) / dot(way, forward)];
+    },
+    /** The ground in the picture at a pixel, if that is on the plain. */
+    plainAt(x: number, y: number) {
+      const { eye, right, up, forward } = camera.view(100, 100);
+      const way = forward.map((v, a) => v + (right[a] * (x - 50)) / 50 - (up[a] * (y - 50)) / 50);
+      return eye.map((v, a) => v + (way[a] * (100 - eye[1])) / way[1]);
+    },
+  };
+}
+const expectNear = (a: number[], b: number[], most: number) => expect(Math.hypot(...a.map((v, i) => v - b[i]))).toBeLessThan(most);
+
+test('the camera over the ground starts with all of it in view, and north at the top', () => {
+  const { send, camera, eye, pixelOf } = overGround();
+  for (let i = 0; i < 8; i++) for (const v of pixelOf([i & 1 ? 1000 : 0, i & 2 ? 300 : 0, i & 4 ? 1000 : 0])) expect(Math.abs(v - 50)).toBeLessThan(50);
+  expect(pixelOf([500, 100, 0])[1]).toBeLessThan(pixelOf([500, 100, 1000])[1]);
+  const start = eye();
+  send('wheel', { deltaY: -100, deltaMode: 0, offsetX: 20, offsetY: 70 });
+  send('keydown', { key: 'ArrowLeft', shiftKey: true });
+  expect(eye()).not.toEqual(start);
+  send('keydown', { key: 'Home' });
+  expect(eye()).toEqual(start);
+  expect(camera.view(100, 100).forward[0]).toBeCloseTo(0, 9);
+});
+
+test('the ground stays under the pointer in a drag and while it zooms', () => {
+  const { send, touch, place, eye, pixelOf, plainAt } = overGround();
+  for (const [turn, tilt] of [[0, 0.6], [0.7, 0.9], [-2, 1.2]]) {
+    place([250, 400, 500], turn, tilt);
+    const held = plainAt(40, 60);
+    touch('pointerdown', 1, 40, 60);
+    for (let i = 1; i <= 20; i++) touch('pointermove', 1, 40 + i, 60 - i);
+    touch('pointerup', 1, 60, 40);
+    expectNear(pixelOf(held), [60, 40], 1);
+    expect(eye()[1]).toBe(400);
+  }
+  // At the side of the picture, what comes nearer also goes outwards.
+  place([250, 400, 500], 0, 1);
+  const aside = plainAt(85, 30);
+  touch('pointerdown', 1, 85, 30);
+  for (let i = 1; i <= 40; i++) touch('pointermove', 1, 85, 30 + i);
+  touch('pointerup', 1, 85, 70);
+  expectNear(pixelOf(aside), [85, 70], 1);
+  place([250, 400, 500], 0, 1.2);
+  const under = plainAt(30, 65);
+  const far = Math.hypot(...under.map((v, a) => v - eye()[a]));
+  for (const [deltaY, by] of [[-100, Math.exp(-0.2)], [100, 1]]) {
+    send('wheel', { deltaY, deltaMode: 0, offsetX: 30, offsetY: 65 });
+    expectNear(pixelOf(under), [30, 65], 0.1);
+    expect(Math.hypot(...under.map((v, a) => v - eye()[a])) / far).toBeCloseTo(by, 2);
+  }
+  // The step hides the plain behind it, so a pointer on its wall holds the wall.
+  place([250, 320, 500], -Math.PI / 2, 0.3);
+  for (let i = 0; i < 40; i++) send('wheel', { deltaY: -100, deltaMode: 0, offsetX: 50, offsetY: 50 });
+  expectNear(eye(), [500, 320 - 250 * Math.tan(0.3), 500], 12);
+});
+
+test('two fingers move, zoom and turn the ground under them, or tilt it', () => {
+  const { touch, place, camera, eye, pixelOf, plainAt } = overGround();
+  place([250, 500, 500], 0.4, Math.PI / 2);
+  const held = [plainAt(40, 50), plainAt(60, 50)];
+  touch('pointerdown', 1, 40, 50);
+  touch('pointerdown', 2, 60, 50);
+  // A quarter turn, twice as far apart, and 10 pixels to the left.
+  for (let i = 1; i <= 90; i++) {
+    const [angle, size] = [(i * Math.PI) / 180, 10 + i / 9];
+    touch('pointermove', 1, 50 - i / 9 - size * Math.cos(angle), 50 - size * Math.sin(angle));
+    touch('pointermove', 2, 50 - i / 9 + size * Math.cos(angle), 50 + size * Math.sin(angle));
+  }
+  expectNear(pixelOf(held[0]), [40, 30], 2);
+  expectNear(pixelOf(held[1]), [40, 70], 2);
+  // The one that stays goes on without a jump.
+  const before = eye();
+  touch('pointerup', 2, 40, 70);
+  touch('pointermove', 1, 40, 30);
+  expectNear(eye(), before, 1e-6);
+  touch('pointerup', 1, 40, 30);
+
+  place([250, 500, 500], 0, 1);
+  const middle = plainAt(50, 50);
+  touch('pointerdown', 1, 40, 70);
+  touch('pointerdown', 2, 60, 70);
+  for (let i = 1; i <= 40; i++) for (const id of [1, 2]) touch('pointermove', id, 20 + 20 * id, 70 - i);
+  expect(camera.view(100, 100).forward[1]).toBeCloseTo(-Math.sin(0.8), 2);
+  expect(camera.view(100, 100).forward[0]).toBeCloseTo(0, 9);
+  expectNear(pixelOf(middle), [50, 50], 0.1);
+});
+
+test('a drag with Shift turns around what is in the middle, and never looks up or from below', () => {
+  const { touch, place, camera, eye, pixelOf, plainAt } = overGround();
+  place([250, 400, 700], 0, 1);
+  const middle = plainAt(50, 50);
+  touch('pointerdown', 1, 50, 50);
+  touch('pointermove', 1, 90, 60, { shiftKey: true });
+  expect(camera.view(100, 100).forward[0]).toBeGreaterThan(0.09); // the front goes with the pointer
+  expect(camera.view(100, 100).forward[1]).toBeCloseTo(-Math.sin(1.05), 5);
+  expectNear(pixelOf(middle), [50, 50], 0.1);
+  touch('pointermove', 1, 90, -900, { shiftKey: true });
+  expect(camera.view(100, 100).forward[1]).toBeCloseTo(-Math.sin(0.05), 5);
+  expect(eye()[1]).toBeGreaterThan(101.9);
+  touch('pointermove', 1, 90, 900, { shiftKey: true });
+  expect(camera.view(100, 100).forward[1]).toBeCloseTo(-1, 9);
+});
+
+test('the camera over the ground can not get lost or below it', () => {
+  const { send, place, eye } = overGround();
+  const start = eye();
+  const wheel = (deltaY: number, offsetX: number, offsetY: number) => {
+    for (let i = 0; i < 200; i++) send('wheel', { deltaY, deltaMode: 0, offsetX, offsetY });
+  };
+  wheel(100, 50, 50);
+  expect(eye()[1]).toBeLessThan(1.6 * start[1]);
+  wheel(-100, 50, 50);
+  expect(eye()[1]).toBeGreaterThan(100);
+  expect(eye()[1]).toBeLessThan(320);
+  place([250, 400, 500], 0, 1);
+  wheel(-100, 50, 50);
+  expect(eye()[1]).toBeCloseTo(100 + 8 * Math.sin(1), 1);
+  // Neither the sky nor what is next to the map takes it away.
+  place([250, 150, 900], Math.PI, 0.05);
+  wheel(-100, 50, 2);
+  expectNear(eye(), [250, 0, 1000], 20);
+  // Finer tiles can be higher than the camera.
+  place([600, 120, 500], 0, 1);
+  expect(eye()[1]).toBe(302);
+});
+
+test('keys move the camera over the ground for as long as they are held', () => {
   jest.useFakeTimers();
   globalThis.requestAnimationFrame = (run) => Number(setTimeout(() => run(performance.now()), 16));
-  // A plain at 100, with a step to 300 in the middle.
-  const camera = new Flight((x, z) => (x < 0 || x > 1000 || z < 0 || z > 1000 ? null : x > 500 ? 300 : 100));
   let changes = 0;
-  const send = steered(camera, () => changes++);
-  const at = () => camera.view(100, 100).eye;
-  const distance = (a: number[], b: number[]) => Math.hypot(...a.map((v, i) => v - b[i]));
+  const { send, place, eye } = overGround(() => changes++);
   const hold = (code: string, ms: number) => {
-    send('keydown', { code, key: code.at(-1)!.toLowerCase() });
-    send('keydown', { code, key: code.at(-1)!.toLowerCase() }); // keys repeat
-    jest.advanceTimersByTime(ms);
+    for (let i = 0; i < ms; i += 100) {
+      send('keydown', { code, key: code }); // keys repeat
+      jest.advanceTimersByTime(100);
+    }
     send('keyup', { code });
     jest.advanceTimersByTime(20);
   };
-  const place = (target: number[], turn: number, tilt: number) => Object.assign(camera, { target, turn, tilt });
-
-  // It starts where the other camera does.
-  const other = new Camera();
-  for (const each of [camera, other]) each.fit([0, 0, 0], [1000, 300, 1000], 1);
-  at().forEach((v, a) => expect(v).toBeCloseTo(other.view(100, 100).eye[a], 6));
-  const start = at();
-
-  // In a second it moves as far as it is above the ground, and the wheel makes it faster.
-  place([250, 200, 900], 0, 0);
-  hold('KeyW', 1000);
-  expect(distance(at(), [250, 200, 800])).toBeLessThan(5);
-  hold('KeyD', 1000);
-  expect(distance(at(), [350, 200, 800])).toBeLessThan(8);
-  send('wheel', { deltaY: -100, deltaMode: 0 });
-  expect(camera.speed).toBeCloseTo(Math.exp(0.2), 5);
-  hold('KeyA', 1000);
-  expect(distance(at(), [350 - 100 * Math.exp(0.2), 200, 800])).toBeLessThan(12);
+  // The middle of the picture is 100 / sin(1) away.
+  const far = (0.6 * 100) / Math.sin(1);
+  for (const [code, x, z] of [['KeyW', 0, -1], ['ArrowUp', 0, -1], ['KeyD', 1, 0], ['ArrowLeft', -1, 0], ['KeyS', 0, 1]] as const) {
+    place([250, 200, 500], 0, 1);
+    hold(code, 1000);
+    expectNear(eye(), [250 + x * far, 200, 500 + z * far], 4);
+  }
   const rested = changes;
   jest.advanceTimersByTime(1000);
   expect(changes).toBe(rested);
@@ -647,30 +778,11 @@ test('a camera flies over the ground, and never below it', () => {
   send('blur');
   jest.advanceTimersByTime(1000);
   expect(changes).toBeLessThan(rested + 3);
-
-  // Straight down, and against the step.
-  place([250, 200, 500], 0, Math.PI / 2);
-  hold('KeyW', 30_000);
-  expect(at()[1]).toBeCloseTo(102, 6);
-  place([250, 110, 500], -Math.PI / 2, 0);
-  hold('KeyW', 40_000);
-  expect(at()[0]).toBeGreaterThan(520);
-  expect(at()[1]).toBeCloseTo(302, 6);
-
-  // What it looks at follows the pointer, and a pinch that opens moves ahead.
-  place([250, 200, 500], 0, 0);
-  send('pointerdown', { pointerId: 1, clientX: 40, clientY: 50 });
-  send('pointermove', { pointerId: 1, clientX: 50, clientY: 60, buttons: 1 });
-  expect(camera.view(100, 100).forward[0]).toBeLessThan(-0.01);
-  expect(camera.view(100, 100).forward[1]).toBeGreaterThan(0.01);
-  expect(at()).toEqual([250, 200, 500]);
-  place([250, 200, 500], 0, 0);
-  send('pointerdown', { pointerId: 2, clientX: 60, clientY: 60 });
-  send('pointermove', { pointerId: 2, clientX: 80, clientY: 60, buttons: 1 });
-  expect(at()[2]).toBeLessThan(480);
-  send('keydown', { key: 'Home' });
-  expect(at()).toEqual(start);
-  expect(camera.speed).toBe(1);
+  // Over the step it goes up, and gets no slower where the wall is near.
+  place([450, 180, 500], -Math.PI / 2, 0.3);
+  hold('KeyW', 10_000);
+  expect(Math.abs(eye()[0] - (450 + (10 * 0.6 * 50) / Math.cos(0.3)))).toBeLessThan(5);
+  expect(eye()[1]).toBeCloseTo(302, 6);
 });
 
 // --- A figure with bones ---

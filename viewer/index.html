@@ -33,7 +33,8 @@ main { display: grid; gap: 16px 28px }
 canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab }
 canvas:active { cursor: grabbing }
 canvas:focus-visible { outline: 3px solid var(--accent); outline-offset: -3px }
-#note { position: absolute; left: 12px; bottom: 12px; max-width: calc(100% - 24px); padding: 9px 13px; border-radius: 6px; background: var(--page); font-size: 14px; pointer-events: none }
+#reset { position: absolute; right: 12px; bottom: 12px }
+#note { position: absolute; left: 12px; bottom: 12px; max-width: calc(100% - 150px); padding: 9px 13px; border-radius: 6px; background: var(--page); font-size: 14px; pointer-events: none }
 #note.error { box-shadow: inset 0 0 0 1px var(--error) }
 /* At the top, as a fire is brightest at the bottom. Drags between the two controls turn the model. */
 #overlay { position: absolute; inset: 12px 12px auto; display: flex; gap: 12px; pointer-events: none }
@@ -47,7 +48,7 @@ legend { margin-bottom: 6px }
 #kinds, #credit { margin-top: 6px }
 /* The rest stays in place when these texts change. */
 #about { margin-top: 6px; min-height: 2lh }
-#name, #size, #memory { min-height: 1lh }
+#name, #size, #memory, #controls { min-height: 1lh }
 .row { display: flex; flex-wrap: wrap; gap: 6px }
 #shows > *, #details > *, #clips > * { flex: 1 }
 #save { margin-top: 10px }
@@ -94,7 +95,9 @@ select { display: block; width: 100%; min-height: 44px; margin-top: 6px; padding
         <button id="full">Full screen</button>
       </div>
       <div id="note" role="status">Loading</div>
+      <button id="reset">Reset view</button>
     </div>
+    <p class="quiet" id="controls"></p>
     <fieldset>
       <legend>Examples</legend>
       <div class="row" id="examples"></div>

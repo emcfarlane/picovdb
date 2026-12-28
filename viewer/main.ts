@@ -13,8 +13,8 @@ import { addConsole } from './console.ts';
 import type { Job, Result } from './convert.ts';
 import { boxOfClips, createFigure, type Box, type FigureDrawing, type Motion, type Motions } from './figure.ts';
 import { createFire } from './fire.ts';
-import { Flight } from './flight.ts';
 import { readGlb } from './glb.ts';
+import { GroundCamera } from './ground.ts';
 import { Loop, type Picture } from './loop.ts';
 import { Player } from './player.ts';
 import { Renderer, type Drawing, type Section, type View } from './renderer.ts';
@@ -34,13 +34,14 @@ const EXAMPLES: Example[] = [
 const isTouch = matchMedia('(pointer: coarse)').matches;
 /** What moves the camera, for the eye and for a screen reader. */
 const MODEL_HINT = {
-  note: `Ready. Drag to turn, ${isTouch ? 'pinch' : 'scroll'} to zoom`,
+  controls: isTouch ? 'Drag to turn, pinch to zoom, and move with two fingers.' : 'Drag to turn, scroll to zoom, and drag with Shift to move.',
   label: 'The model. Drag to turn it, scroll or pinch to zoom, and drag with Shift to move it. The arrow keys, plus, minus, and Home do the same.',
 };
 const GROUND_HINT = {
-  note: `Ready. Drag to look, ${isTouch ? 'move with two fingers' : 'fly with W A S D, scroll for speed'}`,
-  label: 'The ground. Drag or use the arrow keys to look around. Fly with W, A, S, and D, or with two fingers. Scroll, plus, and minus set the speed. Home goes back to the start.',
+  controls: isTouch ? 'Drag to move and pinch to zoom. Turn two fingers to turn, and drag both up or down to tilt.' : 'Drag to move, scroll to zoom, and drag with Shift to turn and tilt. W, A, S, and D move too.',
+  label: 'The ground, as on a map. Drag to move, scroll or pinch to zoom, and drag with Shift to turn and tilt. The arrow keys, plus, minus, and Home do the same.',
 };
+const READY = 'Ready';
 /** The most pixels of a picture. Each takes 16 bytes, and a still picture draws it up to 64 times. */
 const MOST_PIXELS = 1 << 22;
 /** The depth of fog with density 1 along the longest side of the model. */
@@ -116,9 +117,8 @@ let worker: Worker | undefined;
 let asked = 0;
 
 const orbit = new Camera();
-const flight = new Flight((x, z) => scene?.stream?.heightAt(0, x, z) ?? null);
+const overGround = new GroundCamera((x, z) => scene?.stream?.heightAt(0, x, z) ?? null);
 let camera: Camera = orbit;
-let hint = MODEL_HINT;
 let gpu: { device: GPUDevice; renderer: Renderer; loop: Loop } | null = null;
 const redraw = (isUpload = false) => void (scene && gpu?.loop.changed(isUpload));
 
@@ -168,16 +168,15 @@ always.onchange = () => {
   $('speed').hidden = !always.checked;
   if (scene && gpu) gpu.loop.always = always.checked;
 };
-let speed = flight.speed;
-steer(canvas, () => camera, () => {
-  if (flight.speed !== speed) {
-    speed = flight.speed;
-    const note = `Speed × ${speed.toPrecision(2)}`;
-    say(note);
-    setTimeout(() => $('note').textContent === note && say(''), 1500);
-  } else if ($('note').textContent === hint.note) say('');
+const moved = () => {
+  if ($('note').textContent === READY) say('');
   redraw();
-});
+};
+steer(canvas, () => camera, moved);
+$('reset').onclick = () => {
+  camera.reset();
+  moved();
+};
 $('play').onclick = () => {
   const player = playerOf(scene!)!;
   if (player.isPlaying) player.pause();
@@ -512,8 +511,10 @@ function setScene(next: Scene, place: 'new' | 'same' | 'scaled'): void {
   const { min, max } = boxOf(next);
   if (place === 'new') {
     camera.release();
-    [camera, hint] = next.ground ? [flight, GROUND_HINT] : [orbit, MODEL_HINT];
-    canvas.ariaLabel = hint.label;
+    camera = next.ground ? overGround : orbit;
+    const { controls, label } = next.ground ? GROUND_HINT : MODEL_HINT;
+    $('controls').textContent = controls;
+    canvas.ariaLabel = label;
     camera.fit(min, max, canvas.clientWidth / canvas.clientHeight);
     density.value = '0';
     sayDensity();
@@ -527,7 +528,7 @@ function setScene(next: Scene, place: 'new' | 'same' | 'scaled'): void {
   showFacts();
   if (!matchMedia('(prefers-reduced-motion: reduce)').matches) playerOf(next)?.play();
   showPlayer();
-  if (place !== 'same') say(hint.note);
+  if (place !== 'same') say(READY);
   pickGrids();
 }
 
@@ -629,6 +630,6 @@ addConsole(gpu!.device, {
   show(model, isSamePlace) {
     showModel(model, isSamePlace);
     stl = null;
-    begin(hint.note);
+    begin(READY);
   },
 });
