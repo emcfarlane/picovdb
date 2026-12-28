@@ -14,7 +14,7 @@
 import { Kind, Leaf, Lower, Root, Upper } from './gen/gpu.ts';
 import { BRICK_BYTES, HEIGHTS_BYTES, LAYER_PAGES, PAGE_BYTES, PicoVDBTextures, sidesOf } from './gpu/textures.ts';
 import { createStorage, uploadBuffer } from './gpu/device.ts';
-import { LEAF_U32, LOWER_U32, NONE, NOTHING, NOWHERE, PAGE, PicoVDBReader, UPPER_U32, VALUES_START, gridBytes, isHeights, rootKey, tableOf, unloadedLower, urlRange, type Place, type PicoVDBGrid, type ReadRange, type RegionArrays } from './picovdb.ts';
+import { LEAF_U32, LOWER_U32, NONE, NOTHING, NOWHERE, PAGE, PAGE_COLUMNS, PicoVDBReader, UPPER_U32, VALUES_START, gridBytes, isHeights, rootKey, tableOf, tileAt, unloadedLower, urlRange, type Place, type PicoVDBGrid, type ReadRange, type RegionArrays } from './picovdb.ts';
 
 /** What a camera needs of a grid. Positions are in voxels of its full resolution. */
 export interface View {
@@ -37,6 +37,7 @@ export interface StreamOptions {
    * that a file takes. The default is 256 MB. `open` throws if the coarsest level of every grid
    * doesn't fit. The total can be up to 21 MB over the budget, as textures have whole rows and
    * slices, and need a buffer to make them with. With room for over 16,384 regions it can be more.
+   * Heights also have a copy in main memory, for heightAt. It takes three quarters as much.
    */
   budget?: number;
   /** Options for the requests to a URL. */
@@ -170,6 +171,8 @@ export class PicoVDBStream {
   /** The nodes whose regions come and go: all but those of the coarsest levels. */
   private readonly nodes: Node[];
   private readonly loaded = new Set<Entry>();
+  /** The heights of the tiles that are loaded, by the word of the values that has their page. */
+  private readonly tiles = new Map<number, Uint16Array>();
   private readonly pools: Record<PoolName, Pool>;
   /** In view when update last ran, the highest score first. */
   private visible: Entry[] = [];
@@ -320,6 +323,28 @@ export class PicoVDBStream {
     return { loaded: this.loaded.size, loadedBytes: bytes(this.loaded), total: this.entries.length, totalBytes: bytes(this.entries) };
   }
 
+  /**
+   * How high the ground is at a place, or null outside of it. All are in voxels of the full resolution.
+   * It is from the finest level that is loaded there, so it can change when a tile arrives.
+   */
+  heightAt(grid: number, x: number, z: number): number | null {
+    const { boundsMin, boundsMax, valueMin, valueScale } = this.grids[grid];
+    if (!(x >= boundsMin[0] && x <= boundsMax[0] + 1 && z >= boundsMin[2] && z <= boundsMax[2] + 1)) return null;
+    for (let g = grid, scale = 1; g !== NONE; g = this.grids[g].coarser, scale *= 2) {
+      const level = this.grids[g];
+      // The last column has no cell of its own.
+      const cellX = Math.min(Math.floor(x / scale), level.boundsMax[0]);
+      const cellZ = Math.min(Math.floor(z / scale), level.boundsMax[2]);
+      const heights = this.tiles.get(level.upperStart + tileAt(level, cellX, cellZ));
+      if (!heights) continue;
+      const first = ((cellZ & 127) + 1) * PAGE_COLUMNS + (cellX & 127) + 1;
+      const [u, v] = [x / scale - cellX, z / scale - cellZ];
+      const along = (i: number) => heights[i] * (1 - u) + heights[i + 1] * u;
+      return valueMin + (along(first) * (1 - v) + along(first + PAGE_COLUMNS) * v) * valueScale;
+    }
+    return null;
+  }
+
   /** Loads what the views need, the most visible first. Regions out of view stay until their room is needed. */
   update(views: View[]): void {
     this.updates++;
@@ -421,6 +446,7 @@ export class PicoVDBStream {
   private unload(entry: Entry): void {
     if (entry.table !== undefined) {
       this.device.queue.writeBuffer(this.buffers.values, entry.table * 4, Uint32Array.of(NONE));
+      this.tiles.delete(entry.table);
       this.freeRoom(entry);
       return;
     }
@@ -458,6 +484,7 @@ export class PicoVDBStream {
     const page = room!.tiles.start;
     this.textures.writePage(page, heights);
     this.device.queue.writeBuffer(this.buffers.values, table * 4, Uint32Array.of(page));
+    this.tiles.set(table, heights);
   }
 
   /** Writes a lower node, its leaves and its values, and makes the textures of them. */

@@ -49,6 +49,10 @@ const SECTION_LIGHT = 2u; // the whole frame
 // needs random rays. A still picture is the mean of many samples.
 override IS_MOVING = false;
 
+// Whether the grids are heights. A file with those has nothing else. To ask the grid instead makes all
+// other models 3% slower on an Apple GPU.
+override IS_GROUND = false;
+
 // The look. Colors are linear.
 const BACKGROUND = vec3f(0.584, 0.479, 0.392); // #c9b8a8
 const BASE = vec3f(0.791, 0.708, 0.610); // a surface without paint, #e6dbcd
@@ -59,6 +63,15 @@ const FOG = 1.5; // Its albedo. Over 1, for the light of all further bounces.
 const GRASS = vec3f(0.153, 0.191, 0.065); // #6d7948
 const ROCK = vec3f(0.254, 0.231, 0.205); // #8a847d
 const SNOW = vec3f(0.799, 0.839, 0.896); // #e7ecf3
+
+const HAZE = vec3f(0.62, 0.72, 0.85); // #cddbed
+const ZENITH = vec3f(0.13, 0.27, 0.58); // #658ec8
+const SUN = vec3f(30.0, 27.0, 23.0);
+const SUN_RADIUS = 0.01; // at a distance of 1. Twice that of the real one, or it would be small.
+// The air over the ground, by how high the ground goes: its density halves every HAZE_HALF of that, and
+// at the bottom a third of the light passes after HAZE_REACH. For a range of 5 km that is 1.2 km and 100 km.
+const HAZE_HALF = 0.25;
+const HAZE_REACH = 20.0;
 
 const FAR = 1e7; // also the depth behind a solid
 const PI = 3.14159265;
@@ -92,15 +105,39 @@ fn light_around(position: vec3f, direction: vec3f) -> vec3f {
     return mix(below, SKY, smoothstep(-0.05, 0.05, direction.y));
 }
 
-// Whether the grids are heights. A file with those has nothing else.
-fn is_ground() -> bool {
-    return picovdb_grids[view.grids.x].kind == PICOVDB_KIND_HEIGHT;
-}
-
 // The first surface that a ray meets in a grid that isn't fog.
 fn trace(grid: u32, ray: PicoVDBRay) -> PicoVDBHit {
-    if (is_ground()) { return picovdbTraceHeights(grid, ray); }
+    if (IS_GROUND) { return picovdbTraceHeights(grid, ray); }
     return picovdbTrace(grid, ray);
+}
+
+// How much haze is on the first part of a ray: exp(-depth) of the light passes.
+fn haze_depth(ray: PicoVDBRay, distance: f32) -> f32 {
+    let low = picovdb_grids[view.grids.x].valueMin;
+    let range = max(f32(picovdb_grids[view.grids.x].boundsMax.y + 1) - low, 1.0);
+    // The heights of both ends. The density at one is exp(-height). It is the same all over below the ground.
+    let unit = HAZE_HALF * range / log(2.0);
+    let start = max((ray.origin.y - low) / unit, 0.0);
+    let end = max(start + ray.direction.y * distance / unit, 0.0);
+    // The mean density on the way. Where both ends are as high, the difference has no digits left.
+    let climb = end - start;
+    let mean = select((exp(-start) - exp(-end)) / climb, exp(-start) * (1.0 - 0.5 * climb), abs(climb) < 0.01);
+    return distance / (HAZE_REACH * range) * mean;
+}
+
+// The light of a ray over the ground: the sky, or what is at this distance, behind haze.
+fn through_air(ray: PicoVDBRay, distance: f32, light: vec3f) -> vec3f {
+    let cos_sun = dot(ray.direction, view.to_key);
+    // Haze is brighter around the sun.
+    let haze = HAZE + SUN * (0.012 * pow(max(cos_sun, 0.0), 12.0));
+    var behind = light;
+    if (distance >= FAR) {
+        behind = mix(haze, ZENITH, 1.0 - exp(-4.0 * max(ray.direction.y, 0.0)));
+        behind += SUN * smoothstep(cos(1.1 * SUN_RADIUS), cos(0.9 * SUN_RADIUS), cos_sun);
+        // Below the horizon there is nothing but haze.
+        if (ray.direction.y <= 0.0) { return haze; }
+    }
+    return mix(haze, behind, exp(-haze_depth(ray, distance)));
 }
 
 // How much is in the way: exp(-depth) of the light passes.
@@ -143,7 +180,7 @@ fn first_surface(ray: PicoVDBRay) -> Surface {
         steps += hit.steps;
         if (!hit.hit || hit.distance >= found.distance) { continue; }
         found.distance = hit.distance;
-        if (is_ground()) {
+        if (IS_GROUND) {
             // On a ridge, a smooth normal can turn a little away from the camera. Mirror it back. If it
             // were turned around, it would point into the ground and get no light.
             let normal = normalize(picovdbHeightNormal(ray, hit));
@@ -155,7 +192,7 @@ fn first_surface(ray: PicoVDBRay) -> Surface {
         }
         if (view.show == SHOW_LEVELS) {
             found.color = level_color(ray, hit, found.normal);
-        } else if (is_ground()) {
+        } else if (IS_GROUND) {
             found.color = ground_color(grid, ray.origin.y + ray.direction.y * hit.distance, found.normal);
         } else {
             let paint = picovdbHitColor(ray, hit);
@@ -185,7 +222,7 @@ fn level_color(ray: PicoVDBRay, hit: PicoVDBHit, normal: vec3f) -> vec3f {
     let place = (ray.origin + ray.direction * hit.distance) / size;
     let from_side = abs(place - round(place)) * size; // in voxels
     // No line where the surface runs along the side of the region. A tile of heights has no sides along y.
-    let is_line = (from_side < vec3f(1.2 * hit.distance * ray.spread)) & (abs(normal) < vec3f(0.9)) & vec3<bool>(true, !is_ground(), true);
+    let is_line = (from_side < vec3f(1.2 * hit.distance * ray.spread)) & (abs(normal) < vec3f(0.9)) & vec3<bool>(true, !IS_GROUND, true);
     return select(color_of_scale(hit.level.scale), vec3f(0.02), any(is_line));
 }
 
@@ -274,7 +311,7 @@ fn surface_light(ray: PicoVDBRay, surface: Surface, to_floor: f32, to_key: vec3f
     var start = ray.origin + ray.direction * distance + normal * max(0.01, width);
     // Where two levels of the ground meet is a step. The normal alone could lead into it, but the way
     // back to the camera is free. A ray that starts below the ground hits at once.
-    if (is_ground()) { start = ray.origin + ray.direction * distance + (normal - ray.direction) * max(0.05, width); }
+    if (IS_GROUND) { start = ray.origin + ray.direction * distance + (normal - ray.direction) * max(0.05, width); }
     let any_way = on_ball(random(2u));
     let to_sky = normalize(normal + any_way * 0.999); // more of them near the normal
     var key = KEY / PI * max(dot(normal, to_key), 0.0);
@@ -286,7 +323,7 @@ fn surface_light(ray: PicoVDBRay, surface: Surface, to_floor: f32, to_key: vec3f
         return BACKGROUND * (key + SKY * sky) / (KEY / PI * view.to_key.y + SKY);
     }
     // Grass and rock don't shine.
-    let gloss = select(1.0, 0.0, is_ground());
+    let gloss = select(1.0, 0.0, IS_GROUND);
     let half_way = normalize(to_key - ray.direction);
     let light = key * (surface.color + gloss * 0.5 * pow(max(dot(normal, half_way), 0.0), 90.0));
     if (IS_MOVING) { return light + surface.color * mix(BACKGROUND * 0.4, SKY * 0.8, 0.5 + 0.5 * normal.y); }
@@ -319,9 +356,12 @@ fn light_of(ray: PicoVDBRay) -> vec3f {
     let fog = fog_before(ray, min(surface.distance, to_floor));
     if (view.section == SECTION_FOG) { return surface.color + surface.normal * fog.distance + fog.through; }
     if (view.show == SHOW_STEPS) { return color_of_steps(); }
-    let to_key = normalize(view.to_key + select(KEY_RADIUS, 0.0, IS_MOVING) * on_ball(random(1u)));
+    let key_radius = select(KEY_RADIUS, SUN_RADIUS, IS_GROUND);
+    let to_key = normalize(view.to_key + select(key_radius, 0.0, IS_MOVING) * on_ball(random(1u)));
     var light = vec3f(0.0);
     if (fog.through > 0.0) { light = fog.through * surface_light(ray, surface, to_floor, to_key); }
+    // The colors of the levels stay as they are.
+    if (IS_GROUND && (view.show == SHOW_LIGHT || surface.distance >= FAR)) { light = through_air(ray, surface.distance, light); }
     if (fog.through < 1.0) {
         var color = color_of_scale(fog.scale);
         if (view.show != SHOW_LEVELS) { color = fog_color(ray, fog.color_distance); }

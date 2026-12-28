@@ -1,4 +1,4 @@
-// A camera that turns around a model. Positions are in voxels.
+// A camera that turns around a model, and what moves it. Positions are in voxels.
 
 /** The tangent of half the angle of view, along the narrower side of the picture. */
 const HALF_VIEW = 0.27;
@@ -13,14 +13,14 @@ const dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2
 const tangents = (aspect: number) => [HALF_VIEW * Math.max(aspect, 1), HALF_VIEW * Math.max(1 / aspect, 1)];
 
 export class Camera {
-  private turn = START.turn;
-  private tilt = START.tilt;
+  protected turn = START.turn;
+  protected tilt = START.tilt;
   /** How far it is from what it looks at. */
-  private distance = 1;
-  private target = [0, 0, 0];
+  protected distance = 1;
+  protected target = [0, 0, 0];
   /** The box around the model. */
-  private min = [0, 0, 0];
-  private max = [0, 0, 0];
+  protected min = [0, 0, 0];
+  protected max = [0, 0, 0];
   /** The width of the last picture, for a height of 1. */
   private aspect = 1;
 
@@ -30,10 +30,21 @@ export class Camera {
   }
 
   /** To the right and to the top of the picture, and the way that the camera looks. */
-  private get axes(): { right: number[]; up: number[]; forward: number[] } {
+  protected get axes(): { right: number[]; up: number[]; forward: number[] } {
     const [sin, cos] = [Math.sin(this.turn), Math.cos(this.turn)];
     const [height, side] = [Math.sin(this.tilt), Math.cos(this.tilt)];
     return { right: [cos, 0, -sin], up: [-height * sin, side, -height * cos], forward: [-side * sin, -height, -side * cos] };
+  }
+
+  /** Where it is. */
+  protected get eye(): number[] {
+    const { forward } = this.axes;
+    return this.target.map((v, a) => v - forward[a] * this.distance);
+  }
+
+  /** How far away the things are that follow the pointers of a pan. */
+  protected get reach(): number {
+    return this.distance;
   }
 
   /** Looks at all of a box, in a picture with this width for a height of 1. */
@@ -70,7 +81,7 @@ export class Camera {
     this.aspect = width / height;
     const { right, up, forward } = this.axes;
     const [across, along] = tangents(this.aspect);
-    const eye = this.target.map((v, a) => v - forward[a] * this.distance);
+    const { eye } = this;
     const planes = ([[right, across], [up, along]] as const).flatMap(([axis, tangent]) => [1, -1].map((side) => {
       const normal = forward.map((v, a) => v * tangent + axis[a] * side);
       return [...normal, -dot(normal, eye)];
@@ -78,62 +89,110 @@ export class Camera {
     return { eye, spread: (2 * along) / height, right: right.map((v) => v * across), up: up.map((v) => v * along), forward, radius: this.radius, planes };
   }
 
-  /** Lets the pointer, the wheel and the keys of a canvas move it. */
-  listen(canvas: HTMLCanvasElement, onchange: () => void): void {
-    // By pixels of the page.
-    const orbit = (x: number, y: number) => {
-      this.turn -= x * 0.007;
-      this.tilt = Math.min(Math.max(this.tilt + y * 0.007, -MAX_TILT), MAX_TILT);
-    };
-    const pan = (x: number, y: number) => {
-      const { right, up } = this.view(canvas.clientWidth, canvas.clientHeight);
-      this.target = this.target.map((v, a) => v + 2 * this.distance * ((up[a] * y) / canvas.clientHeight - (right[a] * x) / canvas.clientWidth));
-    };
-    const zoom = (by: number) => {
-      this.distance = Math.min(Math.max(this.distance * by, this.radius / 100), this.radius * 100);
-    };
+  // What the pointer, the wheel and the keys do. x and y are pixels of the page.
 
-    const pointers = new Map<number, { x: number; y: number }>();
-    /** The middle of the pointers, and how far apart they are. */
-    const spanOf = () => {
-      const [a, b = a] = pointers.values();
-      return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, size: Math.hypot(a.x - b.x, a.y - b.y) };
-    };
-    canvas.addEventListener('pointerdown', (event) => {
-      canvas.setPointerCapture(event.pointerId);
-      if (pointers.size < 2) pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    });
-    canvas.addEventListener('pointermove', (event) => {
-      if (!pointers.has(event.pointerId)) return;
-      const from = spanOf();
-      pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-      const to = spanOf();
-      const move = pointers.size > 1 || event.shiftKey || event.buttons > 1 ? pan : orbit;
-      move(to.x - from.x, to.y - from.y);
-      if (from.size > 0 && to.size > 0) zoom(from.size / to.size);
-      onchange();
-    });
-    for (const type of ['pointerup', 'pointercancel']) canvas.addEventListener(type, (event) => pointers.delete((event as PointerEvent).pointerId));
-    canvas.addEventListener('contextmenu', (event) => event.preventDefault()); // the right button pans
-
-    canvas.addEventListener('wheel', (event) => {
-      event.preventDefault();
-      const pixels = Math.min(Math.max(event.deltaY * (event.deltaMode === 0 ? 1 : 16), -100), 100);
-      // A pinch on a trackpad comes as a wheel with ctrlKey and small steps.
-      zoom(Math.exp(pixels * (event.ctrlKey ? 0.01 : 0.002)));
-      onchange();
-    }, { passive: false });
-
-    canvas.addEventListener('keydown', (event) => {
-      const arrow = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[event.key];
-      if (event.ctrlKey || event.metaKey || event.altKey) return;
-      if (arrow) (event.shiftKey ? pan : orbit)(arrow[0] * 20, arrow[1] * 20);
-      else if (event.key === '+' || event.key === '=') zoom(0.9);
-      else if (event.key === '-') zoom(1 / 0.9);
-      else if (event.key === 'Home') this.reset();
-      else return;
-      event.preventDefault(); // or the page scrolls
-      onchange();
-    });
+  /** Turns around the model, for a drag with one pointer. */
+  drag(x: number, y: number): void {
+    this.turn -= x * 0.007;
+    this.tilt = Math.min(Math.max(this.tilt + y * 0.007, -MAX_TILT), MAX_TILT);
   }
+
+  /** Moves along the picture, for a drag with two. The picture has this size on the page. */
+  pan(x: number, y: number, width: number, height: number): void {
+    const { right, up } = this.view(width, height);
+    this.target = this.target.map((v, a) => v + 2 * this.reach * ((up[a] * y) / height - (right[a] * x) / width));
+  }
+
+  /** Gets closer if `by` is less than 1, for a pinch. */
+  zoom(by: number): void {
+    this.distance = Math.min(Math.max(this.distance * by, this.radius / 100), this.radius * 100);
+  }
+
+  /** For the wheel. Down is more than 0. */
+  scroll(pixels: number): void {
+    this.zoom(Math.exp(pixels * 0.002));
+  }
+
+  /** Starts to move while a key is held, if it is one of those that do. */
+  hold(_code: string): boolean {
+    return false;
+  }
+
+  /** Stops what a key moves, or all of them. */
+  release(_code?: string): void {}
+
+  /** Moves for some seconds by the keys that are held. Returns false if there are none. */
+  advance(_seconds: number): boolean {
+    return false;
+  }
+}
+
+/** Lets the pointer, the wheel and the keys of a canvas move the camera that it has at the time. */
+export function steer(canvas: HTMLCanvasElement, current: () => Camera, onchange: () => void): void {
+  const pointers = new Map<number, { x: number; y: number }>();
+  /** The middle of the pointers, and how far apart they are. */
+  const spanOf = () => {
+    const [a, b = a] = pointers.values();
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, size: Math.hypot(a.x - b.x, a.y - b.y) };
+  };
+  const move = (x: number, y: number, isPan: boolean) => {
+    if (isPan) current().pan(x, y, canvas.clientWidth, canvas.clientHeight);
+    else current().drag(x, y);
+  };
+  canvas.addEventListener('pointerdown', (event) => {
+    canvas.setPointerCapture(event.pointerId);
+    if (pointers.size < 2) pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+  });
+  canvas.addEventListener('pointermove', (event) => {
+    if (!pointers.has(event.pointerId)) return;
+    const from = spanOf();
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    const to = spanOf();
+    move(to.x - from.x, to.y - from.y, pointers.size > 1 || event.shiftKey || event.buttons > 1);
+    if (from.size > 0 && to.size > 0) current().zoom(from.size / to.size);
+    onchange();
+  });
+  for (const type of ['pointerup', 'pointercancel']) canvas.addEventListener(type, (event) => pointers.delete((event as PointerEvent).pointerId));
+  canvas.addEventListener('contextmenu', (event) => event.preventDefault()); // the right button pans
+
+  canvas.addEventListener('wheel', (event) => {
+    event.preventDefault();
+    const pixels = Math.min(Math.max(event.deltaY * (event.deltaMode === 0 ? 1 : 16), -100), 100);
+    // A pinch on a trackpad comes as a wheel with ctrlKey and small steps.
+    if (event.ctrlKey) current().zoom(Math.exp(pixels * 0.01));
+    else current().scroll(pixels);
+    onchange();
+  }, { passive: false });
+
+  let isAdvancing = false;
+  let last = 0;
+  /** Runs before each frame while keys are held. */
+  const advance = (now: number) => {
+    // A tab that was hidden doesn't make up for it.
+    isAdvancing = current().advance(Math.min((now - last) / 1000, 0.1));
+    last = now;
+    if (!isAdvancing) return;
+    onchange();
+    requestAnimationFrame(advance);
+  };
+  canvas.addEventListener('keydown', (event) => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const arrow = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[event.key];
+    if (current().hold(event.code)) {
+      if (!isAdvancing) {
+        isAdvancing = true;
+        last = performance.now();
+        requestAnimationFrame(advance);
+      }
+    } else if (arrow) move(arrow[0] * 20, arrow[1] * 20, event.shiftKey);
+    else if (event.key === '+' || event.key === '=') current().scroll(-50);
+    else if (event.key === '-') current().scroll(50);
+    else if (event.key === 'Home') current().reset();
+    else return;
+    event.preventDefault(); // or the page scrolls
+    onchange();
+  });
+  canvas.addEventListener('keyup', (event) => current().release(event.code));
+  // The keyup goes elsewhere then.
+  canvas.addEventListener('blur', () => current().release());
 }

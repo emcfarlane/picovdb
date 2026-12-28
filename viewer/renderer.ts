@@ -85,6 +85,8 @@ export class Renderer {
   readonly layouts: GPUBindGroupLayout[];
   private readonly scene: Drawing;
   private readonly shown: GPURenderPipeline;
+  private readonly makeGround: () => Promise<Drawing>;
+  private madeGround: Promise<Drawing> | undefined;
   private readonly uniforms: GPUBuffer;
   private readonly data = new ArrayBuffer(112);
   private sums: GPUBuffer | null = null;
@@ -103,25 +105,33 @@ export class Renderer {
     const picture = layoutOf(COMPUTE | FRAGMENT, [{ buffer: {} }, { buffer: { type: 'storage' } }]);
     const paged = { texture: { sampleType: 'uint', viewDimension: '2d-array' } } as const;
     const layouts = [picture, layoutOf(COMPUTE, [read, read, read, read, read, read, { texture: { sampleType: 'uint', viewDimension: '3d' } }, { texture: { viewDimension: '3d' } }, { sampler: {} }, paged, paged])];
-    const draw = (constants?: Record<string, number>) =>
-      device.createComputePipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: layouts }), compute: { module, entryPoint: 'draw', constants } });
-    const [moving, still, shown] = await Promise.all([
-      draw({ IS_MOVING: 1 }),
+    const layout = device.createPipelineLayout({ bindGroupLayouts: layouts });
+    const draw = async (constants?: Record<string, number>): Promise<Drawing> => {
+      const [moving, still] = await Promise.all([{ ...constants, IS_MOVING: 1 }, constants].map((constants) => device.createComputePipelineAsync({ layout, compute: { module, entryPoint: 'draw', constants } })));
+      return { moving, still };
+    };
+    const [scene, shown] = await Promise.all([
       draw(),
       device.createRenderPipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: [picture] }), vertex: { module }, fragment: { module, targets: [{ format }] } }),
     ]);
-    return new Renderer(device, layouts, { moving, still }, shown);
+    return new Renderer(device, layouts, scene, shown, () => draw({ IS_GROUND: 1 }));
   }
 
-  private constructor(device: GPUDevice, layouts: GPUBindGroupLayout[], scene: Drawing, shown: GPURenderPipeline) {
+  private constructor(device: GPUDevice, layouts: GPUBindGroupLayout[], scene: Drawing, shown: GPURenderPipeline, makeGround: () => Promise<Drawing>) {
     this.device = device;
     this.layouts = layouts;
     this.scene = this.drawing = scene;
     this.shown = shown;
+    this.makeGround = makeGround;
     this.uniforms = device.createBuffer({ label: 'view', size: this.data.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   }
 
-  /** Draws these grids from now on, with scene.wgsl by default. The buffers are in the order of their bindings. */
+  /** What draws heights. The first call makes its pipelines, so that other grids don't wait for them. */
+  ground(): Promise<Drawing> {
+    return (this.madeGround ??= this.makeGround());
+  }
+
+  /** Draws these grids from now on, with scene.wgsl by default. Heights need ground(). The buffers are in the order of their bindings. */
   setGrids(buffers: GPUBuffer[], { leaps, bricks, sampler, heights, tops }: PicoVDBTextures, drawing = this.scene): void {
     const resources = [...buffers.map((buffer) => ({ buffer })), leaps.createView(), bricks.createView(), sampler, ...[heights, tops].map((texture) => texture.createView({ dimension: '2d-array' }))];
     this.grids = this.device.createBindGroup({ layout: this.layouts[1], entries: resources.map((resource, binding) => ({ binding, resource })) });

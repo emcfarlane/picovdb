@@ -1,9 +1,10 @@
 // Tests of viewer/: when it draws, and what.
 
 import { afterEach, expect, jest, test } from 'bun:test';
-import { Camera } from '../viewer/camera.ts';
+import { Camera, steer } from '../viewer/camera.ts';
 import { boxOfClips, createFigure } from '../viewer/figure.ts';
 import { createFire } from '../viewer/fire.ts';
+import { Flight } from '../viewer/flight.ts';
 import { readGlb } from '../viewer/glb.ts';
 import { Loop, type Picture } from '../viewer/loop.ts';
 import { Player } from '../viewer/player.ts';
@@ -356,7 +357,7 @@ test.skipIf(!(await hasWebGPU()))('a mountain in a plain, on a device that has o
   const file = groundFile({ size: [330, 330], first: [-165, -165], height: (x, z) => Math.min(Math.max(72 - 1.2 * Math.hypot(x, z), 0), 60) });
   const buffers = uploadFile(device, file);
   const renderer = await Renderer.create(device, 'rgba8unorm');
-  renderer.setGrids(buffers, PicoVDBTextures.fromFile(device, buffers, file));
+  renderer.setGrids(buffers, PicoVDBTextures.fromFile(device, buffers, file), await renderer.ground());
   // From above, 150 voxels to each side of the middle. The light comes from the left, and is 32 degrees high.
   const view: View = { eye: [0, 500, 0], spread: 0.6 / SIZE, right: [0.3, 0, 0], up: [0, 0, -0.3], forward: [0, -1, 0], radius: 200, floor: -1000, extinction: 1, toKey: [-0.85, 0.53, 0], show: 'light', grids: [0, 1] };
   for (const isMoving of [true, false]) {
@@ -382,6 +383,38 @@ test.skipIf(!(await hasWebGPU()))('a mountain in a plain, on a device that has o
     renderer.drawMoving();
     expect(Math.max(...(await pixelsOf(device, renderer))(8, 20))).toBeGreaterThan(20);
   }
+});
+
+test.skipIf(!(await hasWebGPU()))('the sky over the ground, and haze that hides its end only from below', async () => {
+  const device = await requestDevice();
+  // Dark rock all around a plain, as steep ground is rock.
+  const file = groundFile({ size: [4001, 4001], first: [0, 0], height: (x, z) => 100 * ((x + z) % 2) });
+  const buffers = uploadFile(device, file);
+  const renderer = await Renderer.create(device, 'rgba8unorm');
+  renderer.setGrids(buffers, PicoVDBTextures.fromFile(device, buffers, file), await renderer.ground());
+  const toKey = [0, 0.6, -0.8];
+  const draw = async (eye: number[], forward: number[]) => {
+    const up = [0, forward[2] === 0 ? 0 : -forward[2], forward[2] === 0 ? -1 : forward[1]];
+    const view: View = { eye, spread: 0.6 / SIZE, right: [0.3, 0, 0], up: up.map((v) => v * 0.3), forward, radius: 2000, floor: -1e9, extinction: 1, toKey, show: 'light', grids: [0, 1] };
+    renderer.setView(SIZE, SIZE, view);
+    renderer.drawMoving();
+    return pixelsOf(device, renderer);
+  };
+  const middle = SIZE / 2;
+  // Ahead from low over the ground. The sky is blue high up and paler at the horizon, where the end of the ground is lost in it.
+  const low = await draw([2000, 130, 3990], [0, 0, -1]);
+  const [high, horizon, end, near] = [low(5, 0), low(5, middle - 2), low(5, middle + 1), low(5, SIZE - 1)];
+  expect(high[2]).toBeGreaterThan(high[0] + 20);
+  expect(horizon[0]).toBeGreaterThan(high[0] + 5);
+  end.forEach((v, i) => expect(Math.abs(v - horizon[i])).toBeLessThan(25));
+  expect(near[2]).toBeLessThan(end[2] - 40);
+  // From high above, the haze is thin.
+  const above = (await draw([2000, 6000, 2000], [0, -1, 0]))(middle, middle);
+  expect(above[2]).toBeLessThan(end[2] - 40);
+  // The sun is where the light comes from.
+  const sun = await draw([2000, 200, 2000], toKey);
+  expect(Math.min(...sun(middle, middle))).toBeGreaterThan(245);
+  expect(sun(5, middle)[0]).toBeLessThan(235);
 });
 
 test.skipIf(!wasm || !(await hasWebGPU()))('one grid of a file, or all of them', async () => {
@@ -533,13 +566,18 @@ test('the camera keeps its view of a model with twice the voxels', () => {
   camera.view(150, 100).eye.forEach((v, a) => expect(Math.abs(v - eye[a])).toBeLessThan(2));
 });
 
+/** Sends events to a canvas of 100 x 100 pixels that steers a camera. */
+function steered(camera: Camera, onchange = () => {}): (type: string, values?: object) => void {
+  const canvas = Object.assign(new EventTarget(), { clientWidth: 100, clientHeight: 100, setPointerCapture() {} });
+  steer(canvas as unknown as HTMLCanvasElement, () => camera, onchange);
+  return (type, values = {}) => void canvas.dispatchEvent(Object.assign(new Event(type), values));
+}
+
 test('a pinch that opens comes closer, on a trackpad and on a screen', () => {
   const camera = new Camera();
   camera.fit([-10, -10, -10], [10, 10, 10], 1);
-  const canvas = Object.assign(new EventTarget(), { clientWidth: 100, clientHeight: 100, setPointerCapture() {} });
   let changes = 0;
-  camera.listen(canvas as unknown as HTMLCanvasElement, () => changes++);
-  const send = (type: string, values: object) => canvas.dispatchEvent(Object.assign(new Event(type), values));
+  const send = steered(camera, () => changes++);
   const at = () => camera.view(100, 100).eye;
   const start = at();
   const far = Math.hypot(...start);
@@ -565,6 +603,74 @@ test('a pinch that opens comes closer, on a trackpad and on a screen', () => {
   const before = changes;
   send('pointermove', { pointerId: 1, clientX: 90, clientY: 90 });
   expect(changes).toBe(before);
+});
+
+test('a camera flies over the ground, and never below it', () => {
+  jest.useFakeTimers();
+  globalThis.requestAnimationFrame = (run) => Number(setTimeout(() => run(performance.now()), 16));
+  // A plain at 100, with a step to 300 in the middle.
+  const camera = new Flight((x, z) => (x < 0 || x > 1000 || z < 0 || z > 1000 ? null : x > 500 ? 300 : 100));
+  let changes = 0;
+  const send = steered(camera, () => changes++);
+  const at = () => camera.view(100, 100).eye;
+  const distance = (a: number[], b: number[]) => Math.hypot(...a.map((v, i) => v - b[i]));
+  const hold = (code: string, ms: number) => {
+    send('keydown', { code, key: code.at(-1)!.toLowerCase() });
+    send('keydown', { code, key: code.at(-1)!.toLowerCase() }); // keys repeat
+    jest.advanceTimersByTime(ms);
+    send('keyup', { code });
+    jest.advanceTimersByTime(20);
+  };
+  const place = (target: number[], turn: number, tilt: number) => Object.assign(camera, { target, turn, tilt });
+
+  // It starts where the other camera does.
+  const other = new Camera();
+  for (const each of [camera, other]) each.fit([0, 0, 0], [1000, 300, 1000], 1);
+  at().forEach((v, a) => expect(v).toBeCloseTo(other.view(100, 100).eye[a], 6));
+  const start = at();
+
+  // In a second it moves as far as it is above the ground, and the wheel makes it faster.
+  place([250, 200, 900], 0, 0);
+  hold('KeyW', 1000);
+  expect(distance(at(), [250, 200, 800])).toBeLessThan(5);
+  hold('KeyD', 1000);
+  expect(distance(at(), [350, 200, 800])).toBeLessThan(8);
+  send('wheel', { deltaY: -100, deltaMode: 0 });
+  expect(camera.speed).toBeCloseTo(Math.exp(0.2), 5);
+  hold('KeyA', 1000);
+  expect(distance(at(), [350 - 100 * Math.exp(0.2), 200, 800])).toBeLessThan(12);
+  const rested = changes;
+  jest.advanceTimersByTime(1000);
+  expect(changes).toBe(rested);
+  // The browser sends no keyup to a canvas without the focus.
+  send('keydown', { code: 'KeyW', key: 'w' });
+  send('blur');
+  jest.advanceTimersByTime(1000);
+  expect(changes).toBeLessThan(rested + 3);
+
+  // Straight down, and against the step.
+  place([250, 200, 500], 0, Math.PI / 2);
+  hold('KeyW', 30_000);
+  expect(at()[1]).toBeCloseTo(102, 6);
+  place([250, 110, 500], -Math.PI / 2, 0);
+  hold('KeyW', 40_000);
+  expect(at()[0]).toBeGreaterThan(520);
+  expect(at()[1]).toBeCloseTo(302, 6);
+
+  // What it looks at follows the pointer, and a pinch that opens moves ahead.
+  place([250, 200, 500], 0, 0);
+  send('pointerdown', { pointerId: 1, clientX: 40, clientY: 50 });
+  send('pointermove', { pointerId: 1, clientX: 50, clientY: 60, buttons: 1 });
+  expect(camera.view(100, 100).forward[0]).toBeLessThan(-0.01);
+  expect(camera.view(100, 100).forward[1]).toBeGreaterThan(0.01);
+  expect(at()).toEqual([250, 200, 500]);
+  place([250, 200, 500], 0, 0);
+  send('pointerdown', { pointerId: 2, clientX: 60, clientY: 60 });
+  send('pointermove', { pointerId: 2, clientX: 80, clientY: 60, buttons: 1 });
+  expect(at()[2]).toBeLessThan(480);
+  send('keydown', { key: 'Home' });
+  expect(at()).toEqual(start);
+  expect(camera.speed).toBe(1);
 });
 
 // --- A figure with bones ---

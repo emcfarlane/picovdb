@@ -495,6 +495,10 @@ test.skipIf(!gpu)('a stream has the picture of the whole file in a small budget,
     const pages = stream['entries'].map(({ table }) => words[table!]);
     expect(pages).toEqual(stream['entries'].map(({ state, room }) => (state === 'loaded' ? room!.tiles.start : NONE)));
     expect(stream.pending).toBe(0);
+    // A ray from above meets the ground where heightAt says, in the finest level that is loaded there.
+    const places = Array.from({ length: 300 }, (_, i) => [((i * 0.6180339887) % 1) * (width - 1), ((i * 0.7548776662) % 1) * (depth - 1)]);
+    const above = await traceGround(device, arrays, stream.textures, places.map(([x, z]) => ({ origin: [x, 1000, z], dir: [0, -1, 0], tmin: 0, tmax: 2000 })));
+    above.forEach(({ distance }, i) => expect(Math.abs(stream.heightAt(0, places[i][0], places[i][1])! - (1000 - distance))).toBeLessThan(0.002));
     const settled = await checkHoles();
     settled.forEach(({ steps, ...hit }, i) => {
       const { steps: _, ...right } = whole[i];
@@ -505,6 +509,17 @@ test.skipIf(!gpu)('a stream has the picture of the whole file in a small budget,
   }
   expect(checked).toBeGreaterThan(10);
   expect(levels.size).toBeGreaterThan(2);
+
+  // With everything loaded, it has the heights of the source, up to the last columns of the ground.
+  const whole = await PicoVDBStream.open(device, read);
+  whole.update([{ eye: [0, 0, 0], spread: 1e-9 }]);
+  await whole.settled();
+  expect(whole.status.loaded).toBe(whole.status.total);
+  const [right, bottom] = [width - 1, depth - 1];
+  for (const [x, z] of [[0, 0], [right, 0], [0, bottom], [right, bottom], [127, 128], [128, 640], [1000, 777]]) {
+    expect(Math.abs(whole.heightAt(0, x, z)! - heights[z * width + x])).toBeLessThanOrEqual(1 / 256 + 1e-4);
+  }
+  for (const [x, z] of [[-0.01, 5], [5, -0.01], [right + 0.01, 5], [5, bottom + 0.01], [NaN, 5]]) expect(whole.heightAt(0, x, z)).toBeNull();
   expect(stream.status.loaded).toBeLessThan(18);
   stream.destroy();
   await expect(PicoVDBStream.open(device, read, { budget: 40_000 })).rejects.toThrow('over the budget');

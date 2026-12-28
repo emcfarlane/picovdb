@@ -89,16 +89,24 @@ export function tableWords(grid: PicoVDBGrid): number {
 }
 
 /**
+ * Where the table of a level of heights has the tile with this cell. The cell has to be in its bounds.
+ * @internal
+ */
+export function tileAt(grid: PicoVDBGrid, x: number, z: number): number {
+  const tiles = tilesOf(grid);
+  return (((z >> 7) - tiles.z) * tiles.width + (x >> 7) - tiles.x) * TILE_U32;
+}
+
+/**
  * The words of the table of a level of heights, if none of its tiles are loaded, and where each of
  * these regions of the level has its own there. The first word of a tile is for its page.
  * @internal
  */
 export function tableOf(grid: PicoVDBGrid, regions: Region[]): { words: Uint32Array<ArrayBuffer>; tiles: number[] } {
-  const { x, z, width } = tilesOf(grid);
   const words = new Uint32Array(tableWords(grid));
   for (let tile = 0; tile < words.length; tile += TILE_U32) words[tile] = NONE;
   const tiles = regions.map(({ origin, lowest, highest }) => {
-    const tile = (((origin[2] >> 7) - z) * width + (origin[0] >> 7) - x) * TILE_U32;
+    const tile = tileAt(grid, origin[0], origin[2]);
     words[tile + 1] = lowest | (highest << 16);
     return tile;
   });

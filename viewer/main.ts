@@ -8,11 +8,12 @@ import { Reader } from '../ts/laze.ts';
 import { fetchPicoVDB, gridBytes, readHead, urlRange, type ReadRange } from '../ts/picovdb.ts';
 import { PicoVDBSequence, framesOf } from '../ts/sequence.ts';
 import { PicoVDBStream, type StreamOptions } from '../ts/stream.ts';
-import { Camera } from './camera.ts';
+import { Camera, steer } from './camera.ts';
 import { addConsole } from './console.ts';
 import type { Job, Result } from './convert.ts';
 import { boxOfClips, createFigure, type Box, type FigureDrawing, type Motion, type Motions } from './figure.ts';
 import { createFire } from './fire.ts';
+import { Flight } from './flight.ts';
 import { readGlb } from './glb.ts';
 import { Loop, type Picture } from './loop.ts';
 import { Player } from './player.ts';
@@ -30,7 +31,16 @@ const EXAMPLES: Example[] = [
   { name: 'Cloud', file: 'bunny_cloud.pvdb' },
   { name: 'Fire', file: 'fire.pvdb' },
 ];
-const HINT = `Ready. Drag to turn, ${matchMedia('(pointer: coarse)').matches ? 'pinch' : 'scroll'} to zoom`;
+const isTouch = matchMedia('(pointer: coarse)').matches;
+/** What moves the camera, for the eye and for a screen reader. */
+const MODEL_HINT = {
+  note: `Ready. Drag to turn, ${isTouch ? 'pinch' : 'scroll'} to zoom`,
+  label: 'The model. Drag to turn it, scroll or pinch to zoom, and drag with Shift to move it. The arrow keys, plus, minus, and Home do the same.',
+};
+const GROUND_HINT = {
+  note: `Ready. Drag to look, ${isTouch ? 'move with two fingers' : 'fly with W A S D, scroll for speed'}`,
+  label: 'The ground. Drag or use the arrow keys to look around. Fly with W, A, S, and D, or with two fingers. Scroll, plus, and minus set the speed. Home goes back to the start.',
+};
 /** The most pixels of a picture. Each takes 16 bytes, and a still picture draws it up to 64 times. */
 const MOST_PIXELS = 1 << 22;
 /** The depth of fog with density 1 along the longest side of the model. */
@@ -85,6 +95,8 @@ interface Scene {
   playback?: { sequence: PicoVDBSequence; player: Player; fire?: Drawing };
   /** A model that bends. The player plays `clip`, one of its clips. */
   figure?: { drawing: FigureDrawing; clips: Motion[]; clip: Motion; box: Box; player: Player };
+  /** What draws heights of the ground. A file with those has nothing else. */
+  ground?: Drawing;
   /** What is edited in the console, instead of a file. */
   model?: Model;
 }
@@ -103,7 +115,10 @@ let worker: Worker | undefined;
 /** How often something else was asked for, so that a file that opens too late is dropped. */
 let asked = 0;
 
-const camera = new Camera();
+const orbit = new Camera();
+const flight = new Flight((x, z) => scene?.stream?.heightAt(0, x, z) ?? null);
+let camera: Camera = orbit;
+let hint = MODEL_HINT;
 let gpu: { device: GPUDevice; renderer: Renderer; loop: Loop } | null = null;
 const redraw = (isUpload = false) => void (scene && gpu?.loop.changed(isUpload));
 
@@ -153,8 +168,14 @@ always.onchange = () => {
   $('speed').hidden = !always.checked;
   if (scene && gpu) gpu.loop.always = always.checked;
 };
-camera.listen(canvas, () => {
-  if ($('note').textContent === HINT) say('');
+let speed = flight.speed;
+steer(canvas, () => camera, () => {
+  if (flight.speed !== speed) {
+    speed = flight.speed;
+    const note = `Speed × ${speed.toPrecision(2)}`;
+    say(note);
+    setTimeout(() => $('note').textContent === note && say(''), 1500);
+  } else if ($('note').textContent === hint.note) say('');
   redraw();
 });
 $('play').onclick = () => {
@@ -242,7 +263,7 @@ function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
     const toKey = [Math.cos(LIGHT_HEIGHT) * Math.sin(turn), Math.sin(LIGHT_HEIGHT), Math.cos(LIGHT_HEIGHT) * Math.cos(turn)];
     const show = document.querySelector<HTMLElement>('#shows [aria-pressed=true]')!.dataset.show as View['show'];
     const { grids: [first, end], colors } = pickedGrids();
-    renderer.setView(width, height, { ...camera.view(width, height), floor: min[1], extinction, toKey, show, grids: [first, end], colors });
+    renderer.setView(width, height, { ...camera.view(width, height), floor: scene!.ground ? -1e9 : min[1], extinction, toKey, show, grids: [first, end], colors });
     // What the still picture needs, or each frame that moves would take back what it asked for.
     const view = camera.view(clientWidth * sharpest, clientHeight * sharpest);
     stream?.update(scene!.grids.map((_, grid) => ({ ...view, grid })).slice(first, colors ? colors + 3 : end));
@@ -377,7 +398,13 @@ type Events = Pick<StreamOptions, 'onload' | 'onerror'>;
 
 async function openStream(range: ReadRange, events: Events): Promise<Opened> {
   const stream = await PicoVDBStream.open(gpu!.device, range, { budget, ...events });
-  return { buffers: Object.values(stream.buffers), textures: stream.textures, grids: stream.grids.slice(0, stream.names.length), stream };
+  try {
+    const ground = Kind.cases[stream.grids[0].kind] === 'height' ? await gpu!.renderer.ground() : undefined;
+    return { buffers: Object.values(stream.buffers), textures: stream.textures, grids: stream.grids.slice(0, stream.names.length), stream, ground };
+  } catch (error) {
+    stream.destroy();
+    throw error;
+  }
 }
 
 /** Opens a sequence and its player. One with the grids density and flame is drawn as fire. */
@@ -480,10 +507,13 @@ function modelFile(model: Model): Uint8Array<ArrayBuffer> {
 function setScene(next: Scene, place: 'new' | 'same' | 'scaled'): void {
   if (scene) destroy(scene);
   scene = next;
-  const { playback, figure } = next;
-  gpu!.renderer.setGrids(next.buffers, next.textures, playback?.fire ?? figure?.drawing);
+  const { playback, figure, ground } = next;
+  gpu!.renderer.setGrids(next.buffers, next.textures, playback?.fire ?? figure?.drawing ?? ground);
   const { min, max } = boxOf(next);
   if (place === 'new') {
+    camera.release();
+    [camera, hint] = next.ground ? [flight, GROUND_HINT] : [orbit, MODEL_HINT];
+    canvas.ariaLabel = hint.label;
     camera.fit(min, max, canvas.clientWidth / canvas.clientHeight);
     density.value = '0';
     sayDensity();
@@ -497,7 +527,7 @@ function setScene(next: Scene, place: 'new' | 'same' | 'scaled'): void {
   showFacts();
   if (!matchMedia('(prefers-reduced-motion: reduce)').matches) playerOf(next)?.play();
   showPlayer();
-  if (place !== 'same') say(HINT);
+  if (place !== 'same') say(hint.note);
   pickGrids();
 }
 
@@ -599,6 +629,6 @@ addConsole(gpu!.device, {
   show(model, isSamePlace) {
     showModel(model, isSamePlace);
     stl = null;
-    begin(HINT);
+    begin(hint.note);
   },
 });

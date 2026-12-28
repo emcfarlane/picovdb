@@ -307,7 +307,7 @@ fn sunlight(position: vec3f, to_sun: vec3f) -> f32 {
 }
 ```
 
-[`viewer/scene.wgsl`](viewer/scene.wgsl) draws solids and fog with soft shadows.
+[`viewer/scene.wgsl`](viewer/scene.wgsl) draws solids, fog and the ground with soft shadows.
 
 ### Draw heights
 
@@ -340,7 +340,14 @@ fn ground_light(eye: vec3f, direction: vec3f, spread: f32, to_sun: vec3f) -> vec
 ```
 
 The ground is solid down to the bottom of its box. A ray that starts in it hits at once, so keep the
-camera above it.
+camera above it. A [stream](#load-what-is-in-view) knows how high the ground is, in the finest level
+that is loaded there:
+
+```ts
+eye[1] = Math.max(eye[1], (stream.heightAt(0, eye[0], eye[2]) ?? -Infinity) + 2);
+```
+
+The [viewer](https://emcfarlane.github.io/picovdb/viewer/) opens files of heights too, and flies over them.
 
 ### Color the fog
 
