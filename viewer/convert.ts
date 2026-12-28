@@ -32,7 +32,7 @@ onmessage = async ({ data: { stl, across, isZUp } }: MessageEvent<Job>) => {
       const { maxBufferSize, maxStorageBufferBindingSize } = adapter.limits; // the defaults have room for 3.7 million triangles
       kernels = new FillKernels(await adapter.requestDevice({ requiredLimits: { maxBufferSize, maxStorageBufferBindingSize } }));
     }
-    const { bytes, stats } = await importSTL(mesh, { voxelsPerUnit: 1 / voxel, valueType: 'u8', rotateDeg: isZUp ? [-90, 0, 0] : undefined, kernels });
+    const { bytes, stats } = await importSTL(mesh, { voxelsPerUnit: 1 / voxel, format: 'u8', rotateDeg: isZUp ? [-90, 0, 0] : undefined, kernels });
     if (stats.surfaceVoxels === 0) throw new Error('it is flat, or thinner than a voxel. More voxels may help.');
     reply({ bytes, voxel }, [bytes.buffer]);
   } catch (error) {

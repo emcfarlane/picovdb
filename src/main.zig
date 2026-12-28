@@ -2,8 +2,8 @@ const std = @import("std");
 const picovdb = @import("picovdb");
 const fatal = std.process.fatal;
 
-// NanoVDB's C accessors (PNanoVDB.h), translated in build.zig.
-const c = @import("pnanovdb");
+// NanoVDB's C accessors, from nanovdb.h.
+const c = @import("nanovdb");
 
 // NanoVDBFileHeader structure (16 bytes)
 const NanoVDBFileHeader = extern struct {

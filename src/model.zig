@@ -21,6 +21,7 @@ const clay = @import("clay.zig");
 const flatten = @import("flatten.zig");
 const move = @import("move.zig");
 const ray = @import("ray.zig");
+const nearby = @import("closest.zig");
 const Jobs = @import("jobs.zig").Jobs;
 const areas = @import("area.zig");
 const Area = areas.Area;
@@ -713,6 +714,15 @@ pub const Model = struct {
         if (first > end) return null;
         var view: View = .{ .model = self, .first = if (when == .now or !self.in_stroke and !self.splits) self.done else self.lastStroke() };
         return ray.trace(&view, from, along, first, end);
+    }
+
+    /// Finds the place on the surface that is closest to a point. The distance is
+    /// negative inside. If nothing is within `furthest`, the distance is
+    /// `furthest`, or `-furthest` inside. The normal is 0 and the surface is NONE.
+    pub fn closest(self: *const Model, point: [3]f32, furthest: f32) error{BadPoint}!ray.Hit {
+        for (point) |v| if (!(@abs(v) <= nearby.FURTHEST)) return error.BadPoint;
+        if (!(furthest >= 0)) return error.BadPoint;
+        return nearby.closest(&self.file, self.grid(), .{ point[0], point[1], point[2] }, furthest);
     }
 
     /// The first step of the last stroke that is done, or that hasn't ended.

@@ -310,13 +310,13 @@ fn encodeMesh(jobs: picovdb.Jobs, file: *picovdb.File, stats: picovdb.mesh_to_gr
     return 0;
 }
 
-fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadShape, BadPlacement, BadBlend, NotCombined, BadAmount, BadImage, BadOrder, BandTooWide, NoActiveVoxels, NonFiniteVertex, VertexOutOfRange, TriangleIndexOutOfRange, Stopped, InvalidFormat, UnsupportedPolygon, InvalidCharacter }) i32 {
+fn mapError(err: error{ OutOfMemory, GridTooLarge, FileTooLarge, NotPicoVDB, InvalidData, UnsupportedVersion, UnsupportedGrid, BadDab, BadBrush, BadChannel, BadRay, BadPoint, BadShape, BadPlacement, BadBlend, NotCombined, BadAmount, BadImage, BadOrder, BandTooWide, NoActiveVoxels, NonFiniteVertex, VertexOutOfRange, TriangleIndexOutOfRange, Stopped, InvalidFormat, UnsupportedPolygon, InvalidCharacter }) i32 {
     return switch (err) {
         error.OutOfMemory => ERROR_OOM,
         error.GridTooLarge, error.FileTooLarge => ERROR_TOO_MANY_VOXELS,
         error.NotPicoVDB, error.InvalidData => ERROR_BAD_FILE,
         error.UnsupportedVersion, error.UnsupportedGrid => ERROR_UNSUPPORTED,
-        error.BadDab, error.BadBrush, error.BadChannel, error.BadRay, error.BadShape, error.BadPlacement, error.BadBlend, error.NotCombined, error.BadAmount, error.BadImage, error.BadOrder, error.BandTooWide => ERROR_BAD_OPTIONS,
+        error.BadDab, error.BadBrush, error.BadChannel, error.BadRay, error.BadPoint, error.BadShape, error.BadPlacement, error.BadBlend, error.NotCombined, error.BadAmount, error.BadImage, error.BadOrder, error.BandTooWide => ERROR_BAD_OPTIONS,
         error.NoActiveVoxels => ERROR_EMPTY_MESH,
         error.NonFiniteVertex => ERROR_NON_FINITE,
         error.VertexOutOfRange, error.TriangleIndexOutOfRange => ERROR_BAD_GEOMETRY,
@@ -655,6 +655,12 @@ export fn picovdb_trace(model: *const picovdb.Model, origin: *const [3]f32, dire
     return 1;
 }
 
+/// Returns 1 for a hit, 0 for none, or an error.
+export fn picovdb_closest(model: *const picovdb.Model, point: *const [3]f32, furthest: f32, out: *picovdb.ray.Hit) i32 {
+    out.* = model.closest(point.*, furthest) catch |err| return mapError(err);
+    return @intFromBool(out.surface != picovdb.NONE);
+}
+
 export fn picovdb_get_history(model: *const picovdb.Model, out: *picovdb.Model.History) void {
     out.* = model.history();
 }
@@ -840,8 +846,23 @@ test "models are edited and saved through C" {
     for ([_][3]f32{ .{ 0, 0, 0 }, .{ 0, nan, 1 }, .{ std.math.inf(f32), 0, 0 } }) |bad| try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &bad, 100, 0, &hit));
     for ([_]f32{ -1, nan }) |bad| try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -1 }, bad, 0, &hit));
     try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_trace(arms.?, &.{ 5, 0, 50 }, &.{ 0, 0, -1 }, 100, 2, &hit));
+    try std.testing.expectEqual(1, picovdb_closest(arms.?, &.{ 5, 0, 50 }, 100, &hit));
+    try std.testing.expectApproxEqAbs(40, hit.distance, 0.01);
+    try std.testing.expectApproxEqAbs(1, hit.normal[2], 0.01);
+    try std.testing.expectEqual(1, picovdb_closest(arms.?, &.{ 5, 0, 3 }, std.math.inf(f32), &hit));
+    try std.testing.expectApproxEqAbs(-7, hit.distance, 0.01);
+    try std.testing.expectApproxEqAbs(1, hit.normal[2], 0.01);
+    for ([_]f32{ 50, 3 }, [_]f32{ 39, -6 }) |z, distance| {
+        try std.testing.expectEqual(0, picovdb_closest(arms.?, &.{ 5, 0, z }, @abs(distance), &hit));
+        try std.testing.expectEqual(distance, hit.distance);
+        try std.testing.expectEqual([3]f32{ 0, 0, 0 }, hit.normal);
+    }
+    for ([_]f32{ nan, std.math.inf(f32), 1e10 }) |bad| try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_closest(arms.?, &.{ 0, bad, 0 }, 100, &hit));
+    for ([_]f32{ -1, nan }) |bad| try std.testing.expectEqual(ERROR_BAD_OPTIONS, picovdb_closest(arms.?, &.{ 0, 0, 0 }, bad, &hit));
     picovdb_stroke_end(arms.?);
     try std.testing.expectEqual(1, picovdb_undo(arms.?));
+    try std.testing.expectEqual(0, picovdb_closest(arms.?, &.{ 0, 0, 0 }, std.math.inf(f32), &hit));
+    try std.testing.expectEqual(std.math.inf(f32), hit.distance);
     try std.testing.expectEqual(0, picovdb_undo(arms.?));
     var history: picovdb.Model.History = undefined;
     picovdb_get_history(arms.?, &history);

@@ -113,8 +113,8 @@ int32_t picovdb_stl_to_grid(const uint8_t *stl, size_t len,
 void picovdb_buffer_free(picovdb_buffer *buf);
 
 /* A model is one grid of distances that can be edited. Use it from one thread
- * at a time. Positions and sizes are in voxels. A call that fails leaves the
- * model as it was. */
+ * at a time, except for picovdb_closest. Positions and sizes are in voxels. A
+ * call that fails leaves the model as it was. */
 typedef struct picovdb_model picovdb_model;
 
 /* Opens a grid of a file by its name, or the first one for NULL. Coarser levels
@@ -422,7 +422,7 @@ typedef enum {
 } picovdb_when;
 
 typedef struct {
-    float distance;    /* along the ray, in voxels */
+    float distance;    /* along the ray or to the point, in voxels */
     int32_t voxel[3];  /* whose cell the surface passes through there */
     uint32_t surface;  /* its index, for the colors and the channels */
     float normal[3];   /* out of the surface, with a length of 1 */
@@ -436,6 +436,23 @@ typedef struct {
 int32_t picovdb_trace(const picovdb_model *model, const float origin[3],
                       const float direction[3], float max_distance,
                       uint32_t when, picovdb_hit *out);
+
+/* Finds the place on the surface that is closest to a point. The distance is
+ * negative inside. The place is at point - normal * distance. Coordinates can be
+ * up to 2^30.
+ * Returns 1, or 0 if nothing is within max_distance, or an error. On 0, the
+ * distance is max_distance, or -max_distance inside. The normal is 0, `surface`
+ * is 0xffffffff, and `voxel` is the one with the point.
+ * Set max_distance to limit the search. In the middle of a ball with a radius of
+ * 400 voxels, it can take 0.4 s without a limit.
+ * Joined solids should overlap. Solids that only touch keep a surface between
+ * them.
+ * The distance to the surface is measured to an accuracy of 0.02 voxels. Voxels
+ * round off sharp edges.
+ * Threads can call this at the same time, while none calls a function that takes
+ * the model without const. */
+int32_t picovdb_closest(const picovdb_model *model, const float point[3],
+                        float max_distance, picovdb_hit *out);
 
 /* Return 1, or 0 if there is nothing to undo or redo, or an error. Both end the
  * stroke. */
