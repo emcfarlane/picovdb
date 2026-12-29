@@ -196,7 +196,7 @@ export class PicoVDBStream {
     this.options = options;
     this.names = reader.names;
     // The surface index of a region counts from the start of the values, so colors start there too. So do positions.
-    this.grids = reader.grids.map((grid, g) => ({ ...grid, words: reader.hasWords(g) ? 0 : NONE }));
+    this.grids = reader.grids.map((grid, g) => ({ ...grid, words: reader.wordSize(g) > 0 ? 0 : NONE }));
 
     const place = this.grids.map(() => ({ grid: 0, scale: 1 }));
     this.names.forEach((_, grid) => {
@@ -204,6 +204,7 @@ export class PicoVDBStream {
     });
     this.entries = reader.regions.map((region, index) => {
       const { grid, scale } = place[region.grid];
+      const wordSize = reader.wordSize(region.grid);
       return {
         index,
         grid,
@@ -212,7 +213,8 @@ export class PicoVDBStream {
         size: 128 * scale,
         needs: {
           leaves: region.leaves,
-          words: Math.ceil((region.values * reader.valueSize(region.grid)) / 4) + (reader.hasWords(region.grid) ? region.surface : 0),
+          // Positions of two words start at an even one, which can leave a word free.
+          words: Math.ceil((region.values * reader.valueSize(region.grid)) / 4) + (region.surface * wordSize) / 4 + (wordSize === 8 ? 1 : 0),
           pages: 1,
         },
         state: 'absent',
@@ -407,15 +409,16 @@ export class PicoVDBStream {
       if (this.isDestroyed) return;
       const entry = batch[i];
       const { leaves, words } = entry.room!;
-      const { grid, upper, values, surface } = this.reader.regions[entry.index];
+      const { grid, upper, values } = this.reader.regions[entry.index];
       const size = this.reader.valueSize(grid);
       const lower = new Uint32Array(LOWER_U32);
       const nodes = new Uint32Array(leaves.size * LEAF_U32);
       const bytes = new Uint8Array(words.size * 4);
-      const colors = words.size * 4 - (this.reader.hasWords(grid) ? surface * 4 : 0);
+      const wordSize = this.reader.wordSize(grid) || 4;
+      const first = Math.ceil((words.start * 4 + values * size) / wordSize); // color or position
       put(
-        { upper, lower: entry.index, leaf: leaves.start, value: (words.start * 4) / size, surface: words.start + colors / 4 },
-        { lower, leaves: nodes, values: bytes.subarray(0, values * size), words: bytes.subarray(colors) },
+        { upper, lower: entry.index, leaf: leaves.start, value: (words.start * 4) / size, surface: first },
+        { lower, leaves: nodes, values: bytes.subarray(0, values * size), words: bytes.subarray(first * wordSize - words.start * 4) },
       );
       const { queue } = this.device;
       queue.writeBuffer(this.buffers.leaves, leaves.start * LEAF_U32 * 4, nodes);

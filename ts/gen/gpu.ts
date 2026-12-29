@@ -13,7 +13,7 @@ export interface Grid {
   upperCount: number;
   /** The grid with the next level, at half this resolution, or 0xffffffff. */
   coarser: number;
-  /** How its values are stored. */
+  /** How its values are stored. In a grid of points, format, valueMin and valueScale are those of the positions instead, from -0.5 to 0.5 across the voxel: u8 or u16. The values of points are always u16. */
   format: number;
   boundsMin: number[];
   /** What a stored 0 stands for. */
@@ -28,7 +28,7 @@ export interface Grid {
   inside: number;
   /** What its values mean. */
   kind: number;
-  /** The word of the values where its colors or positions start, or 0xffffffff when it has neither. A painted grid has a color for each surface voxel: red, green, blue and alpha, 8 bits each. A grid of points has a position for each point, a word each: x, y and z in the voxel, 8 bits each, then 0. */
+  /** The word of the values where its colors or positions start, or 0xffffffff when it has neither. A painted grid has a color for each surface voxel: red, green, blue and alpha, 8 bits each. A grid of points has a position for each point: x, y and z in the voxel, then 0, 8 or 16 bits each as format says, so one word or two. */
   words: number;
 }
 export const Grid: $.Type<Grid> = $.record(64, 4, () => ({

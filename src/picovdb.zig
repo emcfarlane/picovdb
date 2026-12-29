@@ -44,9 +44,12 @@ pub const LEVEL_SET_HALF_WIDTH: f32 = 3.0;
 /// says how much paint covers the voxel.
 pub const Color = [4]u8;
 
-/// Where a point is in its voxel: x, y and z, from 0 to 255 across it, and 0.
-/// A voxel reaches half of its size to each side of its sample.
-pub const Position = [4]u8;
+/// Where a point is in its voxel, as u8 or u16: x, y and z, from 0 to the largest
+/// integer across it, and 0. A voxel reaches half of its size to each side of its
+/// sample.
+pub fn Position(comptime format: Format) type {
+    return [4]Stored(format);
+}
 
 /// One bit per slot of a node. Its masks are the state or value words.
 pub const UpperMask = std.bit_set.Array(u32, 32 * 32 * 32);
@@ -165,8 +168,10 @@ pub const File = struct {
         }
     }
 
-    /// The value at an index from Accessor.get.
+    /// The value at an index from Accessor.get. A grid of points has none, see
+    /// Accessor.points.
     pub fn getValue(self: *const File, grid: *const Grid, index: u32) f32 {
+        std.debug.assert(grid.kind != @backingInt(Kind.points));
         if (index < 2) return if (index == 1) grid.inside else grid.outside;
         const bytes = self.values.items;
         const stored: f32 = switch (@as(Format, @fromBackingInt(@intCast(grid.format)))) {
@@ -187,8 +192,15 @@ pub const File = struct {
     /// The colors of a run of surface voxels of a painted grid, by index of
     /// Accessor.surfaceIndex.
     pub fn colorsOf(self: *const File, grid: *const Grid, start: u32, count: u32) []Color {
+        return std.mem.bytesAsSlice(Color, self.wordsOf(grid, start, count));
+    }
+
+    /// The bytes of the colors of a run of surface voxels, or of the positions
+    /// of a run of points.
+    pub fn wordsOf(self: *const File, grid: *const Grid, start: u32, count: u32) []align(4) u8 {
         std.debug.assert(grid.words != NONE);
-        return std.mem.bytesAsSlice(Color, self.values.items[(@as(usize, grid.words) + start) * 4 ..][0 .. @as(usize, count) * 4]);
+        const size: usize = Values.of(grid).wordSize();
+        return @alignCast(self.values.items[@as(usize, grid.words) * 4 + start * size ..][0 .. count * size]);
     }
 
     /// The values of a leaf, and its surface voxels. In a grid of points, its
@@ -242,11 +254,28 @@ pub const Values = struct {
         return .init(.distance, format, -half_width, half_width, half_width, -half_width);
     }
 
-    /// The values of a grid of points: how many points a leaf has up to the end
-    /// of each active voxel. Only leaves have values, and no voxel has both bits.
-    /// `Builder.endLeaf` follows the values of each leaf, and `Builder.place`
-    /// those of the grid. A leaf has at most 65535 points.
-    pub const points: Values = .init(.points, .u16, 0, 65535, 0, 0);
+    /// The positions of a grid of points in their voxels, as u8 or u16. Its voxels
+    /// have `counts` in place of values. Only leaves have them, and no voxel has
+    /// both bits. `Builder.endLeaf` follows those of each leaf, and
+    /// `Builder.place` those of the grid.
+    pub fn points(format: Format) Values {
+        std.debug.assert(format == .u8 or format == .u16);
+        return .init(.points, format, -0.5, 0.5, 0, 0);
+    }
+
+    /// How many points a leaf has up to the end of each active voxel, which is at
+    /// most 65535.
+    pub const counts: Values = .init(.points, .u16, 0, 65535, 0, 0);
+
+    /// What the voxels of a grid of these store.
+    pub fn ofVoxels(self: Values) Values {
+        return if (self.kind == .points) counts else self;
+    }
+
+    /// The bytes of a color, or of a position.
+    pub fn wordSize(self: Values) u32 {
+        return if (self.kind == .points) 4 * formatSize(self.format) else @sizeOf(Color);
+    }
 };
 
 /// Adds one grid to a file, depth first: an upper node, then its lower nodes
@@ -317,9 +346,10 @@ pub const Builder = struct {
 
     /// Stores the next value of the last node.
     pub fn append(self: *Builder, value: f32) Error!void {
-        switch (self.values.format) {
+        const values = self.values.ofVoxels();
+        switch (values.format) {
             _ => unreachable,
-            inline else => |format| try self.file.values.appendSlice(self.gpa, std.mem.asBytes(&self.values.store(format, 1, .{value})[0])),
+            inline else => |format| try self.file.values.appendSlice(self.gpa, std.mem.asBytes(&values.store(format, 1, .{value})[0])),
         }
     }
 
@@ -332,24 +362,32 @@ pub const Builder = struct {
     }
 
     /// Returns room for the positions of all points, once all values are
-    /// stored. They are in the order of the leaves and then of the voxels.
-    pub fn place(self: *Builder) Error![]Position {
-        std.debug.assert(self.values.kind == .points);
-        return self.paint(); // they take the same place
+    /// stored. They are in the order of the leaves and then of the voxels. The
+    /// format has to be the one of the grid.
+    pub fn place(self: *Builder, comptime format: Format) Error![]Position(format) {
+        std.debug.assert(self.values.kind == .points and self.values.format == format);
+        return std.mem.bytesAsSlice(Position(format), try self.addWords());
     }
 
     /// Paints the surface voxels, once all values are stored. Returns room for
     /// their colors, in the order of the leaves and then of the voxels.
     pub fn paint(self: *Builder) Error![]Color {
+        std.debug.assert(self.values.kind != .points);
+        return std.mem.bytesAsSlice(Color, try self.addWords());
+    }
+
+    /// Returns room for the bytes of all colors or positions, once all values
+    /// are stored.
+    pub fn addWords(self: *Builder) Error![]align(4) u8 {
         const values = &self.file.values;
         try values.appendNTimes(self.gpa, 0, std.mem.alignForward(usize, values.items.len, 4) - values.items.len);
         self.grid.words = try index(values.items.len / 4);
-        return std.mem.bytesAsSlice(Color, try values.addManyAsSlice(self.gpa, @as(usize, self.surface) * 4));
+        return @alignCast(try values.addManyAsSlice(self.gpa, @as(usize, self.surface) * self.values.wordSize()));
     }
 
     /// The index of the next value.
     pub fn nextValue(self: *const Builder) Error!u32 {
-        return index(self.file.values.items.len / formatSize(self.values.format));
+        return index(self.file.values.items.len / formatSize(self.values.ofVoxels().format));
     }
 
     /// Adds the grid under a name.
@@ -401,10 +439,11 @@ pub fn copyGrid(gpa: std.mem.Allocator, to: *File, from: *const File, index: usi
     copy.builder.grid.bounds_min, copy.builder.grid.bounds_max = if (copy.box.min[0] <= copy.box.max[0]) .{ copy.box.min, copy.box.max } else .{ @splat(0), @splat(-1) };
 
     if (grid.words != NONE) {
-        var colors = try copy.builder.paint();
+        var words: []u8 = try copy.builder.addWords();
         for (copy.surface.items) |run| {
-            @memcpy(colors[0..run.count], from.colorsOf(grid, run.start, run.count));
-            colors = colors[run.count..];
+            const own = from.wordsOf(grid, run.start, run.count);
+            @memcpy(words[0..own.len], own);
+            words = words[own.len..];
         }
     }
     for (from.channels.items) |*channel| {
@@ -464,12 +503,12 @@ const Copy = struct {
                 }
             }
         }
-        const colors = if (self.grid.words == NONE) 0 else 3 + surface * @sizeOf(Color); // on a whole word
+        const words = if (self.grid.words == NONE) 0 else 3 + surface * self.builder.values.wordSize(); // on a whole word
         try to.roots.ensureUnusedCapacity(gpa, uppers.len);
         try to.uppers.ensureUnusedCapacity(gpa, uppers.len);
         try to.lowers.ensureUnusedCapacity(gpa, lowers);
         try to.leaves.ensureUnusedCapacity(gpa, leaves);
-        try to.values.ensureUnusedCapacity(gpa, values * formatSize(self.builder.values.format) + colors);
+        try to.values.ensureUnusedCapacity(gpa, values * formatSize(self.builder.values.ofVoxels().format) + words);
         try self.values.ensureUnusedCapacity(self.arena, uppers.len + lowers + leaves);
         try self.surface.ensureUnusedCapacity(self.arena, leaves);
     }
@@ -529,7 +568,7 @@ const Copy = struct {
         if (self.converts) {
             for (start..start + count) |i| try self.builder.append(self.from.getValue(self.grid, @intCast(i)));
         } else {
-            const size = formatSize(self.builder.values.format);
+            const size = formatSize(self.builder.values.ofVoxels().format);
             try self.builder.file.values.appendSlice(self.builder.gpa, self.from.values.items[@as(usize, start) * size ..][0 .. @as(usize, count) * size]);
         }
         try self.values.append(self.arena, .{ .start = start, .count = count });
@@ -731,14 +770,16 @@ pub const Accessor = struct {
         return leaf.surface_base + (word.counts >> 16) + @popCount(surface & (bit - 1));
     }
 
-    /// The points of a voxel of a grid of points.
-    pub fn points(self: *Accessor, ijk: [3]i32) []const Position {
+    /// The points of a voxel of a grid of points, whose positions have to be in
+    /// this format.
+    pub fn points(self: *Accessor, comptime format: Format, ijk: [3]i32) []const Position(format) {
+        std.debug.assert(self.grid.format == @backingInt(format));
         const index = self.get(ijk);
         if (index < 2) return &.{};
         const leaf = &self.file.leaves.items[self.leaf];
         const ends = self.file.valuesAs(.u16, leaf.value_base, index + 1 - leaf.value_base);
         const start = if (ends.len > 1) ends[ends.len - 2] else 0;
-        return self.file.colorsOf(self.grid, leaf.surface_base + start, ends[ends.len - 1] - start); // positions take the place of colors
+        return std.mem.bytesAsSlice(Position(format), self.file.wordsOf(self.grid, leaf.surface_base + start, ends[ends.len - 1] - start));
     }
 
     fn findUpper(self: *const Accessor, ijk: [3]i32) ?u32 {

@@ -102,15 +102,15 @@ const Coded = struct {
     format: picovdb.Format,
     components: u8,
     coding: pvdb.Coding,
-    /// Bytes from one value to the next in the arrays. A position takes a whole
-    /// word, as shaders read it. All else is packed.
+    /// Bytes from one value to the next in the arrays. A position takes whole
+    /// words, as shaders read it. All else is packed.
     stride: u32,
 
     /// What the writer does. Only integers can be stored as differences. The
     /// positions in a voxel are in order, so their x compresses well on its own.
     fn of(channel: *const picovdb.Channel) Coded {
         const is_position = channel.on == .points and std.mem.eql(u8, channel.name, POSITION);
-        return .{ .format = channel.format, .components = channel.components, .stride = if (is_position) @sizeOf(picovdb.Position) else channel.size(), .coding = switch (channel.format) {
+        return .{ .format = channel.format, .components = channel.components, .stride = if (is_position) 4 * picovdb.formatSize(channel.format) else channel.size(), .coding = switch (channel.format) {
             .u8 => if (channel.on == .points) .planes else .delta,
             .u16 => .delta,
             else => .raw,
@@ -125,7 +125,7 @@ const Coded = struct {
             _ => false,
         };
         if (!known or channel.components == 0) return error.UnsupportedGrid;
-        return .{ .format = channel.format, .components = channel.components, .coding = channel.coding, .stride = if (is_position) @sizeOf(picovdb.Position) else picovdb.formatSize(channel.format) * channel.components };
+        return .{ .format = channel.format, .components = channel.components, .coding = channel.coding, .stride = picovdb.formatSize(channel.format) * @as(u32, if (is_position) 4 else channel.components) };
     }
 
     /// Bytes per value in a block.
@@ -165,20 +165,29 @@ const Channels = struct {
         // What else a voxel has: colors on the surface, or points.
         const on: picovdb.Voxels = if (is_points) .points else .surface;
         const components: u8 = if (is_points) 3 else @sizeOf(picovdb.Color);
+        var values: picovdb.Values = .{ .kind = kind, .format = shape.format, .min = shape.min, .max = shape.max, .outside = shape.outside, .inside = shape.inside };
         const list = try arena.alloc(Channel, channels.len);
         var has_words = false;
         for (list, channels, 0..) |*to, *channel, i| {
             const name = if (i == 0) shape_name else try reader.items(channel.name);
             const is_words = i > 0 and !has_words and std.mem.eql(u8, name, if (is_points) POSITION else COLOR);
             if (is_points and has_words and std.mem.eql(u8, name, POSITION)) return error.UnsupportedGrid; // a second one
-            if (is_words and (channel.on != on or channel.format != .u8 or channel.components != components)) return error.UnsupportedGrid;
-            if (is_words and is_points and channel.coding != .planes) return error.UnsupportedGrid;
+            if (is_words and (channel.on != on or channel.components != components)) return error.UnsupportedGrid;
+            if (is_words and is_points) {
+                const coding: pvdb.Coding = switch (channel.format) {
+                    .u8 => .planes,
+                    .u16 => .delta,
+                    else => return error.UnsupportedGrid,
+                };
+                if (channel.coding != coding) return error.UnsupportedGrid;
+                values = .points(channel.format);
+            } else if (is_words and channel.format != .u8) return error.UnsupportedGrid;
             has_words = has_words or is_words;
             if (channel.on != .active and channel.on != on) return error.UnsupportedGrid;
             to.* = .{ .on = channel.on, .coded = try .init(channel, is_words and is_points), .use = if (i == 0) .shape else if (is_words) .words else .other, .channel = channel, .name = name };
         }
         if (is_points and !has_words) return error.UnsupportedGrid;
-        return .{ .values = .{ .kind = kind, .format = shape.format, .min = shape.min, .max = shape.max, .outside = shape.outside, .inside = shape.inside }, .list = list, .has_words = has_words };
+        return .{ .values = values, .list = list, .has_words = has_words };
     }
 };
 
@@ -259,7 +268,7 @@ const Decoder = struct {
                 offset = std.math.add(u64, offset, region.size) catch return error.InvalidData;
             }
         }
-        if (channels.has_words) @memcpy(try builder.paint(), std.mem.bytesAsSlice(picovdb.Color, self.words.items));
+        if (channels.has_words) @memcpy(try builder.addWords(), self.words.items);
         return builder.grid;
     }
 
@@ -372,10 +381,10 @@ const ValueReader = struct {
             const high = self.stored[self.stored.len / 2 + from * step ..];
             for (0..step) |component| {
                 var value: u16 = MIDDLE_U16;
-                var i = component;
-                while (i < count * step) : (i += step) {
-                    value +%= low[i] | @as(u16, high[i]) << 8;
-                    std.mem.writeInt(u16, out[i * 2 ..][0..2], value, .little);
+                for (0..count) |i| {
+                    const at = i * step + component;
+                    value +%= low[at] | @as(u16, high[at]) << 8;
+                    std.mem.writeInt(u16, out[i * stride + component * 2 ..][0..2], value, .little);
                 }
             }
         }
@@ -433,9 +442,10 @@ pub fn encodeAfter(gpa: Allocator, jobs: Jobs, file: *const picovdb.File, compre
                 grid.outside == first.outside and grid.inside == first.inside and
                 (grid.words == picovdb.NONE) == (first.words == picovdb.NONE));
             const values: picovdb.Values = .of(grid);
+            const shape = values.ofVoxels();
             var channels: std.ArrayList(picovdb.Channel) = .empty;
-            try channels.append(arena, .{ .grid = 0, .name = @tagName(values.kind), .on = .active, .format = values.format, .components = 1, .min = values.min, .max = values.max, .outside = values.outside, .inside = values.inside, .data = file.values });
-            if (grid.words != picovdb.NONE) try channels.append(arena, .{ .grid = 0, .name = if (values.kind == .points) POSITION else COLOR, .on = if (values.kind == .points) .points else .surface, .format = .u8, .components = if (values.kind == .points) 3 else @sizeOf(picovdb.Color), .data = .fromOwnedSlice(@alignCast(file.values.items[@as(usize, grid.words) * 4 ..])) });
+            try channels.append(arena, .{ .grid = 0, .name = @tagName(shape.kind), .on = .active, .format = shape.format, .components = 1, .min = shape.min, .max = shape.max, .outside = shape.outside, .inside = shape.inside, .data = file.values });
+            if (grid.words != picovdb.NONE) try channels.append(arena, .{ .grid = 0, .name = if (values.kind == .points) POSITION else COLOR, .on = if (values.kind == .points) .points else .surface, .format = if (values.kind == .points) values.format else .u8, .components = if (values.kind == .points) 3 else @sizeOf(picovdb.Color), .data = .fromOwnedSlice(@alignCast(file.values.items[@as(usize, grid.words) * 4 ..])) });
             for (file.channels.items) |channel| {
                 if (channel.grid == index) try channels.append(arena, channel);
             }
@@ -817,12 +827,12 @@ const ValueWriter = struct {
             const high = self.stored[self.stored.len / 2 + at * step ..];
             for (0..step) |component| {
                 var last: u16 = MIDDLE_U16;
-                var i = component;
-                while (i < count * step) : (i += step) {
-                    const value = std.mem.readInt(u16, from[i * 2 ..][0..2], .little);
+                for (0..count) |i| {
+                    const to = i * step + component;
+                    const value = std.mem.readInt(u16, from[i * stride + component * 2 ..][0..2], .little);
                     const difference = value -% last;
-                    low[i] = @truncate(difference);
-                    high[i] = @intCast(difference >> 8);
+                    low[to] = @truncate(difference);
+                    high[to] = @intCast(difference >> 8);
                     last = value;
                 }
             }
@@ -873,8 +883,12 @@ fn addRandomGrid(gpa: Allocator, file: *picovdb.File, random: std.Random, kind: 
     const first = file.uppers.items[builder.grid.upper_start].tile_base;
     const values = try builder.nextValue() - first;
     if (painted) random.bytes(std.mem.sliceAsBytes(try builder.paint()));
-    if (is_points) for (try builder.place()) |*position| {
-        position.* = .{ random.int(u8), random.int(u8), random.int(u8), 0 };
+    if (is_points) switch (kind.format) {
+        inline .u8, .u16 => |format| for (try builder.place(format)) |*position| {
+            for (position[0..3]) |*v| v.* = random.int(@TypeOf(v.*));
+            position[3] = 0;
+        },
+        else => unreachable,
     };
     const more: picovdb.Voxels = if (is_points) .points else .surface;
     // Channels that this library doesn't know, on both kinds of voxels.
@@ -908,23 +922,23 @@ pub fn expectSameFile(expected: *const picovdb.File, actual: *const picovdb.File
     }
 }
 
-/// Four grids, the first and third with coarser levels. The first is painted,
-/// and the last one has points.
+/// Five grids, the first and third with coarser levels. The first is painted,
+/// and the last two have points.
 fn randomFile(gpa: Allocator, seed: u64) !picovdb.File {
     var prng: std.Random.DefaultPrng = .init(seed);
     const random = prng.random();
     var file: picovdb.File = .{};
     errdefer file.deinit(gpa);
-    for ([_][]const u8{ "first", "", "Zürich", "dust" }) |name| {
+    for ([_][]const u8{ "first", "", "Zürich", "dust", "fine dust" }) |name| {
         const owned = try gpa.dupe(u8, name);
         errdefer gpa.free(owned);
         try file.names.append(gpa, owned);
     }
     const u8s: picovdb.Values = .distance(.u8, 2.5);
     const u16s: picovdb.Values = .distance(.u16, 2.5);
-    const kinds = [_]picovdb.Values{ u8s, .distance(.f16, 2.5), u16s, .points, u8s, u16s, u16s };
-    const coarser = [_]u32{ 4, picovdb.NONE, 5, picovdb.NONE, picovdb.NONE, 6, picovdb.NONE };
-    const painted = [_]bool{ true, false, false, false, true, false, false };
+    const kinds = [_]picovdb.Values{ u8s, .distance(.f16, 2.5), u16s, .points(.u8), .points(.u16), u8s, u16s, u16s };
+    const coarser = [_]u32{ 5, picovdb.NONE, 6, picovdb.NONE, picovdb.NONE, picovdb.NONE, 7, picovdb.NONE };
+    const painted = [_]bool{ true, false, false, false, false, true, false, false };
     for (kinds, coarser, painted) |kind, next, has_colors| {
         const origins = [_][3]i32{ .{ -4096, 0, 8192 }, .{ 0, 0, 0 } };
         var grid = try addRandomGrid(gpa, &file, random, kind, origins[0..random.intRangeAtMost(usize, 1, 2)], has_colors);
@@ -968,7 +982,12 @@ test "copies of grids are the same as the source" {
             for (0..20_000) |_| {
                 var ijk = picovdb.keyToCoord(root.key);
                 for (&ijk) |*v| v.* += random.uintLessThan(u12, 4095);
-                try testing.expectEqual(a.getValue(ijk), b.getValue(ijk));
+                if (from.kind == @backingInt(picovdb.Kind.points)) {
+                    switch (@as(picovdb.Format, @fromBackingInt(@intCast(from.format)))) {
+                        inline .u8, .u16 => |format| try testing.expectEqualSlices(picovdb.Position(format), a.points(format, ijk), b.points(format, ijk)),
+                        else => unreachable,
+                    }
+                } else try testing.expectEqual(a.getValue(ijk), b.getValue(ijk));
                 try testing.expectEqual(a.surfaceIndex(), b.surfaceIndex());
                 if (a.get(ijk) >= 2) box.add(ijk, ijk);
             }
@@ -983,7 +1002,7 @@ test "copies of grids are the same as the source" {
         for (to.bounds_min, to.bounds_max, box.min, box.max) |low, high, min, max| try testing.expect(low <= min and high >= max);
         if (from.words != picovdb.NONE) {
             const surface = file.leaves.items[file.lowers.items[file.uppers.items[from.upper_start + from.upper_count - 1].lower_base].leaf_base].surface_base;
-            try testing.expectEqualSlices(picovdb.Color, file.colorsOf(from, 0, surface), copy.colorsOf(to, 0, surface));
+            try testing.expectEqualSlices(u8, file.wordsOf(from, 0, surface), copy.wordsOf(to, 0, surface));
         }
         var channels: usize = 0;
         for (copy.channels.items) |*channel| {
@@ -1006,18 +1025,27 @@ test "copies of grids are the same as the source" {
     try expectSameFile(&copy, &again);
 }
 
+/// The channel of the positions in the head of a file with one grid of points and no other channels.
+fn positionChannel(bytes: []u8) *align(1) pvdb.Channel {
+    var at: usize = 0;
+    while (true) : (at += 4) {
+        const channel: *align(1) pvdb.Channel = @ptrCast(bytes[at..][0..@sizeOf(pvdb.Channel)]);
+        if (channel.on == .points and channel.format == .u8 and channel.components == 3 and channel.coding == .planes) return channel;
+    }
+}
+
 test "a grid of points needs ends that go up, and positions" {
     const gpa = testing.allocator;
     var file: picovdb.File = .{};
     defer file.deinit(gpa);
-    var builder: picovdb.Builder = try .init(gpa, &file, .points, @splat(0), @splat(7));
+    var builder: picovdb.Builder = try .init(gpa, &file, .points(.u8), @splat(0), @splat(7));
     const one = [_]u32{1};
     try builder.upper(@splat(0), &(one ++ @as([1023]u32, @splat(0))), &(one ++ @as([1023]u32, @splat(0))));
     try builder.lower(0, &(one ++ @as([127]u32, @splat(0))), &(one ++ @as([127]u32, @splat(0))));
     try builder.leaf(0, &@splat(0), &(.{0b1011} ++ @as([15]u32, @splat(0))));
     for ([_]f32{ 2, 2, 5 }) |end| try builder.append(end);
     try builder.endLeaf();
-    const positions = try builder.place();
+    const positions = try builder.place(.u8);
     try testing.expectEqual(5, positions.len);
     for (positions, 0..) |*position, i| position.* = .{ @intCast(i), 7, 255 - @as(u8, @intCast(i)), 0 };
     try builder.finish("dust");
@@ -1031,9 +1059,9 @@ test "a grid of points needs ends that go up, and positions" {
     try expectSameFile(&file, &back);
     var accessor: picovdb.Accessor = .init(&back, &back.grids.items[0]);
     const counts = [_]usize{ 2, 0, 0, 3 };
-    for (counts, 0..) |count, z| try testing.expectEqual(count, accessor.points(.{ 0, 0, @intCast(z) }).len);
-    try testing.expectEqual(0, accessor.points(.{ 0, 0, 8 }).len);
-    try testing.expectEqual(picovdb.Position{ 2, 7, 253, 0 }, accessor.points(.{ 0, 0, 3 })[0]);
+    for (counts, 0..) |count, z| try testing.expectEqual(count, accessor.points(.u8, .{ 0, 0, @intCast(z) }).len);
+    try testing.expectEqual(0, accessor.points(.u8, .{ 0, 0, 8 }).len);
+    try testing.expectEqual(picovdb.Position(.u8){ 2, 7, 253, 0 }, accessor.points(.u8, .{ 0, 0, 3 })[0]);
 
     // The points of the second voxel would end before those of the first one.
     const ends = file.valuesAs(.u16, file.leaves.items[0].value_base, 3);
@@ -1041,6 +1069,22 @@ test "a grid of points needs ends that go up, and positions" {
     const broken = try encode(gpa, .{}, &file, .none);
     defer gpa.free(broken);
     try testing.expectError(error.InvalidData, decode(gpa, broken));
+
+    // Only u8 and u16 can be positions, each in its own coding.
+    const Stored = struct { picovdb.Voxels, picovdb.Format, pvdb.Coding, bool };
+    for ([_]Stored{ .{ .points, .u8, .planes, true }, .{ .points, .u8, .delta, false }, .{ .points, .u8, .raw, false }, .{ .points, .u16, .planes, false }, .{ .points, .u16, .raw, false }, .{ .points, .f16, .raw, false }, .{ .points, .f32, .raw, false }, .{ .active, .u8, .delta, false } }) |stored| {
+        const on, const format, const coding, const is_known = stored;
+        const other = try gpa.dupe(u8, bytes);
+        defer gpa.free(other);
+        const channel = positionChannel(other);
+        channel.on = on;
+        channel.format = format;
+        channel.coding = coding;
+        if (is_known) {
+            var same = try decode(gpa, other);
+            same.deinit(gpa);
+        } else try testing.expectError(error.UnsupportedGrid, decode(gpa, other));
+    }
 
     const at = std.mem.indexOf(u8, bytes, POSITION).?;
     bytes[at] = 'q';

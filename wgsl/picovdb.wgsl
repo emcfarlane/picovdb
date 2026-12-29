@@ -416,7 +416,10 @@ fn picovdbGetPointsEnd(index: u32) -> u32 {
 // Where a point is in its voxel, from -0.5 to 0.5. The voxel is around its sample, so the point is
 // at ijk + offset.
 fn picovdbGetPointOffset(grid: u32, point: u32) -> vec3f {
-    return unpack4x8unorm(picovdb_buffer[picovdb_grids[grid].words + point]).xyz - 0.5;
+    let first = picovdb_grids[grid].words;
+    if (picovdb_grids[grid].format == PICOVDB_FORMAT_U8) { return unpack4x8unorm(picovdb_buffer[first + point]).xyz - 0.5; }
+    let at = first + 2u * point;
+    return vec3f(unpack2x16unorm(picovdb_buffer[at]), unpack2x16unorm(picovdb_buffer[at + 1u]).x) - 0.5;
 }
 
 // Where a point is in the grid, by its number alone. pointsOf in ts/picovdb.ts gives the first leaf of the

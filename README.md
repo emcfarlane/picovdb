@@ -72,8 +72,9 @@ Every slot of a node and every voxel of a leaf has two bits:
 A voxel and the next ones along x, y, and z are the corners of a cube. The voxel is on the surface
 if the surface passes through that cube.
 
-Points also have a position each, as 8 bits for each of x, y, and z in their voxel. That is exact to
-1/510 of a voxel. The positions follow the values, voxel by voxel. A leaf has room for 65535 points.
+Points also have a position each: x, y, and z in their voxel. With 8 bits for each, the default, that
+is exact to 1/510 of a voxel, and with 16 bits to 1/131070. These take 4 and 8 bytes for each point on
+the GPU. The positions follow the values, voxel by voxel. A leaf has room for 65535 points.
 
 All sizes are in voxels. A file doesn't say how large a voxel is or where the model belongs in a
 scene.
@@ -161,6 +162,10 @@ Then use `./zig-out/bin/picovdb` in place of `./picovdb`.
 # Points, from the NanoVDB file of an OpenVDB grid of points. The type is for their attributes, such
 # as velocities and radii.
 ./picovdb convert --type u8 sphere_points.nvdb sphere_points.pvdb
+
+# Positions take 8 bits for each of x, y and z. A simulation that goes on from the file may need 16.
+# Attributes can have types of their own, too.
+./picovdb convert --type u8,position=u16,v=f16 water.nvdb water.pvdb
 
 # A sequence. Each NanoVDB file is a frame, in the order given. A shell sorts them by name, so number
 # them with leading zeros. --grids picks the grids to take from each file.
@@ -360,7 +365,8 @@ fn corner(@builtin(vertex_index) index: u32, @builtin(instance_index) point: u32
 [`viewer/points.wgsl`](viewer/points.wgsl) draws balls the same way. The leaves have to follow each
 other as in a file, so not in a stream. To find the points near a position instead, look up a voxel
 with `picovdbReadAccessorGetLevelIndex`. `picovdbGetPoints` then gives its first point and how many it
-has, and `picovdbGetPointOffset` where each is in the voxel, from -0.5 to 0.5.
+has, and `picovdbGetPointOffset` where each is in the voxel, from -0.5 to 0.5. These functions read
+positions with 8 and with 16 bits. The `format` of the grid says which it has: `u8` or `u16`.
 
 Points can have more than a position. The converter keeps every attribute with one or three floats, as
 a channel with the same name. Velocities (`v`) and radii (`pscale`) then count in voxels, like

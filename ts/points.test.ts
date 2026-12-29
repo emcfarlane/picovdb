@@ -1,12 +1,14 @@
 // Grids of points: their file, and the shader functions that find points.
 import { expect, test } from 'bun:test';
 import { Editor, type Vec3 } from './edit.ts';
+import * as pvdb from './gen/file.ts';
 import * as gpu from './gen/gpu.ts';
 import { uploadBuffer } from './gpu/device.ts';
 import { Kernels } from './gpu/kernels.ts';
 import { hasWebGPU, mulberry32, readBackU32, readTexture, requestDevice, uploadFile, wasm } from './gpu/test_util.ts';
-import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, decodePicoVDB, encodePicoVDB, channelFloats, pointsOf, popcount, rootKey, type PicoVDBChannel, type PicoVDBFile } from './picovdb.ts';
+import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, PicoVDBReader, channelFloats, decodePicoVDB, encodePicoVDB, memoryRange, pointsOf, popcount, rootKey, type PicoVDBChannel, type PicoVDBFile } from './picovdb.ts';
 import { picovdbWgsl } from './shaders.ts';
+import { PicoVDBStream } from './stream.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
 import { createPoints } from '../viewer/points.ts';
 import { Renderer } from '../viewer/renderer.ts';
@@ -18,8 +20,9 @@ const voxelOf = (point: Vec3) => point.map((v) => Math.floor(v + 0.5)) as Vec3;
 /** The slots of a voxel in its upper node, lower node and leaf. */
 const slotsOf = ([x, y, z]: Vec3) => [[7, 31, 5], [3, 15, 4], [0, 7, 3]].map(([shift, mask, bits]) => (((x >> shift) & mask) << (2 * bits)) | (((y >> shift) & mask) << bits) | ((z >> shift) & mask));
 
+type Positions = 'u8' | 'u16';
 /** The arrays of a grid of points, and the points in the order that it has them. A voxel of `empty` is active without points. */
-function makePoints(points: Vec3[], empty: Vec3[] = []): { file: PicoVDBFile; sorted: Vec3[] } {
+function makePoints(points: Vec3[], empty: Vec3[] = [], format: Positions = 'u8'): { file: PicoVDBFile; sorted: Vec3[] } {
   type Node<T> = Map<number, T>;
   const roots = new Map<string, Node<Node<Node<Vec3[]>>>>();
   const enter = <K, V>(map: Map<K, V>, key: K, make: () => V) => map.get(key) ?? (map.set(key, make()), map.get(key)!);
@@ -69,13 +72,15 @@ function makePoints(points: Vec3[], empty: Vec3[] = []): { file: PicoVDBFile; so
     }
   }
   const words = Math.ceil((VALUES_START + ends.length * 2) / 4);
-  const values = new Uint8Array(Math.ceil((words + sorted.length) / 4) * 16);
+  const [largest, size] = format === 'u8' ? [255, 1] : [65535, 2];
+  const values = new Uint8Array(Math.ceil((words + sorted.length * size) / 4) * 16);
+  const positions = format === 'u8' ? new Uint8Array(values.buffer, words * 4) : new Uint16Array(values.buffer, words * 4);
   new Uint16Array(values.buffer).set(ends, VALUES_START / 2);
   sorted.forEach((point, i) => {
     const voxel = voxelOf(point);
-    values.set(point.map((v, a) => Math.round((v - voxel[a] + 0.5) * 255)), (words + i) * 4);
+    positions.set(point.map((v, a) => Math.round((v - voxel[a] + 0.5) * largest)), i * 4);
   });
-  const grid = { upperStart: 0, upperCount: roots.size, coarser: NONE, format: gpu.Format.cases.indexOf('u16'), boundsMin: [0, 0, 0], valueMin: 0, boundsMax: [1, 1, 1], valueScale: 1, outside: 0, inside: 0, kind: gpu.Kind.cases.indexOf('points'), words };
+  const grid = { upperStart: 0, upperCount: roots.size, coarser: NONE, format: gpu.Format.cases.indexOf(format), boundsMin: [0, 0, 0], valueMin: -0.5, boundsMax: [1, 1, 1], valueScale: Math.fround(1 / largest), outside: 0, inside: 0, kind: gpu.Kind.cases.indexOf('points'), words };
   const keys = [...roots.keys()].flatMap((key) => rootKey(key.split(',').map(Number)));
   return { file: { names: ['dust'], grids: [grid], roots: new Uint32Array(keys), uppers: new Uint32Array(uppers), lowers: new Uint32Array(lowers), leaves: new Uint32Array(leaves), values, channels: [] }, sorted };
 }
@@ -83,19 +88,63 @@ function makePoints(points: Vec3[], empty: Vec3[] = []): { file: PicoVDBFile; so
 /** Voxels that are active without points. All but the last one are in leaves without any, before and after those with some. */
 const EMPTY: Vec3[] = [[-300, 0, 0], [300, 300, 300], [0, 0, 1000], [131, 125, 14]];
 /** Points in a few clumps, so that some voxels have many and some leaves have only a few voxels. */
-function clumps(): { file: PicoVDBFile; sorted: Vec3[] } {
+function clumps(format?: Positions): { file: PicoVDBFile; sorted: Vec3[] } {
   const random = mulberry32(3);
   const centers: Vec3[] = [[0, 0, 0], [-5000, 3, 700], [130, 127, -4], [131, 125, 9]];
   const points = centers.flatMap((center, i) => Array.from({ length: 400 }, () => center.map((v) => v + (random() - 0.5) * 6 * (i + 1)) as Vec3));
-  return makePoints(points, EMPTY);
+  return makePoints(points, EMPTY, format);
 }
 
-test('points read back as written', async () => {
-  const { file, sorted } = clumps();
+test.each(['u8', 'u16'] as const)('points with positions of %s read back as written', async (format) => {
+  const { file, sorted } = clumps(format);
   for (const compression of ['gzip', 'none'] as const) expect(await decodePicoVDB(await encodePicoVDB(file, { compression }))).toEqual(file);
   expect(pointsOf(file, 0)).toEqual({ firstLeaf: 0, leafCount: file.leaves.length / LEAF_U32, voxelCount: new Set([...sorted.map(voxelOf), ...EMPTY].map(String)).size, pointCount: sorted.length });
-  const { file: none } = makePoints([]);
+  const { file: none } = makePoints([], [], format);
   expect(pointsOf(await decodePicoVDB(await encodePicoVDB(none)), 0)).toEqual({ firstLeaf: 0, leafCount: 0, voxelCount: 0, pointCount: 0 });
+});
+
+test('positions are u8 or u16', async () => {
+  const { file } = clumps();
+  for (const format of ['f16', 'f32'] as const) {
+    await expect(encodePicoVDB({ ...file, grids: [{ ...file.grids[0], format: gpu.Format.cases.indexOf(format) }] })).rejects.toThrow(`not ${format}`);
+  }
+  // Each format has one coding. The channel of the positions is the one with 3 numbers, as planes.
+  const bytes = await encodePicoVDB(file);
+  const cases = { voxels: pvdb.Voxels.cases, formats: gpu.Format.cases, codings: pvdb.Coding.cases };
+  const channel = [cases.voxels.indexOf('points'), cases.formats.indexOf('u8'), 3, cases.codings.indexOf('planes')];
+  const at = bytes.findIndex((_, i) => i % 4 === 0 && channel.every((v, k) => bytes[i + k] === v));
+  for (const [format, coding] of [['u8', 'delta'], ['u16', 'planes'], ['u16', 'raw'], ['f16', 'raw'], ['f32', 'raw']] as const) {
+    const wrong = bytes.slice();
+    wrong[at + 1] = cases.formats.indexOf(format);
+    wrong[at + 3] = cases.codings.indexOf(coding);
+    await expect(decodePicoVDB(wrong)).rejects.toThrow('planes of u8 or as delta of u16');
+  }
+});
+
+gpuTest('a stream has the points of its regions', async () => {
+  const device = await requestDevice();
+  for (const format of ['u8', 'u16'] as const) {
+    const { file, sorted } = clumps(format);
+    const range = memoryRange(await encodePicoVDB(file));
+    const reader = await PicoVDBReader.open(range);
+    const stream = await PicoVDBStream.open(device, range); // it loads the coarsest level, which is the only one
+    const read = async (buffer: GPUBuffer) => readBackU32(device, buffer, buffer.size / 4);
+    const [lowers, leaves, words] = [await read(stream.buffers.lowers), await read(stream.buffers.leaves), await read(stream.buffers.values)];
+    const own = new Uint32Array(file.values.buffer, file.grids[0].words * 4);
+    const size = format === 'u8' ? 1 : 2;
+    let [region, seen] = [0, 0];
+    for (; region * LOWER_U32 < lowers.length; region++) {
+      const [leafBase] = lowers.subarray(region * LOWER_U32);
+      if (leafBase === NONE) continue;
+      const [first] = leaves.subarray(leafBase * LEAF_U32);
+      const { surface } = reader.regions[region];
+      const before = reader.regions.slice(0, region).reduce((sum, { surface }) => sum + surface, 0);
+      expect(words.slice(first * size, (first + surface) * size)).toEqual(own.slice(before * size, (before + surface) * size));
+      seen += surface;
+    }
+    expect(seen).toBe(sorted.length);
+    stream.destroy();
+  }
 });
 
 test('points keep their channels', async () => {
@@ -202,10 +251,10 @@ async function drawPoints(file: PicoVDBFile, sample?: number) {
   return { color, isBall, width };
 }
 
-gpuTest('a shader finds where each point is', async () => {
-  const { file, sorted } = clumps();
+gpuTest.each([['u8', 255], ['u16', 65535]] as const)('a shader finds where each point is, from %s', async (format, largest) => {
+  const { file, sorted } = clumps(format);
   const positions = new Float32Array((await runPoints(file, 'find_position', [[0, 0, 0]], sorted.length)).buffer);
-  sorted.forEach((point, i) => point.forEach((v, a) => expect(Math.abs(positions[i * 4 + a] - v)).toBeLessThan(0.5 / 255 + 5000 * 2 ** -23)));
+  sorted.forEach((point, i) => point.forEach((v, a) => expect(Math.abs(positions[i * 4 + a] - v)).toBeLessThan(0.5 / largest + 5000 * 2 ** -23)));
 });
 
 gpuTest('a shader finds the points of each voxel', async () => {

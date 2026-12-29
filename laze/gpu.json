@@ -25,7 +25,10 @@
       "$type": "u32",
       "$doc": "The grid with the next level, at half this resolution, or 0xffffffff."
     },
-    "format": { "$type": "u32", "$doc": "How its values are stored." },
+    "format": {
+      "$type": "u32",
+      "$doc": "How its values are stored. In a grid of points, format, valueMin and valueScale are those of the positions instead, from -0.5 to 0.5 across the voxel: u8 or u16. The values of points are always u16."
+    },
     "boundsMin": "vec3i",
     "valueMin": { "$type": "f32", "$doc": "What a stored 0 stands for." },
     "boundsMax": { "$type": "vec3i", "$doc": "Inclusive." },
@@ -35,7 +38,7 @@
     "kind": { "$type": "u32", "$doc": "What its values mean." },
     "words": {
       "$type": "u32",
-      "$doc": "The word of the values where its colors or positions start, or 0xffffffff when it has neither. A painted grid has a color for each surface voxel: red, green, blue and alpha, 8 bits each. A grid of points has a position for each point, a word each: x, y and z in the voxel, 8 bits each, then 0."
+      "$doc": "The word of the values where its colors or positions start, or 0xffffffff when it has neither. A painted grid has a color for each surface voxel: red, green, blue and alpha, 8 bits each. A grid of points has a position for each point: x, y and z in the voxel, then 0, 8 or 16 bits each as format says, so one word or two."
     }
   },
   "vec3i": { "$type": "list", "of": "s32", "len": 3 },
