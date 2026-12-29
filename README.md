@@ -391,11 +391,7 @@ fn point_velocity(point: u32) -> vec3f {
 ```
 
 The viewer draws points with the colors in `Cd`, which are linear as in Houdini, and the radii in
-`pscale`.
-
-The converter leaves out attributes that are whole numbers, such as an `id`, and says which. No format
-keeps them exact. `u8` and `u16` are steps between the least and the largest number of a channel, and
-an `f32` counts only up to 16,777,216.
+`pscale`. Unsupported channel type values are dropped but reported.
 
 ### Load what is in view
 
