@@ -47,7 +47,7 @@ const SPACING = 0.25;
 /// single dabs of a hand that trembles go in many directions.
 const STEADY = 0.5;
 /// The furthest that a round moves the surface, in voxels.
-pub const MOST = 1.4;
+const MOST = 1.4;
 /// The most rounds in a part.
 const ROUNDS = 3;
 /// The greatest distance of a tip from the first tip of the part on its side, in radii.

@@ -425,7 +425,7 @@ pub const Model = struct {
                 inline .clay, .flatten => |kind| {
                     const tips = TipBrush(kind);
                     const parts = tips.partsOf(dabs, sides, brush.curveOf(), brush.strength, self.band(), self.tip_ends);
-                    try self.strokeParts(f, parts, OwnTips(tips){});
+                    try self.strokeParts(f, parts, tips{});
                 },
                 .move => {
                     if (self.path.legs.items.len == 0) {
@@ -479,7 +479,7 @@ pub const Model = struct {
         self.endPath();
         defer self.edit.clear();
         errdefer self.abandon();
-        try self.eachLeaf(dabs, 1, PaintDabs{ .color = if (with[3] == 0) @splat(0) else with });
+        try self.eachLeaf(dabs, 1, PaintDabs{ .color = with });
         try self.commit(false);
     }
 
@@ -1617,18 +1617,8 @@ pub const Model = struct {
         }
     };
 
-    /// A clay or flatten brush, for `Tipping`. `tips` is the file of the brush,
-    /// from `TipBrush`.
-    fn OwnTips(comptime tips: type) type {
-        return struct {
-            pub fn apply(_: @This(), area: *Area, jobs: Jobs, part: *const clay.Part, facing: *[2]?[3]f32, outside: f32, inside: f32) error{}!void {
-                clay.apply(tips, area, jobs, part, facing, outside, inside);
-            }
-        };
-    }
-
     /// One part of a clay, flatten, or custom brush, for `changeSurface`. A part
-    /// is a few rounds of tips, as in clay.zig. `Tips` is an `OwnTips` or a
+    /// is a few rounds of tips, as in clay.zig. `Tips` is a file from `TipBrush`, or
     /// `*const CustomBrush`.
     fn Tipping(comptime Tips: type) type {
         return struct {
@@ -1647,7 +1637,8 @@ pub const Model = struct {
             }
 
             fn apply(self: @This(), area: *Area, jobs: Jobs, outside: f32, inside: f32) !void {
-                try self.tips.apply(area, jobs, self.part, self.facing, outside, inside);
+                if (Tips == *const CustomBrush) return self.tips.apply(area, jobs, self.part, self.facing, outside, inside);
+                clay.apply(Tips, area, jobs, self.part, self.facing, outside, inside);
             }
         };
     }
@@ -4911,7 +4902,7 @@ fn testEdits(format: Format, seed: u64) !void {
                 var brush = randomBrush(random);
                 if (states.items.len == 1) brush.kind = .add; // nothing else does anything yet
                 const dabs = randomDabs(random, middle, &dabs_buffer);
-                brush.pairs = dabs.len == 2 and random.boolean();
+                brush.pairs = dabs.len == 2 and brush.own() != null and random.boolean();
                 // Some dabs go on from where the last one on their side ended.
                 for (way.tip_ends[0..brush.sides()], dabs[0..brush.sides()]) |last, *dab| if (last) |end| {
                     var is_inside = random.boolean();
@@ -4998,7 +4989,7 @@ test "edits of f32 values match the same edits one voxel at a time" {
 }
 
 test "a pair of mirrored dabs keeps a symmetric model symmetric" {
-    const Brushed = struct { kind: any_brush.Brush.Kind, strength: f32, radius: f32 };
+    const Brushed = struct { kind: Brush.Kind, strength: f32, radius: f32 };
     var prng: std.Random.DefaultPrng = .init(9);
     const random = prng.random();
     var model: Model = try .create(testing.allocator, .u16, 3);
@@ -5019,7 +5010,7 @@ test "a pair of mirrored dabs keeps a symmetric model symmetric" {
             var other = dab;
             other.from[0] = -dab.from[0];
             other.to[0] = -dab.to[0];
-            try any_brush.stroke(&model, .{ .kind = brushed.kind, .strength = brushed.strength, .pairs = true }, &.{ dab, other });
+            try model.stroke(.{ .kind = brushed.kind, .strength = brushed.strength, .pairs = true }, &.{ dab, other });
         }
         model.endStroke();
         var here: picovdb.Accessor = .init(&model.file, model.grid());
@@ -5041,10 +5032,10 @@ test "a pair of mirrored dabs keeps a symmetric model symmetric" {
     var twice: Model = try model.copy();
     defer twice.deinit();
     const none: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 0 };
-    for ([_]any_brush.Brush.Kind{ .add, .smooth, .move, .clay, .flatten, .carve }) |kind| {
+    for (std.enums.values(Brush.Kind)) |kind| {
         const dabs = [_]Dab{ .{ .from = .{ 5, 3, 40 }, .to = .{ 7, 9, 41 }, .radius = 15 }, .{ .from = .{ 7, 9, 41 }, .to = .{ 8, 20, 42 }, .radius = 15 } };
-        try any_brush.stroke(&once, .{ .kind = kind }, &dabs);
-        try any_brush.stroke(&twice, .{ .kind = kind, .pairs = true }, if (kind == .clay) &.{ none, dabs[0], none, dabs[1] } else &.{ dabs[0], none, dabs[1], none });
+        try once.stroke(.{ .kind = kind }, &dabs);
+        try twice.stroke(.{ .kind = kind, .pairs = true }, if (kind == .clay) &.{ none, dabs[0], none, dabs[1] } else &.{ dabs[0], none, dabs[1], none });
         var a: picovdb.Accessor = .init(&once.file, once.grid());
         var b: picovdb.Accessor = .init(&twice.file, twice.grid());
         for (0..50) |x| for (0..60) |y| for (0..40) |z| {
@@ -5055,8 +5046,8 @@ test "a pair of mirrored dabs keeps a symmetric model symmetric" {
     // A pair needs two dabs, and at least one of them needs a radius above 0.
     // Without pairs, every dab needs one.
     const dab: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 5 };
-    for ([_][]const Dab{ &.{dab}, &.{ none, none } }) |dabs| try testing.expectError(error.BadDab, any_brush.stroke(&model, .{ .kind = .clay, .pairs = true }, dabs));
-    try testing.expectError(error.BadDab, any_brush.stroke(&model, .{ .kind = .clay }, &.{ dab, none }));
+    for ([_][]const Dab{ &.{dab}, &.{ none, none } }) |dabs| try testing.expectError(error.BadDab, model.stroke(.{ .kind = .clay, .pairs = true }, dabs));
+    try testing.expectError(error.BadDab, model.stroke(.{ .kind = .clay }, &.{ dab, none }));
 }
 
 /// Near the corner of eight upper nodes.
@@ -5077,7 +5068,7 @@ fn fileWithChannels() !picovdb.File {
     {
         var model: Model = try .create(gpa, .u16, 3);
         defer model.deinit();
-        try any_brush.stroke(&model, .{ .kind = .add, .color = .{ 1, 2, 3, 255 } }, &.{ball(-4, 9)});
+        try model.stamp(.@"union", &.{ball(-4, 9)}, .{ 1, 2, 3, 255 });
         try model.save(testing.allocator, &file, "");
     }
     try addChannels(&file);
@@ -5173,9 +5164,9 @@ test "a model opens with its values in another format" {
             var model: Model = try .create(gpa, from, 2.5);
             defer model.deinit();
             _ = try model.channel("rough", .u8, 2, "ab");
-            try any_brush.stroke(&model, .{ .kind = .add, .color = .{ 1, 2, 3, 255 } }, &.{ball(-4, 9.3)});
+            try model.stamp(.@"union", &.{ball(-4, 9.3)}, .{ 1, 2, 3, 255 });
             _ = try model.channel("rough", .u8, 2, "cd");
-            try any_brush.stroke(&model, .{ .kind = .carve, .color = .{ 4, 5, 6, 200 } }, &.{ball(5, 7.1)});
+            try model.stamp(.subtract, &.{ball(5, 7.1)}, .{ 4, 5, 6, 200 });
             try model.save(testing.allocator, &file, "");
             before = try .read(&model, Slow.UPPERS);
         }
@@ -5261,7 +5252,7 @@ fn testFailures(brush: any_brush.Brush, dab: Dab) !void {
         var model: Model = try .create(gpa, .u16, 3);
         defer model.deinit();
         _ = try model.channel("rough", .u8, 2, "ab");
-        try any_brush.stroke(&model, .{ .kind = .add }, &.{ball(5, 4)});
+        try model.stamp(.@"union", &.{ball(5, 4)}, @splat(0));
         // Half of the time it is part of a stroke.
         if (failures % 2 == 0) model.endStroke();
         var before: Slow = try .read(&model, Slow.UPPERS);
@@ -5302,7 +5293,7 @@ test "room that is made in time is enough for the next stroke" {
     for (0..60) |i| {
         const dab: Dab = ball(@as(f32, @floatFromInt(i)) * 2.5, 12);
         const sizes = sizesOf(&model);
-        try any_brush.stroke(&model, .{ .kind = if (i % 5 == 4) .carve else .add, .color = .{ 1, 2, 3, 255 } }, &.{dab});
+        try model.stamp(if (i % 5 == 4) .subtract else .@"union", &.{dab}, .{ 1, 2, 3, 255 });
         model.endStroke();
         // At first there is so little that one stroke needs more than there is.
         if (i > 12) try testing.expectEqual(sizes, sizesOf(&model));
@@ -5316,10 +5307,10 @@ test "room that is made in time is enough for the next stroke" {
     // Without memory all stays as it was.
     while (try model.values.roomier() == null) {
         // The undo steps keep what each of them replaces.
-        try any_brush.stroke(&model, .{ .kind = .carve }, &.{ball(100, 12)});
-        try any_brush.stroke(&model, .{ .kind = .add }, &.{ball(100, 12)});
+        try model.stamp(.subtract, &.{ball(100, 12)}, @splat(0));
+        try model.stamp(.@"union", &.{ball(100, 12)}, @splat(0));
         model.endStroke();
-        try any_brush.stroke(&model, .{ .kind = .carve }, &.{ball(100, 12)});
+        try model.stamp(.subtract, &.{ball(100, 12)}, @splat(0));
         model.endStroke();
     }
     var failures: usize = 0;
@@ -5489,7 +5480,7 @@ test "a leaf that loses its surface gives back its room" {
     defer model.deinit();
     // The surface moves out of the first leaf, which still has values then.
     for ([_]f32{ 1.5, 8.5 }) |radius| {
-        try any_brush.stroke(&model, .{ .kind = .add }, &.{.{ .from = @splat(3.5), .to = @splat(3.5), .radius = radius }});
+        try model.stamp(.@"union", &.{.{ .from = @splat(3.5), .to = @splat(3.5), .radius = radius }}, @splat(0));
         model.endStroke();
         const leaf = &model.file.leaves.items[model.leafIn(model.regionAt(@splat(0)), 0).node().?];
         try testing.expect(picovdb.countWords(&leaf.words).values > 0);
@@ -5503,7 +5494,7 @@ test "the oldest steps go when the limit is reached" {
     var model: Model = try .create(gpa, .u16, 3);
     defer model.deinit();
     for (0..12) |i| {
-        try any_brush.stroke(&model, .{ .kind = .add }, &.{ball(@floatFromInt(i), 5)});
+        try model.stamp(.@"union", &.{ball(@floatFromInt(i), 5)}, @splat(0));
         model.endStroke();
     }
     try testing.expectEqual(12, model.steps.items.len);
@@ -5530,7 +5521,7 @@ test "the oldest steps go when the limit is reached" {
     try testing.expectEqual(0, count);
     try testing.expect(model.steps.items.len < 12);
     // One that changes nothing has no number.
-    try any_brush.stroke(&model, .{ .kind = .carve }, &.{ball(100, 5)});
+    try model.stamp(.subtract, &.{ball(100, 5)}, @splat(0));
     model.endStroke();
     try testing.expectEqual(Model.History{ .oldest = numbers.oldest, .current = numbers.oldest, .newest = 12 }, model.history());
     // Steps that are undone take room too.
@@ -5539,8 +5530,8 @@ test "the oldest steps go when the limit is reached" {
     try testing.expectEqual(Model.History{ .oldest = numbers.oldest, .current = numbers.oldest, .newest = numbers.oldest }, model.history());
     try checkModel(&model);
     // A stroke of more steps than one is dropped as one.
-    try any_brush.stroke(&model, .{ .kind = .add }, &.{ball(2, 7)});
-    try any_brush.stroke(&model, .{ .kind = .move }, &.{.{ .from = .{ 4096, 0, -4096 }, .to = .{ 4096, 3, -4096 }, .radius = 8 }});
+    try model.stamp(.@"union", &.{ball(2, 7)}, @splat(0));
+    try model.stroke(.{ .kind = .move }, &.{.{ .from = .{ 4096, 0, -4096 }, .to = .{ 4096, 3, -4096 }, .radius = 8 }});
     try testing.expectEqual(2, model.steps.items.len);
     numbers.current = numbers.oldest + 1;
     numbers.newest = numbers.current;
@@ -5556,7 +5547,7 @@ test "a shape larger than a region is inside all through" {
     defer model.deinit();
     // Regions in it that are all inside have a node, as they may be edited more.
     const dab: Dab = .{ .from = .{ 60, 70, 80 }, .to = .{ 60, 70, 300 }, .radius = 150 };
-    try any_brush.stroke(&model, .{ .kind = .add }, &.{dab});
+    try model.stamp(.@"union", &.{dab}, @splat(0));
     try checkModel(&model);
     var accessor: picovdb.Accessor = .init(&model.file, model.grid());
     var prng: std.Random.DefaultPrng = .init(1);
@@ -5569,7 +5560,7 @@ test "a shape larger than a region is inside all through" {
     // Carving all of it leaves nothing in the file.
     var larger = dab;
     larger.radius += 7; // clear of the band on both sides
-    try any_brush.stroke(&model, .{ .kind = .carve }, &.{larger});
+    try model.stamp(.subtract, &.{larger}, @splat(0));
     var file: picovdb.File = .{};
     defer file.deinit(gpa);
     try model.save(testing.allocator, &file, "");
@@ -5587,7 +5578,7 @@ test "a region that is added moves those after it" {
     // Twice in one region, then in one before it, and in one of another upper node.
     const places = [_]f32{ 300, 310, 60, -60, 180 };
     for (places) |place| {
-        try any_brush.stroke(&model, .{ .kind = .add }, &.{.{ .from = @splat(place), .to = @splat(place), .radius = 8 }});
+        try model.stamp(.@"union", &.{.{ .from = @splat(place), .to = @splat(place), .radius = 8 }}, @splat(0));
         model.endStroke();
         try checkModel(&model);
         try mirror.follow(&model);
@@ -5614,7 +5605,7 @@ test "a surface goes across a whole leaf in one call" {
         const offset = @as(f32, @floatFromInt(i / 3)) - 12;
         var model: Model = try .create(gpa, .u16, 3);
         defer model.deinit();
-        try any_brush.stroke(&model, .{ .kind = .add }, &.{ball(offset, 7)});
+        try model.stamp(.@"union", &.{ball(offset, 7)}, @splat(0));
         var slow: Slow = try .read(&model, Slow.UPPERS);
         defer slow.deinit();
         var way: Slow.Way = .{};
@@ -5625,7 +5616,7 @@ test "a surface goes across a whole leaf in one call" {
         dabs[0].from[i % 3] += 7;
         dabs[0].to[i % 3] += 7 + 12;
         try slow.stroke(model.grid(), .{ .kind = .move }, &dabs, @splat(0));
-        try any_brush.stroke(&model, .{ .kind = .move }, &dabs);
+        try model.stroke(.{ .kind = .move }, &dabs);
         try slow.expectModel(&model);
     }
 }
@@ -5638,7 +5629,7 @@ test "a leaf goes from outside to inside, or back, in one call" {
         const leaf = [3]i32{ 0, 0, if (way > 0) 8 else -16 };
         const before: Slot, const after: Slot = if (way > 0) .{ .outside, .inside } else .{ .inside, .outside };
         try testing.expectEqual(before, model.leafAt(leaf));
-        try any_brush.stroke(&model, .{ .kind = .move }, &.{.{ .from = .{ 4, 4, 0 }, .to = .{ 4, 4, way }, .radius = 60 }});
+        try model.stroke(.{ .kind = .move }, &.{.{ .from = .{ 4, 4, 0 }, .to = .{ 4, 4, way }, .radius = 60 }});
         try testing.expectEqual(after, model.leafAt(leaf));
     }
 }
@@ -5685,12 +5676,12 @@ test "smoothing takes the surface into a region that was inside all through" {
         defer solid.deinit();
         var middle: [3]f32 = undefined;
         for (&middle, corner) |*v, at| v.* = @floatFromInt(at + 64);
-        try any_brush.stroke(&solid, .{ .kind = .add }, &.{.{ .from = middle, .to = middle, .radius = 118 }});
+        try solid.stamp(.@"union", &.{.{ .from = middle, .to = middle, .radius = 118 }}, @splat(0));
         for (0..3) |axis| {
             var at: [3]f32 = undefined;
             for (&at, corner) |*v, c| v.* = @floatFromInt(c);
             at[axis] -= 1003.2;
-            try any_brush.stroke(&solid, .{ .kind = .carve }, &.{.{ .from = at, .to = at, .radius = 1000 }});
+            try solid.stamp(.subtract, &.{.{ .from = at, .to = at, .radius = 1000 }}, @splat(0));
         }
         try solid.save(testing.allocator, &file, "");
     }
@@ -5707,7 +5698,7 @@ test "smoothing takes the surface into a region that was inside all through" {
         const dabs = [_]Dab{.{ .from = at, .to = at, .radius = radius }};
         for (0..4) |_| {
             try slow.stroke(model.grid(), .{ .kind = .smooth }, &dabs, @splat(0));
-            try any_brush.stroke(&model, .{ .kind = .smooth }, &dabs);
+            try model.stroke(.{ .kind = .smooth }, &dabs);
         }
         try slow.expectModel(&model);
     }
@@ -5719,9 +5710,9 @@ test "paint moves with the surface, and a long stroke is still one to undo" {
     var model: Model = try .create(gpa, .u8, 3);
     defer model.deinit();
     // A spot of paint on a nearly flat surface at z = 0.
-    try any_brush.stroke(&model, .{ .kind = .add }, &.{.{ .from = .{ 0, 0, -400 }, .to = .{ 0, 0, -400 }, .radius = 400 }});
+    try model.stamp(.@"union", &.{.{ .from = .{ 0, 0, -400 }, .to = .{ 0, 0, -400 }, .radius = 400 }}, @splat(0));
     const spot: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 6 };
-    try any_brush.stroke(&model, .{ .kind = .paint, .color = .{ 1, 2, 3, 255 } }, &.{spot});
+    try model.paintDabs(&.{spot}, .{ 1, 2, 3, 255 });
     model.endStroke();
     var states: [3]Slow = undefined;
     for (&states, 0..) |*state, stroke| {
@@ -5732,7 +5723,7 @@ test "paint moves with the surface, and a long stroke is still one to undo" {
                 dab.from = dab.to;
                 dab.to[0] += 0.2;
                 dab.to[1] += if (stroke == 1) 0 else if (i % 4 < 2) 0.8 else -0.8;
-                try any_brush.stroke(&model, .{ .kind = .move }, &.{dab});
+                try model.stroke(.{ .kind = .move }, &.{dab});
             }
             if (stroke == 1) {
                 // A voxel is painted if it came from the spot.
@@ -5785,12 +5776,12 @@ test "one long move is like many short ones" {
         errdefer for (models[0..i]) |*other| other.deinit();
         model.* = try .create(gpa, .f32, 3);
         errdefer model.deinit();
-        try any_brush.stroke(model, .{ .kind = .add }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 20 }});
+        try model.stamp(.@"union", &.{.{ .from = @splat(0), .to = @splat(0), .radius = 20 }}, @splat(0));
         var dab: Dab = .{ .from = undefined, .to = .{ 20, 0, 0 }, .radius = 16 };
         for (0..calls) |_| {
             dab.from = dab.to;
             dab.to[0] += 40 / @as(f32, @floatFromInt(calls));
-            try any_brush.stroke(model, .{ .kind = .move }, &.{dab});
+            try model.stroke(.{ .kind = .move }, &.{dab});
         }
         try checkModel(model);
     }
@@ -5815,22 +5806,22 @@ test "paint changes no shape, and a wide brush stays with the model" {
         try any_brush.stroke(&model, .{ .kind = kind, .color = .{ 1, 2, 3, 255 } }, &.{wide});
         try testing.expectEqual(0, model.steps.items.len);
     }
-    try any_brush.stroke(&model, .{ .kind = .add, .color = .{ 9, 9, 9, 0 } }, &.{ball(0, 9)});
+    try model.stamp(.@"union", &.{ball(0, 9)}, .{ 9, 9, 9, 0 });
     try testing.expectEqual(NONE, model.grid().colors); // no paint
     model.endStroke();
     try testing.expectEqual(8, model.takeChangedRegions(&regions));
-    try any_brush.stroke(&model, .{ .kind = .paint, .color = .{ 1, 2, 3, 255 } }, &.{wide});
+    try model.paintDabs(&.{wide}, .{ 1, 2, 3, 255 });
     try testing.expect(try model.undo());
     try testing.expect(try model.redo());
     try testing.expectEqual(0, model.takeChangedRegions(&regions));
     const slow: Slow = try .read(&model, Slow.UPPERS);
     defer slow.deinit();
     for (slow.voxels) |voxel| try testing.expectEqual(voxel.surface, std.mem.eql(u8, &voxel.color, &.{ 1, 2, 3, 255 }));
-    for ([_]any_brush.Brush.Kind{ .smooth, .move }) |kind| {
-        try any_brush.stroke(&model, .{ .kind = kind }, &.{wide});
+    for ([_]Brush.Kind{ .smooth, .move }) |kind| {
+        try model.stroke(.{ .kind = kind }, &.{wide});
         try testing.expectEqual(8, model.takeChangedRegions(&regions));
     }
-    try any_brush.stroke(&model, .{ .kind = .carve }, &.{wide});
+    try model.stamp(.subtract, &.{wide}, @splat(0));
     try testing.expectEqual(8, model.takeChangedRegions(&regions));
     for (model.file.lowers.items[0..model.lower_count]) |*lower| try testing.expectEqual(0, childCount(lower));
 }
@@ -5841,7 +5832,7 @@ test "a move takes values from regions without leaves" {
     defer model.deinit();
     // It fills the first region, and its surface is right behind the last corner.
     const middle: [3]f32 = @splat(64);
-    try any_brush.stroke(&model, .{ .kind = .add }, &.{.{ .from = middle, .to = middle, .radius = 114 }});
+    try model.stamp(.@"union", &.{.{ .from = middle, .to = middle, .radius = 114 }}, @splat(0));
     model.endStroke();
     const first: [3]i32 = @splat(0);
     try testing.expectEqual(0, childCount(&model.file.lowers.items[model.regionAt(first).node().?]));
@@ -5852,7 +5843,7 @@ test "a move takes values from regions without leaves" {
     for ([_]f32{ 3, 3, -3, -3 }, 0..) |way, i| {
         const from = at;
         for (&at) |*v| v.* += way;
-        try any_brush.stroke(&model, .{ .kind = .move, .strength = 1 }, &.{.{ .from = from, .to = at, .radius = 40 }});
+        try model.stroke(.{ .kind = .move, .strength = 1 }, &.{.{ .from = from, .to = at, .radius = 40 }});
         try testing.expect(!model.past.regions.contains(first));
         var accessor: picovdb.Accessor = .init(&model.file, model.grid());
         for (120..129) |v| try testing.expect(accessor.getValue(@splat(@intCast(v))) < 0);
@@ -5870,34 +5861,34 @@ test "bad dabs, brushes and grids are refused" {
     for ([_]f32{ 0, -1, std.math.inf(f32), std.math.nan(f32), 1e9 }) |bad| {
         var dab = good;
         dab.radius = bad;
-        try testing.expectError(error.BadDab, any_brush.stroke(&model, .{ .kind = .add }, &.{ good, dab }));
+        try testing.expectError(error.BadDab, model.stamp(.@"union", &.{ good, dab }, @splat(0)));
         dab = good;
         dab.to[1] = if (bad == 0 or bad == -1) -1e9 else bad;
-        try testing.expectError(error.BadDab, any_brush.stroke(&model, .{ .kind = .add }, &.{ good, dab }));
+        try testing.expectError(error.BadDab, model.stamp(.@"union", &.{ good, dab }, @splat(0)));
     }
     for ([_]f32{ -0.1, 1.1, std.math.nan(f32) }) |bad| {
-        for ([_]any_brush.Brush.Kind{ .smooth, .move, .flatten }) |kind| try testing.expectError(error.BadBrush, any_brush.stroke(&model, .{ .kind = kind, .strength = bad }, &.{good}));
-        try testing.expectError(error.BadBrush, any_brush.stroke(&model, .{ .kind = .clay, .strength = bad * 11 }, &.{good}));
+        for ([_]Brush.Kind{ .smooth, .move, .flatten }) |kind| try testing.expectError(error.BadBrush, model.stroke(.{ .kind = kind, .strength = bad }, &.{good}));
+        try testing.expectError(error.BadBrush, model.stroke(.{ .kind = .clay, .strength = bad * 11 }, &.{good}));
     }
     for ([_][2]f32{ .{ -0.1, 0 }, .{ 0, 1.1 }, .{ std.math.nan(f32), 0 }, .{ 0, std.math.inf(f32) } }) |bad| {
-        for ([_]any_brush.Brush.Kind{ .move, .clay, .flatten }) |kind| try testing.expectError(error.BadBrush, any_brush.stroke(&model, .{ .kind = kind, .curve = bad }, &.{good}));
-        // The other brushes don't read the curve.
-        try any_brush.stroke(&model, .{ .kind = .paint, .curve = bad }, &.{good});
+        for ([_]Brush.Kind{ .move, .clay, .flatten }) |kind| try testing.expectError(error.BadBrush, model.stroke(.{ .kind = kind, .curve = bad }, &.{good}));
+        // A smooth brush doesn't read the curve.
+        try model.stroke(.{ .kind = .smooth, .curve = bad }, &.{good});
     }
     var far = good;
     far.to[0] += 257 * far.radius;
-    for ([_]any_brush.Brush.Kind{ .move, .clay, .flatten }) |kind| {
-        try testing.expectError(error.BadDab, any_brush.stroke(&model, .{ .kind = kind }, &.{ good, far }));
-        try testing.expectError(error.BadDab, any_brush.stroke(&model, .{ .kind = kind, .pairs = true }, &.{ good, far }));
+    for ([_]Brush.Kind{ .move, .clay, .flatten }) |kind| {
+        try testing.expectError(error.BadDab, model.stroke(.{ .kind = kind }, &.{ good, far }));
+        try testing.expectError(error.BadDab, model.stroke(.{ .kind = kind, .pairs = true }, &.{ good, far }));
     }
     // Each side of a pair can go as far as a single dab.
     far.to[0] -= 2 * far.radius;
-    for ([_]any_brush.Brush.Kind{ .move, .clay, .flatten }) |kind| {
-        try any_brush.stroke(&model, .{ .kind = kind }, &.{far});
-        try any_brush.stroke(&model, .{ .kind = kind, .pairs = true }, &.{ far, far });
+    for ([_]Brush.Kind{ .move, .clay, .flatten }) |kind| {
+        try model.stroke(.{ .kind = kind }, &.{far});
+        try model.stroke(.{ .kind = kind, .pairs = true }, &.{ far, far });
     }
     try testing.expectEqual(0, model.steps.items.len);
-    try any_brush.stroke(&model, .{ .kind = .add }, &.{});
+    try model.stamp(.@"union", &.{}, @splat(0));
     try testing.expect(!try model.undo());
     try testing.expect(!try model.redo());
 
@@ -5968,10 +5959,10 @@ fn blob(format: Format, middle: [3]i32, seed: u64) !Model {
         for (0..3) |_| {
             random.bytes(&bytes);
             _ = try model.channel("rough", .u8, 2, &bytes);
-            try any_brush.stroke(&model, .{ .kind = .add, .color = if (seed % 3 == 1) @splat(0) else .{ random.int(u8), random.int(u8), 7, 255 } }, &.{dabAround(random, middle, 10, 7)});
+            try model.stamp(.@"union", &.{dabAround(random, middle, 10, 7)}, if (seed % 3 == 1) @splat(0) else .{ random.int(u8), random.int(u8), 7, 255 });
         }
-    } else for (0..3) |_| try any_brush.stroke(&model, .{ .kind = .add }, &.{dabAround(random, middle, 10, 7)});
-    try any_brush.stroke(&model, .{ .kind = .carve, .color = if (seed % 3 == 2) .{ 1, random.int(u8), 200, 255 } else @splat(0) }, &.{dabAround(random, middle, 8, 4)});
+    } else for (0..3) |_| try model.stamp(.@"union", &.{dabAround(random, middle, 10, 7)}, @splat(0));
+    try model.stamp(.subtract, &.{dabAround(random, middle, 8, 4)}, if (seed % 3 == 2) .{ 1, random.int(u8), 200, 255 } else @splat(0));
     model.endStroke();
     return model;
 }
@@ -6109,7 +6100,7 @@ test "a capsule gives the same bytes as a dab" {
         var models: [2]Model = undefined;
         for (&models) |*model| model.* = try blob(.u16, Slow.UPPERS, 2);
         defer for (&models) |*model| model.deinit();
-        try any_brush.stroke(&models[0], .{ .kind = if (op == .@"union") .add else .carve, .color = .{ 5, 6, 7, 255 } }, &.{dab});
+        try models[0].stamp(op, &.{dab}, .{ 5, 6, 7, 255 });
         models[0].endStroke();
         try models[1].combineShape(&.capsule(dab.from, dab.to, dab.radius), .{ 5, 6, 7, 255 }, op, 0);
         try expectSameBytes(&models[0], &models[1]);
@@ -6139,7 +6130,7 @@ test "a model that is turned and scaled keeps its shape and its paint" {
         const dab: Dab = .{ .from = .{ -14 * size, 5 * size, 130 }, .to = .{ 15 * size, -4 * size, 125 }, .radius = case.radius };
         var other: Model = try .create(gpa, if (i % 2 == 0) .u16 else .f32, case.other_band);
         defer other.deinit();
-        try any_brush.stroke(&other, .{ .kind = .add }, &.{dab});
+        try other.stamp(.@"union", &.{dab}, @splat(0));
         try other.paint(&.{ .colors = halves });
 
         const placement: Placement = .{ .scale = case.scale, .rotation = .{ 0.1, -0.7, 0.5, 0.5 }, .move = .{ 120.3, -7.6, 250.1 } };
@@ -6242,7 +6233,7 @@ test "a whole model joins with the same bytes however many jobs share it" {
     const gpa = testing.allocator;
     var other: Model = try .create(gpa, .u16, 3);
     defer other.deinit();
-    try any_brush.stroke(&other, .{ .kind = .add }, &.{.{ .from = .{ 0, 0, 0 }, .to = .{ 90, 40, -70 }, .radius = 40 }});
+    try other.stamp(.@"union", &.{.{ .from = .{ 0, 0, 0 }, .to = .{ 90, 40, -70 }, .radius = 40 }}, @splat(0));
     try other.paint(&.{ .colors = halves });
     var one: Model = try .create(gpa, .u16, 4);
     defer one.deinit();
@@ -6768,7 +6759,7 @@ test "a round seam has the same bytes however many jobs share it" {
     const gpa = testing.allocator;
     var other: Model = try .create(gpa, .u16, 3);
     defer other.deinit();
-    try any_brush.stroke(&other, .{ .kind = .add }, &.{.{ .from = .{ 0, 0, 0 }, .to = .{ 50, 20, -30 }, .radius = 20 }});
+    try other.stamp(.@"union", &.{.{ .from = .{ 0, 0, 0 }, .to = .{ 50, 20, -30 }, .radius = 20 }}, @splat(0));
     try other.paint(&.{ .colors = halves });
     var one: Model = try .create(gpa, .u16, 4);
     defer one.deinit();
@@ -7029,7 +7020,7 @@ test "reblend gives the same model as combine with that blend" {
             try testing.expectEqual(0, old.steps.items.len);
         }
         try checkModel(&model);
-        try any_brush.stroke(&model, .{ .kind = .carve }, &.{.{ .from = .{ 4096, 0, -4096 }, .to = .{ 4096, 0, -4096 }, .radius = 6 }});
+        try model.stamp(.subtract, &.{.{ .from = .{ 4096, 0, -4096 }, .to = .{ 4096, 0, -4096 }, .radius = 6 }}, @splat(0));
         try checkUsed(&model);
     }
 }
@@ -7048,7 +7039,7 @@ test "reblend needs the last step to be a combine with the same model" {
     defer joined.deinit();
 
     // A new blend drops the steps that were undone.
-    try any_brush.stroke(&box, .{ .kind = .add }, &.{dab});
+    try box.stamp(.@"union", &.{dab}, @splat(0));
     try testing.expectError(error.NotCombined, box.reblend(&bar, 3));
     try testing.expect(try box.undo());
     try testing.expect(try box.reblend(&bar, 9));
@@ -7093,7 +7084,7 @@ test "reblend needs the last step to be a combine with the same model" {
     try same.paint(&.one(&.{ 9, 9, 9, 255 }));
     try testing.expect(try box.reblend(&same, 9) and try box.reblend(&bar, 2));
     try expectSameModel(&joined, &box);
-    try any_brush.stroke(&same, .{ .kind = .carve }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 9 }});
+    try same.stamp(.subtract, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 9 }}, @splat(0));
     try testing.expectError(error.NotCombined, box.reblend(&same, 9));
 }
 
@@ -7160,7 +7151,7 @@ test "brushes work on a round seam, and undo removes it" {
         const seam = [3]f32{ 0.4 + case.radius + 0.29 * case.blend, Sunk.TOP + 0.29 * case.blend * @as(f32, if (op == .@"union") 1 else -1), -4096.2 };
         var smoothed = try model.copy();
         defer smoothed.deinit();
-        try any_brush.stroke(&smoothed, .{ .kind = .smooth }, &.{.{ .from = seam, .to = seam, .radius = 9 }});
+        try smoothed.stroke(.{ .kind = .smooth }, &.{.{ .from = seam, .to = seam, .radius = 9 }});
         smoothed.endStroke();
         try checkModel(&smoothed);
         var other: picovdb.Accessor = .init(&smoothed.file, smoothed.grid());
@@ -7169,7 +7160,7 @@ test "brushes work on a round seam, and undo removes it" {
             const value = accessor.getValue(ijk);
             if (@abs(value) < 1) try testing.expectApproxEqAbs(value, other.getValue(ijk), 0.2);
         }
-        try any_brush.stroke(&model, .{ .kind = .add, .color = .{ 1, 2, 3, 255 } }, &.{.{ .from = seam, .to = seam, .radius = 6 }});
+        try model.stamp(.@"union", &.{.{ .from = seam, .to = seam, .radius = 6 }}, .{ 1, 2, 3, 255 });
         model.endStroke();
         try checkModel(&model);
         for (0..2) |_| try testing.expect(try model.undo());
@@ -7557,7 +7548,7 @@ test "shapes and placements that make no sense are refused" {
     // A band this narrow has nothing between its ends once it gets smaller.
     var thin: Model = try .create(gpa, .u16, 1.4);
     defer thin.deinit();
-    try any_brush.stroke(&thin, .{ .kind = .add }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 9 }});
+    try thin.stamp(.@"union", &.{.{ .from = @splat(0), .to = @splat(0), .radius = 9 }}, @splat(0));
     try testing.expectError(error.BadPlacement, model.combine(&thin, &.{ .rotation = .{ 0, 0.6, 0, 0.8 } }, .@"union", 0));
     try model.combine(&thin, &.{}, .@"union", 0);
     try checkModel(&model);

@@ -69,9 +69,9 @@ const Session = struct {
         errdefer body.deinit();
         var arm: Model = try .create(testing.allocator, .u8, 3);
         errdefer arm.deinit();
-        try any_brush.stroke(&body, .{ .kind = .add, .color = .{ 200, 90, 30, 255 } }, &.{.{ .from = .{ -120, 0, 0 }, .to = .{ 120, 10, 30 }, .radius = 25 }});
+        try body.stamp(.@"union", &.{.{ .from = .{ -120, 0, 0 }, .to = .{ 120, 10, 30 }, .radius = 25 }}, .{ 200, 90, 30, 255 });
         body.endStroke();
-        try any_brush.stroke(&arm, .{ .kind = .add }, &.{.{ .from = .{ 0, 300, 0 }, .to = .{ 0, 330, 0 }, .radius = 9 }});
+        try arm.stamp(.@"union", &.{.{ .from = .{ 0, 300, 0 }, .to = .{ 0, 330, 0 }, .radius = 9 }}, @splat(0));
         arm.endStroke();
         const gloss = try body.channel("gloss", .u8, 1, &.{7});
         return .{ .models = .{ body, arm }, .random = random, .gloss = gloss };
@@ -164,7 +164,7 @@ test "what stays the same is not compressed again" {
     _ = try saver.write();
     try testing.expectEqual(all, Mark.count(&saver));
     // At one end of the body: its region, and what is above it.
-    try any_brush.stroke(&session.models[0], .{ .kind = .carve }, &.{.{ .from = .{ -140, 0, 0 }, .to = .{ -140, 0, 0 }, .radius = 6 }});
+    try session.models[0].stamp(.subtract, &.{.{ .from = .{ -140, 0, 0 }, .to = .{ -140, 0, 0 }, .radius = 6 }}, @splat(0));
     try session.copyTo(&saver);
     _ = try saver.write();
     try testing.expect(Mark.count(&saver) < all and Mark.count(&saver) > all / 2);

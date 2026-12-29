@@ -562,7 +562,7 @@ test "the closest place is not always where the values lead" {
         var plate: Model = try .create(testing.allocator, format, 3);
         defer plate.deinit();
         try plate.combineShape(&.box(@splat(0), .{ 7, 1.3, 7 }, 0), @splat(0), .@"union", 0);
-        try any_brush.stroke(&plate, .{ .kind = .move }, &.{.{ .from = .{ -1, -2, 1 }, .to = .{ 0, -1, -3 }, .radius = 4 }});
+        try plate.stroke(.{ .kind = .move }, &.{.{ .from = .{ -1, -2, 1 }, .to = .{ 0, -1, -3 }, .radius = 4 }});
         for ([_]f32{ 1, std.math.inf(f32) }) |furthest| try testing.expectApproxEqAbs(-0.893, (try plate.closest(@splat(0), furthest)).distance, 0.01);
         // The corner is nearer than the three faces that the values count from.
         var corner: Model = try .create(testing.allocator, format, 3);

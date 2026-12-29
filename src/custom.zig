@@ -77,9 +77,10 @@ pub const Brush = extern struct {
     curve: [2]f32 = @splat(0),
 
     const LARGEST_FACTOR = 8;
-    /// The furthest that a round moves the surface, in voxels. The pass after a round finds
-    /// distances for one more voxel. If rounds went further than that, those voxels could run
-    /// out in a few rounds, and the surface would get nicks.
+    /// The furthest that a round moves the surface, in voxels. Where the sides of a mirrored
+    /// brush meet, it can be a tenth more. The pass after a round finds distances for one
+    /// more voxel. If rounds went further than that, those voxels could run out in a few
+    /// rounds, and the surface would get nicks.
     const MOST = 1;
 
     /// Returns the number of sides, which is also how many dabs belong together.
@@ -103,30 +104,25 @@ pub const Brush = extern struct {
 
     /// Applies a part to the work of an area, as `clay.apply` does. After an error the
     /// values of the area are of no use.
-    pub fn apply(self: *const Brush, area: *Area, jobs: Jobs, part: *const clay.Part, facing: *[2]?[3]f32, outside: f32, inside: f32) error{ Stopped, BadBrush }!void {
+    pub fn apply(self: *const Brush, area: *Area, jobs: Jobs, part: *const clay.Part, facing: *[2]?[3]f32, outside: f32, inside: f32) Failure!void {
         for (0..part.count) |i| {
             const tips = part.round(i);
             const planes = clay.planesOf(tips, part.sides, facing, clay.Surface{ .area = area, .jobs = jobs, .outside = outside, .inside = inside });
-            var given: [clay.Part.TIPS]Tip = undefined;
-            for (given[0..tips.len], tips, planes[0..tips.len], 0..) |*to, *tip, found, n| {
-                const plane = found orelse continue;
-                to.* = .{ .center = tip.center, .radius = tip.radius, .amount = tip.amount, .up = plane.up, .height = plane.height, .direction = tip.direction, .along = tip.along, .side = @intCast(n % part.sides) };
-            }
-            var end: std.atomic.Value(Outcome) = .init(.done);
-            jobs.each(area.work.items.len, Area.PART, Round{ .brush = self, .area = area, .part = part, .tips = tips, .planes = planes[0..tips.len], .given = &given, .outside = outside, .inside = inside, .end = &end });
-            switch (end.load(.monotonic)) {
-                .done => {},
-                .stopped => return error.Stopped,
-                .not_a_number => return error.BadBrush,
-            }
+            var is_moved: std.atomic.Value(bool) = .init(false);
+            var failure: std.atomic.Value(u16) = .init(0);
+            jobs.each(area.work.items.len, Area.PART, Round{ .brush = self, .area = area, .part = part, .tips = tips, .planes = planes[0..tips.len], .outside = outside, .inside = inside, .is_moved = &is_moved, .failure = &failure });
+            const failed = failure.load(.monotonic);
+            if (failed != 0) return @errorCast(@errorFromInt(failed));
+            // A pass would still change some values, and wear off edges.
+            if (!is_moved.load(.monotonic)) continue;
             std.mem.swap(std.ArrayList(Block), &area.values, &area.next);
             smooth.passes(area, jobs, clay.step, outside, inside, 1);
         }
     }
 };
 
-/// How a round has ended.
-const Outcome = enum(u8) { done, stopped, not_a_number };
+/// Why a round has ended early.
+const Failure = error{ Stopped, BadBrush };
 
 /// A job that writes the same as the one of clay.zig: the values after a round to
 /// `area.next`, and how much a pass does at each voxel to `area.rest`.
@@ -136,11 +132,12 @@ const Round = struct {
     part: *const clay.Part,
     tips: []const clay.Tip,
     planes: []const ?clay.Plane,
-    /// The tips for the function. Those without a plane are undefined.
-    given: *const [clay.Part.TIPS]Tip,
     outside: f32,
     inside: f32,
-    end: *std.atomic.Value(Outcome),
+    /// Whether any value has changed.
+    is_moved: *std.atomic.Value(bool),
+    /// The number of a `Failure`, or 0.
+    failure: *std.atomic.Value(u16),
 
     /// The voxels of a leaf, and what the tips do there.
     const Work = struct {
@@ -148,8 +145,6 @@ const Round = struct {
         values: *const Block,
         /// Zeros in rows without a known distance.
         normals: [3]Block,
-        /// The places on the surface that belong to the voxels.
-        points: [3]Block,
         /// Which values are distances, for each row.
         known: [64]@Vector(8, bool),
         /// What the tip of each side does alone.
@@ -161,7 +156,7 @@ const Round = struct {
         var wide: Area.Wide = undefined;
         var work: Work = undefined;
         for (self.area.work.items[first..end]) |block| {
-            if (self.end.load(.monotonic) != .done) return;
+            if (self.failure.load(.monotonic) != 0) return;
             work.origin = self.area.leaves.items[block].leaf;
             work.values = &self.area.values.items[block];
             const next = &self.area.next.items[block];
@@ -176,7 +171,9 @@ const Round = struct {
             }
             var is_any = false;
             for (&work.known, 0..) |*known, row| {
-                rest[row * 8 ..][0..8].* = clay.shareOf(8, self.part.curve, self.tips, self.planes, Area.placesOf(work.origin, @splat(0), row), self.outside);
+                const share = clay.shareOf(8, self.part.curve, self.tips, self.planes, Area.placesOf(work.origin, @splat(0), row), self.outside);
+                // The function can multiply what a tip does by up to `largest_factor`.
+                rest[row * 8 ..][0..8].* = lesser(8, share * @as(Eight, @splat(self.brush.largest_factor)), @splat(1));
                 known.* = clay.isKnown(8, work.values[row * 8 ..][0..8].*, self.outside, self.inside);
                 is_any = is_any or @reduce(.Or, known.*);
             }
@@ -184,37 +181,23 @@ const Round = struct {
             self.area.widen(self.area.values.items, block, &sides, &wide);
             for (work.known, 0..) |known, row| {
                 const is_row = @reduce(.Or, known);
-                const value: Eight = work.values[row * 8 ..][0..8].*;
                 const normal = if (is_row) clay.normalOf(8, &Area.neighbors(&wide, Area.rowOf(row))) else clay.splat(8, @splat(0));
-                for (&work.normals, &work.points, normal, Area.placesOf(work.origin, @splat(0), row)) |*to, *point, v, at| {
-                    to[row * 8 ..][0..8].* = v;
-                    point[row * 8 ..][0..8].* = at - value * v;
-                }
+                for (&work.normals, normal) |*to, v| to[row * 8 ..][0..8].* = v;
             }
-            const outcome = self.move(&work, next);
-            if (outcome != .done) return self.end.store(outcome, .monotonic);
+            self.move(&work, next) catch |err| return self.failure.store(@intFromError(err), .monotonic);
+            if (!self.is_moved.load(.monotonic) and !std.mem.eql(f32, work.values, next)) self.is_moved.store(true, .monotonic);
         }
     }
 
     /// Moves the surface in a leaf. `next` has its values already.
-    fn move(self: Round, work: *Work, next: *Block) Outcome {
+    fn move(self: Round, work: *Work, next: *Block) Failure!void {
         const zero: Eight = @splat(0);
-        const most: Eight = @splat(clay.MOST);
         var sum: Block = @splat(0);
-        var is_moved = false;
         var first: usize = 0;
         while (first < self.tips.len) : (first += self.part.sides) {
             var is_there: [2]bool = @splat(false);
-            for (0..self.part.sides) |side| {
-                switch (self.ask(work, first + side, &work.own[side])) {
-                    .nothing => {},
-                    .moves => is_there[side] = true,
-                    .stopped => return .stopped,
-                    .not_a_number => return .not_a_number,
-                }
-            }
+            for (0..self.part.sides) |side| is_there[side] = try self.ask(work, first + side, &work.own[side]);
             if (!is_there[0] and !is_there[1]) continue;
-            is_moved = true;
             for (0..64) |row| {
                 var own: [2]Eight = @splat(zero);
                 for (&own, &work.own, is_there) |*to, *from, there| if (there) {
@@ -225,18 +208,18 @@ const Round = struct {
                 all.* = @as(Eight, all.*) + (own[0] * shares[0] + own[1] * shares[1]);
             }
         }
-        if (is_moved) for (0..64) |row| {
-            const value: Eight = work.values[row * 8 ..][0..8].*;
-            const by = lesser(8, greater(8, sum[row * 8 ..][0..8].*, -most), most);
-            next[row * 8 ..][0..8].* = lesser(8, greater(8, value - by, @splat(self.inside)), @splat(self.outside));
-        };
-        return .done;
+        for (0..64) |row| {
+            const to = next[row * 8 ..][0..8];
+            to.* = lesser(8, greater(8, @as(Eight, to.*) - @as(Eight, sum[row * 8 ..][0..8].*), @splat(self.inside)), @splat(self.outside));
+        }
     }
 
-    /// Asks the function what a tip does in a leaf. `out` gets 0 where that doesn't count.
-    fn ask(self: Round, work: *const Work, index: usize, out: *Block) enum { nothing, moves, stopped, not_a_number } {
+    /// Asks the function what a tip does in a leaf. Returns false if that is nothing. `out`
+    /// gets 0 where it doesn't count.
+    fn ask(self: Round, work: *const Work, index: usize, out: *Block) Failure!bool {
         const tip = &self.tips[index];
-        if (self.planes[index] == null or !clay.isNear(work.origin, tip.center, tip.radius + self.outside)) return .nothing;
+        const plane = self.planes[index] orelse return false;
+        if (!clay.isNear(work.origin, tip.center, tip.radius + self.outside)) return false;
         var origin: [3]f32 = undefined;
         for (&origin, work.origin) |*to, v| to.* = @floatFromInt(v);
         var counts: [64]@Vector(8, bool) = undefined;
@@ -244,26 +227,24 @@ const Round = struct {
         var amounts: Block = undefined;
         var is_any = false;
         for (&counts, work.known, 0..) |*to, known, row| {
-            var squared: Eight = @splat(0);
-            for (&work.points, tip.center) |*from, c| {
-                const away = @as(Eight, from[row * 8 ..][0..8].*) - @as(Eight, @splat(c));
-                squared += away * away;
-            }
-            squared /= @splat(tip.radius * tip.radius);
+            var normal: [3]Eight = undefined;
+            for (&normal, &work.normals) |*v, *from| v.* = from[row * 8 ..][0..8].*;
+            const foot = clay.footOf(8, tip, Area.placesOf(work.origin, @splat(0), row), work.values[row * 8 ..][0..8].*, &normal);
+            const squared = clay.dot(8, foot, foot);
             to.* = known & (squared < @as(Eight, @splat(1)));
             amounts[row * 8 ..][0..8].* = @as(Eight, @splat(tip.amount)) * self.part.curve.at(8, squared);
             is_any = is_any or @reduce(.Or, to.*);
         }
-        if (!is_any) return .nothing;
-        if (self.brush.factors(self.brush.context, &self.given[index], &origin, work.values, &work.normals, out) != 0) return .stopped;
+        if (!is_any) return false;
+        const given: Tip = .{ .center = tip.center, .radius = tip.radius, .amount = tip.amount, .up = plane.up, .height = plane.height, .direction = tip.direction, .along = tip.along, .side = @intCast(index % self.part.sides) };
+        if (self.brush.factors(self.brush.context, &given, &origin, work.values, &work.normals, out) != 0) return error.Stopped;
         for (counts, 0..) |here, row| {
-            const given: Eight = out[row * 8 ..][0..8].*;
             const most: Eight = @splat(self.brush.largest_factor);
-            const own = @select(f32, here, given, @as(Eight, @splat(0)));
-            if (!@reduce(.And, own == own)) return .not_a_number;
+            const own = @select(f32, here, @as(Eight, out[row * 8 ..][0..8].*), @as(Eight, @splat(0)));
+            if (!@reduce(.And, own == own)) return error.BadBrush;
             out[row * 8 ..][0..8].* = @as(Eight, amounts[row * 8 ..][0..8].*) * lesser(8, greater(8, own, -most), most);
         }
-        return .moves;
+        return true;
     }
 };
 
@@ -582,8 +563,8 @@ test "a factor counts up to the largest one" {
 }
 
 test "a stroke with many dabs in a call leaves no nicks" {
-    const factor: f32 = 1;
-    for ([_]f32{ -0.12, 0.12, -0.3 }) |amount| {
+    // With a larger factor and a smaller amount, it is the same stroke.
+    for ([_]f32{ 1, 8 }) |factor| for ([_]f32{ -0.12, 0.12, -0.3 }) |amount| {
         const radius: f32 = if (amount == -0.3) 10 else 40;
         var model = try solidOf(.u16, false);
         defer model.deinit();
@@ -594,13 +575,28 @@ test "a stroke with many dabs in a call leaves no nicks" {
                 const z = try heightAt(&model, x, 0);
                 dab.* = .{ .from = .{ x, 0, z }, .to = .{ x + 4, 0, z }, .radius = radius };
             }
-            try model.strokeCustom(&.{ .factors = sameFactors, .context = @constCast(&factor), .amount = amount }, &dabs);
+            try model.strokeCustom(&.{ .factors = sameFactors, .context = @constCast(&factor), .amount = amount / factor, .largest_factor = factor }, &dabs);
         }
         var heights: [51]f32 = undefined;
         for (0..4) |y| {
             for (&heights, 0..) |*height, n| height.* = try heightAt(&model, @as(f32, @floatFromInt(n)) - 25, @floatFromInt(y));
             for (heights[0..49], heights[1..50], heights[2..]) |a, b, c| try testing.expect(@abs(a - 2 * b + c) < 0.15);
         }
+    };
+}
+
+test "a factor of 0 changes nothing" {
+    const factor: f32 = 0;
+    for ([_]picovdb.Format{ .u8, .u16, .f32 }) |format| {
+        // Its edges lie exactly on voxels.
+        var model = try solidOf(format, false);
+        defer model.deinit();
+        var before = try solidOf(format, false);
+        defer before.deinit();
+        const steps = model.history().current;
+        try model.strokeCustom(&.{ .factors = sameFactors, .context = @constCast(&factor), .amount = 0.3 }, &.{.{ .from = .{ -20, 40, 0 }, .to = .{ 20, 40, 0 }, .radius = 12 }});
+        try testing.expectEqual(steps, model.history().current);
+        try models.expectSameBytes(&before, &model);
     }
 }
 
