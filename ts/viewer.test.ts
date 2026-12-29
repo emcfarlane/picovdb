@@ -21,7 +21,7 @@ const ROWS = 100;
 afterEach(() => void jest.useRealTimers());
 
 /** A loop whose GPU takes some milliseconds for a frame with a pixel for each of the page, and for a sample. */
-function fakeLoop(frameMs: number, sampleMs = frameMs * 3, leastRatio = 0.25) {
+function fakeLoop(frameMs: number, sampleMs = frameMs * 3, leastRatio = 0.25, leastSamples = 8) {
   jest.useFakeTimers();
   globalThis.devicePixelRatio = 2;
   globalThis.requestAnimationFrame = (run) => Number(setTimeout(() => run(performance.now()), 16 - (performance.now() % 16)));
@@ -31,6 +31,7 @@ function fakeLoop(frameMs: number, sampleMs = frameMs * 3, leastRatio = 0.25) {
   const picture: Picture = {
     sections: ['surface', 'fog', 'light'],
     leastRatio,
+    leastSamples,
     drawMoving(ratio, last = 'light') {
       if (last === 'light') seen.ratios.push(ratio);
       work(seen.late + frameMs * ratio * ratio * { surface: 0.25, fog: 0.5, light: 1 }[last]);
@@ -101,6 +102,18 @@ test('a picture that is drawn as a whole gets one sample at a time, also after o
   await pass(10_000);
   expect(seen.rows).toBeGreaterThanOrEqual(8);
   expect(seen.longest).toBe(50);
+});
+
+test('a still picture shows as soon as it has enough samples', async () => {
+  for (const leastSamples of [1, 8]) {
+    const { loop, seen } = fakeLoop(4, 100, 0.25, leastSamples);
+    loop.changed();
+    while (seen.shows === 0) await pass(1);
+    // The loop sends the last rows of a sample along with the first ones of the next.
+    expect(Math.floor(seen.rows / ROWS)).toBe(leastSamples);
+    loop.stop();
+    jest.useRealTimers();
+  }
 });
 
 test('a still picture goes on after its tab was hidden', async () => {

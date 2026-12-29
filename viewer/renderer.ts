@@ -49,6 +49,8 @@ export interface Preparation {
   last: Section;
   /** Which sample of a still picture this is, from 0. Undefined while something moves. */
   sample?: number;
+  /** Which of Drawing.parts of the sample this is, from 0. */
+  part: number;
 }
 
 /** How grids are drawn: compute pipelines that add light to each pixel, as `draw` in scene.wgsl does. Their workgroups have 8 × 8 pixels. */
@@ -58,8 +60,8 @@ export interface Drawing {
   readonly still: GPUComputePipeline;
   /** Group 2, for what else they read. */
   readonly group?: GPUBindGroup;
-  /** Whether each sample of a still picture is drawn for all pixels at once. Otherwise it is drawn a few rows at a time. */
-  readonly isWhole?: boolean;
+  /** In how many parts to draw each sample of a still picture, so that none takes long. Each part is for all pixels, and the pipeline runs after the last one. Without it, a sample is drawn a few rows at a time. */
+  readonly parts?: number;
   /**
    * Adds passes that run before the pipelines. `group` is read after this call. The time counts as
    * part of the first section. Leave out what `last` doesn't need, and it counts as part of a later
@@ -146,9 +148,9 @@ export class Renderer {
     this.draw(0, this.rows, last);
   }
 
-  /** How many rows a sample of the still picture has. Each is a row of workgroups, or the whole picture. */
+  /** How many rows a sample of the still picture has. Each is a row of workgroups, or one of Drawing.parts. */
   get rows(): number {
-    return this.drawing.isWhole ? 1 : Math.ceil(this.height / GROUP);
+    return this.drawing.parts ?? Math.ceil(this.height / GROUP);
   }
 
   /** Starts a still picture. */
@@ -162,7 +164,7 @@ export class Renderer {
   addSamples(row: number, count: number): void {
     while (count > 0) {
       const from = row % this.rows;
-      const rows = Math.min(count, this.rows - from);
+      const rows = this.drawing.parts ? 1 : Math.min(count, this.rows - from);
       this.draw(from, rows, 'light', Math.floor(row / this.rows));
       row += rows;
       count -= rows;
@@ -188,13 +190,16 @@ export class Renderer {
     this.device.queue.writeBuffer(this.uniforms, 0, this.data);
     const encoder = this.device.createCommandEncoder();
     const { drawing, width, height } = this;
+    const { parts } = drawing;
     const groups = [this.picture!, this.grids!];
-    drawing.prepare?.({ encoder, groups, view: this.view!, width, height, last, sample });
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(sample === undefined ? drawing.moving : drawing.still);
-    [...groups, ...(drawing.group ? [drawing.group] : [])].forEach((group, i) => pass.setBindGroup(i, group));
-    pass.dispatchWorkgroups(Math.ceil(width / GROUP), drawing.isWhole ? Math.ceil(height / GROUP) : rows);
-    pass.end();
+    drawing.prepare?.({ encoder, groups, view: this.view!, width, height, last, sample, part: parts ? row : 0 });
+    if (!parts || sample === undefined || row === parts - 1) {
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(sample === undefined ? drawing.moving : drawing.still);
+      [...groups, ...(drawing.group ? [drawing.group] : [])].forEach((group, i) => pass.setBindGroup(i, group));
+      pass.dispatchWorkgroups(Math.ceil(width / GROUP), parts ? Math.ceil(height / GROUP) : rows);
+      pass.end();
+    }
     this.device.queue.submit([encoder.finish()]);
   }
 }

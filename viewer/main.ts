@@ -16,7 +16,7 @@ import { createFire } from './fire.ts';
 import { readGlb } from './glb.ts';
 import { Loop, type Picture } from './loop.ts';
 import { Player } from './player.ts';
-import { createPoints } from './points.ts';
+import { createPoints, type PointsDrawing } from './points.ts';
 import { Renderer, type Drawing, type Section, type View } from './renderer.ts';
 import { wobble } from './wobble.ts';
 
@@ -30,6 +30,7 @@ const EXAMPLES: Example[] = [
   { name: 'Smoke', file: 'smoke.pvdb' },
   { name: 'Cloud', file: 'bunny_cloud.pvdb' },
   { name: 'Fire', file: 'fire.pvdb' },
+  { name: 'Boat', file: 'boat_points.pvdb' },
 ];
 const HINT = `Ready. Drag to turn, ${matchMedia('(pointer: coarse)').matches ? 'pinch' : 'scroll'} to zoom`;
 /** The most pixels of a picture. Each takes 16 bytes, and a still picture draws it up to 64 times. */
@@ -87,7 +88,7 @@ interface Scene {
   /** A model that bends. The player plays `clip`, one of its clips. */
   figure?: { drawing: FigureDrawing; clips: Motion[]; clip: Motion; box: Box; player: Player };
   /** A file with a grid of points. */
-  points?: Drawing;
+  points?: PointsDrawing;
   /** What is edited in the console, instead of a file. */
   model?: Model;
 }
@@ -265,6 +266,10 @@ function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
     },
     get sections(): Section[] {
       return [...(has('distance') ? ['surface' as const] : []), ...(has('density') ? ['fog' as const] : []), 'light'];
+    },
+    // The samples of points have no noise, and the first one already has all of the points.
+    get leastSamples() {
+      return scene!.points ? 1 : 8;
     },
     drawMoving(ratio, last = 'light') {
       look(ratio);
@@ -562,7 +567,7 @@ function showPlayer(): void {
 }
 
 function showFacts(): void {
-  const { name, grids, file, stream, playback, buffers, textures } = scene!;
+  const { name, grids, file, stream, playback, points, buffers, textures } = scene!;
   const min = [0, 1, 2].map((a) => Math.min(...grids.map(({ boundsMin }) => boundsMin[a])));
   const size = [0, 1, 2].map((a) => Math.max(...grids.map(({ boundsMax }) => boundsMax[a])) - min[a] + 1);
   const megabytes = (bytes: number) => (bytes / 1e6).toFixed(1);
@@ -570,7 +575,7 @@ function showFacts(): void {
   $('size').textContent = `${size.join(' × ')} voxels${file?.mesh ? `, each ${Number(file.mesh.voxel.toPrecision(3))} units wide` : ''}${playback ? `, ${playback.sequence.frameCount} frames` : ''}`;
   $('memory').textContent = stream
     ? `${megabytes(stream.status.loadedBytes)} of ${megabytes(stream.status.totalBytes)} MB loaded`
-    : `${megabytes(buffers.reduce((sum, { size }) => sum + size, textures.size))} MB of GPU memory`;
+    : `${megabytes(buffers.reduce((sum, { size }) => sum + size, textures.size + (points?.size ?? 0)))} MB of GPU memory`;
 }
 
 // --- A model of the console ---

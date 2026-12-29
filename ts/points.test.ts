@@ -241,7 +241,7 @@ async function drawPoints(file: PicoVDBFile, sample?: number) {
   renderer.setView(256, 256, { eye: [0, 0, 10], right: [0.4, 0, 0], up: [0, 0.4, 0], forward: [0, 0, -1], spread: 0.8 / 256, radius: 5, floor: -1, extinction: 0, toKey: [0, 0, 1], show: 'light', grids: [0, 1] });
   renderer.clear();
   if (sample === undefined) renderer.drawMoving();
-  else renderer.addSamples(sample, 1);
+  else renderer.addSamples(sample * renderer.rows, renderer.rows);
   renderer.show(target);
   const picture = await readTexture(device, target, 4);
   const color = (x: number, y: number) => [0, 8, 16].map((shift) => (picture.at(x, y, 0) >> shift) & 255);
@@ -297,5 +297,23 @@ gpuTest('the viewer draws each point as a ball', async () => {
     expect(Math.abs(width(0, 180) - (0.5 / Math.sqrt(100 - 0.25) / 0.4) * 256)).toBeLessThan(2.5);
     expect(isBall(128 + 96, 128)).toBe(true); // 3 voxels to the right
     expect(isBall(128, 60)).toBe(false);
+  }
+});
+
+gpuTest('the viewer draws more points than a frame has pixels', async () => {
+  // Small balls in a long box on the left, and a large one on the right. A still picture draws them in two parts, and the large one is in the second.
+  const random = mulberry32(5);
+  const box = Array.from({ length: 1 << 20 }, () => [2 * random() - 3.5, 2 * random() - 1, -160 * random()] as Vec3); // a leaf has room for 65535
+  const { file, sorted } = makePoints([...box, [2, 0, 0]]);
+  expect(sorted.at(-1)).toEqual([2, 0, 0]);
+  const radii = new Float32Array(sorted.length).fill(0.03);
+  radii[sorted.length - 1] = 0.5;
+  file.channels = [{ grid: 0, name: 'pscale', on: 'points', format: 'f32', components: 1, min: 0, max: 1, data: new Uint8Array(radii.buffer) }];
+  const still = await drawPoints(file, 0);
+  expect(still.isBall(128 + 64, 128)).toBe(true);
+  // A frame while something moves has fewer points, and still no gaps.
+  for (const { isBall, width } of [still, await drawPoints(file)]) {
+    expect(width(36, 72)).toBeGreaterThan(32); // a ball can have the color of the background
+    expect(isBall(48, 60)).toBe(false);
   }
 });

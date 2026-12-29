@@ -75,7 +75,10 @@ export function channelFloats({ format, min, max, data }: PicoVDBChannel): Float
   // Older browsers have no Float16Array.
   const stored = format === 'f16' ? Float16Array : { u8: Uint8Array, u16: Uint16Array, f32: Float32Array }[format];
   const scale = (max - min) / FORMAT_MAX[format];
-  return Float32Array.from(new stored(buffer, byteOffset, count), (v) => min + v * scale);
+  const numbers = new Float32Array(new stored(buffer, byteOffset, count));
+  // Much faster than Float32Array.from with a function.
+  for (let i = 0; i < count; i++) numbers[i] = min + numbers[i] * scale;
+  return numbers;
 }
 
 /** The fields of a grid without voxels. Its box is inside out. */

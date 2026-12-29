@@ -12,15 +12,15 @@ struct Points {
     grid: u32,
     first_leaf: u32,
     leaf_count: u32,
+    count: u32,
+    step: u32, // one of so many points is drawn, with the size of all of them
 }
 
 @group(2) @binding(0) var<uniform> points: Points;
 @group(2) @binding(1) var picture: texture_2d<u32>;
-@group(2) @binding(2) var<storage> looks: array<vec4f>; // the linear color of each point, and its radius in voxels, or one for all points
-
-fn point_look(point: u32) -> vec4f {
-    return looks[min(point, arrayLength(&looks) - 1u)];
-}
+// For each point, or one for all points.
+@group(2) @binding(2) var<storage> colors: array<u32>; // the square roots of red, green and blue, as unorm8
+@group(2) @binding(3) var<storage> radii: array<f32>; // in voxels
 
 fn point_position(point: u32) -> vec3f {
     return picovdbGetPointPosition(points.grid, points.first_leaf, points.leaf_count, point);
@@ -34,14 +34,23 @@ struct Corner {
     @location(3) @interpolate(flat, either) radius: f32,
 }
 
+// The point that an instance draws. It is a random one of each step, or the picture would show the
+// order of the points in their voxels.
+fn point_of(instance: u32) -> u32 {
+    let hash = (instance ^ (instance >> 15u)) * 0x2C1B3C6Du;
+    return min(instance * points.step + (hash ^ (hash >> 12u)) % points.step, points.count - 1u);
+}
+
 @vertex
-fn ball_corner(@builtin(vertex_index) index: u32, @builtin(instance_index) point: u32) -> Corner {
+fn ball_corner(@builtin(vertex_index) index: u32, @builtin(instance_index) instance: u32) -> Corner {
+    let point = point_of(instance);
     let center = point_position(point) - points.eye;
     let distance = length(center);
     let ahead = center / distance;
     let side = normalize(cross(ahead, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(ahead.y) < 0.9)));
     // Rays that touch the ball pass its center a little further away than the radius.
-    let radius = point_look(point).w;
+    // Fewer balls hide as much as all of them if their areas add up to the same.
+    let radius = radii[min(point, arrayLength(&radii) - 1u)] * sqrt(f32(points.step));
     let share = min(radius / distance, 0.99);
     let at = (vec2f(f32(index & 1u), f32(index >> 1u)) * 2.0 - 1.0) * radius / sqrt(1.0 - share * share);
     let way = center + at.x * side + at.y * cross(side, ahead);
@@ -83,6 +92,7 @@ fn draw_points(@builtin(global_invocation_id) id: vec3u) {
     // The same light as that of a solid while something moves, without shadows.
     let key = KEY / PI * max(dot(normal, view.to_key), 0.0);
     let shine = 0.5 * pow(max(dot(normal, normalize(view.to_key - direction)), 0.0), 90.0);
-    let color = point_look(found.x).rgb;
+    let root = unpack4x8unorm(colors[min(found.x, arrayLength(&colors) - 1u)]).rgb;
+    let color = root * root;
     add_sample(key * (color + shine) + color * mix(BACKGROUND * 0.4, SKY * 0.8, 0.5 + 0.5 * normal.y));
 }

@@ -187,7 +187,7 @@ export async function createFigure({ device, layouts }: Renderer, file: PicoVDBF
   return {
     moving,
     still,
-    isWhole: true,
+    parts: 1,
     get group() {
       return targets!.group;
     },
