@@ -407,7 +407,7 @@ async function openPoints(range: ReadRange, grid: number): Promise<Opened> {
   const buffers = uploadFile(file);
   // The renderer binds textures, but points have nothing in them.
   const textures = new PicoVDBTextures(gpu!.device, buffers);
-  return { grids: file.grids, buffers, textures, points: await createPoints(gpu!.renderer, file, buffers) };
+  return { grids: file.grids, buffers, textures, points: await createPoints(gpu!.renderer, file, 0, buffers) };
 }
 
 /** Opens a model that bends, and a player for its first clip. */

@@ -8,12 +8,12 @@ import type { Drawing, LayoutEntry, Renderer } from './renderer.ts';
 import sceneWgsl from './scene.wgsl' with { type: 'text' };
 
 /** Bytes of Points in the shader. */
-const POINTS_BYTES = 96;
+const POINTS_BYTES = 112;
 
-/** Prepares to draw the first grid of a file, which has to be one of points, from the arrays on the GPU. The result is for Renderer.setGrids. */
-export async function createPoints({ device, layouts }: Renderer, file: PicoVDBFile, buffers: GPUBuffer[]): Promise<Drawing> {
+/** Prepares to draw a grid of points of a file, from the arrays on the GPU. The result is for Renderer.setGrids. */
+export async function createPoints({ device, layouts }: Renderer, file: PicoVDBFile, grid: number, buffers: GPUBuffer[]): Promise<Drawing> {
   // The vertex shader reads the points from the arrays, so there is no copy of them.
-  const { firstLeaf, leafCount, voxelCount, pointCount } = pointsOf(file, 0);
+  const { firstLeaf, leafCount, voxelCount, pointCount } = pointsOf(file, grid);
   // Points of a surface that is one voxel thick are this far apart. Balls that wide just touch.
   const radius = 0.5 / Math.sqrt(Math.max(pointCount / voxelCount, 1));
 
@@ -62,7 +62,7 @@ export async function createPoints({ device, layouts }: Renderer, file: PicoVDBF
       const shift = sample === undefined ? [0.5, 0.5] : quasiRandom(sample);
       const data = new ArrayBuffer(POINTS_BYTES);
       new Float32Array(data).set([...cameraMatrix(view, width, height, shift), ...view.eye, radius, ...shift]);
-      new Uint32Array(data).set([firstLeaf, leafCount], 22);
+      new Uint32Array(data).set([grid, firstLeaf, leafCount], 22);
       device.queue.writeBuffer(uniforms, 0, data);
       const pass = encoder.beginRenderPass({
         colorAttachments: [{ view: picture.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0xffffffff, 0, 0, 0] }],

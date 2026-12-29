@@ -188,7 +188,7 @@ gpuTest('the viewer draws each point as a ball', async () => {
   const device = await requestDevice();
   const buffers = uploadFile(device, file);
   const renderer = await Renderer.create(device, 'rgba8unorm');
-  renderer.setGrids(buffers, new PicoVDBTextures(device, buffers), await createPoints(renderer, file, buffers));
+  renderer.setGrids(buffers, new PicoVDBTextures(device, buffers), await createPoints(renderer, file, 0, buffers));
   const size = 256;
   const target = device.createTexture({ format: 'rgba8unorm', size: [size, size], usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
   // From a distance of 10, the picture is 8 voxels wide at the first point.

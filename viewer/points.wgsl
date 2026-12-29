@@ -10,6 +10,7 @@ struct Points {
     eye: vec3f,
     radius: f32, // of a ball, in voxels
     shift: vec2f, // where the rays go through their pixels, from 0 to 1
+    grid: u32,
     first_leaf: u32,
     leaf_count: u32,
 }
@@ -18,7 +19,7 @@ struct Points {
 @group(2) @binding(1) var picture: texture_2d<u32>;
 
 fn point_position(point: u32) -> vec3f {
-    return picovdbGetPointPosition(0u, points.first_leaf, points.leaf_count, point);
+    return picovdbGetPointPosition(points.grid, points.first_leaf, points.leaf_count, point);
 }
 
 struct Corner {
