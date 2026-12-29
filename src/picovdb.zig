@@ -44,9 +44,9 @@ pub const LEVEL_SET_HALF_WIDTH: f32 = 3.0;
 /// says how much paint covers the voxel.
 pub const Color = [4]u8;
 
-/// Where a point is in its voxel, as u8 or u16: x, y and z, from 0 to the largest
-/// integer across it, and 0. A voxel reaches half of its size to each side of its
-/// sample.
+/// Where a point is in its voxel: x, y and z, then 0. Integers go from 0 to
+/// their largest across the voxel, and floats from -0.5 to 0.5. A voxel reaches
+/// half of its size to each side of its sample.
 pub fn Position(comptime format: Format) type {
     return [4]Stored(format);
 }
@@ -255,12 +255,11 @@ pub const Values = struct {
         return .init(.distance, format, -half_width, half_width, half_width, -half_width);
     }
 
-    /// The positions of a grid of points in their voxels, as u8 or u16. Its voxels
-    /// have counts in place of values, see `ofVoxels`. Only leaves have them, and
-    /// no voxel has both bits. `Builder.endLeaf` follows those of each leaf, and
+    /// The positions of a grid of points in their voxels. Its voxels have counts
+    /// in place of values, see `ofVoxels`. Only leaves have them, and no voxel has
+    /// both bits. `Builder.endLeaf` follows those of each leaf, and
     /// `Builder.place` those of the grid.
     pub fn points(format: Format) Values {
-        std.debug.assert(format == .u8 or format == .u16);
         return .init(.points, format, -0.5, 0.5, 0, 0);
     }
 

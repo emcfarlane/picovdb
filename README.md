@@ -72,9 +72,10 @@ Every slot of a node and every voxel of a leaf has two bits:
 A voxel and the next ones along x, y, and z are the corners of a cube. The voxel is on the surface
 if the surface passes through that cube.
 
-Points also have a position each: x, y, and z in their voxel. With 8 bits for each, the default, that
-is exact to 1/510 of a voxel, and with 16 bits to 1/131070. These take 4 and 8 bytes for each point on
-the GPU. The positions follow the values, voxel by voxel. A leaf has room for 65535 points.
+Points also have a position each: x, y, and z in their voxel. With 8 bits for each, the default, a
+position is exact to 1/510 of a voxel, and with 16 bits to 1/131070. As `f32` it stays as the source
+has it. A point takes 4, 8, or 16 bytes on the GPU. `f16` takes 8 bytes too, but is less exact than
+`u16`. The positions follow the values, voxel by voxel. A leaf has room for 65535 points.
 
 All sizes are in voxels. A file doesn't say how large a voxel is or where the model belongs in a
 scene.
@@ -164,7 +165,7 @@ Then use `./zig-out/bin/picovdb` in place of `./picovdb`.
 ./picovdb convert --type u8 sphere_points.nvdb sphere_points.pvdb
 
 # Positions take 8 bits for each of x, y and z. A simulation that goes on from the file may need 16.
-# Attributes can have types of their own, too.
+# With f32 they stay as the source has them. Attributes can have types of their own, too.
 ./picovdb convert --type u8,position=u16,v=f16 water.nvdb water.pvdb
 
 # A sequence. Each NanoVDB file is a frame, in the order given. A shell sorts them by name, so number
@@ -366,7 +367,9 @@ fn corner(@builtin(vertex_index) index: u32, @builtin(instance_index) point: u32
 other as in a file, so not in a stream. To find the points near a position instead, look up a voxel
 with `picovdbReadAccessorGetLevelIndex`. `picovdbGetPoints` then gives its first point and how many it
 has, and `picovdbGetPointOffset` where each is in the voxel, from -0.5 to 0.5. These functions read
-positions with 8 and with 16 bits. The `format` of the grid says which it has: `u8` or `u16`.
+positions in every format, and the `format` of the grid says which it has. `picovdbGetPointPosition`
+returns `f32` numbers. From 128 voxels off the origin their steps are 1/65536 of a voxel, no finer than
+`u16`. To keep more, work with the voxel and the offset apart.
 
 Points can have more than a position. The converter keeps every attribute with one or three floats, as
 a channel with the same name. Velocities (`v`) and radii (`pscale`) then count in voxels, like

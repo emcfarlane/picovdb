@@ -416,10 +416,16 @@ fn picovdbGetPointsEnd(index: u32) -> u32 {
 // Where a point is in its voxel, from -0.5 to 0.5. The voxel is around its sample, so the point is
 // at ijk + offset.
 fn picovdbGetPointOffset(grid: u32, point: u32) -> vec3f {
-    let first = picovdb_grids[grid].words;
-    if (picovdb_grids[grid].format == PICOVDB_FORMAT_U8) { return unpack4x8unorm(picovdb_buffer[first + point]).xyz - 0.5; }
-    let at = first + 2u * point;
-    return vec3f(unpack2x16unorm(picovdb_buffer[at]), unpack2x16unorm(picovdb_buffer[at + 1u]).x) - 0.5;
+    let format = picovdb_grids[grid].format;
+    let shift = (format + 1u) / 2u; // a position has 1, 2, 2 or 4 words
+    let at = picovdb_grids[grid].words + (point << shift);
+    // Without a branch, as picovdbGetStored. A position of fewer than three words reads its first
+    // word again, never the words after it.
+    let words = vec3u(picovdb_buffer[at], picovdb_buffer[at + min(shift, 1u)], picovdb_buffer[at + (shift & 2u)]);
+    let wide = vec3f(unpack2x16unorm(words.x), unpack2x16unorm(words.y).x);
+    let whole = select(wide, unpack4x8unorm(words.x).xyz, format == PICOVDB_FORMAT_U8) - 0.5;
+    let half = vec3f(unpack2x16float(words.x), unpack2x16float(words.y).x);
+    return select(select(whole, half, format == PICOVDB_FORMAT_F16), bitcast<vec3f>(words), format == PICOVDB_FORMAT_F32);
 }
 
 // Where a point is in the grid, by its number alone. pointsOf in ts/picovdb.ts gives the first leaf of the

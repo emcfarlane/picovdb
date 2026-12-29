@@ -5,7 +5,7 @@ const laze = @import("../laze.zig");
 const gpu = @import("gpu.zig");
 
 pub const Channel = extern struct {
-    /// What the values mean. distance, density or points for a shape. A shape of points is u16, with no constant slots and no surface voxels. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. position for where the points are: x, y and z, from 0 to 1 across the voxel, as planes of u8 or as delta of u16. A reader keeps the values of any other name as they are, or skips them.
+    /// What the values mean. distance, density or points for a shape. A shape of points is u16, with no constant slots and no surface voxels. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. position for where the points are: x, y and z in the voxel. As planes of u8 or as delta of u16, they go from 0 to 1 across it. As raw f16 or f32, they go from -0.5 to 0.5. A reader keeps the values of any other name as they are, or skips them.
     name: laze.List(u8),
     /// What has a value.
     on: Voxels,

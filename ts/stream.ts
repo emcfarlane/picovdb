@@ -213,8 +213,8 @@ export class PicoVDBStream {
         size: 128 * scale,
         needs: {
           leaves: region.leaves,
-          // Positions of two words start at an even one, which can leave a word free.
-          words: Math.ceil((region.values * reader.valueSize(region.grid)) / 4) + (region.surface * wordSize) / 4 + (wordSize === 8 ? 1 : 0),
+          // A position of n words starts at a multiple of n, so up to n - 1 words before it stay free.
+          words: Math.ceil((region.values * reader.valueSize(region.grid)) / 4) + (region.surface * wordSize) / 4 + Math.max(wordSize / 4 - 1, 0),
           pages: 1,
         },
         state: 'absent',

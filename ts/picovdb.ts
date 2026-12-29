@@ -84,7 +84,7 @@ export function channelFloats({ format, min, max, data }: PicoVDBChannel): Float
 /** The fields of a grid without voxels. Its box is inside out. */
 const EMPTY = { upperStart: 0, upperCount: 0, coarser: NONE, words: NONE, boundsMin: [0, 0, 0], boundsMax: [-1, -1, -1] } satisfies Partial<PicoVDBGrid>;
 
-/** The format and kind of a grid's values, by name. For a grid of points, the format is that of the positions: `u8` or `u16`. */
+/** The format and kind of a grid's values, by name. For a grid of points, the format is that of the positions. */
 export function gridType(grid: PicoVDBGrid): { format: gpu.Format; kind: gpu.Kind } {
   return { format: gpu.Format.cases[grid.format], kind: gpu.Kind.cases[grid.kind] };
 }
@@ -235,7 +235,7 @@ function wordsOf(grid: pvdb.Grid): { channel: pvdb.Channel; index: number } | nu
   if (index < 0 && isPoints) throw new Error('a grid of points has no positions');
   if (index < 0) return null;
   const channel = grid.channels[index];
-  if (isPoints && (channel.on !== 'points' || channel.components !== 3 || channel.coding !== POSITION_CODING[channel.format])) throw new Error('a position has three numbers per point, as planes of u8 or as delta of u16');
+  if (isPoints && (channel.on !== 'points' || channel.components !== 3 || channel.coding !== codingOf(channel.format, 'points'))) throw new Error(`a position has three numbers per point, as ${codingOf(channel.format, 'points')} of ${channel.format}`);
   if (!isPoints && (channel.on !== 'surface' || channel.format !== 'u8' || channel.components !== 4 || channel.coding === 'planes')) throw new Error('a color has four u8 numbers per surface voxel');
   return { channel, index };
 }
@@ -551,7 +551,8 @@ export class PicoVDBReader {
 
 /** The record of a level, without `words`. */
 function gridOf({ shape, words }: { shape: ReturnType<typeof shapeOf>; words: ReturnType<typeof wordsOf> }, { boundsMin, boundsMax, uppers }: pvdb.Level, upperStart: number, coarser: number): PicoVDBGrid {
-  const { format, min, max } = shape.name === 'points' ? { format: words!.channel.format, min: -0.5, max: 0.5 } : shape;
+  // Positions go from -0.5 to 0.5 across the voxel, and floats store them as they are.
+  const { format, min, max } = shape.name !== 'points' ? shape : { format: words!.channel.format, ...(FORMAT_MAX[words!.channel.format] === 1 ? { min: 0, max: 1 } : { min: -0.5, max: 0.5 }) };
   return {
     upperStart,
     upperCount: uppers.length,
@@ -669,7 +670,8 @@ function putValues(out: Uint8Array, { format, components, coding }: Coded, store
   if (total !== count || (stored?.length ?? 0) !== count * size) throw new Error(`a block has ${stored?.length ?? 0} bytes of values and ${total} slots for them, expected ${count} values`);
   if (!stored) return;
   if (coding === 'raw') {
-    out.set(stored);
+    if (stride === size) out.set(stored);
+    else for (let from = 0, to = 0; from < stored.length; to += stride) for (let k = 0; k < size; k++) out[to + k] = stored[from++];
     return;
   }
   if (coding === 'planes') {
@@ -710,20 +712,16 @@ function putValues(out: Uint8Array, { format, components, coding }: Coded, store
 
 // Writing
 
-/** How a value of the shape is stored. Only integers can be stored as differences. */
-const shapeCoded = (format: gpu.Format): Coded => ({ format, components: 1, coding: FORMAT_MAX[format] === 1 ? 'raw' : 'delta' });
+/** How the writer stores numbers. Only integers can be stored as differences. The bytes of points compress better on their own. */
+const codingOf = (format: gpu.Format, on: pvdb.Voxels): pvdb.Coding => (FORMAT_MAX[format] === 1 ? 'raw' : format === 'u8' && on === 'points' ? 'planes' : 'delta');
+const shapeCoded = (format: gpu.Format): Coded => ({ format, components: 1, coding: codingOf(format, 'active') });
 const COLOR = { format: 'u8', components: 4, coding: 'delta' } as const satisfies Coded;
-/** The formats that positions can have, with how each is stored. */
-const POSITION_CODING: Partial<Record<gpu.Format, pvdb.Coding>> = { u8: 'planes', u16: 'delta' };
-/** How the numbers of a channel for points or surface voxels are stored. The bytes of points compress better on their own. */
-const extraCoded = ({ format, components, on }: PicoVDBChannel): Coded => ({ format, components, coding: FORMAT_MAX[format] === 1 ? 'raw' : format === 'u8' && on === 'points' ? 'planes' : 'delta' });
+/** How the numbers of a channel for points or surface voxels are stored. */
+const extraCoded = ({ format, components, on }: PicoVDBChannel): Coded => ({ format, components, coding: codingOf(format, on) });
 /** The channel of the words that follow the values of a grid. */
 function wordsCoded(grid: PicoVDBGrid): Coded {
   const { format, kind } = gridType(grid);
-  if (kind !== 'points') return COLOR;
-  const coding = POSITION_CODING[format];
-  if (!coding) throw new Error(`positions can be u8 or u16, not ${format}`);
-  return { format, components: 3, coding };
+  return kind === 'points' ? { format, components: 3, coding: codingOf(format, 'points') } : COLOR;
 }
 /** The channel of the values of a grid, but for its name and its voxels. */
 function shapeOfGrid(grid: PicoVDBGrid): Coded & { min: number; max: number } {
@@ -753,7 +751,8 @@ function takeValues(from: Uint8Array, { format, components, coding }: Coded, run
   }
   for (const [first, values] of runs) {
     if (coding === 'raw') {
-      stored.set(from.subarray(first * size, (first + values) * size), to);
+      if (stride === size) stored.set(from.subarray(first * size, (first + values) * size), to);
+      else for (let at = first * stride, k = to; at < (first + values) * stride; at += stride) for (let c = 0; c < size; c++) stored[k++] = from[at + c];
       to += values * size;
     } else if (format === 'u8') {
       const start = first * size;

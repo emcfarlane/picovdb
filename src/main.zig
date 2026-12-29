@@ -43,7 +43,6 @@ fn parseFormat(name: []const u8) picovdb.Format {
 const Types = struct {
     /// Everything that has no type of its own.
     values: picovdb.Format = .f32,
-    /// The positions of points, as u8 or u16.
     position: picovdb.Format = .u8,
     /// Attributes of points.
     named: []const Named = &.{},
@@ -68,7 +67,6 @@ const Types = struct {
                 continue;
             }
             types.position = parseFormat(format);
-            if (types.position != .u8 and types.position != .u16) fatal("positions can be u8 or u16, not '{s}'", .{format});
         }
         types.named = named.items;
         return types;
@@ -129,7 +127,7 @@ fn printUsage() void {
     std.debug.print("                                                   Voxelize an STL mesh to a PicoVDB level set\n", .{});
     std.debug.print("                                                   (rotations apply in command-line order)\n", .{});
     std.debug.print("  levels [--levels <n>] <src>.pvdb <dst>.pvdb      Add coarser levels to the grids that have none\n", .{});
-    std.debug.print("\nThe type is how values are stored: " ++ FORMATS ++ ". The default is f32.\nIn a grid of points it is for the attributes. One of them can have its own, as velocities in u8,v=f16.\nThe x, y and z of a position take 8 bits each, from one side of the voxel to the other. position=u16 gives them 16.\n", .{});
+    std.debug.print("\nThe type is how values are stored: " ++ FORMATS ++ ". The default is f32.\nIn a grid of points it is for the attributes. One of them can have its own, as velocities in u8,v=f16.\nThe x, y and z of a position take 8 bits each, from one side of the voxel to the other. position=u16 gives them 16.\nposition=f32 keeps them as the source has them.\n", .{});
     std.debug.print("Levels is how many coarser versions of each grid to add at most, each at half the resolution\nof the one before. The default is to add them until one is at most 128 voxels across.\n", .{});
     std.debug.print("Grids is which grids to take from each source, by name and in the order given. The default is all of them.\nThe first one starts a frame, so it must have the same name in each source.\nA grid of colors, with three floats for each voxel, has to be named here. It becomes three grids: its name with .r, .g and .b.\n", .{});
 }
@@ -588,10 +586,11 @@ fn convertPoints(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.
     defer points.deinit(allocator);
     try converter.convertRoot();
     switch (types.position) {
-        inline .u8, .u16 => |format| for (try converter.builder.place(format), points.positions.items) |*to, from| {
-            to.* = .{ @intCast(from[0]), @intCast(from[1]), @intCast(from[2]), 0 };
+        _ => unreachable,
+        inline else => |format| for (try converter.builder.place(format), points.order.items) |*to, from| {
+            const stored = converter.builder.values.store(format, 3, all[from]);
+            to.* = .{ stored[0], stored[1], stored[2], 0 };
         },
-        else => unreachable,
     }
     for (attributes.items) |*attribute| try attribute.convert(allocator, buf, grid, points.order.items, file, types.of(attribute.name()));
     try converter.builder.finish(source.name);
@@ -663,15 +662,13 @@ const Converter = struct {
     const Points = struct {
         /// The position of every point of the source, from -0.5 to 0.5 in its voxel.
         all: []const [3]f32,
-        /// Those that the builder has leaves for so far, in the format of the grid.
-        positions: std.ArrayList([3]u16) = .empty,
-        /// Which ones of `all` those are.
+        /// Which ones of `all` the builder has so far, in the order of the grid.
         order: std.ArrayList(u32) = .empty,
         /// The points of a voxel, to sort them: x, y and z, then the index in `all`.
         keys: std.ArrayList(u128) = .empty,
 
         fn deinit(self: *Points, allocator: std.mem.Allocator) void {
-            inline for (.{ "positions", "order", "keys" }) |list| @field(self, list).deinit(allocator);
+            inline for (.{ "order", "keys" }) |list| @field(self, list).deinit(allocator);
         }
     };
 
@@ -769,8 +766,9 @@ const Converter = struct {
         const first = c.pnanovdb_read_uint32(self.buf, c.pnanovdb_leaf_get_min_address(self.grid_type, self.buf, leaf));
         try self.builder.leaf(slot, &picovdb.LeafMask.empty.masks, &active.masks);
         const gpa = self.builder.gpa;
-        const before = points.positions.items.len;
-        const largest = picovdb.formatMax(self.builder.values.format);
+        const before = points.order.items.len;
+        // Floats sort as u16.
+        const largest = picovdb.formatMax(if (self.builder.values.format == .u8) .u8 else .u16);
         var it = active.iterator(.{});
         while (it.next()) |n| {
             const end = c.pnanovdb_read_uint32(self.buf, c.pnanovdb_leaf_get_table_address(self.grid_type, self.buf, leaf, @intCast(n)));
@@ -780,15 +778,12 @@ const Converter = struct {
             points.keys.clearRetainingCapacity();
             for (points.all[first + start .. first + end], first + start..) |from, i| {
                 var key: u128 = 0;
-                for (from) |v| key = key << 16 | @as(u16, @intFromFloat(@round(@min(@max(v + 0.5, 0), 1) * largest)));
+                for (from) |v| key = key << 16 | @as(u16, @intFromFloat(@floor(@min(@max(v + 0.5, 0), 1) * largest + 0.5))); // rounds as Values.store does
                 try points.keys.append(gpa, key << 32 | i);
             }
             std.mem.sort(u128, points.keys.items, {}, std.sort.asc(u128));
-            for (points.keys.items) |key| {
-                try points.positions.append(gpa, .{ @truncate(key >> 64), @truncate(key >> 48), @truncate(key >> 32) });
-                try points.order.append(gpa, @truncate(key));
-            }
-            const count = std.math.cast(u16, points.positions.items.len - before) orelse return error.TooManyPoints;
+            for (points.keys.items) |key| try points.order.append(gpa, @truncate(key));
+            const count = std.math.cast(u16, points.order.items.len - before) orelse return error.TooManyPoints;
             try self.builder.append(@floatFromInt(count));
         }
         try self.builder.endLeaf();
@@ -1280,6 +1275,14 @@ test "a grid of points keeps every point in its voxel" {
     accessor = .init(&fine, &fine.grids.items[0]);
     try std.testing.expectEqualSlices(picovdb.Position(.u16), &.{ .{ 0, 39321, 45875, 0 }, .{ 65535, 32768, 0, 0 } }, accessor.points(.u16, @splat(0)));
     try std.testing.expectEqualSlices(picovdb.Position(.u16), &.{.{ 32768, 49151, 58982, 0 }}, accessor.points(.u16, @splat(7)));
+
+    // Floats stay as the source has them.
+    var exact: picovdb.File = .{};
+    defer exact.deinit(allocator);
+    try convertGrid(allocator, grids[0], &exact, &.{ .position = .f32 });
+    accessor = .init(&exact, &exact.grids.items[0]);
+    try std.testing.expectEqualSlices(picovdb.Position(.f32), &.{ .{ -0.5, 0.1, 0.2, 0 }, .{ 0.5, 0, -0.5, 0 } }, accessor.points(.f32, @splat(0)));
+    try std.testing.expectEqualSlices(picovdb.Position(.f32), &.{.{ 0, 0.25, 0.4, 0 }}, accessor.points(.f32, @splat(7)));
 
     const metadata: *c.pnanovdb_gridblindmetadata_t = @ptrCast(@alignCast(bytes[bytes.len - 3 * 12 - @sizeOf(c.pnanovdb_gridblindmetadata_t) ..]));
     metadata.value_count = 2; // one less than the leaf has
