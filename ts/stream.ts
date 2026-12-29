@@ -105,8 +105,9 @@ export class Pool {
 }
 
 /**
- * What a region needs room for, and the bytes of each. A leaf includes its brick, words hold values
- * and colors, and a page holds the leaps of a region. See gpu/textures.ts for leaps and bricks.
+ * What a region needs room for, and the bytes of each. A leaf includes its brick, words are u32s of the
+ * values buffer for a region's values and then its colors or positions, and a page holds the leaps of a
+ * region. See gpu/textures.ts for leaps and bricks.
  */
 const ITEM_BYTES = { leaves: LEAF_U32 * 4 + BRICK_BYTES, words: 4, pages: PAGE_BYTES };
 type PoolName = keyof typeof ITEM_BYTES;
@@ -194,8 +195,8 @@ export class PicoVDBStream {
     this.reader = reader;
     this.options = options;
     this.names = reader.names;
-    // The surface index of a region counts from the start of the values, so colors start there too.
-    this.grids = reader.grids.map((grid, g) => ({ ...grid, colors: reader.isPainted(g) ? 0 : NONE }));
+    // The surface index of a region counts from the start of the values, so colors start there too. So do positions.
+    this.grids = reader.grids.map((grid, g) => ({ ...grid, words: reader.wordSize(g) > 0 ? 0 : NONE }));
 
     const place = this.grids.map(() => ({ grid: 0, scale: 1 }));
     this.names.forEach((_, grid) => {
@@ -203,6 +204,7 @@ export class PicoVDBStream {
     });
     this.entries = reader.regions.map((region, index) => {
       const { grid, scale } = place[region.grid];
+      const wordSize = reader.wordSize(region.grid);
       return {
         index,
         grid,
@@ -211,7 +213,8 @@ export class PicoVDBStream {
         size: 128 * scale,
         needs: {
           leaves: region.leaves,
-          words: Math.ceil((region.values * reader.valueSize(region.grid)) / 4) + (reader.isPainted(region.grid) ? region.surface : 0),
+          // A position of n words starts at a multiple of n, so up to n - 1 words before it stay free.
+          words: Math.ceil((region.values * reader.valueSize(region.grid)) / 4) + (region.surface * wordSize) / 4 + Math.max(wordSize / 4 - 1, 0),
           pages: 1,
         },
         state: 'absent',
@@ -406,15 +409,16 @@ export class PicoVDBStream {
       if (this.isDestroyed) return;
       const entry = batch[i];
       const { leaves, words } = entry.room!;
-      const { grid, upper, values, surface } = this.reader.regions[entry.index];
+      const { grid, upper, values } = this.reader.regions[entry.index];
       const size = this.reader.valueSize(grid);
       const lower = new Uint32Array(LOWER_U32);
       const nodes = new Uint32Array(leaves.size * LEAF_U32);
       const bytes = new Uint8Array(words.size * 4);
-      const colors = words.size * 4 - (this.reader.isPainted(grid) ? surface * 4 : 0);
+      const wordSize = this.reader.wordSize(grid) || 4;
+      const first = Math.ceil((words.start * 4 + values * size) / wordSize); // color or position
       put(
-        { upper, lower: entry.index, leaf: leaves.start, value: (words.start * 4) / size, surface: words.start + colors / 4 },
-        { lower, leaves: nodes, values: bytes.subarray(0, values * size), colors: bytes.subarray(colors) },
+        { upper, lower: entry.index, leaf: leaves.start, value: (words.start * 4) / size, surface: first },
+        { lower, leaves: nodes, values: bytes.subarray(0, values * size), words: bytes.subarray(first * wordSize - words.start * 4) },
       );
       const { queue } = this.device;
       queue.writeBuffer(this.buffers.leaves, leaves.start * LEAF_U32 * 4, nodes);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const picovdb = @import("picovdb");
 const fatal = std.process.fatal;
 
@@ -37,6 +38,45 @@ const FORMATS = "u8, u16, f16, or f32";
 fn parseFormat(name: []const u8) picovdb.Format {
     return std.meta.stringToEnum(picovdb.Format, name) orelse fatal("unknown type '{s}', use " ++ FORMATS, .{name});
 }
+
+/// How to store what a NanoVDB file has.
+const Types = struct {
+    /// Everything that has no type of its own.
+    values: picovdb.Format = .f32,
+    position: picovdb.Format = .u8,
+    /// Attributes of points.
+    named: []const Named = &.{},
+
+    const Named = struct { name: []const u8, format: picovdb.Format };
+
+    /// Reads a list such as `u8,v=f16,position=u16`.
+    fn parse(arena: std.mem.Allocator, list: []const u8) !Types {
+        var types: Types = .{};
+        var named: std.ArrayList(Named) = .empty;
+        var entries = std.mem.splitScalar(u8, list, ',');
+        var count: usize = 0;
+        while (entries.next()) |entry| {
+            const name, const format = std.mem.cutScalar(u8, entry, '=') orelse {
+                if (count > 0) fatal("--type has two types without a name in '{s}'", .{list});
+                count += 1;
+                types.values = parseFormat(entry);
+                continue;
+            };
+            if (!std.mem.eql(u8, name, "position")) {
+                try named.append(arena, .{ .name = name, .format = parseFormat(format) });
+                continue;
+            }
+            types.position = parseFormat(format);
+        }
+        types.named = named.items;
+        return types;
+    }
+
+    fn of(self: *const Types, name: []const u8) picovdb.Format {
+        for (self.named) |*own| if (std.mem.eql(u8, own.name, name)) return own.format;
+        return self.values;
+    }
+};
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -80,14 +120,14 @@ fn jobsOf(io: *const std.Io) picovdb.Jobs {
 fn printUsage() void {
     std.debug.print("Usage: picovdb <command> [args]\n", .{});
     std.debug.print("\nCommands:\n", .{});
-    std.debug.print("  convert [--type <type>] [--levels <n>] [--grids <name>,...] <src>.nvdb... <dst>.pvdb\n", .{});
+    std.debug.print("  convert [--type <type>[,<name>=<type>]...] [--levels <n>] [--grids <name>,...] <src>.nvdb... <dst>.pvdb\n", .{});
     std.debug.print("                                                   Convert NanoVDB files to one PicoVDB file\n", .{});
     std.debug.print("                                                   (several files make a sequence, with a frame for each in the order given)\n", .{});
     std.debug.print("  mesh --voxel <size> [--width <hw>] [--rotate-x|y|z <deg>]... [--type <type>] [--levels <n>] <src>.stl <dst>.pvdb\n", .{});
     std.debug.print("                                                   Voxelize an STL mesh to a PicoVDB level set\n", .{});
     std.debug.print("                                                   (rotations apply in command-line order)\n", .{});
     std.debug.print("  levels [--levels <n>] <src>.pvdb <dst>.pvdb      Add coarser levels to the grids that have none\n", .{});
-    std.debug.print("\nThe type is how values are stored: " ++ FORMATS ++ ". The default is f32.\n", .{});
+    std.debug.print("\nThe type is how values are stored: " ++ FORMATS ++ ". The default is f32.\nIn a grid of points it is for the attributes. One of them can have its own, as velocities in u8,v=f16.\nThe x, y and z of a position take 8 bits each, from one side of the voxel to the other. position=u16 gives them 16.\nposition=f32 keeps them as the source has them.\n", .{});
     std.debug.print("Levels is how many coarser versions of each grid to add at most, each at half the resolution\nof the one before. The default is to add them until one is at most 128 voxels across.\n", .{});
     std.debug.print("Grids is which grids to take from each source, by name and in the order given. The default is all of them.\nThe first one starts a frame, so it must have the same name in each source.\nA grid of colors, with three floats for each voxel, has to be named here. It becomes three grids: its name with .r, .g and .b.\n", .{});
 }
@@ -116,7 +156,9 @@ fn parseLevels(value: []const u8) u32 {
 }
 
 fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const u8) !void {
-    var format: picovdb.Format = .f32;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var types: Types = .{};
     var max_levels: u32 = std.math.maxInt(u32);
     var names: ?[]const u8 = null;
     var paths: std.ArrayList([]const u8) = .empty;
@@ -126,7 +168,7 @@ fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []cons
         if (std.mem.eql(u8, args[i], "--type")) {
             i += 1;
             if (i >= args.len) fatal("--type requires a value: " ++ FORMATS, .{});
-            format = parseFormat(args[i]);
+            types = try .parse(arena.allocator(), args[i]);
         } else if (std.mem.eql(u8, args[i], "--levels")) {
             i += 1;
             if (i >= args.len) fatal("--levels requires a value", .{});
@@ -147,7 +189,7 @@ fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []cons
     var file: picovdb.File = .{};
     defer file.deinit(allocator);
     for (paths.items) |src_path| {
-        std.debug.print("Converting '{s}' to '{s}' (type: {t})...\n", .{ src_path, dst_path, format });
+        std.debug.print("Converting '{s}' to '{s}' (type: {t})...\n", .{ src_path, dst_path, types.values });
         const buffer = readFile(io, allocator, src_path) catch |err| fatal("could not read '{s}': {t}", .{ src_path, err });
         defer allocator.free(buffer);
         const grids = listGrids(allocator, buffer) catch |err| fatal("could not convert '{s}': {t}", .{ src_path, err });
@@ -162,16 +204,21 @@ fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []cons
                     for (grids) |grid| std.debug.print("  {s}\n", .{grid.name});
                     fatal("'{s}' must have exactly one grid named '{s}'", .{ src_path, name });
                 };
-                convertNamed(allocator, grid, &file, format) catch |err| failGrid(src_path, grid.name, err);
+                convertNamed(allocator, grid, &file, &types) catch |err| failGrid(src_path, grid.name, err);
             }
         } else {
-            for (grids) |grid| convertGrid(allocator, grid, &file, format) catch |err| failGrid(src_path, grid.name, err);
+            for (grids) |grid| convertGrid(allocator, grid, &file, &types) catch |err| failGrid(src_path, grid.name, err);
         }
         // A frame starts at each grid with the name of the first one in the file. framesOf in
         // ts/sequence.ts has the same rule.
         if (!std.mem.eql(u8, file.names.items[first], file.names.items[0])) {
             fatal("'{s}' starts with grid '{s}', but the first source with '{s}'. All must start with the same one", .{ src_path, file.names.items[first], file.names.items[0] });
         }
+    }
+    for (types.named) |*named| {
+        for (file.channels.items) |*channel| {
+            if (std.mem.eql(u8, channel.name, named.name)) break;
+        } else fatal("--type has a type for '{s}', but no points have an attribute with that name", .{named.name});
     }
     picovdb.addLevels(allocator, jobsOf(&io), &file, max_levels) catch |err| fatal("could not add levels: {t}", .{err});
     try writeFile(io, allocator, dst_path, &file);
@@ -180,8 +227,11 @@ fn convertCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []cons
 /// Ends the program with an error that names the grid, and with a hint if there is one.
 fn failGrid(src_path: []const u8, name: []const u8, err: anyerror) noreturn {
     const hint = switch (err) {
-        error.UnsupportedGridType => ". Only grids of floats can be converted, and grids of colors if --grids names them. --grids can also leave this one out",
+        error.UnsupportedGridType => ". Only grids of floats and of points can be converted, and grids of colors if --grids names them. --grids can also leave this one out",
         error.MissingValueRange => ". The source doesn't say how dense its fog gets, which u8 and u16 need. Use --type f16 or f32",
+        error.MissingPositions => ". The points need their positions as three floats each, in the blind data P",
+        error.ReservedName => ". No attribute of the points can have the name position, as that is what a file calls P",
+        error.TooManyPoints => ". A leaf, which is 8 voxels wide, has room for 65535 points. Give the source smaller voxels",
         error.GridTooLarge => ". A file has room for 2^32 values in all of its grids together",
         else => "",
     };
@@ -311,13 +361,16 @@ fn meshCommand(io: std.Io, allocator: std.mem.Allocator, args: []const []const u
 }
 
 fn writeFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8, file: *const picovdb.File) !void {
-    for (file.grids.items[0..file.names.items.len], file.names.items) |*grid, name| {
+    for (file.grids.items[0..file.names.items.len], file.names.items, 0..) |*grid, name, i| {
         const min = grid.bounds_min;
         const max = grid.bounds_max;
         var levels: u32 = 0;
         var level = grid.coarser;
         while (level != picovdb.NONE) : (level = file.grids.items[level].coarser) levels += 1;
         std.debug.print("Grid '{s}': {t}, voxels [{}, {}, {}] to [{}, {}, {}], {} coarser levels\n", .{ name, @as(picovdb.Kind, @fromBackingInt(@intCast(grid.kind))), min[0], min[1], min[2], max[0], max[1], max[2], levels });
+        for (file.channels.items) |*channel| {
+            if (channel.grid == i) std.debug.print("  Channel '{s}': {} {t}\n", .{ channel.name, channel.components, channel.format });
+        }
     }
     std.debug.print("Tree: {} uppers, {} lowers, {} leaves, {} bytes of values\n", .{ file.uppers.items.len, file.lowers.items.len, file.leaves.items.len, file.values.items.len });
     const bytes = try picovdb.encode(allocator, jobsOf(&io), file, .gzip);
@@ -396,32 +449,159 @@ fn readStruct(comptime T: type, buffer: []const u8, offset: usize) !T {
 /// Converts a grid that --grids names. One of colors becomes three grids of fog, for red, green and
 /// blue. Others with three floats for each voxel, such as velocities, look the same, so a name has to
 /// ask for it.
-fn convertNamed(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.File, format: picovdb.Format) !void {
+fn convertNamed(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.File, types: *const Types) !void {
     const header = try readStruct(c.pnanovdb_grid_t, source.bytes, 0);
-    if (header.grid_type != c.PNANOVDB_GRID_TYPE_VEC3F) return convertGrid(allocator, source, file, format);
+    if (header.grid_type != c.PNANOVDB_GRID_TYPE_VEC3F) return convertGrid(allocator, source, file, types);
     for ("rgb", 0..) |letter, i| {
         const name = try std.fmt.allocPrint(allocator, "{s}.{c}", .{ source.name, letter });
         defer allocator.free(name);
-        try convertNumbers(allocator, .{ .name = name, .bytes = source.bytes }, @intCast(i), file, format);
+        try convertNumbers(allocator, .{ .name = name, .bytes = source.bytes }, @intCast(i), file, types.values);
     }
 }
 
-/// Converts a grid of floats from a NanoVDB file, and adds it to `file`.
-fn convertGrid(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.File, format: picovdb.Format) !void {
+/// Converts a grid of floats or points from a NanoVDB file, and adds it to `file`.
+fn convertGrid(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.File, types: *const Types) !void {
     const header = try readStruct(c.pnanovdb_grid_t, source.bytes, 0);
+    if (header.grid_type == c.PNANOVDB_GRID_TYPE_UINT32 and header.grid_class == c.PNANOVDB_GRID_CLASS_POINT_DATA) return convertPoints(allocator, source, file, types);
     if (header.grid_type != c.PNANOVDB_GRID_TYPE_FLOAT) return error.UnsupportedGridType;
-    return convertNumbers(allocator, source, 0, file, format);
+    return convertNumbers(allocator, source, 0, file, types.values);
+}
+
+/// The bytes of a grid as aligned words, which the C accessors read. The caller frees them.
+fn wordsOf(allocator: std.mem.Allocator, bytes: []const u8) ![]u32 {
+    const words = try allocator.alloc(u32, bytes.len / 4 + 1);
+    words[words.len - 1] = 0;
+    @memcpy(std.mem.sliceAsBytes(words)[0..bytes.len], bytes);
+    return words;
+}
+
+/// Something that each point of a grid of the source has.
+const Attribute = struct {
+    metadata: c.pnanovdb_gridblindmetadata_t,
+    /// Of all points, with `components` for each.
+    numbers: []const f32,
+    components: u8,
+
+    /// Reads the metadata at an index. `numbers` is empty if they aren't floats.
+    fn init(words: []const u32, buf: c.pnanovdb_buf_t, grid: c.pnanovdb_grid_handle_t, index: u32) !Attribute {
+        const bytes = std.mem.sliceAsBytes(words);
+        const at = c.pnanovdb_grid_get_gridblindmetadata(buf, grid, index).address.byte_offset;
+        const metadata = try readStruct(c.pnanovdb_gridblindmetadata_t, bytes, std.math.cast(usize, at) orelse return error.FileTooSmall);
+        const components: u8 = switch (metadata.data_type) {
+            c.PNANOVDB_GRID_TYPE_FLOAT => 1,
+            c.PNANOVDB_GRID_TYPE_VEC3F => 3,
+            else => return .{ .metadata = metadata, .numbers = &.{}, .components = 0 },
+        };
+        const numbers = words[0 .. words.len - 1]; // the last word isn't in the source
+        const start = at +% @as(u64, @bitCast(metadata.data_offset)); // the C accessors round a metadata address down
+        if (start % 4 != 0 or start / 4 > numbers.len or metadata.value_count > (numbers.len - start / 4) / components) return error.FileTooSmall;
+        return .{ .metadata = metadata, .numbers = @ptrCast(numbers[@intCast(start / 4)..][0..@intCast(metadata.value_count * components)]), .components = components };
+    }
+
+    fn name(self: *const Attribute) []const u8 {
+        return std.mem.sliceTo(std.mem.asBytes(&self.metadata.name), 0);
+    }
+
+    fn is(self: *const Attribute, semantic: u32, houdini: []const u8) bool {
+        return self.metadata.semantic == semantic or std.mem.eql(u8, houdini, self.name());
+    }
+
+    /// Adds the numbers as a channel of the next grid of a file. `order` has the point of the source
+    /// for each point of that grid. Radii and velocities count in voxels, as a file has no voxel size.
+    fn convert(self: *const Attribute, allocator: std.mem.Allocator, buf: c.pnanovdb_buf_t, grid: c.pnanovdb_grid_handle_t, order: []const u32, file: *picovdb.File, format: picovdb.Format) !void {
+        // A reader takes the channel position for where the points are.
+        if (std.mem.eql(u8, self.name(), "position")) return error.ReservedName;
+        const numbers = try allocator.alloc(f32, order.len * self.components);
+        defer allocator.free(numbers);
+        for (order, 0..) |point, i| @memcpy(numbers[i * self.components ..][0..self.components], self.numbers[@as(usize, point) * self.components ..][0..self.components]);
+        // By the semantic that NanoVDB gives them, or by the name that Houdini does.
+        if (self.components == 1 and self.is(c.PNANOVDB_GRIDBLINDMETADATA_SEMANTIC_POINT_RADIUS, "pscale")) {
+            const voxel: f32 = @floatCast(c.pnanovdb_grid_get_voxel_size(buf, grid, 0));
+            for (numbers) |*number| number.* /= voxel;
+        } else if (self.components == 3 and self.is(c.PNANOVDB_GRIDBLINDMETADATA_SEMANTIC_POINT_VELOCITY, "v")) {
+            for (@as([][3]f32, @ptrCast(numbers))) |*velocity| {
+                const world: c.pnanovdb_vec3_t = .{ .x = velocity[0], .y = velocity[1], .z = velocity[2] };
+                const own = c.pnanovdb_map_apply_inverse_jacobi(buf, c.pnanovdb_grid_get_map(buf, grid), &world);
+                velocity.* = .{ own.x, own.y, own.z };
+            }
+        }
+
+        // Integers are steps from the least number to the largest.
+        var min = std.math.inf(f32);
+        var max = -min;
+        for (numbers) |number| if (std.math.isFinite(number)) {
+            min = @min(min, number);
+            max = @max(max, number);
+        };
+        if (min > max) min, max = .{ 0, 0 };
+        const values: picovdb.Values = .init(.points, format, min, max, 0, 0);
+        const like: picovdb.Channel = .{ .grid = 0, .name = self.name(), .on = .points, .format = format, .components = self.components, .min = values.min, .max = values.max };
+        var channel = try like.like(allocator, file.grids.items.len, 0);
+        errdefer channel.deinit(allocator);
+        try channel.data.ensureTotalCapacity(allocator, numbers.len * picovdb.formatSize(format));
+        switch (format) {
+            _ => unreachable,
+            inline else => |own| for (numbers) |number| channel.data.appendSliceAssumeCapacity(std.mem.asBytes(&values.store(own, 1, .{number})[0])),
+        }
+        try file.channels.append(allocator, channel);
+    }
+};
+
+/// Converts a grid of points. The values of its voxels say which points they have. The attributes of
+/// the points become channels with the same names.
+fn convertPoints(allocator: std.mem.Allocator, source: NanoGrid, file: *picovdb.File, types: *const Types) !void {
+    const words = try wordsOf(allocator, source.bytes);
+    defer allocator.free(words);
+    const buf: c.pnanovdb_buf_t = .{ .data = words.ptr, .size_in_words = @intCast(words.len) };
+    const grid: c.pnanovdb_grid_handle_t = .{ .address = .{ .byte_offset = 0 } };
+    const root = c.pnanovdb_tree_get_root(buf, c.pnanovdb_grid_get_tree(buf, grid));
+    const min = c.pnanovdb_root_get_bbox_min(buf, root);
+    const max = c.pnanovdb_root_get_bbox_max(buf, root);
+
+    var attributes: std.ArrayList(Attribute) = .empty;
+    defer attributes.deinit(allocator);
+    var positions: ?[]const [3]f32 = null;
+    for (0..c.pnanovdb_grid_get_blind_metadata_count(buf, grid)) |i| {
+        const attribute: Attribute = try .init(words, buf, grid, @intCast(i));
+        if (attribute.metadata.semantic == c.PNANOVDB_GRIDBLINDMETADATA_SEMANTIC_POINT_POSITION and attribute.components == 3 and positions == null) {
+            positions = @ptrCast(attribute.numbers);
+        } else if (attribute.components > 0) {
+            try attributes.append(allocator, attribute);
+        } else if (attribute.metadata.data_type != c.PNANOVDB_GRID_TYPE_UNKNOWN and !builtin.is_test) { // unknown is a long name of the grid
+            std.debug.print("Left out '{s}' of the points in '{s}', as only floats can be converted\n", .{ attribute.name(), source.name });
+        }
+    }
+    const all = positions orelse return error.MissingPositions;
+    if (all.len > std.math.maxInt(u32)) return error.GridTooLarge;
+    for (attributes.items) |*attribute| if (attribute.metadata.value_count != all.len) return error.InvalidPoints;
+
+    var converter: Converter = .{
+        .buf = buf,
+        .grid_type = c.PNANOVDB_GRID_TYPE_UINT32,
+        .root = root,
+        .builder = try .init(allocator, file, .points(types.position), .{ min.x, min.y, min.z }, .{ max.x, max.y, max.z }),
+        .points = .{ .all = all },
+    };
+    const points = &converter.points.?;
+    defer points.deinit(allocator);
+    try converter.convertRoot();
+    switch (types.position) {
+        _ => unreachable,
+        inline else => |format| for (try converter.builder.place(format), points.order.items) |*to, from| {
+            const stored = converter.builder.values.store(format, 3, all[from]);
+            to.* = .{ stored[0], stored[1], stored[2], 0 };
+        },
+    }
+    for (attributes.items) |*attribute| try attribute.convert(allocator, buf, grid, points.order.items, file, types.of(attribute.name()));
+    try converter.builder.finish(source.name);
 }
 
 /// Converts one of the numbers that each voxel of a grid has. `source` has the name for it.
 fn convertNumbers(allocator: std.mem.Allocator, source: NanoGrid, index: u32, file: *picovdb.File, format: picovdb.Format) !void {
     const header = try readStruct(c.pnanovdb_grid_t, source.bytes, 0);
 
-    // The C accessors read the grid as aligned words.
-    const words = try allocator.alloc(u32, source.bytes.len / 4 + 1);
+    const words = try wordsOf(allocator, source.bytes);
     defer allocator.free(words);
-    words[words.len - 1] = 0;
-    @memcpy(std.mem.sliceAsBytes(words)[0..source.bytes.len], source.bytes);
     const buf: c.pnanovdb_buf_t = .{ .data = words.ptr, .size_in_words = @intCast(words.len) };
 
     const grid: c.pnanovdb_grid_handle_t = .{ .address = .{ .byte_offset = 0 } };
@@ -454,7 +634,6 @@ fn convertNumbers(allocator: std.mem.Allocator, source: NanoGrid, index: u32, fi
         .grid_type = header.grid_type,
         .offset = index * @sizeOf(f32),
         .root = root,
-        .nano = std.mem.zeroes(c.pnanovdb_readaccessor_t),
         .builder = try .init(allocator, file, values, .{ min.x, min.y, min.z }, .{ max.x, max.y, max.z }),
         .unit = unit,
     };
@@ -472,12 +651,26 @@ const Converter = struct {
     buf: c.pnanovdb_buf_t,
     grid_type: c.pnanovdb_grid_type_t,
     /// Where the number is in a value of the source, in bytes.
-    offset: u32,
+    offset: u32 = 0,
     root: c.pnanovdb_root_handle_t,
-    nano: c.pnanovdb_readaccessor_t,
+    nano: c.pnanovdb_readaccessor_t = std.mem.zeroes(c.pnanovdb_readaccessor_t),
     builder: picovdb.Builder,
     /// What a value of the source is divided by.
-    unit: f32,
+    unit: f32 = 1,
+    points: ?Points = null,
+
+    const Points = struct {
+        /// The position of every point of the source, from -0.5 to 0.5 in its voxel.
+        all: []const [3]f32,
+        /// Which ones of `all` the builder has so far, in the order of the grid.
+        order: std.ArrayList(u32) = .empty,
+        /// The points of a voxel, to sort them: x, y and z, then the index in `all`.
+        keys: std.ArrayList(u128) = .empty,
+
+        fn deinit(self: *Points, allocator: std.mem.Allocator) void {
+            inline for (.{ "order", "keys" }) |list| @field(self, list).deinit(allocator);
+        }
+    };
 
     fn read(self: *const Converter, address: c.pnanovdb_address_t) f32 {
         return c.pnanovdb_read_float(self.buf, c.pnanovdb_address_offset(address, self.offset)) / self.unit;
@@ -515,7 +708,8 @@ const Converter = struct {
 
     fn convertUpper(self: *Converter, upper: c.pnanovdb_upper_handle_t, origin: [3]i32) !void {
         const children = self.mask(picovdb.UpperMask, upper.address, c.PNANOVDB_UPPER_OFF_CHILD_MASK);
-        const active = self.mask(picovdb.UpperMask, upper.address, c.PNANOVDB_UPPER_OFF_VALUE_MASK);
+        // Only leaves have points.
+        const active: picovdb.UpperMask = if (self.points != null) .empty else self.mask(picovdb.UpperMask, upper.address, c.PNANOVDB_UPPER_OFF_VALUE_MASK);
         const stored = children.unionWith(active);
         var state = children;
         for (0..picovdb.UpperMask.bit_length) |slot| {
@@ -534,7 +728,7 @@ const Converter = struct {
 
     fn convertLower(self: *Converter, lower: c.pnanovdb_lower_handle_t, lower_slot: u32, origin: [3]i32) !void {
         const children = self.mask(picovdb.LowerMask, lower.address, c.PNANOVDB_LOWER_OFF_CHILD_MASK);
-        const active = self.mask(picovdb.LowerMask, lower.address, c.PNANOVDB_LOWER_OFF_VALUE_MASK);
+        const active: picovdb.LowerMask = if (self.points != null) .empty else self.mask(picovdb.LowerMask, lower.address, c.PNANOVDB_LOWER_OFF_VALUE_MASK);
         const stored = children.unionWith(active);
         var state = children;
         for (0..picovdb.LowerMask.bit_length) |slot| {
@@ -553,6 +747,7 @@ const Converter = struct {
 
     fn convertLeaf(self: *Converter, leaf: c.pnanovdb_leaf_handle_t, slot: u32, origin: [3]i32) !void {
         const active = self.mask(picovdb.LeafMask, leaf.address, c.PNANOVDB_LEAF_OFF_VALUE_MASK);
+        if (self.points) |*points| return self.convertPointLeaf(points, leaf, slot, &active);
         var values: [512]f32 = undefined;
         for (&values, 0..) |*value, n| value.* = self.read(c.pnanovdb_leaf_get_table_address(self.grid_type, self.buf, leaf, @intCast(n)));
         // Densities have no surface.
@@ -563,6 +758,35 @@ const Converter = struct {
         try self.builder.leaf(slot, &state.masks, &active.masks);
         var it = active.iterator(.{});
         while (it.next()) |n| try self.builder.append(values[n]);
+    }
+
+    /// The value of a voxel of the source is how many points the leaf has up to its end. The least
+    /// value of the leaf is not one of them, but how many points come before the leaf.
+    fn convertPointLeaf(self: *Converter, points: *Points, leaf: c.pnanovdb_leaf_handle_t, slot: u32, active: *const picovdb.LeafMask) !void {
+        const first = c.pnanovdb_read_uint32(self.buf, c.pnanovdb_leaf_get_min_address(self.grid_type, self.buf, leaf));
+        try self.builder.leaf(slot, &picovdb.LeafMask.empty.masks, &active.masks);
+        const gpa = self.builder.gpa;
+        const before = points.order.items.len;
+        // Floats sort as u16.
+        const largest = picovdb.formatMax(if (self.builder.values.format == .u8) .u8 else .u16);
+        var it = active.iterator(.{});
+        while (it.next()) |n| {
+            const end = c.pnanovdb_read_uint32(self.buf, c.pnanovdb_leaf_get_table_address(self.grid_type, self.buf, leaf, @intCast(n)));
+            const start = if (n == 0) 0 else c.pnanovdb_read_uint32(self.buf, c.pnanovdb_leaf_get_table_address(self.grid_type, self.buf, leaf, @intCast(n - 1)));
+            if (start > end or @as(u64, first) + end > points.all.len) return error.InvalidPoints;
+            // Their order in a voxel means nothing. In this one, they compress better.
+            points.keys.clearRetainingCapacity();
+            for (points.all[first + start .. first + end], first + start..) |from, i| {
+                var key: u128 = 0;
+                for (from) |v| key = key << 16 | @as(u16, @intFromFloat(@floor(@min(@max(v + 0.5, 0), 1) * largest + 0.5))); // rounds as Values.store does
+                try points.keys.append(gpa, key << 32 | i);
+            }
+            std.mem.sort(u128, points.keys.items, {}, std.sort.asc(u128));
+            for (points.keys.items) |key| try points.order.append(gpa, @truncate(key));
+            const count = std.math.cast(u16, points.order.items.len - before) orelse return error.TooManyPoints;
+            try self.builder.append(@floatFromInt(count));
+        }
+        try self.builder.endLeaf();
     }
 };
 
@@ -580,7 +804,7 @@ fn readTestFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 fn convertNanoVDB(allocator: std.mem.Allocator, buffer: []const u8, file: *picovdb.File, format: picovdb.Format) !void {
     const grids = try listGrids(allocator, buffer);
     defer allocator.free(grids);
-    for (grids) |grid| try convertGrid(allocator, grid, file, format);
+    for (grids) |grid| try convertGrid(allocator, grid, file, &.{ .values = format });
 }
 
 /// Reads a grid of a NanoVDB file with NanoVDB's own accessor.
@@ -807,11 +1031,11 @@ test "files with several segments, and segments with several grids" {
     var file: picovdb.File = .{};
     defer file.deinit(allocator);
     for ([_][]const u8{ "third", "ab" }, 1..) |name, count| {
-        try convertNamed(allocator, findGrid(grids, name).?, &file, .u8);
+        try convertNamed(allocator, findGrid(grids, name).?, &file, &.{ .values = .u8 });
         try std.testing.expectEqual(count, file.names.items.len);
         try std.testing.expectEqualStrings(name, file.names.items[count - 1]);
     }
-    try std.testing.expectError(error.UnsupportedGridType, convertNamed(allocator, findGrid(grids, "second").?, &file, .u8));
+    try std.testing.expectError(error.UnsupportedGridType, convertNamed(allocator, findGrid(grids, "second").?, &file, &.{ .values = .u8 }));
     try std.testing.expectEqual(null, findGrid(grids, "fourth"));
     const same = try listGrids(allocator, raw);
     defer allocator.free(same);
@@ -863,6 +1087,11 @@ test "a grid without voxels converts in every format" {
     }
 }
 
+/// Writes a value into the bytes of a grid that a test makes.
+fn put(to: []u8, at: usize, value: anytype) void {
+    @memcpy(to[at..][0..@sizeOf(@TypeOf(value))], std.mem.asBytes(&value));
+}
+
 /// A NanoVDB grid of colors, with one upper node, one lower node and one leaf at the start of each.
 /// Slot 1 of both nodes has the same color all over. The last voxel of the leaf, slot 2 of the lower
 /// node and slot 3 of the upper one aren't active, but still have a color.
@@ -875,40 +1104,35 @@ fn makeColors(allocator: std.mem.Allocator, tiles: [2][3]f32, leaf: *const [512]
     const leaf_at = lower + sizes.lower_size;
     const bytes = try allocator.alignedAlloc(u8, .@"4", leaf_at + sizes.leaf_size);
     @memset(bytes, 0);
-    const Put = struct {
-        fn put(to: []u8, at: usize, value: anytype) void {
-            @memcpy(to[at..][0..@sizeOf(@TypeOf(value))], std.mem.asBytes(&value));
-        }
-    };
     var grid = std.mem.zeroes(c.pnanovdb_grid_t);
     grid.magic = c.PNANOVDB_MAGIC_GRID;
     grid.grid_size = bytes.len;
     grid.flags = c.PNANOVDB_GRID_FLAGS_HAS_MIN_MAX;
     grid.grid_type = TYPE;
     @memcpy(std.mem.asBytes(&grid.grid_name)[0..2], "Cd");
-    Put.put(bytes, 0, grid);
+    put(bytes, 0, grid);
     var tree = std.mem.zeroes(c.pnanovdb_tree_t);
     tree.node_offset_root = @sizeOf(c.pnanovdb_tree_t);
-    Put.put(bytes, @sizeOf(c.pnanovdb_grid_t), tree);
+    put(bytes, @sizeOf(c.pnanovdb_grid_t), tree);
 
-    Put.put(bytes, root + c.PNANOVDB_ROOT_OFF_BBOX_MAX, [3]i32{ 7, 7, 255 });
-    Put.put(bytes, root + c.PNANOVDB_ROOT_OFF_TABLE_SIZE, @as(u32, 1));
-    Put.put(bytes, root + sizes.root_off_max, longest);
-    Put.put(bytes, root + sizes.root_size + c.PNANOVDB_ROOT_TILE_OFF_CHILD, @as(i64, upper - root));
+    put(bytes, root + c.PNANOVDB_ROOT_OFF_BBOX_MAX, [3]i32{ 7, 7, 255 });
+    put(bytes, root + c.PNANOVDB_ROOT_OFF_TABLE_SIZE, @as(u32, 1));
+    put(bytes, root + sizes.root_off_max, longest);
+    put(bytes, root + sizes.root_size + c.PNANOVDB_ROOT_TILE_OFF_CHILD, @as(i64, upper - root));
     // The tables of the nodes start with how far away the child is, and then have a color.
-    Put.put(bytes, upper + c.PNANOVDB_UPPER_OFF_CHILD_MASK, @as(u32, 1));
-    Put.put(bytes, upper + c.PNANOVDB_UPPER_OFF_VALUE_MASK, @as(u32, 2));
-    Put.put(bytes, upper + sizes.upper_off_table, @as(i64, lower - upper));
-    Put.put(bytes, upper + sizes.upper_off_table + sizes.table_stride, tiles[0]);
-    Put.put(bytes, lower + c.PNANOVDB_LOWER_OFF_CHILD_MASK, @as(u32, 1));
-    Put.put(bytes, lower + c.PNANOVDB_LOWER_OFF_VALUE_MASK, @as(u32, 2));
-    Put.put(bytes, lower + sizes.lower_off_table, @as(i64, leaf_at - lower));
-    Put.put(bytes, lower + sizes.lower_off_table + sizes.table_stride, tiles[1]);
-    Put.put(bytes, upper + sizes.upper_off_table + 3 * sizes.table_stride, leaf[511]);
-    Put.put(bytes, lower + sizes.lower_off_table + 2 * sizes.table_stride, leaf[511]);
+    put(bytes, upper + c.PNANOVDB_UPPER_OFF_CHILD_MASK, @as(u32, 1));
+    put(bytes, upper + c.PNANOVDB_UPPER_OFF_VALUE_MASK, @as(u32, 2));
+    put(bytes, upper + sizes.upper_off_table, @as(i64, lower - upper));
+    put(bytes, upper + sizes.upper_off_table + sizes.table_stride, tiles[0]);
+    put(bytes, lower + c.PNANOVDB_LOWER_OFF_CHILD_MASK, @as(u32, 1));
+    put(bytes, lower + c.PNANOVDB_LOWER_OFF_VALUE_MASK, @as(u32, 2));
+    put(bytes, lower + sizes.lower_off_table, @as(i64, leaf_at - lower));
+    put(bytes, lower + sizes.lower_off_table + sizes.table_stride, tiles[1]);
+    put(bytes, upper + sizes.upper_off_table + 3 * sizes.table_stride, leaf[511]);
+    put(bytes, lower + sizes.lower_off_table + 2 * sizes.table_stride, leaf[511]);
     @memset(bytes[leaf_at + c.PNANOVDB_LEAF_OFF_VALUE_MASK ..][0..64], 0xff);
     bytes[leaf_at + c.PNANOVDB_LEAF_OFF_VALUE_MASK + 63] = 0x7f;
-    Put.put(bytes, leaf_at + sizes.leaf_off_table, leaf.*);
+    put(bytes, leaf_at + sizes.leaf_off_table, leaf.*);
     return bytes;
 }
 
@@ -931,7 +1155,7 @@ test "a grid of colors becomes one of fog for each of red, green and blue" {
     for ([_]picovdb.Format{ .u8, .u16, .f16, .f32 }) |format| {
         var file: picovdb.File = .{};
         defer file.deinit(allocator);
-        try convertNamed(allocator, grids[0], &file, format);
+        try convertNamed(allocator, grids[0], &file, &.{ .values = format });
         try std.testing.expectEqual(3, file.grids.items.len);
         for (file.grids.items, file.names.items, [_][]const u8{ "Cd.r", "Cd.g", "Cd.b" }, 0..) |*grid, name, expected, i| {
             try std.testing.expectEqualStrings(expected, name);
@@ -956,8 +1180,222 @@ test "a grid of colors becomes one of fog for each of red, green and blue" {
     defer allocator.free(empty);
     var file: picovdb.File = .{};
     defer file.deinit(allocator);
-    try convertNamed(allocator, empty[0], &file, .u8);
+    try convertNamed(allocator, empty[0], &file, &.{ .values = .u8 });
     try std.testing.expect(file.grids.items[0].value_scale * 255 < 1e-5);
+}
+
+/// What the points of makePoints have besides their positions. The numbers are for all of them.
+const TestAttribute = struct { name: []const u8, data_type: u32 = c.PNANOVDB_GRID_TYPE_VEC3F, semantic: u32 = 0, numbers: []const f32 };
+
+/// A NanoVDB grid of points: one leaf, with some of them in its first and its last voxel. A voxel is
+/// 0.5 wide.
+fn makePoints(allocator: std.mem.Allocator, first: []const [3]f32, last: []const [3]f32, attributes: []const TestAttribute) ![]align(4) u8 {
+    const TYPE = c.PNANOVDB_GRID_TYPE_UINT32;
+    const sizes = &c.pnanovdb_grid_type_constants[TYPE];
+    const root = @sizeOf(c.pnanovdb_grid_t) + @sizeOf(c.pnanovdb_tree_t);
+    const upper = root + sizes.root_size + sizes.root_tile_size;
+    const lower = upper + sizes.upper_size;
+    const leaf = lower + sizes.lower_size;
+    const metadata = leaf + sizes.leaf_size;
+    const data = metadata + @sizeOf(c.pnanovdb_gridblindmetadata_t) * (1 + attributes.len);
+    const count = first.len + last.len;
+    var size = data + count * @sizeOf([3]f32);
+    for (attributes) |*attribute| size += attribute.numbers.len * @sizeOf(f32);
+    const bytes = try allocator.alignedAlloc(u8, .@"4", size);
+    @memset(bytes, 0);
+    var grid = std.mem.zeroes(c.pnanovdb_grid_t);
+    grid.magic = c.PNANOVDB_MAGIC_GRID;
+    grid.grid_size = bytes.len;
+    grid.grid_type = TYPE;
+    grid.grid_class = c.PNANOVDB_GRID_CLASS_POINT_DATA;
+    grid.blind_metadata_offset = metadata;
+    grid.blind_metadata_count = @intCast(1 + attributes.len);
+    grid.voxel_size = @splat(0.5);
+    for (0..3) |axis| grid.map.invmatf[axis * 4] = 2;
+    @memcpy(std.mem.asBytes(&grid.grid_name)[0..6], "points");
+    put(bytes, 0, grid);
+    var tree = std.mem.zeroes(c.pnanovdb_tree_t);
+    tree.node_offset_root = @sizeOf(c.pnanovdb_tree_t);
+    put(bytes, @sizeOf(c.pnanovdb_grid_t), tree);
+    put(bytes, root + c.PNANOVDB_ROOT_OFF_BBOX_MAX, [3]i32{ 7, 7, 7 });
+    put(bytes, root + c.PNANOVDB_ROOT_OFF_TABLE_SIZE, @as(u32, 1));
+    put(bytes, root + sizes.root_size + c.PNANOVDB_ROOT_TILE_OFF_CHILD, @as(i64, upper - root));
+    put(bytes, upper + c.PNANOVDB_UPPER_OFF_CHILD_MASK, @as(u32, 1));
+    put(bytes, upper + sizes.upper_off_table, @as(i64, lower - upper));
+    put(bytes, lower + c.PNANOVDB_LOWER_OFF_CHILD_MASK, @as(u32, 1));
+    put(bytes, lower + c.PNANOVDB_LOWER_OFF_VALUE_MASK, @as(u32, 2)); // the same value all through a slot, but no points
+    put(bytes, lower + sizes.lower_off_table, @as(i64, leaf - lower));
+    bytes[leaf + c.PNANOVDB_LEAF_OFF_VALUE_MASK] = 1;
+    bytes[leaf + c.PNANOVDB_LEAF_OFF_VALUE_MASK + 63] = 0x80;
+    for (0..512) |n| put(bytes, leaf + sizes.leaf_off_table + n * 4, @as(u32, @intCast(if (n < 511) first.len else count)));
+    var positions = std.mem.zeroes(c.pnanovdb_gridblindmetadata_t);
+    positions.data_offset = @intCast(data - metadata);
+    positions.value_count = count;
+    positions.value_size = @sizeOf([3]f32);
+    positions.semantic = c.PNANOVDB_GRIDBLINDMETADATA_SEMANTIC_POINT_POSITION;
+    positions.data_type = c.PNANOVDB_GRID_TYPE_VEC3F;
+    put(bytes, metadata, positions);
+    @memcpy(bytes[data..][0 .. first.len * 12], std.mem.sliceAsBytes(first));
+    @memcpy(bytes[data + first.len * 12 ..][0 .. last.len * 12], std.mem.sliceAsBytes(last));
+    var at = data + count * @sizeOf([3]f32);
+    for (attributes, 1..) |*attribute, i| {
+        const own = metadata + i * @sizeOf(c.pnanovdb_gridblindmetadata_t);
+        var described = std.mem.zeroes(c.pnanovdb_gridblindmetadata_t);
+        described.data_offset = @intCast(at - own);
+        described.value_count = count;
+        described.semantic = attribute.semantic;
+        described.data_type = attribute.data_type;
+        @memcpy(std.mem.asBytes(&described.name)[0..attribute.name.len], attribute.name);
+        put(bytes, own, described);
+        @memcpy(bytes[at..][0 .. attribute.numbers.len * 4], std.mem.sliceAsBytes(attribute.numbers));
+        at += attribute.numbers.len * 4;
+    }
+    return bytes;
+}
+
+test "a grid of points keeps every point in its voxel" {
+    const allocator = std.testing.allocator;
+    const bytes = try makePoints(allocator, &.{ .{ 0.5, 0, -0.5 }, .{ -0.5, 0.1, 0.2 } }, &.{.{ 0, 0.25, 0.4 }}, &.{});
+    defer allocator.free(bytes);
+    var file: picovdb.File = .{};
+    defer file.deinit(allocator);
+    try convertNanoVDB(allocator, bytes, &file, .f32);
+    try std.testing.expectEqual(@backingInt(picovdb.Kind.points), file.grids.items[0].kind);
+    var accessor: picovdb.Accessor = .init(&file, &file.grids.items[0]);
+    // Those of a voxel are in order.
+    try std.testing.expectEqualSlices(picovdb.Position(.u8), &.{ .{ 0, 153, 179, 0 }, .{ 255, 128, 0, 0 } }, accessor.points(.u8, @splat(0)));
+    try std.testing.expectEqualSlices(picovdb.Position(.u8), &.{.{ 128, 191, 230, 0 }}, accessor.points(.u8, @splat(7)));
+    for ([_][3]i32{ .{ 0, 0, 1 }, .{ 0, 0, 8 }, .{ 0, 0, -1 } }) |empty| try std.testing.expectEqual(0, accessor.points(.u8, empty).len);
+
+    var fine: picovdb.File = .{};
+    defer fine.deinit(allocator);
+    const grids = try listGrids(allocator, bytes);
+    defer allocator.free(grids);
+    try convertGrid(allocator, grids[0], &fine, &.{ .position = .u16 });
+    accessor = .init(&fine, &fine.grids.items[0]);
+    try std.testing.expectEqualSlices(picovdb.Position(.u16), &.{ .{ 0, 39321, 45875, 0 }, .{ 65535, 32768, 0, 0 } }, accessor.points(.u16, @splat(0)));
+    try std.testing.expectEqualSlices(picovdb.Position(.u16), &.{.{ 32768, 49151, 58982, 0 }}, accessor.points(.u16, @splat(7)));
+
+    // Floats stay as the source has them.
+    var exact: picovdb.File = .{};
+    defer exact.deinit(allocator);
+    try convertGrid(allocator, grids[0], &exact, &.{ .position = .f32 });
+    accessor = .init(&exact, &exact.grids.items[0]);
+    try std.testing.expectEqualSlices(picovdb.Position(.f32), &.{ .{ -0.5, 0.1, 0.2, 0 }, .{ 0.5, 0, -0.5, 0 } }, accessor.points(.f32, @splat(0)));
+    try std.testing.expectEqualSlices(picovdb.Position(.f32), &.{.{ 0, 0.25, 0.4, 0 }}, accessor.points(.f32, @splat(7)));
+
+    const metadata: *c.pnanovdb_gridblindmetadata_t = @ptrCast(@alignCast(bytes[bytes.len - 3 * 12 - @sizeOf(c.pnanovdb_gridblindmetadata_t) ..]));
+    metadata.value_count = 2; // one less than the leaf has
+    try expectConvertError(error.InvalidPoints, bytes, .f32);
+    metadata.value_count = 1 << 40;
+    try expectConvertError(error.FileTooSmall, bytes, .f32);
+    metadata.value_count = 3;
+    metadata.semantic = c.PNANOVDB_GRIDBLINDMETADATA_SEMANTIC_POINT_VELOCITY;
+    try expectConvertError(error.MissingPositions, bytes, .f32);
+
+    // A leaf counts its points in 16 bits.
+    const many = try allocator.alloc([3]f32, 65535);
+    defer allocator.free(many);
+    @memset(many, @splat(0));
+    const full = try makePoints(allocator, many[0..65534], many[0..1], &.{});
+    defer allocator.free(full);
+    var other: picovdb.File = .{};
+    defer other.deinit(allocator);
+    try convertNanoVDB(allocator, full, &other, .f32);
+    try std.testing.expectEqual(65535, other.countLeaf(&other.grids.items[0], &other.leaves.items[0]).children);
+    const over = try makePoints(allocator, many, many[0..1], &.{});
+    defer allocator.free(over);
+    try expectConvertError(error.TooManyPoints, over, .f32);
+}
+
+test "the attributes of points stay with them" {
+    const allocator = std.testing.allocator;
+    // The converter turns the first two around, as it sorts the points of a voxel.
+    const attributes = [_]TestAttribute{
+        .{ .name = "Cd", .numbers = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 } },
+        .{ .name = "V", .semantic = c.PNANOVDB_GRIDBLINDMETADATA_SEMANTIC_POINT_VELOCITY, .numbers = &.{ 1, 2, 3, 4, 5, 6, 7, 8, -9 } },
+        .{ .name = "v", .numbers = &.{ 1, 2, 3, 4, 5, 6, 7, 8, -9 } },
+        .{ .name = "pscale", .data_type = c.PNANOVDB_GRID_TYPE_FLOAT, .numbers = &.{ 0.25, 0.5, 1 } },
+        .{ .name = "same", .data_type = c.PNANOVDB_GRID_TYPE_FLOAT, .numbers = &.{ 5, 5, 5 } },
+        .{ .name = "id", .data_type = c.PNANOVDB_GRID_TYPE_INT32, .numbers = &.{ 0, 0, 0 } },
+    };
+    const first = [_][3]f32{ .{ 0.5, 0, -0.5 }, .{ -0.5, 0.1, 0.2 } };
+    const last = [_][3]f32{.{ 0, 0.25, 0.4 }};
+    const bytes = try makePoints(allocator, &first, &last, &attributes);
+    defer allocator.free(bytes);
+    const velocities = [_]f32{ 8, 10, 12, 2, 4, 6, 14, 16, -18 }; // in voxels
+    const expected = [_][]const f32{ &.{ 4, 5, 6, 1, 2, 3, 7, 8, 9 }, &velocities, &velocities, &.{ 1, 0.5, 2 }, &.{ 5, 5, 5 } };
+    for ([_]picovdb.Format{ .u8, .u16, .f16, .f32 }) |format| {
+        var made: picovdb.File = .{};
+        defer made.deinit(allocator);
+        try convertNanoVDB(allocator, bytes, &made, format);
+        const encoded = try picovdb.encode(allocator, jobsOf(&std.testing.io), &made, .gzip);
+        defer allocator.free(encoded);
+        var file = try picovdb.decode(allocator, encoded);
+        defer file.deinit(allocator);
+        try std.testing.expectEqual(expected.len, file.channels.items.len); // without id
+        for (file.channels.items, expected, attributes[0..expected.len]) |*channel, numbers, *attribute| {
+            try std.testing.expectEqualStrings(attribute.name, channel.name);
+            try std.testing.expectEqual(picovdb.Voxels.points, channel.on);
+            try std.testing.expectEqual(numbers.len, channel.components * 3);
+            const scale = (channel.max - channel.min) / picovdb.formatMax(format);
+            for (numbers, 0..) |number, i| {
+                const stored: f32 = switch (format) {
+                    .u8 => @floatFromInt(channel.data.items[i]),
+                    .u16 => @floatFromInt(std.mem.bytesAsSlice(u16, channel.data.items)[i]),
+                    .f16 => std.mem.bytesAsSlice(f16, channel.data.items)[i],
+                    .f32 => std.mem.bytesAsSlice(f32, channel.data.items)[i],
+                    _ => unreachable,
+                };
+                try std.testing.expectApproxEqAbs(number, channel.min + stored * scale, scale / 2 + 1e-5);
+            }
+        }
+    }
+
+    // An attribute can have a type of its own.
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const types: Types = try .parse(arena.allocator(), "u8,v=f16,position=u16,pscale=f32");
+    const grids = try listGrids(allocator, bytes);
+    defer allocator.free(grids);
+    var mixed: picovdb.File = .{};
+    defer mixed.deinit(allocator);
+    try convertGrid(allocator, grids[0], &mixed, &types);
+    try std.testing.expectEqual(@backingInt(picovdb.Format.u16), mixed.grids.items[0].format);
+    for (mixed.channels.items, [_]picovdb.Format{ .u8, .u8, .f16, .f32, .u8 }) |*channel, format| try std.testing.expectEqual(format, channel.format);
+
+    const reserved = try makePoints(allocator, &first, &last, &.{.{ .name = "position", .numbers = &@as([9]f32, @splat(0)) }});
+    defer allocator.free(reserved);
+    try expectConvertError(error.ReservedName, reserved, .f32);
+    const short = try makePoints(allocator, &first, &last, &.{.{ .name = "Cd", .numbers = &@as([8]f32, @splat(0)) }});
+    defer allocator.free(short);
+    try expectConvertError(error.FileTooSmall, short, .f32);
+}
+
+test "the points of a file from OpenVDB lie on its sphere" {
+    const allocator = std.testing.allocator;
+    const buffer = try readTestFile(allocator, "data/sphere_points.nvdb");
+    defer allocator.free(buffer);
+    var file: picovdb.File = .{};
+    defer file.deinit(allocator);
+    try convertNanoVDB(allocator, buffer, &file, .f32);
+    // They are all on a sphere around the origin.
+    const grid = &file.grids.items[0];
+    var accessor: picovdb.Accessor = .init(&file, grid);
+    var count: usize = 0;
+    for (0..17 * 17 * 17) |i| {
+        const ijk: [3]i32 = .{ @intCast(i / 289), @intCast(i / 17 % 17), @intCast(i % 17) };
+        for (accessor.points(.u8, .{ ijk[0] - 8, ijk[1] - 8, ijk[2] - 8 })) |position| {
+            count += 1;
+            var squares: f32 = 0;
+            for (ijk, position[0..3]) |v, at| {
+                const p = @as(f32, @floatFromInt(v - 8)) - 0.5 + @as(f32, @floatFromInt(at)) / 255;
+                squares += p * p;
+            }
+            try std.testing.expectApproxEqAbs(8.4957, @sqrt(squares), 0.005);
+        }
+    }
+    try std.testing.expectEqual(9802, count);
 }
 
 test "root tiles without a child keep roots and uppers 1:1" {

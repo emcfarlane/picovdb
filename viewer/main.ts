@@ -5,7 +5,7 @@ import { Grid, Kind } from '../ts/gen/gpu.ts';
 import { uploadBuffer } from '../ts/gpu/device.ts';
 import { PicoVDBTextures } from '../ts/gpu/textures.ts';
 import { Reader } from '../ts/laze.ts';
-import { fetchPicoVDB, gridBytes, readHead, urlRange, type ReadRange } from '../ts/picovdb.ts';
+import { PicoVDBReader, fetchPicoVDB, gridBytes, readHead, urlRange, type PicoVDBFile, type ReadRange } from '../ts/picovdb.ts';
 import { PicoVDBSequence, framesOf } from '../ts/sequence.ts';
 import { PicoVDBStream, type StreamOptions } from '../ts/stream.ts';
 import { Camera } from './camera.ts';
@@ -16,6 +16,7 @@ import { createFire } from './fire.ts';
 import { readGlb } from './glb.ts';
 import { Loop, type Picture } from './loop.ts';
 import { Player } from './player.ts';
+import { createPoints, type PointsDrawing } from './points.ts';
 import { Renderer, type Drawing, type Section, type View } from './renderer.ts';
 import { wobble } from './wobble.ts';
 
@@ -29,6 +30,7 @@ const EXAMPLES: Example[] = [
   { name: 'Smoke', file: 'smoke.pvdb' },
   { name: 'Cloud', file: 'bunny_cloud.pvdb' },
   { name: 'Fire', file: 'fire.pvdb' },
+  { name: 'Boat', file: 'boat_points.pvdb' },
 ];
 const HINT = `Ready. Drag to turn, ${matchMedia('(pointer: coarse)').matches ? 'pinch' : 'scroll'} to zoom`;
 /** The most pixels of a picture. Each takes 16 bytes, and a still picture draws it up to 64 times. */
@@ -79,12 +81,14 @@ interface Scene {
   /** The arrays and textures of the grids. */
   buffers: GPUBuffer[];
   textures: PicoVDBTextures;
-  /** Where it is from. A file with one frame has a stream or a figure, and one with more has a playback. */
+  /** Where it is from. A file with one frame has a stream, a figure or points, and one with more has a playback. */
   file?: { source: Source; mesh?: Mesh };
   stream?: PicoVDBStream;
   playback?: { sequence: PicoVDBSequence; player: Player; fire?: Drawing };
   /** A model that bends. The player plays `clip`, one of its clips. */
   figure?: { drawing: FigureDrawing; clips: Motion[]; clip: Motion; box: Box; player: Player };
+  /** A file with a grid of points. */
+  points?: PointsDrawing;
   /** What is edited in the console, instead of a file. */
   model?: Model;
 }
@@ -183,10 +187,11 @@ async function start() {
   // Drawing needs no more than compatibility mode has.
   const adapter = await navigator.gpu?.requestAdapter({ featureLevel: 'compatibility' });
   if (!adapter) throw new Error('This page needs WebGPU, which this browser does not have for your GPU. Try the latest Chrome, Edge, Safari, or Firefox.');
-  // Large models need larger buffers than the default, and the kernels of the console larger workgroups.
-  const { maxBufferSize, maxStorageBufferBindingSize, maxStorageBuffersPerShaderStage, maxTextureDimension2D, maxComputeWorkgroupSizeX, maxComputeInvocationsPerWorkgroup } = adapter.limits;
+  // Large models need larger buffers than the default, the kernels of the console larger workgroups,
+  // and points storage buffers in a vertex shader.
+  const { maxBufferSize, maxStorageBufferBindingSize, maxStorageBuffersPerShaderStage, maxTextureDimension2D, maxComputeWorkgroupSizeX, maxComputeInvocationsPerWorkgroup, maxStorageBuffersInVertexStage } = adapter.limits;
   const device = await adapter.requestDevice({
-    requiredLimits: { maxBufferSize, maxStorageBufferBindingSize, maxStorageBuffersPerShaderStage, maxTextureDimension2D, maxComputeWorkgroupSizeX, maxComputeInvocationsPerWorkgroup },
+    requiredLimits: { maxBufferSize, maxStorageBufferBindingSize, maxStorageBuffersPerShaderStage, maxTextureDimension2D, maxComputeWorkgroupSizeX, maxComputeInvocationsPerWorkgroup, maxStorageBuffersInVertexStage },
   });
   device.addEventListener('uncapturederror', ({ error }) => say(error.message, true));
 
@@ -225,7 +230,7 @@ function pickedGrids(): { grids: [number, number]; colors?: number } {
   const isColored = colors > 0 && ['.r', '.g', '.b'].every((end, i) => names[colors + i].endsWith(end));
   return isColored ? { grids: [0, colors], colors } : { grids: [0, names.length] };
 }
-const has = (kind: 'distance' | 'density') => (grid.value === '' ? scene!.grids : [scene!.grids[Number(grid.value)]]).some((grid) => Kind.cases[grid.kind] === kind);
+const has = (kind: Kind) => (grid.value === '' ? scene!.grids : [scene!.grids[Number(grid.value)]]).some((grid) => Kind.cases[grid.kind] === kind);
 
 function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
   /** Sets up a picture with some pixels for each pixel of the page. */
@@ -261,6 +266,10 @@ function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
     },
     get sections(): Section[] {
       return [...(has('distance') ? ['surface' as const] : []), ...(has('density') ? ['fog' as const] : []), 'light'];
+    },
+    // The samples of points have no noise, and the first one already has all of the points.
+    get leastSamples() {
+      return scene!.points ? 1 : 8;
     },
     drawMoving(ratio, last = 'light') {
       look(ratio);
@@ -344,8 +353,9 @@ async function open(name: string, source: Source, mesh?: Mesh): Promise<void> {
     const range = source instanceof Blob ? async (offset: number, size: number) => new Uint8Array(await source.slice(offset, offset + size).arrayBuffer()) : urlRange(addressOf(source.file));
     const { grids } = await readHead(range);
     if (grids.every(({ levels }) => levels.every(({ uppers }) => uppers.length === 0))) throw new Error('it is empty');
+    const pointsGrid = grids.findIndex(({ channels }) => channels[0]?.name === 'points');
     const isSequence = framesOf(grids.map(({ name }) => name)).length > 1;
-    opened = await (!(source instanceof Blob) && (source.bones || source.isWobbly) ? openFigure(source) : (isSequence ? openSequence : openStream)(range, {
+    opened = await (!(source instanceof Blob) && (source.bones || source.isWobbly) ? openFigure(source) : pointsGrid >= 0 ? openPoints(range, pointsGrid) : (isSequence ? openSequence : openStream)(range, {
       onload: () => {
         if (!scene) return; // the next frames of a sequence can arrive before there is a scene
         showFacts();
@@ -393,6 +403,18 @@ async function openSequence(range: ReadRange, events: Events): Promise<Opened> {
   }
 }
 
+/** The arrays of a file as buffers, in the order of their bindings. */
+const uploadFile = (file: PicoVDBFile) => [gridBytes(file.grids), file.roots, file.uppers, file.lowers, file.leaves, file.values].map((array) => uploadBuffer(gpu!.device, array));
+
+/** Opens a grid of points. It is loaded whole, and other grids of the file are not drawn. */
+async function openPoints(range: ReadRange, grid: number): Promise<Opened> {
+  const file = await (await PicoVDBReader.open(range)).readGrids([grid]);
+  const buffers = uploadFile(file);
+  // The renderer binds textures, but points have nothing in them.
+  const textures = new PicoVDBTextures(gpu!.device, buffers);
+  return { grids: file.grids, buffers, textures, points: await createPoints(gpu!.renderer, file, 0, buffers) };
+}
+
 /** Opens a model that bends, and a player for its first clip. */
 async function openFigure({ file: name, bones }: Example): Promise<Opened> {
   // Another example streams the file without bones. `read` says why that needs no-store.
@@ -402,7 +424,7 @@ async function openFigure({ file: name, bones }: Example): Promise<Opened> {
   const rest = boxOf({ grids });
   const skinned = response && readGlb(await response.arrayBuffer());
   const motions: Motions = skinned ? { ...skinned, box: boxOfClips(skinned, rest) } : wobble(rest);
-  const buffers = [gridBytes(file.grids), file.roots, file.uppers, file.lowers, file.leaves, file.values].map((array) => uploadBuffer(gpu!.device, array));
+  const buffers = uploadFile(file);
   const textures = PicoVDBTextures.fromFile(gpu!.device, buffers, file);
   const drawing = await createFigure(gpu!.renderer, file, buffers, textures, motions);
   const { clips, box } = motions;
@@ -439,10 +461,11 @@ function showFrame(): void {
 }
 
 /** Stops the player, and frees the GPU memory. */
-function destroy({ stream, playback, figure, buffers, textures }: Opened): void {
+function destroy({ stream, playback, figure, points, buffers, textures }: Opened): void {
   playerOf({ playback, figure })?.pause();
   playback?.fire?.destroy?.();
   figure?.drawing.destroy();
+  points?.destroy?.();
   // The stream and the sequence free the same buffers and textures. A second time does nothing.
   stream?.destroy();
   playback?.sequence.destroy();
@@ -480,8 +503,8 @@ function modelFile(model: Model): Uint8Array<ArrayBuffer> {
 function setScene(next: Scene, place: 'new' | 'same' | 'scaled'): void {
   if (scene) destroy(scene);
   scene = next;
-  const { playback, figure } = next;
-  gpu!.renderer.setGrids(next.buffers, next.textures, playback?.fire ?? figure?.drawing);
+  const { playback, figure, points } = next;
+  gpu!.renderer.setGrids(next.buffers, next.textures, playback?.fire ?? figure?.drawing ?? points);
   const { min, max } = boxOf(next);
   if (place === 'new') {
     camera.fit(min, max, canvas.clientWidth / canvas.clientHeight);
@@ -513,10 +536,10 @@ function sayDensity(): void {
   density.ariaValueText = `${Math.round(100 * 2 ** density.valueAsNumber)}%`;
 }
 
-/** The box around what is drawn. The values of a solid reach a little further than its surface. */
+/** The box around what is drawn. The values of a solid reach a little further than its surface, and points reach half a voxel further than their samples. */
 function boxOf({ grids, figure }: Pick<Scene, 'grids' | 'figure'>): Box {
   if (figure) return figure.box;
-  const bands = grids.map(({ kind, outside }) => (Kind.cases[kind] === 'distance' ? outside : 0));
+  const bands = grids.map(({ kind, outside }) => (Kind.cases[kind] === 'distance' ? outside : Kind.cases[kind] === 'points' ? -0.5 : 0));
   return {
     min: [0, 1, 2].map((a) => Math.min(...grids.map(({ boundsMin }, i) => boundsMin[a] + bands[i]))),
     max: [0, 1, 2].map((a) => Math.max(...grids.map(({ boundsMax }, i) => boundsMax[a] - bands[i]))),
@@ -525,14 +548,14 @@ function boxOf({ grids, figure }: Pick<Scene, 'grids' | 'figure'>): Box {
 
 /** Shows the controls of what plays, or hides them if nothing does. */
 function showPlayer(): void {
-  const { playback, figure } = scene!;
+  const { playback, figure, points } = scene!;
   const player = playerOf(scene!);
   $('player').hidden = !player;
   $('motion').hidden = !figure || figure.clips.length < 2;
   press('clips', figure && $('clips').children[figure.clips.indexOf(figure.clip)]);
-  // fire.wgsl can't show levels, and figure.wgsl counts no steps.
+  // fire.wgsl can't show levels, figure.wgsl counts no steps, and points.wgsl has neither.
   const shows = (name: string) => document.querySelector<HTMLButtonElement>(`#shows [data-show=${name}]`)!;
-  for (const [button, isMissing] of [[shows('levels'), !!playback?.fire], [shows('steps'), !!figure]] as const) {
+  for (const [button, isMissing] of [[shows('levels'), !!(playback?.fire ?? points)], [shows('steps'), !!(figure ?? points)]] as const) {
     button.disabled = isMissing;
     if (isMissing && button.ariaPressed === 'true') shows('light').click();
   }
@@ -544,7 +567,7 @@ function showPlayer(): void {
 }
 
 function showFacts(): void {
-  const { name, grids, file, stream, playback, buffers, textures } = scene!;
+  const { name, grids, file, stream, playback, points, buffers, textures } = scene!;
   const min = [0, 1, 2].map((a) => Math.min(...grids.map(({ boundsMin }) => boundsMin[a])));
   const size = [0, 1, 2].map((a) => Math.max(...grids.map(({ boundsMax }) => boundsMax[a])) - min[a] + 1);
   const megabytes = (bytes: number) => (bytes / 1e6).toFixed(1);
@@ -552,7 +575,7 @@ function showFacts(): void {
   $('size').textContent = `${size.join(' × ')} voxels${file?.mesh ? `, each ${Number(file.mesh.voxel.toPrecision(3))} units wide` : ''}${playback ? `, ${playback.sequence.frameCount} frames` : ''}`;
   $('memory').textContent = stream
     ? `${megabytes(stream.status.loadedBytes)} of ${megabytes(stream.status.totalBytes)} MB loaded`
-    : `${megabytes(buffers.reduce((sum, { size }) => sum + size, textures.size))} MB of GPU memory`;
+    : `${megabytes(buffers.reduce((sum, { size }) => sum + size, textures.size + (points?.size ?? 0)))} MB of GPU memory`;
 }
 
 // --- A model of the console ---

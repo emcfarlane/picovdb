@@ -1,5 +1,5 @@
 
-// Reads the arrays of a file: values, colors, fog, and surfaces along rays.
+// Reads the arrays of a file: values, colors, points, fog, and surfaces along rays.
 //
 // The read accessor is based on PNanoVDB.h of NanoVDB, and changed for these arrays.
 // Copyright Contributors to the OpenVDB Project. SPDX-License-Identifier: Apache-2.0
@@ -391,16 +391,85 @@ fn picovdbLinearFromSrgb(c: vec3f) -> vec3f {
 // linear color, and in alpha how much of the voxel it covers. All zeros in a
 // grid without paint.
 fn picovdbGetColor(gridIndex: u32, surfaceIndex: u32) -> vec4f {
-    let first = picovdb_grids[gridIndex].colors;
+    let first = picovdb_grids[gridIndex].words;
     if (first == PICOVDB_INVALID_INDEX) { return vec4f(0.0); }
     let color = unpack4x8unorm(picovdb_buffer[first + surfaceIndex]);
     return vec4f(picovdbLinearFromSrgb(color.rgb), color.a);
 }
 
+// The points of a voxel of a grid of points: the first one, and how many. They are numbered from 0
+// all through the grid. Read the voxel with picovdbReadAccessorGetLevelIndex first, which gives the
+// index.
+fn picovdbGetPoints(acc: ptr<function, PicoVDBReadAccessor>, index: u32) -> vec2u {
+    if (index < 2u || index == PICOVDB_INVALID_INDEX) { return vec2u(0u); }
+    let leaf = &picovdb_leaves[(*acc).leaf];
+    var start = 0u;
+    if (index > (*leaf).valueBase) { start = picovdbGetPointsEnd(index - 1u); }
+    return vec2u((*leaf).surfaceBase + start, picovdbGetPointsEnd(index) - start);
+}
+
+// How many points a leaf has up to the end of a voxel, by the index of its value.
+fn picovdbGetPointsEnd(index: u32) -> u32 {
+    return extractBits(picovdb_buffer[index >> 1u], (index & 1u) * 16u, 16u);
+}
+
+// Where a point is in its voxel, from -0.5 to 0.5. The voxel is around its sample, so the point is
+// at ijk + offset.
+fn picovdbGetPointOffset(grid: u32, point: u32) -> vec3f {
+    let format = picovdb_grids[grid].format;
+    let shift = (format + 1u) / 2u; // a position has 1, 2, 2 or 4 words
+    let at = picovdb_grids[grid].words + (point << shift);
+    // Without a branch, as picovdbGetStored. A position of fewer than three words reads its first
+    // word again, never the words after it.
+    let words = vec3u(picovdb_buffer[at], picovdb_buffer[at + min(shift, 1u)], picovdb_buffer[at + (shift & 2u)]);
+    let wide = vec3f(unpack2x16unorm(words.x), unpack2x16unorm(words.y).x);
+    let whole = select(wide, unpack4x8unorm(words.x).xyz, format == PICOVDB_FORMAT_U8) - 0.5;
+    let half = vec3f(unpack2x16float(words.x), unpack2x16float(words.y).x);
+    return select(select(whole, half, format == PICOVDB_FORMAT_F16), bitcast<vec3f>(words), format == PICOVDB_FORMAT_F32);
+}
+
+// Where a point is in the grid, by its number alone. pointsOf in ts/picovdb.ts gives the first leaf of the
+// grid, and how many leaves it has. They have to follow each other, as in a file.
+fn picovdbGetPointPosition(grid: u32, first_leaf: u32, leaf_count: u32, point: u32) -> vec3f {
+    // The last leaf that doesn't start after the point.
+    var leaf = first_leaf;
+    for (var count = leaf_count; count > 1u;) {
+        let half = count / 2u;
+        if (picovdb_leaves[leaf + half].surfaceBase <= point) { leaf += half; }
+        count -= half;
+    }
+    // The first voxel in it that ends after the point.
+    let n = point - picovdb_leaves[leaf].surfaceBase;
+    let last = picovdb_leaves[leaf].words[15];
+    let value_base = picovdb_leaves[leaf].valueBase;
+    var before = 0u;
+    for (var count = (last.counts & 0xFFFFu) + countOneBits(last.value); count > 0u;) {
+        let half = count / 2u;
+        if (picovdbGetPointsEnd(value_base + before + half) <= n) {
+            before += half + 1u;
+            count -= half + 1u;
+        } else {
+            count = half;
+        }
+    }
+    // The voxel with so many active ones before it.
+    var word_index = 0u;
+    for (var step = 8u; step > 0u; step >>= 1u) {
+        if ((picovdb_leaves[leaf].words[word_index + step].counts & 0xFFFFu) <= before) { word_index += step; }
+    }
+    let word = picovdb_leaves[leaf].words[word_index];
+    var bits = word.value;
+    for (var i = word.counts & 0xFFFFu; i < before; i++) { bits &= bits - 1u; }
+    let slot = (word_index << 5u) + firstTrailingBit(bits);
+    var acc: PicoVDBReadAccessor;
+    picovdbReadAccessorInitLeaf(&acc, grid, leaf);
+    return vec3f(acc.key + vec3i(vec3u(slot >> 6u, (slot >> 3u) & 7u, slot & 7u))) + picovdbGetPointOffset(grid, point);
+}
+
 // The paint at a point on the surface, such as a ray's hit: a blend of the
 // surface voxels around it, by how near their centers are.
 fn picovdbSampleColor(acc: ptr<function, PicoVDBReadAccessor>, pos: vec3f) -> vec4f {
-    if (picovdb_grids[(*acc).grid].colors == PICOVDB_INVALID_INDEX) { return vec4f(0.0); }
+    if (picovdb_grids[(*acc).grid].words == PICOVDB_INVALID_INDEX) { return vec4f(0.0); }
     let corner = floor(pos - 0.5);
     let f = pos - 0.5 - corner;
     var light = vec3f(0.0);

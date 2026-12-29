@@ -10,6 +10,8 @@ export interface Picture {
   readonly sections: Section[];
   /** The least ratio that a frame gets on a slow GPU: pixels for each pixel of the page, along each side. */
   readonly leastRatio: number;
+  /** How many samples a still picture needs until it looks better than such a frame. */
+  readonly leastSamples: number;
   /** Draws a frame while something changes, with some pixels for each pixel of the page. It isn't shown if it stops before the last section. */
   drawMoving(ratio: number, last?: Section): void;
   /** Starts the still picture, and returns how many rows it has. */
@@ -180,7 +182,7 @@ export class Loop {
     picture.addSamples(this.row, rows);
     this.row += rows;
     const after = Math.floor(this.row / this.rows);
-    if (after > samples && after >= FEWEST_SAMPLES) picture.showStill();
+    if (after > samples && after >= picture.leastSamples) picture.showStill();
     this.submitted((ms) => {
       this.spent += ms;
       this.batch = Math.max(1, Math.round(rows * Math.min(GOOD / ms, 2)));

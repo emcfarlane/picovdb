@@ -145,6 +145,8 @@ test.skipIf(!wasm)('models of one editor are saved together', async () => {
   const file = await decodePicoVDB(bytes);
   expect(file.names).toEqual(['body', 'Arm é']);
   expect(file.grids.slice(0, 2).map((grid) => [gridType(grid).format, grid.outside])).toEqual([['u8', 2], ['u16', 3]]);
+  expect(file.channels).toMatchObject([{ grid: 1, name: 'gloss', on: 'surface', format: 'u16', components: 6 }]);
+  expect(file.channels[0].data.every((byte) => byte === 9)).toBe(true);
   using again = editor.open(bytes, { name: 'Arm é' });
   expect(Buffer.from(editor.save({ body, 'Arm é': again }))).toEqual(Buffer.from(bytes));
 

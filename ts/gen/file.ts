@@ -4,9 +4,9 @@ import * as $ from "../laze.ts";
 import * as gpu from "./gpu.ts";
 
 export interface Channel {
-  /** What the values mean. distance or density for a shape. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. Readers skip a name they don't know. */
+  /** What the values mean. distance, density or points for a shape. A shape of points is u16, with no constant slots and no surface voxels. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. position for where the points are: x, y and z in the voxel. As planes of u8 or as delta of u16, they go from 0 to 1 across it. As raw f16 or f32, they go from -0.5 to 0.5. A reader keeps the values of any other name as they are, or skips them. */
   name: string;
-  /** Which voxels have a value. */
+  /** What has a value. */
   on: Voxels;
   format: gpu.Format;
   /** Numbers per value. */
@@ -31,9 +31,9 @@ export const Channel: $.Type<Channel> = $.record(28, 4, () => ({
   inside: [24, $.f32],
 }));
 
-/** Delta stores each integer as its difference from the one before it in the leaf, or in the run of constant slots. Each component has the same component before it. The first counts from the middle of the range. For u16 the low bytes of a block come first, then the high bytes. */
-export type Coding = "raw" | "delta";
-export const Coding = $.enumOf(["raw", "delta"] as const);
+/** Delta stores each integer as its difference from the one before it in the leaf, or in the run of constant slots. Each component has the same component before it. The first counts from the middle of the range. For u16 the low bytes of a block come first, then the high bytes. Planes is delta for u8, with the first component of a whole block first, then the second one, and so on. */
+export type Coding = "raw" | "delta" | "planes";
+export const Coding = $.enumOf(["raw", "delta", "planes"] as const);
 
 export type Compression = "none" | "gzip";
 export const Compression = $.enumOf(["none", "gzip"] as const);
@@ -43,7 +43,7 @@ export interface Grid {
   name: string;
   /** Log2 of the slots per axis of each node, top first. Readers accept 5, 4, 3. */
   tree: Uint8Array;
-  /** The first one is the shape: it says which voxels are active. The others describe the same voxels. */
+  /** The first one is the shape: it says which voxels are active. The others have a value for each voxel or point that `on` names. */
   channels: Channel[];
   /** Level 0 is full resolution. Each one after it has half the resolution of the one before. */
   levels: Level[];
@@ -88,7 +88,7 @@ export interface Region {
   leaves: number;
   /** Of the shape, constant slots included. */
   values: number;
-  /** Surface voxels. */
+  /** Surface voxels, or points in a grid of points. */
   surface: number;
 }
 export const Region: $.Type<Region> = $.record(16, 4, () => ({
@@ -143,5 +143,5 @@ export const UpperBlock: $.Type<UpperBlock> = $.record(24, 4, () => ({
   channels: [16, $.list($.bytes)],
 }));
 
-export type Voxels = "active" | "surface";
-export const Voxels = $.enumOf(["active", "surface"] as const);
+export type Voxels = "active" | "surface" | "points";
+export const Voxels = $.enumOf(["active", "surface", "points"] as const);
