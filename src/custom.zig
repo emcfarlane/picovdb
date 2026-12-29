@@ -54,8 +54,9 @@ pub const Tip = extern struct {
 /// `voxel - value * normal`.
 ///
 /// What it gives counts only where that place is less than a radius from the middle of the
-/// tip, and only next to the surface. Jobs call it side by side, and it must not use the
-/// model. It returns 0, or something else to stop.
+/// tip, and only next to the surface. `out` comes with 1 there and 0 elsewhere, so it can
+/// skip the others. Jobs call it side by side, and it must not use the model. It returns 0,
+/// or something else to stop.
 pub const Factors = fn (context: ?*anyopaque, tip: *const Tip, origin: *const [3]f32, values: *const Block, normals: *const [3]Block, out: *Block) callconv(.c) i32;
 
 pub const Brush = extern struct {
@@ -232,6 +233,7 @@ const Round = struct {
             const foot = clay.footOf(8, tip, Area.placesOf(work.origin, @splat(0), row), work.values[row * 8 ..][0..8].*, &normal);
             const squared = clay.dot(8, foot, foot);
             to.* = known & (squared < @as(Eight, @splat(1)));
+            out[row * 8 ..][0..8].* = @select(f32, to.*, @as(Eight, @splat(1)), @as(Eight, @splat(0)));
             amounts[row * 8 ..][0..8].* = @as(Eight, @splat(tip.amount)) * self.part.curve.at(8, squared);
             is_any = is_any or @reduce(.Or, to.*);
         }
@@ -597,6 +599,34 @@ test "a factor of 0 changes nothing" {
         try model.strokeCustom(&.{ .factors = sameFactors, .context = @constCast(&factor), .amount = 0.3 }, &.{.{ .from = .{ -20, 40, 0 }, .to = .{ 20, 40, 0 }, .radius = 12 }});
         try testing.expectEqual(steps, model.history().current);
         try models.expectSameBytes(&before, &model);
+    }
+}
+
+/// Gives a number only where `out` comes with 1. It stops if there is no surface next to such
+/// a voxel, or if that is further than a radius away.
+fn markedFactors(_: ?*anyopaque, tip: *const Tip, origin: *const [3]f32, values: *const Block, normals: *const [3]Block, out: *Block) callconv(.c) i32 {
+    for (0..64) |row| {
+        const foot, _ = footAt(tip, origin, values, normals, row);
+        const value: Eight = values[row * 8 ..][0..8].*;
+        const is_marked = @as(Eight, out[row * 8 ..][0..8].*) == @as(Eight, @splat(1));
+        const is_there = (clay.dot(8, foot, foot) < @as(Eight, @splat(1.0001))) & (@abs(value) < @as(Eight, @splat(3)));
+        if (@reduce(.Or, is_marked & !is_there)) return 1;
+        out[row * 8 ..][0..8].* = @select(f32, is_marked, @as(Eight, @splat(0.5)), @as(Eight, @splat(std.math.nan(f32))));
+    }
+    return 0;
+}
+
+test "a function finds a 1 where it counts" {
+    const half: f32 = 0.5;
+    for ([_]bool{ false, true }) |is_ball| {
+        var all = try solidOf(.u16, is_ball);
+        defer all.deinit();
+        var marked = try solidOf(.u16, is_ball);
+        defer marked.deinit();
+        const dab: Dab = .{ .from = .{ -10, 0, 0 }, .to = .{ 10, 0, 0 }, .radius = 16 };
+        try all.strokeCustom(&.{ .factors = sameFactors, .context = @constCast(&half), .amount = 0.3 }, &.{dab});
+        try marked.strokeCustom(&.{ .factors = markedFactors, .amount = 0.3 }, &.{dab});
+        try models.expectSameBytes(&all, &marked);
     }
 }
 

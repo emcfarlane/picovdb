@@ -314,20 +314,19 @@ extension PicoVDB {
         /// tip, times the curve of the brush. The library multiplies by both.
         /// With 0 it stays, and below zero it goes the other way. The function
         /// gets a point on the surface that is less than a radius from the center
-        /// of the tip, and which way the surface faces there. Threads call it
+        /// of the tip, and which way the surface faces there. That has a length of
+        /// 1, or less where it isn't clear, down to 0. Threads call the function
         /// side by side. It must not use the model.
         public init(amount: Float, largestFactor: Float = 1, pairs: Bool = false, curve: SIMD2<Float>? = nil, factor: @escaping @Sendable (_ tip: Tip, _ point: SIMD3<Float>, _ normal: SIMD3<Float>) -> Float) {
             self = .blocks(amount: amount, largestFactor: largestFactor, pairs: pairs, curve: curve) { tip, block, out in
-                for n in 0 ..< 512 {
-                    let point = block.point(n)
-                    out[n] = simd_distance_squared(point, tip.center) < tip.radius * tip.radius ? factor(tip, point, block.normal(n)) : 0
-                }
+                for n in 0 ..< 512 where out[n] != 0 { out[n] = factor(tip, block.point(n), block.normal(n)) }
             }
         }
 
-        /// The same with a function for 512 voxels at a time. It fills the last
-        /// parameter with a number for each voxel, also for those further out.
-        /// Those don't count. Use it for work that several voxels share.
+        /// The same with a function for 512 voxels at a time. The last parameter
+        /// comes with 1 for each voxel that counts, and 0 for the others. The
+        /// function puts its number in place of each 1. What it gives for the
+        /// others doesn't matter. Use it for work that several voxels share.
         public static func blocks(amount: Float, largestFactor: Float = 1, pairs: Bool = false, curve: SIMD2<Float>? = nil, fill: @escaping @Sendable (_ tip: Tip, _ block: Block, _ out: UnsafeMutablePointer<Float>) -> Void) -> CustomBrush {
             CustomBrush(amount: amount, largestFactor: largestFactor, pairs: pairs, curve: curve, function: Function(fill))
         }

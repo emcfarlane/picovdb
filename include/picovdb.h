@@ -337,7 +337,8 @@ typedef struct {
  * Work out from there how far the brush is away.
  *
  * What you give counts only where that place is less than a radius from the
- * center, and only next to the surface. It has to be a number there.
+ * center, and only next to the surface. `out` comes with 1 there and 0
+ * elsewhere, so you can skip the others. Where it counts, it has to be a number.
  *
  * Tips act in small steps, and each voxel can be asked for many times. The
  * function gets one tip at a time. The library adds them up, and weighs the two

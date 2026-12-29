@@ -120,6 +120,14 @@ let crease = PicoVDB.CustomBrush(amount: -0.2) { tip, point, _ in
 try points.stroke(crease, [over[0]])
 expect(try points.trace(origin: [0, 50, 4], direction: [0, -1, 0])!.distance > 50.5, "a crease digs")
 
+nonisolated(unsafe) var calls = (all: 0, stray: 0)
+try blocks.stroke(PicoVDB.CustomBrush(amount: 0.1) { tip, point, normal in
+    calls.all += 1
+    if simd_length(normal) < 0.5 || simd_distance(point, tip.center) > tip.radius * 1.001 { calls.stray += 1 }
+    return 1
+}, [over[0]])
+expect(calls.all > 0 && calls.stray == 0, "a function gets only points on the surface: \(calls)")
+
 // Whole models.
 let peg = try PicoVDB.Model()
 let red = SIMD4<UInt8>(200, 30, 10, 255)
