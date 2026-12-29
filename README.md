@@ -31,8 +31,9 @@ PicoVDB stores only active voxels near a surface or inside fog. The rest takes a
 - **Solids and fog.** Voxels store the signed distance to a surface or the density of fog. Both use
   the same tree, file format, and shader library.
 - **Modelling and sculpting.** Solids support union, subtract, and intersect, with sharp edges or
-  round seams. Brushes add, carve, build up clay, flatten, smooth, move, and paint. Each can work on
-  two mirrored sides at once.
+  round seams. You can also draw, cut, and paint along a path. Brushes build up clay, flatten, smooth,
+  and move. Each can work on two mirrored sides at once. In Swift and
+  C, a function of your own can be a brush too.
 - **Custom data.** Each voxel on the surface can store extra data, such as roughness.
 - **Browser and native.** The editor is a Zig library with bindings for TypeScript, Swift, and C.
 
@@ -477,8 +478,8 @@ const file = editor.save({ model, bolt }); // one file with two grids and their 
 
 `blend` also works with a shape, but `reblend` works only with a model.
 
-If a call throws, the model stays as it was. The exception is a `clay` or `flatten` call that fails
-partway, such as when memory runs out. It can leave a part of its changes, and `undo` then takes back
+If a call throws, the model stays as it was. The exception is a `clay` or `flatten` call, or one with
+a brush of your own, that fails partway, such as when memory runs out. It can leave a part of its changes, and `undo` then takes back
 the whole stroke.
 
 Undo keeps up to 64 MiB of steps. Change that with `model.setUndoLimit(bytes)`.
@@ -615,11 +616,10 @@ let last: Vec3 | undefined;
 canvas.onpointermove = (event) => {
 	if (!event.buttons) return;
 	const direction = directionOf(event); // from the eye through the pointer, with a length of 1
-	// Trace the surface from before the stroke. Otherwise the brush climbs up what it adds.
-	const hit = model.trace(eye, direction, { beforeStroke: true });
+	const hit = model.trace(eye, direction);
 	if (!hit) return;
 	const at = eye.map((v, axis) => v + direction[axis] * hit.distance) as Vec3;
-	model.stroke({ kind: 'add' }, [{ from: last ?? at, to: at, radius: 12 }]);
+	model.stroke({ kind: 'clay' }, [{ from: last ?? at, to: at, radius: 12 }]);
 	last = at;
 };
 canvas.onpointerup = () => {
@@ -629,11 +629,9 @@ canvas.onpointerup = () => {
 };
 ```
 
-These are the other brushes. `dabs` is a list like the one above:
+These are the brushes. `dabs` is a list like the one above:
 
 ```ts
-model.stroke({ kind: 'carve', color: [0.8, 0.1, 0.1, 1] }, dabs); // cuts into the solid and paints the cut
-model.stroke({ kind: 'paint', color: [0.8, 0.1, 0.1, 1] }, dabs);
 model.stroke({ kind: 'clay', strength: 0.5 }, dabs); // adds a layer to the surface
 model.stroke({ kind: 'clay', strength: -0.5 }, dabs); // digs a layer off
 model.stroke({ kind: 'flatten', strength: 0.5 }, dabs); // lowers what stands out, and keeps edges sharp
@@ -641,11 +639,18 @@ model.stroke({ kind: 'smooth', strength: event.pressure }, dabs); // smooths a l
 model.stroke({ kind: 'move', strength: event.pressure }, dabs); // drags the surface from `from` to `to`
 ```
 
-Use `add` and `carve` for exact shapes, such as a tube or a hole. Use `clay` to sculpt: it follows the
-surface, fills hollows first, and adds another layer each time it passes.
+`clay` follows the surface, fills hollows first, and adds another layer each time it passes. For an exact
+shape, such as a tube or a hole, use `stamp`. It and `paintDabs` are also part of a stroke:
 
-Where to place the dabs depends on the brush. For `add` and `carve`, use the code above. For `clay`,
-`flatten`, `smooth`, and `paint`, trace the surface as it is now, without `beforeStroke`. For `move`,
+```ts
+model.stamp('union', dabs); // fills them with solid, also in empty space
+model.stamp('subtract', dabs, [0.8, 0.1, 0.1, 1]); // cuts into the solid and paints the cut
+model.paintDabs(dabs, [0.8, 0.1, 0.1, 1]);
+```
+
+Where to place the dabs depends on what you do. For `clay`, `flatten`, `smooth`, and `paintDabs`, use the
+code above. For `stamp`, trace the surface from before the stroke, with
+`model.trace(eye, direction, { beforeStroke: true })`. Otherwise it climbs up what it adds. For `move`,
 trace only when the stroke starts, and keep that distance from the eye until it ends. The surface then
 follows the pointer.
 
@@ -668,6 +673,25 @@ they cross, each side lays its own layer.
 Set `curve` to change how the strength of a `clay`, `flatten`, or `move` brush falls from its middle to
 its edge. `[0, 0]` gives a narrow brush that acts mostly in its middle. `[1, 1]` gives a wide one that
 stays strong until close to its edge.
+
+To make a brush of your own, write a function that returns how far each point of the surface moves.
+This works in Swift and C, not yet in TypeScript. It gets the brush at one place of the stroke, a point
+on the surface, and the direction that the surface faces there. This brush digs a crease and pulls its
+sides together:
+
+```swift
+let crease = PicoVDB.CustomBrush(amount: -0.3) { tip, point, normal in
+	let away = (point - tip.center) / tip.radius
+	let rest = max(1 - simd_length(away), 0) // falls to 0 at the edge of the brush
+	let across = away - simd_dot(away, tip.direction) * tip.direction - simd_dot(away, tip.up) * tip.up
+	return tip.amount * rest * rest * rest * (1 + 2 * simd_dot(across, normal))
+}
+try model.stroke(crease, dabs) // places its dabs as clay does
+```
+
+`amount` is how far a stroke moves the surface, in radii. `largestFactor` is the most that the function
+returns, as a multiple of `tip.amount`. If it returns more, the surface gets rough. In C, see
+`picovdb_stroke_custom` in [`picovdb.h`](include/picovdb.h).
 
 Sculpt with `u16` values, the default for new models. In the bunny, `u8` values are 0.02 voxels
 apart. That is too coarse for a gentle smooth or clay brush. To sculpt a `u8` file, open it with
@@ -726,7 +750,7 @@ Apple silicon. Add it to your app together with [`swift/PicoVDB.swift`](swift/Pi
 ```swift
 let model = try PicoVDB.Model(opening: Data(contentsOf: url), valueType: .u16)
 model.setThreads(4) // the result is the same with any number
-try model.stroke(.init(.add), [.init(from: [20, 20, 0], to: [40, 20, 0], radius: 12)])
+try model.stamp(.union, [.init(from: [20, 20, 0], to: [40, 20, 0], radius: 12)])
 model.endStroke()
 
 // You can edit while the file is written. A queue with a higher priority makes brushes stall.

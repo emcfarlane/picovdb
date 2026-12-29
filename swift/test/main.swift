@@ -55,7 +55,7 @@ var copies: [Int: [UInt8]] = [:]
 follow()
 expect(copies.count == pigment + 1, "all arrays are new at first")
 expect(Set(body.takeChangedRegions().flatMap(body.surfaceLeaves).map(\.index)).count > 1, "an opened model lists its leaves")
-try body.stroke(.init(.add), [.init(from: [20, 20, 0], to: [40, 20, 0], radius: 12)])
+try body.stamp(.union, [.init(from: [20, 20, 0], to: [40, 20, 0], radius: 12)])
 follow()
 expect(body.takeChangedRegions().flatMap(body.surfaceLeaves).map(\.min.2).min()! < -11, "the ball is in a box")
 expect(try body.trace(origin: [20, 20, -50], direction: [0, 0, 1])!.distance < 39, "the ball is in the way")
@@ -87,6 +87,39 @@ let sharp = try PicoVDB.Model(opening: PicoVDB.Model.save([("", alone)]))
 try sharp.stroke(.init(.clay, strength: 0.5, curve: [0, 0]), [dab])
 try alone.stroke(.init(.clay, strength: 0.5), [dab])
 expect(!sharp.bytes(of: 5)!.elementsEqual(alone.bytes(of: 5)!), "a sharper brush")
+
+// Clay as a function, for each point and for each block.
+@Sendable func layer(_ tip: PicoVDB.CustomBrush.Tip, _ point: SIMD3<Float>, _ normal: SIMD3<Float>) -> Float {
+    let foot = (point - tip.center) / tip.radius
+    let level = simd_clamp(1 - (simd_dot(foot, tip.up) - tip.height / tip.radius) / 0.15, 0, 2)
+    let rest = max(1 - simd_length_squared(foot) * simd_length_squared(foot), 0)
+    return tip.amount * level * rest * rest * max(simd_dot(normal, tip.up), 0)
+}
+let flat = try PicoVDB.Model(valueType: .f32)
+try flat.combine(.union, .box(center: [0, -20, 0], half: [60, 20, 40]))
+let points = try PicoVDB.Model(copying: flat)
+let blocks = try PicoVDB.Model(copying: flat)
+points.setThreads()
+let over = [PicoVDB.Dab(from: [-30, 0, 4], to: [20, 0, 4], radius: 18), PicoVDB.Dab(from: [30, 0, 4], to: [-20, 0, 4], radius: 18)]
+try flat.stroke(.init(.clay, strength: 0.6, pairs: true), over)
+try points.stroke(PicoVDB.CustomBrush(amount: 0.6 * 0.3, largestFactor: 2, pairs: true, move: layer), over)
+try blocks.stroke(PicoVDB.CustomBrush.blocks(amount: 0.6 * 0.3, largestFactor: 2, pairs: true) { tip, block, out in
+    for n in 0 ..< 512 { out[n] = layer(tip, block.point(n), block.normal(n)) }
+}, over)
+expect(points.bytes(of: 5)!.elementsEqual(blocks.bytes(of: 5)!), "points and blocks give the same")
+for x in stride(from: Float(-40), through: 40, by: 5) {
+    let heights = try [flat, points].map { try $0.trace(origin: [x, 50, 2], direction: [0, -1, 0])!.distance }
+    expect(abs(heights[0] - heights[1]) < 0.001, "clay as a function at \(x): \(heights)")
+}
+expect(try flat.trace(origin: [0, 50, 4], direction: [0, -1, 0])!.distance < 48, "the clay is there")
+points.endStroke()
+expect(try points.undo() && abs(points.trace(origin: [0, 50, 4], direction: [0, -1, 0])!.distance - 50) < 0.01, "a stroke of a function is one step")
+let crease = PicoVDB.CustomBrush(amount: -0.2) { tip, point, _ in
+    let rest = max(1 - simd_distance(point, tip.center) / tip.radius, 0)
+    return tip.amount * rest * rest * rest
+}
+try points.stroke(crease, [over[0]])
+expect(try points.trace(origin: [0, 50, 4], direction: [0, -1, 0])!.distance > 50.5, "a crease digs")
 
 // Whole models.
 let peg = try PicoVDB.Model()
@@ -172,7 +205,7 @@ let before = try PicoVDB.Model.save([("body", body)])
 let writing = DispatchGroup()
 nonisolated(unsafe) var written: Result<Data, any Error>?
 DispatchQueue.global().async(group: writing) { written = Result { try saver.write() } }
-for i in 0 ..< 10 { try body.stroke(.init(.carve), [.init(from: [20, 20, Float(i)], radius: 9)]) }
+for i in 0 ..< 10 { try body.stamp(.subtract, [.init(from: [20, 20, Float(i)], radius: 9)]) }
 body.endStroke()
 writing.wait()
 expect(try written!.get() == before, "a file that was written during a stroke")
@@ -182,9 +215,11 @@ follow()
 
 expectError(-9, "no such grid") { _ = try PicoVDB.Model(opening: file, name: "leg") }
 expectError(-8, "no file") { _ = try PicoVDB.Model(opening: Data()) }
-expectError(-5, "a bad dab") { try body.stroke(.init(.add), [.init(from: .zero, radius: .nan)]) }
+expectError(-5, "a bad dab") { try body.stamp(.union, [.init(from: .zero, radius: .nan)]) }
 expectError(-5, "a bad curve") { try body.stroke(.init(.clay, curve: [0, 2]), [.init(from: .zero, radius: 9)]) }
 expectError(-5, "half a pair") { try body.stroke(.init(.clay, pairs: true), [.init(from: .zero, radius: 9)]) }
+expectError(-5, "a bad amount") { try body.stroke(PicoVDB.CustomBrush(amount: 2, move: layer), [.init(from: .zero, radius: 9)]) }
+expectError(-5, "a function that gives no number") { try points.stroke(PicoVDB.CustomBrush(amount: 0.1) { _, _, _ in .nan }, [.init(from: [50, 0, 0], radius: 9)]) }
 expectError(-5, "a bad fill") { _ = try body.channel("gloss", .u8, components: 2, fill: [1]) }
 expectError(-5, "a bad offset") { try peg.offset(.nan) }
 expectError(-6, "an offset that is too large") { try peg.offset(1e9) }

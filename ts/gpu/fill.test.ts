@@ -137,7 +137,7 @@ test.skipIf(!gpu || !wasm)('a model waits for its kernel, and stays as it was af
   const running = kernels.union(model, other, { scale: 1.5 });
   const dab = { from: [100, 0, 0] as [number, number, number], radius: 4 };
   for (const one of [model, other]) {
-    expect(() => one.stroke({ kind: 'add' }, [dab])).toThrow('still at work');
+    expect(() => one.stamp('union', [dab])).toThrow('still at work');
     expect(() => one.offset(1)).toThrow('still at work');
     expect(() => one.undo()).toThrow('still at work');
     expect(() => one.free()).toThrow('still at work');
@@ -157,7 +157,7 @@ test.skipIf(!gpu || !wasm)('a model waits for its kernel, and stays as it was af
   await kernels.offset(model, 1);
   expect((await readModel(editor, model)).size).toBeGreaterThan(before.size);
   await expect(kernels.offset(model, Infinity)).rejects.toThrow('invalid options');
-  model.stroke({ kind: 'add' }, [dab]);
+  model.stamp('union', [dab]);
 });
 
 test.skipIf(!gpu || !wasm)('kernels free their buffers, also after an error', async () => {

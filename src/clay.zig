@@ -9,8 +9,8 @@
 //! same time. Then some passes turn the values back into distances.
 //!
 //! A part is a few rounds near each other. For each part, `Model.stroke` finds the leaves
-//! near the tips, calls `apply`, and takes the paint along. flatten.zig uses the same
-//! parts and rounds.
+//! near the tips, calls `apply`, and takes the paint along. flatten.zig and custom.zig use
+//! the same parts and rounds.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -47,7 +47,7 @@ const SPACING = 0.25;
 /// single dabs of a hand that trembles go in many directions.
 const STEADY = 0.5;
 /// The furthest that a round moves the surface, in voxels.
-const MOST = 1.4;
+pub const MOST = 1.4;
 /// The most rounds in a part.
 const ROUNDS = 3;
 /// The greatest distance of a tip from the first tip of the part on its side, in radii.
@@ -76,6 +76,9 @@ pub const Tip = struct {
     /// if it doesn't move. Unlike `End.direction`, this isn't a mean over the end of the
     /// stroke.
     direction: [3]f32 = @splat(0),
+    /// How far the stroke has come up to here on this side, in voxels. Only custom.zig
+    /// needs it.
+    along: f32 = 0,
     /// True if the stroke comes here from the tip before on the same side. Both tips are
     /// then on the same face of a thin solid.
     goes_on: bool,
@@ -156,9 +159,11 @@ pub const End = struct {
     /// length is at most 1, and less after a short stroke or one that goes back and
     /// forth.
     direction: [3]f32,
+    /// How far the stroke has come, in voxels.
+    along: f32 = 0,
 
     /// Returns the end of a stroke after one more dab. `before` is null if the stroke
-    /// starts with this dab.
+    /// starts with this dab. This leaves out `along`.
     fn after(before: ?End, dab: *const Dab) End {
         var end: End = .{ .at = dab.to, .direction = if (before) |own| own.direction else @splat(0) };
         const length = move.lengthOf(dab);
@@ -192,6 +197,8 @@ pub const Parts = struct {
         /// How far each side goes, in voxels. A tap counts as `TAP` radii, and a side
         /// that does nothing counts as 0.
         ways: [2]f32 = @splat(0),
+        /// The same without the length that a tap counts as.
+        lengths: [2]f32 = @splat(0),
         /// The end of the stroke before this leg, or null if the stroke starts here.
         before: [2]?End = @splat(null),
         /// The number of places where the brush acts. It is the same on both sides, even
@@ -213,6 +220,12 @@ pub const Parts = struct {
             return dab;
         }
 
+        /// Returns how far the stroke has come on a side at a place, in voxels.
+        fn alongAt(self: *const Leg, side: usize, place: usize) f32 {
+            const part = (@as(f32, @floatFromInt(place)) + 0.5) / @as(f32, @floatFromInt(self.places));
+            return (if (self.before[side]) |before| before.along else 0) + self.lengths[side] * part;
+        }
+
         /// Returns how much both sides go the same way at a place of the leg, as
         /// `sameWay` does. Both sides need a dab.
         fn sameAt(self: *const Leg, place: usize) f32 {
@@ -226,13 +239,16 @@ pub const Parts = struct {
         /// brush acts at one place in it. So the number of dabs makes little difference.
         fn join(self: *Leg, dabs: []const Dab) bool {
             var ways = self.ways;
-            for (self.dabs[0..dabs.len], dabs, ways[0..dabs.len]) |*own, *dab, *way| {
+            var lengths = self.lengths;
+            for (self.dabs[0..dabs.len], dabs, ways[0..dabs.len], lengths[0..dabs.len]) |*own, *dab, *way, *length| {
                 if (own.radius != dab.radius) return false;
                 if (dab.radius == 0) continue;
                 way.* += move.lengthOf(dab);
+                length.* += move.lengthOf(dab);
                 if (way.* > dab.radius * SPACING or !std.meta.eql(own.to, dab.from)) return false;
             }
             self.ways = ways;
+            self.lengths = lengths;
             for (self.dabs[0..dabs.len], dabs) |*own, *dab| own.to = dab.to;
             return true;
         }
@@ -255,7 +271,7 @@ pub const Parts = struct {
                 for (0..self.sides) |side| {
                     const tip = &part.tips[count + side];
                     const dab = leg.upTo(side, place);
-                    tip.* = .{ .center = dab.to, .radius = dab.radius, .amount = leg.amounts[side], .goes_on = leg.tip > 0 or leg.before[side] != null };
+                    tip.* = .{ .center = dab.to, .radius = dab.radius, .amount = leg.amounts[side], .along = leg.alongAt(side, place), .goes_on = leg.tip > 0 or leg.before[side] != null };
                     const length = move.lengthOf(&dab);
                     if (length > 0) for (&tip.direction, dab.from, dab.to) |*way, a, b| {
                         way.* = (b - a) / length;
@@ -301,13 +317,15 @@ pub const Parts = struct {
                     leg.before[side] = last;
                 };
                 const length = move.lengthOf(dab);
+                leg.lengths[side] = length;
                 leg.ways[side] = if (length > 0) length else if (leg.before[side] != null) 0 else dab.radius * TAP;
             }
             self.dabs = self.dabs[self.sides..];
             while (self.dabs.len > 0 and leg.join(self.dabs[0..self.sides])) self.dabs = self.dabs[self.sides..];
             // The stroke has ended on a side without a dab.
-            for (self.last[0..self.sides], leg.dabs[0..self.sides], leg.before[0..self.sides]) |*last, *dab, before| {
+            for (self.last[0..self.sides], leg.dabs[0..self.sides], leg.before[0..self.sides], leg.lengths[0..self.sides]) |*last, *dab, before, length| {
                 last.* = if (dab.radius > 0) .after(before, dab) else null;
+                if (last.*) |*end| end.along = length + if (before) |own| own.along else 0;
             }
             var places: f32 = 0;
             for (leg.dabs[0..self.sides], leg.ways[0..self.sides]) |*dab, way| {
@@ -690,7 +708,7 @@ fn Adder(comptime Total: type, comptime MeasureType: type) type {
 }
 
 /// Returns whether a leaf may have voxels up to `reach` from a point.
-fn isNear(leaf: [3]i32, point: [3]f32, reach: f32) bool {
+pub fn isNear(leaf: [3]i32, point: [3]f32, reach: f32) bool {
     var away: f32 = 0;
     for (leaf, point) |v, p| away += (@as(f32, @floatFromInt(v)) + 3.5 - p) * (@as(f32, @floatFromInt(v)) + 3.5 - p);
     const most = reach + 3.5 * @sqrt(3.0) + 0.1;
@@ -1212,7 +1230,7 @@ test "the paint comes along, however far the surface goes" {
         var wall: Wall = try .init(40);
         defer wall.deinit();
         try wall.model.combineShape(&.box(.{ 0, 0, -20 }, .{ 60, 40, 20 }, 0), .{ 200, 10, 10, 255 }, .@"union", 0);
-        try wall.model.stroke(.{ .kind = .paint, .color = .{ 200, 10, 10, 255 } }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 100 }});
+        try wall.model.paintDabs(&.{.{ .from = @splat(0), .to = @splat(0), .radius = 100 }}, .{ 200, 10, 10, 255 });
         try wall.tap(strength, 60);
         try testing.expect(@abs(try wall.heightAt(0, 0)) > 11);
         var x: f32 = -58;

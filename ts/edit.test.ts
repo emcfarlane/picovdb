@@ -1,7 +1,7 @@
 // The editor: brushes, undo and files, and arrays that shaders can draw while
 // they are edited.
 import { expect, test } from 'bun:test';
-import { ARRAYS, box, Editor, sphere, type Dab, type Hit, type Model, type Vec3 } from './edit.ts';
+import { ARRAYS, box, Editor, sphere, type Color, type Dab, type Hit, type Model, type Vec3 } from './edit.ts';
 import { around, ballField, capsuleField, checkField, hasWebGPU, mulberry32, requestDevice, traceFile, traceRays, wasm, type Field, type Ray } from './gpu/test_util.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
 import { decodePicoVDB, gridType } from './picovdb.ts';
@@ -21,7 +21,7 @@ test.skipIf(!wasm)('edits have the distances of their dabs', async () => {
   using model = editor.create({ format: 'f32' });
   let field: Field = () => Infinity;
   for (const [kind, dab] of dabs) {
-    model.stroke({ kind }, [dab]);
+    model.stamp(kind === 'add' ? 'union' : 'subtract', [dab]);
     const { from, to, radius } = dab;
     const [before, own] = [field, to ? capsuleField(from, to, radius) : ballField(from, radius)];
     field = kind === 'add' ? (p) => Math.min(before(p), own(p)) : (p) => Math.max(before(p), -own(p));
@@ -69,7 +69,7 @@ test.skipIf(!gpu || !wasm)('shaders draw a model while it is edited', async () =
   for (const format of ['u8', 'u16', 'f16', 'f32'] as const) {
     using model = editor.create({ format });
     const mirror = new Mirror(device);
-    model.stroke({ kind: 'add', color: [1, 0.5, 0, 1] }, [{ from: [0, 0, 0], radius: 40 }]);
+    model.stamp('union', [{ from: [0, 0, 0], radius: 40 }], [1, 0.5, 0, 1]);
     mirror.follow(model);
     let hits = 0;
     const kinds = ['add', 'carve', 'paint', 'smooth', 'clay', 'flatten', 'move', 'carve', 'undo', 'add', 'move', 'smooth', 'undo', 'undo', 'redo'] as const;
@@ -77,7 +77,13 @@ test.skipIf(!gpu || !wasm)('shaders draw a model while it is edited', async () =
       model.endStroke();
       if (kind === 'undo') expect(model.undo()).toBe(true);
       else if (kind === 'redo') expect(model.redo()).toBe(true);
-      else model.stroke({ kind, color: [0, 0.2, random(), 1] }, [0, 1, 2].map(() => ({ from: point(40), to: point(40), radius: 6 + random() * 8 })));
+      else {
+        const color: Color = [0, 0.2, random(), 1];
+        const dabs = [0, 1, 2].map(() => ({ from: point(40), to: point(40), radius: 6 + random() * 8 }));
+        if (kind === 'add' || kind === 'carve') model.stamp(kind === 'add' ? 'union' : 'subtract', dabs, color);
+        else if (kind === 'paint') model.paintDabs(dabs, color);
+        else model.stroke({ kind }, dabs);
+      }
       const buffers = mirror.follow(model);
       const textures = new PicoVDBTextures(device, buffers);
       textures.updateModel(model, []);
@@ -119,7 +125,7 @@ test.skipIf(!wasm)('the closest place is right while a stroke is open', async ()
     expect(Math.hypot(...place(hit, point))).toBeCloseTo(40, 1);
     if (distance > 0) expect(model.trace(point, hit.normal.map((v) => -v) as Vec3)!.surface).toBe(hit.surface);
   }
-  model.stroke({ kind: 'add' }, [{ from: [0, 60, 0], radius: 10 }]);
+  model.stamp('union', [{ from: [0, 60, 0], radius: 10 }]);
   expect(model.closest([0, 90, 0]).distance).toBeCloseTo(20, 1);
   expect(model.closest([0, 90, 0], { maxDistance: 12 })).toMatchObject({ distance: 12, normal: [0, 0, 0] });
   expect(model.closest([0, 0, 0], { maxDistance: 5.1 })).toMatchObject({ distance: -5.1, normal: [0, 0, 0] });
@@ -133,8 +139,8 @@ test.skipIf(!wasm)('models of one editor are saved together', async () => {
   const editor = await Editor.load();
   using body = editor.create({ format: 'u8', halfWidth: 2 });
   using arm = editor.create();
-  body.stroke({ kind: 'add' }, [{ from: [0, 0, 0], radius: 10 }]);
-  arm.stroke({ kind: 'add' }, [{ from: [500, 0, -500], to: [530, 0, -500], radius: 5 }]);
+  body.stamp('union', [{ from: [0, 0, 0], radius: 10 }]);
+  arm.stamp('union', [{ from: [500, 0, -500], to: [530, 0, -500], radius: 5 }]);
   expect(new Set(arm.takeChangedRegions().map(String))).toEqual(new Set(['384,-128,-512', '384,0,-512', '512,0,-512', '512,-128,-512']));
   expect(arm.takeChangedRegions()).toEqual([]);
   const gloss = arm.channel('gloss', 'u16', 6, new Uint8Array(12).fill(9));
@@ -153,7 +159,7 @@ test.skipIf(!wasm)('models of one editor are saved together', async () => {
   arm.endStroke();
   for (let i = 0; i < 3; i++) {
     expect(Buffer.from(saver.save({ body, 'Arm é': arm }))).toEqual(Buffer.from(editor.save({ body, 'Arm é': arm })));
-    if (i == 0) arm.stroke({ kind: 'carve' }, [{ from: [530, 0, -500], radius: 3 }]);
+    if (i == 0) arm.stamp('subtract', [{ from: [530, 0, -500], radius: 3 }]);
     arm.endStroke();
     if (i == 1) arm.undo();
   }
@@ -165,7 +171,8 @@ test.skipIf(!wasm)('models of one editor are saved together', async () => {
 
   expect(() => editor.open(bytes, { name: 'leg' })).toThrow('no such grid');
   expect(() => editor.open(bytes.subarray(0, 100))).toThrow('damaged');
-  expect(() => arm.stroke({ kind: 'add' }, [{ from: [0, 0, NaN], radius: 1 }])).toThrow('invalid options');
+  expect(() => arm.stamp('union', [{ from: [0, 0, NaN], radius: 1 }])).toThrow('invalid options');
+  for (const op of ['intersect', 'add'] as unknown as 'union'[]) expect(() => arm.stamp(op, [{ from: [0, 0, 0], radius: 1 }])).toThrow('invalid options');
   expect(() => arm.stroke({ kind: 'move' }, [{ from: [0, 0, 0], to: [600, 0, 0], radius: 2 }])).toThrow('invalid options');
   expect(() => arm.stroke({ kind: 'smooth', strength: 2 }, [{ from: [0, 0, 0], radius: 1 }])).toThrow('invalid options');
   expect(() => arm.stroke({ kind: 'clay', pairs: true }, [{ from: [530, 0, -500], radius: 3 }])).toThrow('invalid options');
@@ -184,7 +191,7 @@ test.skipIf(!wasm)('models of one editor are saved together', async () => {
 test.skipIf(!wasm)('a pair with nothing on one side does the same as a single dab', async () => {
   const editor = await Editor.load();
   using once = editor.create();
-  once.stroke({ kind: 'add' }, [{ from: [0, 0, 0], radius: 30 }]);
+  once.stamp('union', [{ from: [0, 0, 0], radius: 30 }]);
   once.endStroke();
   using twice = once.copy();
   const dab: Dab = { from: [2, 0, 30], to: [6, 9, 28], radius: 12 };
@@ -213,7 +220,7 @@ test.skipIf(!wasm)('steps to undo keep to their limit', async () => {
   using model = editor.create();
   const dig = () => {
     for (let i = 0; i < 6; i++) {
-      model.stroke({ kind: 'add' }, [{ from: [i * 10, 0, 0], radius: 12 }]);
+      model.stamp('union', [{ from: [i * 10, 0, 0], radius: 12 }]);
       model.endStroke();
     }
   };
