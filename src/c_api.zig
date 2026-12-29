@@ -126,7 +126,8 @@ pub const Brush = extern struct {
 };
 
 comptime {
-    // JavaScript has no way to pass a function yet, so the wasm module leaves this out.
+    // The wasm module has no import for this function yet, as `browser` has for those of
+    // shapes and paint. So it leaves this out.
     if (!builtin.target.cpu.arch.isWasm()) @export(&picovdb_stroke_custom, .{ .name = "picovdb_stroke_custom" });
     std.debug.assert(@sizeOf(Brush) == 24);
     std.debug.assert(@sizeOf(picovdb.model.Dab) == 28);

@@ -260,12 +260,17 @@ typedef struct {
  * picovdb_stroke_end are one step to undo. While the pointer moves, place the
  * dabs on the surface from before the stroke (PICOVDB_BEFORE_STROKE). Otherwise
  * the solid climbs up what it adds, or gets deeper with each call. If a call
- * fails, the model stays as it was. */
+ * fails, the model stays as it was.
+ *
+ * To mirror it, pass the dabs of both sides in one call, and leave out a side
+ * that has nothing to do. Each dab needs a radius above 0, or this is
+ * PICOVDB_ERROR_BAD_OPTIONS. */
 int32_t picovdb_stamp(picovdb_model *model, uint32_t op, const picovdb_dab *dabs,
                       uint32_t count, const uint8_t color[4]);
 
 /* Paints the surface inside the dabs, as a part of a stroke. The color is sRGB,
- * and how much it covers. Place the dabs on the surface as it is now. */
+ * and how much it covers. Place the dabs on the surface as it is now. Mirror it
+ * as picovdb_stamp. */
 int32_t picovdb_paint_dabs(picovdb_model *model, const picovdb_dab *dabs,
                            uint32_t count, const uint8_t color[4]);
 
@@ -318,8 +323,9 @@ typedef struct {
     /* The direction in which the brush moves, with a length of 1, or zeros for
      * a tap. */
     float direction[3];
-    /* How far the stroke has come on this side. It starts at 0 with each
-     * stroke, and goes on from call to call. */
+    /* How far the brush has come on this side without a break. It goes on from
+     * call to call. It starts at 0 where a dab doesn't start exactly where the
+     * last one ended, and after a dab with a radius of 0. */
     float along;
     uint32_t side; /* 0, or 1 for the second dab of each pair */
 } picovdb_tip;
@@ -335,6 +341,9 @@ typedef struct {
  * that isn't clear. So the place on the surface that belongs to a voxel is
  *     voxel - value * normal
  * Work out from there how far the brush is away.
+ *
+ * You get the far side of a thin wall too. Multiply by max(dot(normal, up), 0)
+ * to leave that side alone, as clay does.
  *
  * What you give counts only where that place is less than a radius from the
  * center, and only next to the surface. `out` comes with 1 there and 0
@@ -356,7 +365,8 @@ typedef struct {
     picovdb_factors factors;
     void *context; /* for your function */
     /* How far a stroke moves the surface along its middle where the function
-     * gives 1, in radii, from -1 to 1. Clay of full strength has 0.3. */
+     * gives 1, in radii, from -1 to 1. Clay of full strength has 0.3. A tap
+     * does about 0.7 of that, and at most 64 voxels. */
     float amount;
     /* The most that the function gives, above or below zero, from 1 to 8. More
      * than that counts as this much. The surface moves at most a voxel in one step,

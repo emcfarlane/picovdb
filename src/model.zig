@@ -374,22 +374,18 @@ pub const Model = struct {
     /// and call `endStroke` when it lifts. All calls until then are one step to
     /// undo.
     ///
-    /// The `add`, `carve`, `paint`, and `smooth` brushes treat the dabs of a
-    /// call as one shape. The `move`, `clay`, and `flatten` brushes take them
-    /// in order and go on from the last call. So pass the path since then, and
-    /// start it exactly where the last dab ended. If you trace that point
-    /// again, a `clay` brush that is held still adds another layer with each
-    /// call.
+    /// A `smooth` brush treats the dabs of a call as one shape. The other
+    /// brushes take them in order and go on from the last call. So pass the
+    /// path since then, and start it exactly where the last dab ended. If you
+    /// trace that point again, a `clay` brush that is held still adds another
+    /// layer with each call.
     ///
     /// The number of dabs that a path is cut into makes little difference. A
     /// dab of a `clay` or `flatten` brush can be at most 256 times as long as
     /// its radius, and so can the whole path of a call with a `move` brush.
     ///
     /// Where to place the dabs depends on the brush:
-    /// - `clay`, `flatten`, `smooth`, and `paint`: on the surface as it is now.
-    /// - `add` and `carve`: on the surface from before the stroke
-    ///   (`.before_stroke`). Otherwise `add` climbs up what it adds, and
-    ///   `carve` digs deeper with each call.
+    /// - `clay`, `flatten`, and `smooth`: on the surface as it is now.
     /// - `move`: on the surface when the stroke starts. After that, keep the
     ///   same distance from the camera, and the surface follows the pointer. If
     ///   you trace again for each call, the brush slides along the surface
@@ -454,8 +450,12 @@ pub const Model = struct {
     /// is bare if that covers nothing. `intersect` is `error.BadOp`.
     ///
     /// This is part of a stroke, as `stroke` is. While the pointer moves, place the
-    /// dabs on the surface from before the stroke. Otherwise the solid climbs up what
-    /// it adds, or gets deeper with each call. After an error the model is as it was.
+    /// dabs on the surface from before the stroke (`.before_stroke`). Otherwise the
+    /// solid climbs up what it adds, or gets deeper with each call. After an error the
+    /// model is as it was.
+    ///
+    /// To mirror it, pass the dabs of both sides in one call, and leave out a side that
+    /// has nothing to do. Each dab needs a radius above 0, or this is `error.BadDab`.
     pub fn stamp(self: *Model, op: Op, dabs: []const Dab, with: picovdb.Color) (Error || error{ BadDab, BadOp })!void {
         if (op == .intersect) return error.BadOp;
         try checkDabs(dabs, 1, false);
@@ -473,7 +473,7 @@ pub const Model = struct {
     }
 
     /// Paints the surface inside the dabs, as a part of a stroke. Place them on the
-    /// surface as it is now. After an error the model is as it was.
+    /// surface as it is now. Mirror it as `stamp`. After an error the model is as it was.
     pub fn paintDabs(self: *Model, dabs: []const Dab, with: picovdb.Color) (Error || error{BadDab})!void {
         try checkDabs(dabs, 1, false);
         self.endPath();

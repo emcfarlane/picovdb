@@ -37,8 +37,9 @@ pub const Tip = extern struct {
     height: f32,
     /// The direction in which the brush moves, with a length of 1, or zeros for a tap.
     direction: [3]f32,
-    /// How far the stroke has come on this side. It starts at 0 with each stroke, and goes
-    /// on from call to call.
+    /// How far the brush has come on this side without a break. It goes on from call to
+    /// call. It starts at 0 where a dab doesn't start exactly where the last one ended, and
+    /// after a dab with a radius of 0.
     along: f32,
     /// 0, or 1 for the second side of a mirrored brush.
     side: u32,
@@ -53,6 +54,9 @@ pub const Tip = extern struct {
 /// of 1, or less where that isn't clear. The surface that belongs to a voxel is at
 /// `voxel - value * normal`.
 ///
+/// It gets the far side of a thin wall too. Times `max(dot(normal, up), 0)`, a brush leaves
+/// that side alone, as clay does.
+///
 /// What it gives counts only where that place is less than a radius from the middle of the
 /// tip, and only next to the surface. `out` comes with 1 there and 0 elsewhere, so it can
 /// skip the others. Jobs call it side by side, and it must not use the model. It returns 0,
@@ -63,7 +67,7 @@ pub const Brush = extern struct {
     factors: *const Factors,
     context: ?*anyopaque = null,
     /// How far a stroke moves the surface along its middle where the function gives 1, in
-    /// radii, from -1 to 1.
+    /// radii, from -1 to 1. A tap does about 0.7 of that, and at most 64 voxels.
     amount: f32,
     /// The most that the function gives, above or below zero, from 1 to 8. More than that
     /// counts as this much. The surface can move only a voxel at a time, so with a larger

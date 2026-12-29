@@ -399,6 +399,9 @@ export class Model {
    * one step to undo. While the pointer moves, place the dabs on the surface
    * from before the stroke (`beforeStroke` of `trace`). Otherwise the solid
    * climbs up what it adds, or gets deeper with each call.
+   *
+   * To mirror it, pass the dabs of both sides in one call, and leave out a side
+   * that has nothing to do. Each dab needs a radius above 0, or this throws.
    */
   stamp(op: 'union' | 'subtract', dabs: Dab[], color?: Color): void {
     using memory = new Staged(this.ex);
@@ -408,7 +411,8 @@ export class Model {
 
   /**
    * Paints the surface inside the dabs, as a part of a stroke. Place them on the
-   * surface as it is now. To paint all of the surface, see `paint`.
+   * surface as it is now. Mirror it as `stamp`. To paint all of the surface, see
+   * `paint`.
    */
   paintDabs(dabs: Dab[], color: Color): void {
     using memory = new Staged(this.ex);

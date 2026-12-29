@@ -221,7 +221,8 @@ extension PicoVDB {
     ///
     ///     let groove = PicoVDB.CustomBrush(amount: -0.2) { tip, point, normal in
     ///         let rest = max(1 - simd_distance(point, tip.center) / tip.radius, 0)
-    ///         return rest * rest
+    ///         // The last factor leaves the far side of a thin wall alone.
+    ///         return rest * rest * max(simd_dot(normal, tip.up), 0)
     ///     }
     ///     try model.stroke(groove, dabs)
     public struct CustomBrush: Sendable {
@@ -241,8 +242,9 @@ extension PicoVDB {
             /// The direction in which the brush moves, with a length of 1, or
             /// zeros for a tap.
             public let direction: SIMD3<Float>
-            /// How far the stroke has come on this side. It starts at 0 with each
-            /// stroke, and goes on from call to call.
+            /// How far the brush has come on this side without a break. It goes on
+            /// from call to call. It starts at 0 where a dab doesn't start exactly
+            /// where the last one ended, and after a dab with a radius of 0.
             public let along: Float
             /// 0, or 1 for the second dab of each pair.
             public let side: Int
@@ -287,7 +289,8 @@ extension PicoVDB {
         }
 
         /// How far a stroke moves the surface along its middle where the function
-        /// gives 1, in radii, from -1 to 1. Clay of full strength has 0.3.
+        /// gives 1, in radii, from -1 to 1. Clay of full strength has 0.3. A tap
+        /// does about 0.7 of that, and at most 64 voxels.
         public var amount: Float
         /// The most that the function gives, above or below zero, from 1 to 8.
         /// More than that counts as this much. The surface moves at most a
@@ -317,6 +320,10 @@ extension PicoVDB {
         /// of the tip, and which way the surface faces there. That has a length of
         /// 1, or less where it isn't clear, down to 0. Threads call the function
         /// side by side. It must not use the model.
+        ///
+        /// The function gets the far side of a thin wall too. Multiply by
+        /// `max(simd_dot(normal, tip.up), 0)` to leave that side alone, as `clay`
+        /// does.
         public init(amount: Float, largestFactor: Float = 1, pairs: Bool = false, curve: SIMD2<Float>? = nil, factor: @escaping @Sendable (_ tip: Tip, _ point: SIMD3<Float>, _ normal: SIMD3<Float>) -> Float) {
             self = .blocks(amount: amount, largestFactor: largestFactor, pairs: pairs, curve: curve) { tip, block, out in
                 for n in 0 ..< 512 where out[n] != 0 { out[n] = factor(tip, block.point(n), block.normal(n)) }
@@ -534,13 +541,17 @@ extension PicoVDB {
         /// are one step to undo. While the pointer moves, place the dabs on the
         /// surface from before the stroke (`beforeStroke` of `trace`). Otherwise
         /// the solid climbs up what it adds, or gets deeper with each call.
+        ///
+        /// To mirror it, pass the dabs of both sides in one call, and leave out a
+        /// side that has nothing to do. Each dab needs a radius above 0, or this
+        /// throws.
         public func stamp(_ op: Op, _ dabs: [Dab], color: SIMD4<UInt8> = .zero) throws {
             let list = dabs.map(\.own)
             try check(picovdb_stamp(model, op.rawValue, list, UInt32(list.count), [color.x, color.y, color.z, color.w]))
         }
 
         /// Paints the surface inside the dabs, as a part of a stroke. Place them
-        /// on the surface as it is now.
+        /// on the surface as it is now. Mirror it as `stamp`.
         public func paint(_ dabs: [Dab], color: SIMD4<UInt8>) throws {
             let list = dabs.map(\.own)
             try check(picovdb_paint_dabs(model, list, UInt32(list.count), [color.x, color.y, color.z, color.w]))

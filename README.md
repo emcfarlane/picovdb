@@ -668,7 +668,10 @@ model.stroke({ kind: 'clay', pairs: true }, [
 ```
 
 Where both sides overlap and go the same way, they lay one layer together and leave no crease. Where
-they cross, each side lays its own layer.
+they cross, each side lays its own layer. If one side has nothing to do, give its dab a radius of 0.
+
+`stamp` and `paintDabs` need no `pairs`. Pass the dabs of both sides in one call, and leave out a side
+that has nothing to do, as each dab needs a radius above 0.
 
 Set `curve` to change how the strength of a `clay`, `flatten`, or `move` brush falls from its middle to
 its edge. `[0, 0]` gives a narrow brush that acts mostly in its middle. `[1, 1]` gives a wide one that
@@ -685,7 +688,8 @@ let crease = PicoVDB.CustomBrush(amount: -0.3) { tip, point, normal in
 	// How far the point is to the side of the line that the brush follows.
 	let across = away - simd_dot(away, tip.direction) * tip.direction - simd_dot(away, tip.up) * tip.up
 	let rest = max(1 - simd_length(across), 0)
-	return rest * rest * rest * (1 + 2 * simd_dot(across, normal))
+	// The last factor leaves the far side of a thin wall alone.
+	return rest * rest * rest * (1 + 2 * simd_dot(across, normal)) * max(simd_dot(normal, tip.up), 0)
 }
 try model.stroke(crease, dabs) // places its dabs as clay does
 ```
