@@ -1049,21 +1049,13 @@ test "whole models are joined, copied and painted through C" {
 
 test "a function moves the surface through C" {
     const Dome = struct {
-        /// Moves the surface by the amount of the tip, less towards its edge. The
-        /// context says after how many calls it stops.
-        fn moves(context: ?*anyopaque, tip: *const picovdb.CustomTip, origin: *const [3]f32, values: *const [512]f32, normals: *const [3][512]f32, out: *[512]f32) callconv(.c) i32 {
+        /// Moves the surface by the amount of the tip. The context says after how many
+        /// calls it stops.
+        fn factors(context: ?*anyopaque, _: *const picovdb.CustomTip, _: *const [3]f32, _: *const [512]f32, _: *const [3][512]f32, out: *[512]f32) callconv(.c) i32 {
             const left: *u32 = @ptrCast(@alignCast(context.?));
             if (left.* == 0) return 1;
             left.* -= 1;
-            for (out, values, 0..) |*to, value, n| {
-                var squared: f32 = 0;
-                for (origin, normals, tip.center, [3]usize{ n / 64, n / 8 % 8, n % 8 }) |first, *normal, center, v| {
-                    const away = first + @as(f32, @floatFromInt(v)) - value * normal[n] - center;
-                    squared += away * away;
-                }
-                const rest = @max(1 - squared / (tip.radius * tip.radius), 0);
-                to.* = tip.amount * rest * rest;
-            }
+            out.* = @splat(1);
             return 0;
         }
     };
@@ -1072,7 +1064,7 @@ test "a function moves the surface through C" {
     defer picovdb_model_free(plate);
     try std.testing.expectEqual(0, picovdb_combine_shape(plate.?, &picovdb_box(&.{ 0, -10, 0 }, &.{ 40, 10, 30 }, 0), &@splat(0), @backingInt(Op.@"union"), 0));
     var left: u32 = std.math.maxInt(u32);
-    var brush: picovdb.CustomBrush = .{ .moves = Dome.moves, .context = &left, .amount = 0.2, .has_curve = 1, .curve = .{ 0.5, 1.0 / 6.0 } };
+    var brush: picovdb.CustomBrush = .{ .factors = Dome.factors, .context = &left, .amount = 0.2, .has_curve = 1, .curve = .{ 0.5, 1.0 / 6.0 } };
     const dab: picovdb.model.Dab = .{ .from = .{ -30, 0, 0 }, .to = .{ 30, 0, 0 }, .radius = 15 };
     try std.testing.expectEqual(0, picovdb_stroke_custom(plate.?, &brush, @ptrCast(&dab), 1));
     picovdb_stroke_end(plate.?);

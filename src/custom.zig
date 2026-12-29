@@ -1,6 +1,7 @@
-//! A brush of the program. A function says how far each tip moves the surface. All the
-//! rest is as for clay: clay.zig turns the dabs into tips, finds the surface around them,
-//! and turns the values back into distances after each round.
+//! A brush of the program. A function says how much of its amount each tip does at each
+//! place. All the rest is as for clay, also how the brush falls to its edge. clay.zig turns
+//! the dabs into tips, finds the surface around them, and turns the values back into
+//! distances after each round.
 //!
 //! The function gets one tip at a time. So what it gives can't depend on which tips share
 //! a round, and `curves.sharesOf` can weigh the two sides of a mirrored brush against each
@@ -27,8 +28,8 @@ const Dab = @import("model.zig").Dab;
 pub const Tip = extern struct {
     center: [3]f32,
     radius: f32,
-    /// How far this tip moves a level surface in its middle. It is only a part of what the
-    /// stroke does there, and has the sign of `Brush.amount`.
+    /// How far this tip moves the surface in its middle where the function gives 1. It is
+    /// only a part of what the stroke does there, and has the sign of `Brush.amount`.
     amount: f32,
     /// The mean direction that the surface around the tip faces, with a length of 1.
     up: [3]f32,
@@ -43,8 +44,9 @@ pub const Tip = extern struct {
     side: u32,
 };
 
-/// Fills `out` with how far a tip moves the surface out at each voxel of a leaf, in voxels.
-/// Below zero it goes in. z counts fastest, then y, then x.
+/// Fills `out` with how much of its amount a tip does at each voxel of a leaf. With 1 the
+/// surface moves by `Tip.amount` times the curve of the brush. Below zero it goes the other
+/// way. z counts fastest, then y, then x.
 ///
 /// `origin` is the first voxel, and `values` has the distances from the surface, negative
 /// inside. `normals` has x, y, and z of the direction away from the surface, with a length
@@ -52,34 +54,33 @@ pub const Tip = extern struct {
 /// `voxel - value * normal`.
 ///
 /// What it gives counts only where that place is less than a radius from the middle of the
-/// tip, and only next to the surface. Let it fall to 0 at the radius, or the brush leaves
-/// an edge there. Jobs call it side by side, and it must not use the model. It returns 0,
-/// or something else to stop.
-pub const Moves = fn (context: ?*anyopaque, tip: *const Tip, origin: *const [3]f32, values: *const Block, normals: *const [3]Block, out: *Block) callconv(.c) i32;
+/// tip, and only next to the surface. Jobs call it side by side, and it must not use the
+/// model. It returns 0, or something else to stop.
+pub const Factors = fn (context: ?*anyopaque, tip: *const Tip, origin: *const [3]f32, values: *const Block, normals: *const [3]Block, out: *Block) callconv(.c) i32;
 
 pub const Brush = extern struct {
-    moves: *const Moves,
+    factors: *const Factors,
     context: ?*anyopaque = null,
-    /// How far a stroke moves a level surface along its middle, in radii, from -1 to 1. It
-    /// is right for a function that gives `Tip.amount` times the curve of the brush. One
-    /// that falls faster does less.
+    /// How far a stroke moves the surface along its middle where the function gives 1, in
+    /// radii, from -1 to 1.
     amount: f32,
-    /// The most that the function gives, as a multiple of `Tip.amount`, from 1 to 8. The
-    /// surface can move only 1.4 voxels at a time, so with a larger factor the tips do less
-    /// each, and there are more of them. If the function gives more than this says, some of
-    /// it is cut off, which leaves the surface rough.
+    /// The most that the function gives, above or below zero, from 1 to 8. More than that
+    /// counts as this much. The surface can move only a voxel at a time, so with a larger
+    /// factor the tips do less each, and there are more of them.
     largest_factor: f32 = 1,
     /// Whether the dabs come in pairs, as in `model.Brush`. Any value but 0 means yes.
     pairs: u32 = 0,
     /// Whether `curve` counts. Any value but 0 means yes. With 0 the brush has the curve
     /// that clay has by default.
     has_curve: u32 = 0,
-    /// About how the function falls from the middle to the edge, as in `model.Brush`. The
-    /// amounts of the tips follow from it, and how much two sides count as one. The
-    /// function has to apply it itself.
+    /// How the brush falls from its middle to its edge, as in `model.Brush`.
     curve: [2]f32 = @splat(0),
 
     const LARGEST_FACTOR = 8;
+    /// The furthest that a round moves the surface, in voxels. The pass after a round finds
+    /// distances for one more voxel. If rounds went further than that, those voxels could run
+    /// out in a few rounds, and the surface would get nicks.
+    const MOST = 1;
 
     /// Returns the number of sides, which is also how many dabs belong together.
     pub fn sides(self: *const Brush) usize {
@@ -97,7 +98,7 @@ pub const Brush = extern struct {
     /// Splits the dabs of a call into parts, as `clay.partsOf` does.
     pub fn partsOf(self: *const Brush, dabs: []const Dab, outside: f32, last: [2]?clay.End) clay.Parts {
         const curve: Curve = if (self.has_curve != 0) .init(self.curve) else .wide;
-        return .{ .dabs = dabs, .sides = self.sides(), .curve = curve, .amount = .{ .of_radius = self.amount }, .most = clay.furthestInRound(outside) / self.largest_factor, .last = last };
+        return .{ .dabs = dabs, .sides = self.sides(), .curve = curve, .amount = .{ .of_radius = self.amount }, .most = @min(clay.furthestInRound(outside), MOST) / self.largest_factor, .last = last };
     }
 
     /// Applies a part to the work of an area, as `clay.apply` does. After an error the
@@ -147,7 +148,7 @@ const Round = struct {
         values: *const Block,
         /// Zeros in rows without a known distance.
         normals: [3]Block,
-        /// The places on the surface that belong to the voxels, from the first voxel.
+        /// The places on the surface that belong to the voxels.
         points: [3]Block,
         /// Which values are distances, for each row.
         known: [64]@Vector(8, bool),
@@ -185,7 +186,7 @@ const Round = struct {
                 const is_row = @reduce(.Or, known);
                 const value: Eight = work.values[row * 8 ..][0..8].*;
                 const normal = if (is_row) clay.normalOf(8, &Area.neighbors(&wide, Area.rowOf(row))) else clay.splat(8, @splat(0));
-                for (&work.normals, &work.points, normal, Area.placesOf(@splat(0), @splat(0), row)) |*to, *point, v, at| {
+                for (&work.normals, &work.points, normal, Area.placesOf(work.origin, @splat(0), row)) |*to, *point, v, at| {
                     to[row * 8 ..][0..8].* = v;
                     point[row * 8 ..][0..8].* = at - value * v;
                 }
@@ -237,32 +238,30 @@ const Round = struct {
         const tip = &self.tips[index];
         if (self.planes[index] == null or !clay.isNear(work.origin, tip.center, tip.radius + self.outside)) return .nothing;
         var origin: [3]f32 = undefined;
-        var center: [3]f32 = undefined;
-        for (&origin, &center, work.origin, tip.center) |*to, *from, v, c| {
-            to.* = @floatFromInt(v);
-            from.* = c - to.*;
-        }
+        for (&origin, work.origin) |*to, v| to.* = @floatFromInt(v);
         var counts: [64]@Vector(8, bool) = undefined;
+        // How far the tip moves the surface where the function gives 1.
+        var amounts: Block = undefined;
         var is_any = false;
         for (&counts, work.known, 0..) |*to, known, row| {
             var squared: Eight = @splat(0);
-            for (&work.points, center) |*from, c| {
+            for (&work.points, tip.center) |*from, c| {
                 const away = @as(Eight, from[row * 8 ..][0..8].*) - @as(Eight, @splat(c));
                 squared += away * away;
             }
-            to.* = known & (squared < @as(Eight, @splat(tip.radius * tip.radius)));
+            squared /= @splat(tip.radius * tip.radius);
+            to.* = known & (squared < @as(Eight, @splat(1)));
+            amounts[row * 8 ..][0..8].* = @as(Eight, @splat(tip.amount)) * self.part.curve.at(8, squared);
             is_any = is_any or @reduce(.Or, to.*);
         }
         if (!is_any) return .nothing;
-        if (self.brush.moves(self.brush.context, &self.given[index], &origin, work.values, &work.normals, out) != 0) return .stopped;
+        if (self.brush.factors(self.brush.context, &self.given[index], &origin, work.values, &work.normals, out) != 0) return .stopped;
         for (counts, 0..) |here, row| {
             const given: Eight = out[row * 8 ..][0..8].*;
-            // The sides are squared and multiplied, so numbers near the end of the floats
-            // would do harm too.
-            const most: Eight = @splat(1e6);
+            const most: Eight = @splat(self.brush.largest_factor);
             const own = @select(f32, here, given, @as(Eight, @splat(0)));
             if (!@reduce(.And, own == own)) return .not_a_number;
-            out[row * 8 ..][0..8].* = lesser(8, greater(8, own, -most), most);
+            out[row * 8 ..][0..8].* = @as(Eight, amounts[row * 8 ..][0..8].*) * lesser(8, greater(8, own, -most), most);
         }
         return .moves;
     }
@@ -283,34 +282,39 @@ fn footAt(tip: *const Tip, origin: *const [3]f32, values: *const Block, normals:
     return .{ foot, normal };
 }
 
-/// The clay brush as a function. The context is its curve.
-fn clayMoves(context: ?*anyopaque, tip: *const Tip, origin: *const [3]f32, values: *const Block, normals: *const [3]Block, out: *Block) callconv(.c) i32 {
-    const curve: *const Curve = @ptrCast(@alignCast(context.?));
+/// The clay brush as a function.
+fn clayFactors(_: ?*anyopaque, tip: *const Tip, origin: *const [3]f32, values: *const Block, normals: *const [3]Block, out: *Block) callconv(.c) i32 {
     const up = clay.splat(8, tip.up);
     for (0..64) |row| {
         const foot, const normal = footAt(tip, origin, values, normals, row);
         const over = clay.dot(8, foot, up) - @as(Eight, @splat(tip.height / tip.radius));
         const wanted = @as(Eight, @splat(1)) - @as(Eight, @splat(std.math.sign(tip.amount))) * over / @as(Eight, @splat(0.15));
         const level = lesser(8, greater(8, wanted, @splat(0)), @splat(2));
-        out[row * 8 ..][0..8].* = @as(Eight, @splat(tip.amount)) * level * curve.at(8, clay.dot(8, foot, foot)) * greater(8, clay.dot(8, normal, up), @splat(0));
+        out[row * 8 ..][0..8].* = level * greater(8, clay.dot(8, normal, up), @splat(0));
     }
     return 0;
 }
 
 /// Digs a groove. The context is how much it pulls the surface towards the line of the
 /// stroke, as a multiple of the amount.
-fn creaseMoves(context: ?*anyopaque, tip: *const Tip, origin: *const [3]f32, values: *const Block, normals: *const [3]Block, out: *Block) callconv(.c) i32 {
+fn creaseFactors(context: ?*anyopaque, tip: *const Tip, origin: *const [3]f32, values: *const Block, normals: *const [3]Block, out: *Block) callconv(.c) i32 {
     const pinch: *const f32 = @ptrCast(@alignCast(context.?));
     const along = clay.splat(8, tip.direction);
     const up = clay.splat(8, tip.up);
     for (0..64) |row| {
         const foot, const normal = footAt(tip, origin, values, normals, row);
-        const rest = greater(8, @as(Eight, @splat(1)) - @sqrt(clay.dot(8, foot, foot)), @splat(0));
         const far = clay.dot(8, foot, along);
         const high = clay.dot(8, foot, up);
-        var pull: Eight = @splat(0);
-        for (foot, along, up, normal) |v, a, b, n| pull -= (v - far * a - high * b) * n;
-        out[row * 8 ..][0..8].* = rest * rest * rest * @as(Eight, @splat(tip.amount)) * (@as(Eight, @splat(1)) - pull * @as(Eight, @splat(pinch.*)));
+        // How far it is to the side of the line, and how much the surface faces away from it.
+        var squared: Eight = @splat(0);
+        var away: Eight = @splat(0);
+        for (foot, along, up, normal) |v, a, b, n| {
+            const across = v - far * a - high * b;
+            squared += across * across;
+            away += across * n;
+        }
+        const rest = greater(8, @as(Eight, @splat(1)) - @sqrt(squared), @splat(0));
+        out[row * 8 ..][0..8].* = rest * rest * rest * (@as(Eight, @splat(1)) + away * @as(Eight, @splat(pinch.*)));
     }
     return 0;
 }
@@ -348,7 +352,7 @@ fn strokeOver(model: *Model, brush: *const Brush, y: f32, radius: f32) !void {
     model.endStroke();
 }
 
-test "clay through a function gives the same bytes as clay" {
+test "clay through a function does the same as clay" {
     const Case = struct { format: picovdb.Format = .u16, is_ball: bool = true, strength: f32, curve: ?[2]f32 = null, pairs: bool = false, jobs: Jobs = .{}, radius: f32 = 16 };
     for ([_]Case{
         .{ .strength = 1 },
@@ -357,8 +361,7 @@ test "clay through a function gives the same bytes as clay" {
         .{ .strength = 0.4, .format = .f32, .curve = .{ 1, 1 }, .jobs = threads(3), .radius = 30 },
         .{ .strength = -1, .format = .u8, .is_ball = false, .radius = 5 },
     }) |case| {
-        const curve: Curve = if (case.curve) |points| .init(points) else .wide;
-        const brush: Brush = .{ .moves = clayMoves, .context = @constCast(&curve), .amount = case.strength * 0.3, .largest_factor = 2, .pairs = @intFromBool(case.pairs), .has_curve = @intFromBool(case.curve != null), .curve = case.curve orelse @splat(0) };
+        const brush: Brush = .{ .factors = clayFactors, .amount = case.strength * 0.3, .largest_factor = 2, .pairs = @intFromBool(case.pairs), .has_curve = @intFromBool(case.curve != null), .curve = case.curve orelse @splat(0) };
         var own = try solidOf(case.format, case.is_ball);
         defer own.deinit();
         var given = try solidOf(case.format, case.is_ball);
@@ -377,8 +380,9 @@ test "clay through a function gives the same bytes as clay" {
             const dabs = pair[0..brush.sides()];
             try own.stroke(.{ .kind = .clay, .strength = case.strength, .pairs = case.pairs, .curve = case.curve }, dabs);
             try given.strokeCustom(&brush, dabs);
-            try models.expectSameBytes(&own, &given);
         }
+        // The function gets more rounds, and each does less.
+        try expectNearValues(&own, &given, 0.1);
         try testing.expect(@abs(try heightAt(&own, 0, 0)) > 0.5);
     }
 }
@@ -387,7 +391,7 @@ test "clay through a function gives the same bytes as clay" {
 fn grooveOf(pinch: f32) ![2]f32 {
     var model = try solidOf(.u16, false);
     defer model.deinit();
-    const brush: Brush = .{ .moves = creaseMoves, .context = @constCast(&pinch), .amount = -0.4, .largest_factor = 2 };
+    const brush: Brush = .{ .factors = creaseFactors, .context = @constCast(&pinch), .amount = -0.4, .largest_factor = 2 };
     for (0..3) |_| try strokeOver(&model, &brush, 0, 16);
     const deep = -try heightAt(&model, 0, 0);
     var last = deep;
@@ -412,7 +416,7 @@ test "a crease is deepest in its middle, and narrower if it pinches" {
 
 test "a mirrored brush keeps a symmetric model symmetric, and jobs change nothing" {
     const pinch: f32 = 2;
-    const brush: Brush = .{ .moves = creaseMoves, .context = @constCast(&pinch), .amount = -0.4, .largest_factor = 2, .pairs = 1 };
+    const brush: Brush = .{ .factors = creaseFactors, .context = @constCast(&pinch), .amount = -0.4, .largest_factor = 2, .pairs = 1 };
     var both: [2]Model = .{ try solidOf(.u16, true), try solidOf(.u16, true) };
     defer for (&both) |*model| model.deinit();
     both[1].jobs = threads(8);
@@ -435,12 +439,12 @@ const Seen = struct {
     left: usize = std.math.maxInt(usize),
     ends: enum { stop, nan } = .stop,
 
-    fn moves(context: ?*anyopaque, tip: *const Tip, _: *const [3]f32, _: *const Block, _: *const [3]Block, out: *Block) callconv(.c) i32 {
+    fn factors(context: ?*anyopaque, tip: *const Tip, _: *const [3]f32, _: *const Block, _: *const [3]Block, out: *Block) callconv(.c) i32 {
         const self: *Seen = @ptrCast(@alignCast(context.?));
         self.tips[self.count] = tip.*;
         self.count += 1;
         const is_last = self.count > self.left;
-        out.* = @splat(if (is_last and self.ends == .nan) std.math.nan(f32) else tip.amount / 2);
+        out.* = @splat(if (is_last and self.ends == .nan) std.math.nan(f32) else 0.5);
         return @intFromBool(is_last and self.ends == .stop);
     }
 };
@@ -449,7 +453,7 @@ test "the way along a stroke goes on from call to call, on each side" {
     var model = try solidOf(.u16, false);
     defer model.deinit();
     var seen: Seen = .{};
-    const brush: Brush = .{ .moves = Seen.moves, .context = &seen, .amount = 0.05, .pairs = 1 };
+    const brush: Brush = .{ .factors = Seen.factors, .context = &seen, .amount = 0.05, .pairs = 1 };
     // The second side goes half as far, and across. Each stroke has 3 calls of 2 dabs. The
     // short ones share a place.
     for (0..2) |_| {
@@ -484,7 +488,7 @@ test "a stroke of a function is one step to undo" {
     var before = try model.copy();
     defer before.deinit();
     const pinch: f32 = 1;
-    const brush: Brush = .{ .moves = creaseMoves, .context = @constCast(&pinch), .amount = -0.4 };
+    const brush: Brush = .{ .factors = creaseFactors, .context = @constCast(&pinch), .amount = -0.4 };
     const steps = model.history().current;
     try strokeOver(&model, &brush, 0, 12);
     try testing.expectEqual(steps + 1, model.history().current);
@@ -498,13 +502,17 @@ test "a stroke of a function is one step to undo" {
     try testing.expectEqual([4]u8{ 200, 10, 10, 255 }, model.file.colorsOf(&model.file.grids.items[0], hit.surface, 1)[0]);
 }
 
-/// Compares the values near the top of two models.
 fn expectSameValues(a: *const Model, b: *const Model) !void {
+    try expectNearValues(a, b, 0);
+}
+
+/// Compares the values near the top of two models.
+fn expectNearValues(a: *const Model, b: *const Model, most: f32) !void {
     var one: picovdb.Accessor = .init(&a.file, &a.file.grids.items[0]);
     var other: picovdb.Accessor = .init(&b.file, &b.file.grids.items[0]);
     for (0..130) |x| for (0..50) |y| for (0..24) |z| {
         const at = [3]i32{ @as(i32, @intCast(x)) - 65, @as(i32, @intCast(y)) - 25, @as(i32, @intCast(z)) - 14 };
-        try testing.expectEqual(one.getValue(at), other.getValue(at));
+        try testing.expectApproxEqAbs(one.getValue(at), other.getValue(at), most);
     };
 }
 
@@ -517,16 +525,14 @@ test "a function that stops leaves a model that is whole" {
         defer before.deinit();
         const steps = model.history().current;
         var seen: Seen = .{ .left = left, .ends = ends };
-        var brush: Brush = .{ .moves = Seen.moves, .context = &seen, .amount = 0.4 };
+        var brush: Brush = .{ .factors = Seen.factors, .context = &seen, .amount = 0.4 };
         try testing.expectError(if (ends == .stop) error.Stopped else error.BadBrush, model.strokeCustom(&brush, &.{dab}));
         try testing.expectEqual(left + 1, seen.count);
         // Early on nothing has changed. Later the stroke has a part of the changes.
         try testing.expectEqual(steps + @intFromBool(left == 300), model.history().current);
         if (left < 300) try expectSameValues(&before, &model);
         // The stroke can go on, and one undo takes all of it back.
-        const curve: Curve = .wide;
-        brush.moves = clayMoves;
-        brush.context = @constCast(&curve);
+        brush.factors = clayFactors;
         try model.strokeCustom(&brush, &.{dab});
         try testing.expectEqual(steps + 1, model.history().current);
         try testing.expect(try heightAt(&model, 0, 0) > 3);
@@ -535,33 +541,73 @@ test "a function that stops leaves a model that is whole" {
     };
 }
 
-test "a function that gives more than the amount needs a larger factor" {
-    // It gives 4 times the amount.
-    const Strong = struct {
-        fn moves(_: ?*anyopaque, tip: *const Tip, origin: *const [3]f32, values: *const Block, normals: *const [3]Block, out: *Block) callconv(.c) i32 {
-            for (0..64) |row| {
-                const foot, _ = footAt(tip, origin, values, normals, row);
-                out[row * 8 ..][0..8].* = @as(Eight, @splat(4 * tip.amount)) * Curve.wide.at(8, clay.dot(8, foot, foot));
-            }
-            return 0;
-        }
-    };
-    var heights: [2]f32 = undefined;
-    for (&heights, [_]f32{ 1, 4 }) |*height, factor| {
+/// Fills all of `out` with the number that the context has.
+fn sameFactors(context: ?*anyopaque, _: *const Tip, _: *const [3]f32, _: *const Block, _: *const [3]Block, out: *Block) callconv(.c) i32 {
+    const factor: *const f32 = @ptrCast(@alignCast(context.?));
+    out.* = @splat(factor.*);
+    return 0;
+}
+
+test "a factor of 1 moves the surface by the amount, and falls to the edge" {
+    for ([_]?[2]f32{ null, .{ 0, 0 }, .{ 1, 1 } }) |points| for ([_]f32{ 0.3, -0.3 }) |amount| {
         var model = try solidOf(.u16, false);
         defer model.deinit();
-        try model.strokeCustom(&.{ .moves = Strong.moves, .amount = 0.1, .largest_factor = factor }, &.{.{ .from = .{ -40, 0, 0 }, .to = .{ 40, 0, 0 }, .radius = 20 }});
-        height.* = try heightAt(&model, 0, 0);
+        const factor: f32 = 1;
+        try model.strokeCustom(&.{ .factors = sameFactors, .context = @constCast(&factor), .amount = amount, .has_curve = @intFromBool(points != null), .curve = points orelse @splat(0) }, &.{.{ .from = .{ -40, 0, 0 }, .to = .{ 40, 0, 0 }, .radius = 16 }});
+        try testing.expectApproxEqAbs(amount * 16, try heightAt(&model, 0, 0), 0.5);
+        var last = @abs(try heightAt(&model, 0, 0));
+        for (1..18) |y| {
+            const next = @abs(try heightAt(&model, 0, @floatFromInt(y)));
+            try testing.expect(next < last + 0.02 and last - next < 1.5);
+            last = next;
+        }
+        try testing.expectApproxEqAbs(0, last, 0.02);
+    };
+}
+
+test "a factor counts up to the largest one" {
+    // What the function gives, and the largest factor of the brush.
+    const Case = struct { f32, f32 };
+    var models_of: [3]Model = undefined;
+    var count: usize = 0;
+    defer for (models_of[0..count]) |*model| model.deinit();
+    for (&models_of, [_]Case{ .{ 1, 1 }, .{ 4, 1 }, .{ 4, 4 } }) |*model, case| {
+        model.* = try solidOf(.u16, false);
+        count += 1;
+        try model.strokeCustom(&.{ .factors = sameFactors, .context = @constCast(&case[0]), .amount = 0.1, .largest_factor = case[1] }, &.{.{ .from = .{ -40, 0, 0 }, .to = .{ 40, 0, 0 }, .radius = 20 }});
     }
-    try testing.expectApproxEqAbs(4 * 0.1 * 20, heights[1], 1);
-    try testing.expect(heights[0] < 0.75 * heights[1]);
+    try models.expectSameBytes(&models_of[0], &models_of[1]);
+    try testing.expectApproxEqAbs(0.1 * 20, try heightAt(&models_of[0], 0, 0), 0.3);
+    try testing.expectApproxEqAbs(4 * 0.1 * 20, try heightAt(&models_of[2], 0, 0), 1);
+}
+
+test "a stroke with many dabs in a call leaves no nicks" {
+    const factor: f32 = 1;
+    for ([_]f32{ -0.12, 0.12, -0.3 }) |amount| {
+        const radius: f32 = if (amount == -0.3) 10 else 40;
+        var model = try solidOf(.u16, false);
+        defer model.deinit();
+        for (0..4) |i| {
+            var dabs: [5]Dab = undefined;
+            for (&dabs, i * dabs.len..) |*dab, n| {
+                const x = @as(f32, @floatFromInt(n)) * 4 - 40;
+                const z = try heightAt(&model, x, 0);
+                dab.* = .{ .from = .{ x, 0, z }, .to = .{ x + 4, 0, z }, .radius = radius };
+            }
+            try model.strokeCustom(&.{ .factors = sameFactors, .context = @constCast(&factor), .amount = amount }, &dabs);
+        }
+        var heights: [51]f32 = undefined;
+        for (0..4) |y| {
+            for (&heights, 0..) |*height, n| height.* = try heightAt(&model, @as(f32, @floatFromInt(n)) - 25, @floatFromInt(y));
+            for (heights[0..49], heights[1..50], heights[2..]) |a, b, c| try testing.expect(@abs(a - 2 * b + c) < 0.15);
+        }
+    }
 }
 
 test "a brush with numbers that make no sense is refused" {
     var model = try solidOf(.u16, false);
     defer model.deinit();
-    const curve: Curve = .wide;
-    const good: Brush = .{ .moves = clayMoves, .context = @constCast(&curve), .amount = 0.1 };
+    const good: Brush = .{ .factors = clayFactors, .amount = 0.1 };
     const dab: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 9 };
     for ([_]f32{ std.math.nan(f32), 1.1, -1.1, 9 }) |bad| {
         var brush = good;

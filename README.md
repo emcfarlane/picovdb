@@ -674,24 +674,26 @@ Set `curve` to change how the strength of a `clay`, `flatten`, or `move` brush f
 its edge. `[0, 0]` gives a narrow brush that acts mostly in its middle. `[1, 1]` gives a wide one that
 stays strong until close to its edge.
 
-To make a brush of your own, write a function that returns how far each point of the surface moves.
-This works in Swift and C, not yet in TypeScript. It gets the brush at one place of the stroke, a point
-on the surface, and the direction that the surface faces there. This brush digs a crease and pulls its
-sides together:
+To make a brush of your own, write a function that returns how much the brush does at a point of the
+surface. This works in Swift and C, not yet in TypeScript. The function gets the brush at one place of
+the stroke, the point, and the direction that the surface faces there. This brush digs a crease and
+pulls its sides together:
 
 ```swift
 let crease = PicoVDB.CustomBrush(amount: -0.3) { tip, point, normal in
 	let away = (point - tip.center) / tip.radius
-	let rest = max(1 - simd_length(away), 0) // falls to 0 at the edge of the brush
+	// How far the point is to the side of the line that the brush follows.
 	let across = away - simd_dot(away, tip.direction) * tip.direction - simd_dot(away, tip.up) * tip.up
-	return tip.amount * rest * rest * rest * (1 + 2 * simd_dot(across, normal))
+	let rest = max(1 - simd_length(across), 0)
+	return rest * rest * rest * (1 + 2 * simd_dot(across, normal))
 }
 try model.stroke(crease, dabs) // places its dabs as clay does
 ```
 
-`amount` is how far a stroke moves the surface, in radii. `largestFactor` is the most that the function
-returns, as a multiple of `tip.amount`. If it returns more, the surface gets rough. In C, see
-`picovdb_stroke_custom` in [`picovdb.h`](include/picovdb.h).
+`amount` is how far a stroke moves the surface where the function returns 1, in radii. The library also
+applies the `curve` of the brush, so that it falls to its edge. `largestFactor` is the most that the
+function returns, from 1 to 8. More than that counts as this much. In C, see `picovdb_stroke_custom` in
+[`picovdb.h`](include/picovdb.h).
 
 Sculpt with `u16` values, the default for new models. In the bunny, `u8` values are 0.02 voxels
 apart. That is too coarse for a gentle smooth or clay brush. To sculpt a `u8` file, open it with

@@ -215,22 +215,23 @@ extension PicoVDB {
         }
     }
 
-    /// A brush of your own: a function that says how far each tip moves the
-    /// surface. This one digs a crease that falls to its edge:
+    /// A brush of your own: a function that says how much of its amount each tip
+    /// does at a point. With 1 everywhere it swells the surface. This one acts
+    /// mostly in its middle, and digs a narrow groove:
     ///
-    ///     let crease = PicoVDB.CustomBrush(amount: -0.2) { tip, point, normal in
+    ///     let groove = PicoVDB.CustomBrush(amount: -0.2) { tip, point, normal in
     ///         let rest = max(1 - simd_distance(point, tip.center) / tip.radius, 0)
-    ///         return tip.amount * rest * rest * rest
+    ///         return rest * rest
     ///     }
-    ///     try model.stroke(crease, dabs)
+    ///     try model.stroke(groove, dabs)
     public struct CustomBrush: Sendable {
         /// The brush at one place of its stroke. Lengths are in voxels.
         public struct Tip: Sendable {
             public let center: SIMD3<Float>
             public let radius: Float
-            /// How far this tip moves a level surface in its middle. It is only a
-            /// part of what the stroke does there. It has the sign of the
-            /// brush's amount.
+            /// How far this tip moves the surface in its middle where the
+            /// function gives 1. It is only a part of what the stroke does there.
+            /// It has the sign of the brush's amount.
             public let amount: Float
             /// The mean direction that the surface around the tip faces, with a
             /// length of 1.
@@ -285,23 +286,18 @@ extension PicoVDB {
             init(_ fill: @escaping @Sendable (Tip, Block, UnsafeMutablePointer<Float>) -> Void) { self.fill = fill }
         }
 
-        /// How far a stroke moves a level surface along its middle, in radii,
-        /// from -1 to 1. Clay of full strength has 0.3. This is right for a
-        /// function that gives the amount of the tip times `curve`. One that
-        /// falls faster than the curve moves the surface less.
+        /// How far a stroke moves the surface along its middle where the function
+        /// gives 1, in radii, from -1 to 1. Clay of full strength has 0.3.
         public var amount: Float
-        /// The most that the function gives, as a multiple of the amount of the
-        /// tip, from 1 to 8. The surface moves at most 1.4 voxels in one step.
-        /// With a larger factor there are more steps, and each does less. If the
-        /// function gives more than this says, some of it is cut off, and the
-        /// surface gets rough.
+        /// The most that the function gives, above or below zero, from 1 to 8.
+        /// More than that counts as this much. The surface moves at most a
+        /// voxel in one step, so with a larger factor there are more steps, and
+        /// each does less.
         public var largestFactor: Float
         /// Whether the dabs come in pairs, as in `Brush`.
         public var pairs: Bool
-        /// About how the function falls from the middle to the edge, as in
-        /// `Brush`. The amounts of the tips follow from it, and so does how much
-        /// the two sides of a pair count as one. The function has to apply it
-        /// itself. If it is nil, it is the default of `clay`.
+        /// How the brush falls from its middle to its edge, as in `Brush`. If it
+        /// is nil, it is the default of `clay`.
         public var curve: SIMD2<Float>?
         fileprivate let function: Function
 
@@ -313,16 +309,18 @@ extension PicoVDB {
             self.function = function
         }
 
-        /// `move` returns how far a tip moves the surface out, in voxels, or in
-        /// if it is below zero. It gets a point on the surface that is less than
-        /// a radius from the center of the tip, and which way the surface faces
-        /// there. Let it fall to 0 at the radius, or the brush leaves an edge.
-        /// Threads call it side by side. It must not use the model.
-        public init(amount: Float, largestFactor: Float = 1, pairs: Bool = false, curve: SIMD2<Float>? = nil, move: @escaping @Sendable (_ tip: Tip, _ point: SIMD3<Float>, _ normal: SIMD3<Float>) -> Float) {
+        /// `factor` returns how much of its amount a tip does at a point. With 1
+        /// the surface moves as a plain brush would move it: by the amount of the
+        /// tip, times the curve of the brush. The library multiplies by both.
+        /// With 0 it stays, and below zero it goes the other way. The function
+        /// gets a point on the surface that is less than a radius from the center
+        /// of the tip, and which way the surface faces there. Threads call it
+        /// side by side. It must not use the model.
+        public init(amount: Float, largestFactor: Float = 1, pairs: Bool = false, curve: SIMD2<Float>? = nil, factor: @escaping @Sendable (_ tip: Tip, _ point: SIMD3<Float>, _ normal: SIMD3<Float>) -> Float) {
             self = .blocks(amount: amount, largestFactor: largestFactor, pairs: pairs, curve: curve) { tip, block, out in
                 for n in 0 ..< 512 {
                     let point = block.point(n)
-                    out[n] = simd_distance_squared(point, tip.center) < tip.radius * tip.radius ? move(tip, point, block.normal(n)) : 0
+                    out[n] = simd_distance_squared(point, tip.center) < tip.radius * tip.radius ? factor(tip, point, block.normal(n)) : 0
                 }
             }
         }
@@ -334,7 +332,7 @@ extension PicoVDB {
             CustomBrush(amount: amount, largestFactor: largestFactor, pairs: pairs, curve: curve, function: Function(fill))
         }
 
-        fileprivate static let run: picovdb_moves = { context, tip, origin, values, normals, out in
+        fileprivate static let run: picovdb_factors = { context, tip, origin, values, normals, out in
             let function = Unmanaged<Function>.fromOpaque(context!).takeUnretainedValue()
             let normal = UnsafeRawPointer(normals!).assumingMemoryBound(to: Float.self)
             let block = Block(origin: SIMD3(origin![0], origin![1], origin![2]), values: values!, normalX: normal, normalY: normal + 512, normalZ: normal + 1024)
@@ -598,7 +596,7 @@ extension PicoVDB {
         public func stroke(_ brush: CustomBrush, _ dabs: [Dab]) throws {
             let curve = brush.curve ?? .zero
             let context = Unmanaged.passUnretained(brush.function).toOpaque()
-            var own = picovdb_custom_brush(moves: CustomBrush.run, context: context, amount: brush.amount, largest_factor: brush.largestFactor, pairs: brush.pairs ? 1 : 0, has_curve: brush.curve == nil ? 0 : 1, curve: (curve.x, curve.y))
+            var own = picovdb_custom_brush(factors: CustomBrush.run, context: context, amount: brush.amount, largest_factor: brush.largestFactor, pairs: brush.pairs ? 1 : 0, has_curve: brush.curve == nil ? 0 : 1, curve: (curve.x, curve.y))
             try withExtendedLifetime(brush.function) { _ = try check(picovdb_stroke_custom(model, &own, dabs.map(\.own), UInt32(dabs.count))) }
         }
 

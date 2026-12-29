@@ -307,8 +307,9 @@ void picovdb_stroke_end(picovdb_model *model);
 typedef struct {
     float center[3];
     float radius;
-    /* How far this tip moves a level surface in its middle. It is only a part
-     * of what the stroke does there. It has the sign of the brush's amount. */
+    /* How far this tip moves the surface in its middle where the function
+     * gives 1. It is only a part of what the stroke does there. It has the sign
+     * of the brush's amount. */
     float amount;
     /* The mean direction that the surface around the tip faces, with a length
      * of 1, and its mean height along that direction, from the center. */
@@ -323,9 +324,11 @@ typedef struct {
     uint32_t side; /* 0, or 1 for the second dab of each pair */
 } picovdb_tip;
 
-/* Fills `out` with how far a tip moves the surface out, in voxels, for 512
- * voxels: those at origin + (x, y, z) for x, y and z from 0 to 7. z counts
- * fastest. Below zero the surface goes in.
+/* Fills `out` with how much of its amount a tip does, for 512 voxels: those at
+ * origin + (x, y, z) for x, y and z from 0 to 7. z counts fastest. With 1 the
+ * surface moves as a plain brush would move it: by the amount of the tip, times
+ * the curve of the brush. The library multiplies by both. With 0 it stays, and
+ * below zero it goes the other way.
  *
  * `values` has the distances from the surface, negative inside. `normals` has
  * x, y and z of the direction away from it, with a length of 1, or less where
@@ -334,8 +337,7 @@ typedef struct {
  * Work out from there how far the brush is away.
  *
  * What you give counts only where that place is less than a radius from the
- * center, and only next to the surface. It has to be a number there. Let it
- * fall to 0 at the radius, or the brush leaves an edge.
+ * center, and only next to the surface. It has to be a number there.
  *
  * Tips act in small steps, and each voxel can be asked for many times. The
  * function gets one tip at a time. The library adds them up, and weighs the two
@@ -344,29 +346,24 @@ typedef struct {
  * The jobs of picovdb_set_jobs call this side by side. It must not use the
  * model. Return 0, or something else to stop: picovdb_stroke_custom then returns
  * PICOVDB_ERROR_STOPPED. */
-typedef int32_t (*picovdb_moves)(void *context, const picovdb_tip *tip, const float origin[3],
-                                 const float values[512], const float normals[3][512],
-                                 float out[512]);
+typedef int32_t (*picovdb_factors)(void *context, const picovdb_tip *tip, const float origin[3],
+                                   const float values[512], const float normals[3][512],
+                                   float out[512]);
 
 /* A brush whose effect comes from a function. */
 typedef struct {
-    picovdb_moves moves;
+    picovdb_factors factors;
     void *context; /* for your function */
-    /* How far a stroke moves a level surface along its middle, in radii, from
-     * -1 to 1. Clay of full strength has 0.3. This is right for a function that
-     * gives the amount of the tip times the curve below. One that falls faster
-     * than the curve moves the surface less. */
+    /* How far a stroke moves the surface along its middle where the function
+     * gives 1, in radii, from -1 to 1. Clay of full strength has 0.3. */
     float amount;
-    /* The most that the function gives, as a multiple of the amount of the tip,
-     * from 1 to 8. The surface moves at most 1.4 voxels in one step. With a larger
-     * factor there are more steps, and each does less. If the function gives more
-     * than this says, some of it is cut off, and the surface gets rough. */
+    /* The most that the function gives, above or below zero, from 1 to 8. More
+     * than that counts as this much. The surface moves at most a voxel in one step,
+     * so with a larger factor there are more steps, and each does less. */
     float largest_factor;
     uint32_t pairs; /* as in picovdb_brush */
-    /* About how the function falls from the middle to the edge, as in
-     * picovdb_brush. The amounts of the tips follow from it, and so does how much
-     * the two sides of a pair count as one. The function has to apply it itself.
-     * Set has_curve to 0 for the default of clay. */
+    /* How the brush falls from its middle to its edge, as in picovdb_brush. Set
+     * has_curve to 0 for the default of clay. */
     uint32_t has_curve;
     float curve[2];
 } picovdb_custom_brush;
