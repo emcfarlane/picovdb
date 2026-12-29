@@ -391,7 +391,7 @@ fn picovdbLinearFromSrgb(c: vec3f) -> vec3f {
 // linear color, and in alpha how much of the voxel it covers. All zeros in a
 // grid without paint.
 fn picovdbGetColor(gridIndex: u32, surfaceIndex: u32) -> vec4f {
-    let first = picovdb_grids[gridIndex].colors;
+    let first = picovdb_grids[gridIndex].words;
     if (first == PICOVDB_INVALID_INDEX) { return vec4f(0.0); }
     let color = unpack4x8unorm(picovdb_buffer[first + surfaceIndex]);
     return vec4f(picovdbLinearFromSrgb(color.rgb), color.a);
@@ -416,7 +416,7 @@ fn picovdbGetPointsEnd(index: u32) -> u32 {
 // Where a point is in its voxel, from -0.5 to 0.5. The voxel is around its sample, so the point is
 // at ijk + offset.
 fn picovdbGetPointOffset(grid: u32, point: u32) -> vec3f {
-    return unpack4x8unorm(picovdb_buffer[picovdb_grids[grid].colors + point]).xyz - 0.5;
+    return unpack4x8unorm(picovdb_buffer[picovdb_grids[grid].words + point]).xyz - 0.5;
 }
 
 // Where a point is in the grid, by its number alone. pointsOf in ts/picovdb.ts gives the first leaf of the
@@ -460,7 +460,7 @@ fn picovdbGetPointPosition(grid: u32, first_leaf: u32, leaf_count: u32, point: u
 // The paint at a point on the surface, such as a ray's hit: a blend of the
 // surface voxels around it, by how near their centers are.
 fn picovdbSampleColor(acc: ptr<function, PicoVDBReadAccessor>, pos: vec3f) -> vec4f {
-    if (picovdb_grids[(*acc).grid].colors == PICOVDB_INVALID_INDEX) { return vec4f(0.0); }
+    if (picovdb_grids[(*acc).grid].words == PICOVDB_INVALID_INDEX) { return vec4f(0.0); }
     let corner = floor(pos - 0.5);
     let f = pos - 0.5 - corner;
     var light = vec3f(0.0);

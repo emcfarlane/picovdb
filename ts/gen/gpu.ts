@@ -28,8 +28,8 @@ export interface Grid {
   inside: number;
   /** What its values mean. */
   kind: number;
-  /** The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each. In a grid of points, the first position instead: x, y and z in the voxel, 8 bits each. */
-  colors: number;
+  /** The word of the values where its colors or positions start, or 0xffffffff when it has neither. A painted grid has a color for each surface voxel: red, green, blue and alpha, 8 bits each. A grid of points has a position for each point, a word each: x, y and z in the voxel, 8 bits each, then 0. */
+  words: number;
 }
 export const Grid: $.Type<Grid> = $.record(64, 4, () => ({
   upperStart: [0, $.u32],
@@ -43,7 +43,7 @@ export const Grid: $.Type<Grid> = $.record(64, 4, () => ({
   outside: [48, $.f32],
   inside: [52, $.f32],
   kind: [56, $.u32],
-  colors: [60, $.u32],
+  words: [60, $.u32],
 }));
 
 /** What a grid's values mean. Distances are in voxels, negative inside. In a grid of points, a value is a u16: how many points its leaf has up to the end of the voxel, so the values of a leaf never go down. */

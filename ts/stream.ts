@@ -105,8 +105,9 @@ export class Pool {
 }
 
 /**
- * What a region needs room for, and the bytes of each. A leaf includes its brick, words hold values
- * and colors, and a page holds the leaps of a region. See gpu/textures.ts for leaps and bricks.
+ * What a region needs room for, and the bytes of each. A leaf includes its brick, words are u32s of the
+ * values buffer for a region's values and then its colors or positions, and a page holds the leaps of a
+ * region. See gpu/textures.ts for leaps and bricks.
  */
 const ITEM_BYTES = { leaves: LEAF_U32 * 4 + BRICK_BYTES, words: 4, pages: PAGE_BYTES };
 type PoolName = keyof typeof ITEM_BYTES;
@@ -195,7 +196,7 @@ export class PicoVDBStream {
     this.options = options;
     this.names = reader.names;
     // The surface index of a region counts from the start of the values, so colors start there too. So do positions.
-    this.grids = reader.grids.map((grid, g) => ({ ...grid, colors: reader.hasWords(g) ? 0 : NONE }));
+    this.grids = reader.grids.map((grid, g) => ({ ...grid, words: reader.hasWords(g) ? 0 : NONE }));
 
     const place = this.grids.map(() => ({ grid: 0, scale: 1 }));
     this.names.forEach((_, grid) => {

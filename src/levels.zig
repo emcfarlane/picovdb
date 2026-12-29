@@ -107,7 +107,7 @@ fn coarsen(gpa: Allocator, jobs: Jobs, file: *picovdb.File, fine: *const picovdb
     builder.grid.value_scale = fine.value_scale; // not rounded again
     const first_value = try builder.nextValue();
     try regions.join(&builder, parts, Sides{ .fine = &lanes[0].fine });
-    if (fine.colors != picovdb.NONE) {
+    if (fine.words != picovdb.NONE) {
         var colors = try builder.paint();
         for (carried) |*own| {
             @memcpy(colors[0..own.colors.items.len], own.colors.items);
@@ -319,7 +319,7 @@ const Maker = struct {
 
     /// Gives the voxels of the region what the finer grid has for them.
     fn carry(self: *const Maker, lane: *Lane, part: *const Part, carried: *Carried) Allocator.Error!void {
-        const is_painted = self.fine.colors != picovdb.NONE;
+        const is_painted = self.fine.words != picovdb.NONE;
         if (part.isEmpty() or !is_painted and self.channels.len == 0) return;
         const value_size = picovdb.formatSize(@fromBackingInt(@intCast(self.fine.format)));
         if (is_painted) try carried.colors.ensureTotalCapacityPrecise(self.gpa, part.surface);
@@ -360,7 +360,7 @@ const Maker = struct {
                 indices[count] = lane.fine.surfaceIndex() orelse continue;
                 count += 1;
             }
-            if (self.fine.colors != picovdb.NONE) carried.colors.appendAssumeCapacity(self.meanColor(indices[0..count]));
+            if (self.fine.words != picovdb.NONE) carried.colors.appendAssumeCapacity(self.meanColor(indices[0..count]));
         } else {
             indices[0] = lane.fine.get(twice(ijk));
             count = @intFromBool(indices[0] >= 2);
@@ -821,7 +821,7 @@ test "a level has the mean paint of the voxels it covers" {
     const last = file.leaves.lastPtr().?;
     builder.surface = last.surface_base + picovdb.countWords(&last.words).children;
     const colors = try builder.paint();
-    file.grids.items[0].colors = builder.grid.colors;
+    file.grids.items[0].words = builder.grid.words;
     var painted: usize = 0;
     var x = fine.grid.bounds_min[0];
     while (x <= fine.grid.bounds_max[0]) : (x += 1) {

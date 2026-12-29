@@ -20,7 +20,7 @@ pub const MaskWord = gpu.MaskWord;
 /// What a channel has values for: the active voxels, the surface voxels, or the points.
 pub const Voxels = pvdb.Voxels;
 
-/// No node, no coarser grid, or no colors.
+/// No node, no coarser grid, or no colors and no positions.
 pub const NONE = std.math.maxInt(u32);
 
 /// The lesser of each two. @min also looks for floats that aren't numbers, and
@@ -187,8 +187,8 @@ pub const File = struct {
     /// The colors of a run of surface voxels of a painted grid, by index of
     /// Accessor.surfaceIndex.
     pub fn colorsOf(self: *const File, grid: *const Grid, start: u32, count: u32) []Color {
-        std.debug.assert(grid.colors != NONE);
-        return std.mem.bytesAsSlice(Color, self.values.items[(@as(usize, grid.colors) + start) * 4 ..][0 .. @as(usize, count) * 4]);
+        std.debug.assert(grid.words != NONE);
+        return std.mem.bytesAsSlice(Color, self.values.items[(@as(usize, grid.words) + start) * 4 ..][0 .. @as(usize, count) * 4]);
     }
 
     /// The values of a leaf, and its surface voxels. In a grid of points, its
@@ -282,7 +282,7 @@ pub const Builder = struct {
                 .outside = values.outside,
                 .inside = values.inside,
                 .kind = @backingInt(values.kind),
-                .colors = NONE,
+                .words = NONE,
             },
         };
     }
@@ -343,7 +343,7 @@ pub const Builder = struct {
     pub fn paint(self: *Builder) Error![]Color {
         const values = &self.file.values;
         try values.appendNTimes(self.gpa, 0, std.mem.alignForward(usize, values.items.len, 4) - values.items.len);
-        self.grid.colors = try index(values.items.len / 4);
+        self.grid.words = try index(values.items.len / 4);
         return std.mem.bytesAsSlice(Color, try values.addManyAsSlice(self.gpa, @as(usize, self.surface) * 4));
     }
 
@@ -400,7 +400,7 @@ pub fn copyGrid(gpa: std.mem.Allocator, to: *File, from: *const File, index: usi
     for (order) |upper| try copy.addUpper(upper);
     copy.builder.grid.bounds_min, copy.builder.grid.bounds_max = if (copy.box.min[0] <= copy.box.max[0]) .{ copy.box.min, copy.box.max } else .{ @splat(0), @splat(-1) };
 
-    if (grid.colors != NONE) {
+    if (grid.words != NONE) {
         var colors = try copy.builder.paint();
         for (copy.surface.items) |run| {
             @memcpy(colors[0..run.count], from.colorsOf(grid, run.start, run.count));
@@ -464,7 +464,7 @@ const Copy = struct {
                 }
             }
         }
-        const colors = if (self.grid.colors == NONE) 0 else 3 + surface * @sizeOf(Color); // on a whole word
+        const colors = if (self.grid.words == NONE) 0 else 3 + surface * @sizeOf(Color); // on a whole word
         try to.roots.ensureUnusedCapacity(gpa, uppers.len);
         try to.uppers.ensureUnusedCapacity(gpa, uppers.len);
         try to.lowers.ensureUnusedCapacity(gpa, lowers);

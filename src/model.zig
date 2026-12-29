@@ -941,8 +941,8 @@ pub const Model = struct {
         const gpa = self.gpa;
         const file = &self.file;
         const size = picovdb.formatSize(self.format());
-        const painted = self.grid().colors != NONE;
-        const values_end = if (painted) self.grid().colors * 4 / size else file.values.items.len / size;
+        const painted = self.grid().words != NONE;
+        const values_end = if (painted) self.grid().words * 4 / size else file.values.items.len / size;
         const surface_end = if (file.leaves.getLastOrNull()) |last| last.surface_base + picovdb.countWords(&last.words).children else 0;
         for (file.channels.items) |*own| {
             // An index is that of the value, as the grid has nothing before it.
@@ -999,7 +999,7 @@ pub const Model = struct {
             value -= std.mem.alignForward(u32, counts.values, self.values.step);
             surface -= std.mem.alignForward(u32, counts.children, self.surface.step);
             moveRun(file.values.items, size, leaf.value_base, value, counts.values);
-            if (self.grid().colors != NONE) moveRun(file.values.items[@as(usize, self.grid().colors) * 4 ..], 4, leaf.surface_base, surface, counts.children);
+            if (self.grid().words != NONE) moveRun(file.values.items[@as(usize, self.grid().words) * 4 ..], 4, leaf.surface_base, surface, counts.children);
             for (file.channels.items) |*own| {
                 if (own.on == .active) moveRun(own.data.items, own.size(), leaf.value_base, value, counts.values) else moveRun(own.data.items, own.size(), leaf.surface_base, surface, counts.children);
             }
@@ -1031,7 +1031,7 @@ pub const Model = struct {
         const leaves_len = try self.leaves.roomier();
         const lowers = &self.file.lowers;
         const has_lowers = lowers.items.len - self.lower_count >= self.lower_count / 4;
-        if (values_len != null or surface_len != null) try self.layOut(values_len orelse self.values.len, surface_len orelse self.surface.len, self.grid().colors != NONE);
+        if (values_len != null or surface_len != null) try self.layOut(values_len orelse self.values.len, surface_len orelse self.surface.len, self.grid().words != NONE);
         if (leaves_len) |len| try self.growLeaves(len);
         if (!has_lowers) try self.growItems(Lower, .lowers, lowers, 2 * self.lower_count);
         return values_len != null or surface_len != null or leaves_len != null or !has_lowers;
@@ -1062,14 +1062,14 @@ pub const Model = struct {
         const kept = @min(self.values.end * @as(usize, size), old.items.len);
         @memcpy(values.items[0..kept], old.items[0..kept]);
         @memset(values.items[kept..], 0);
-        if (self.grid().colors != NONE) {
-            const old_colors = old.items[@as(usize, self.grid().colors) * 4 ..];
+        if (self.grid().words != NONE) {
+            const old_colors = old.items[@as(usize, self.grid().words) * 4 ..];
             const kept_colors = @min(@as(usize, self.surface.end) * 4, old_colors.len);
             @memcpy(values.items[colors..][0..kept_colors], old_colors[0..kept_colors]);
         }
         old.deinit(gpa);
         old.* = values;
-        if (painted) self.grid().colors = @intCast(colors / 4);
+        if (painted) self.grid().words = @intCast(colors / 4);
         self.mark(.grids, 0, 1, @sizeOf(picovdb.Grid));
         changes[@backingInt(Array.values)].all(len);
         for (self.file.channels.items, changes[CHANNELS..]) |*own, *own_changes| {
@@ -1101,14 +1101,14 @@ pub const Model = struct {
 
     fn takeValues(self: *Model, count: u32) Error!u32 {
         return self.values.take(count) orelse {
-            try self.layOut(try self.values.grown(count), self.surface.len, self.grid().colors != NONE);
+            try self.layOut(try self.values.grown(count), self.surface.len, self.grid().words != NONE);
             return self.values.take(count).?;
         };
     }
 
     fn takeSurface(self: *Model, count: u32) Error!u32 {
         return self.surface.take(count) orelse {
-            try self.layOut(self.values.len, try self.surface.grown(count), self.grid().colors != NONE);
+            try self.layOut(self.values.len, try self.surface.grown(count), self.grid().words != NONE);
             return self.surface.take(count).?;
         };
     }
@@ -1986,8 +1986,8 @@ pub const Model = struct {
             }
         }
         if (edit.looks.items.len == 0) return;
-        const has_color = brush.color[3] > 0 or if (join) |own| if (own.solid.what.source()) |from| from.grid().colors != NONE else false else false;
-        if (has_color and self.grid().colors == NONE) try self.layOut(self.values.len, self.surface.len, true);
+        const has_color = brush.color[3] > 0 or if (join) |own| if (own.solid.what.source()) |from| from.grid().words != NONE else false else false;
+        if (has_color and self.grid().words == NONE) try self.layOut(self.values.len, self.surface.len, true);
 
         const has_paint = self.hasPaint();
         const has_active = self.hasChannel(.active);
@@ -2233,7 +2233,7 @@ pub const Model = struct {
 
     /// If surface voxels have anything besides the shape.
     fn hasPaint(self: *const Model) bool {
-        return self.grid().colors != NONE or self.hasChannel(.surface);
+        return self.grid().words != NONE or self.hasChannel(.surface);
     }
 
     fn hasChannel(self: *const Model, on: picovdb.Voxels) bool {
@@ -2243,7 +2243,7 @@ pub const Model = struct {
 
     /// Copies the data of voxels to a run. NONE stands for a new one.
     fn copyData(self: *Model, on: picovdb.Voxels, from: []const u32, to: u32, new: picovdb.Color) void {
-        if (on == .surface and self.grid().colors != NONE) {
+        if (on == .surface and self.grid().words != NONE) {
             const all = self.file.colorsOf(self.grid(), 0, self.surface.len);
             for (all[to..][0..from.len], from) |*own, source| own.* = if (source == NONE) new else all[source];
         }
@@ -2284,7 +2284,7 @@ pub const Model = struct {
                     .grown => |grown| grown.sourceOf(&accessor, ijk, paints.surfaceAt(&window, ijk), on),
                 } orelse continue;
                 const index: u32 = to + @as(u32, @intCast(i));
-                if (on == .surface and source.grid().colors != NONE) self.file.colorsOf(self.grid(), index, 1)[0] = source.file.colorsOf(source.grid(), found, 1)[0];
+                if (on == .surface and source.grid().words != NONE) self.file.colorsOf(self.grid(), index, 1)[0] = source.file.colorsOf(source.grid(), found, 1)[0];
                 for (self.file.channels.items) |*own| {
                     if (own.on != on) continue;
                     if (source.channelLike(own)) |theirs| @memcpy(own.run(index, 1), theirs.run(found, 1));
@@ -2318,7 +2318,7 @@ pub const Model = struct {
     };
 
     fn markData(self: *Model, on: picovdb.Voxels, first: u32, count: u32) void {
-        if (on == .surface and self.grid().colors != NONE) self.mark(.values, @as(usize, self.grid().colors) + first, count, 4);
+        if (on == .surface and self.grid().words != NONE) self.mark(.values, @as(usize, self.grid().words) + first, count, 4);
         for (self.file.channels.items, CHANNELS..) |*own, array| {
             if (own.on == on) self.mark(@fromBackingInt(@intCast(array)), first, count, own.size());
         }
@@ -2343,7 +2343,7 @@ pub const Model = struct {
                 var bits = plane;
                 while (bits != 0) : (bits &= bits - 1) {
                     const ijk = picovdb.slotOrigin(at.origin, @intCast(x * 64 + @ctz(bits)), 0, 3);
-                    const below = if (model.grid().colors == NONE) @as(picovdb.Color, @splat(0)) else model.file.colorsOf(model.grid(), old.surface_base + i, 1)[0];
+                    const below = if (model.grid().words == NONE) @as(picovdb.Color, @splat(0)) else model.file.colorsOf(model.grid(), old.surface_base + i, 1)[0];
                     // The edge of a dab fades over one voxel.
                     const cover = std.math.clamp(0.5 - nearest(1, at.near, pointOf(ijk))[0], 0, 1);
                     colors[i] = if (cover > 0) color.over(below, self.color, cover) else below;
@@ -2358,7 +2358,7 @@ pub const Model = struct {
     /// Puts new colors of the surface voxels of a leaf in the edit.
     fn setColors(self: *Model, region_origin: [3]i32, leaf: u32, colors: *const [512]picovdb.Color) Error!void {
         const old = self.file.leaves.items[leaf];
-        if (self.grid().colors == NONE) try self.layOut(self.values.len, self.surface.len, true);
+        if (self.grid().words == NONE) try self.layOut(self.values.len, self.surface.len, true);
         const region = try self.editRegion(region_origin);
         try self.edit.leaves.ensureUnusedCapacity(self.gpa, 1);
         var new: NewLeaf = .{ .planes = undefined, .old = leaf, .has_surface = true, .record = old };
@@ -2441,7 +2441,7 @@ pub const Model = struct {
         pub fn init(self: *Join, model: *Model, what: Solid.What, new_color: picovdb.Color, op: ?Op) solids.Error!void {
             const gpa = model.gpa;
             const source = what.source();
-            const has_paint = model.hasPaint() or new_color[3] > 0 or if (source) |from| from.grid().colors != NONE else false;
+            const has_paint = model.hasPaint() or new_color[3] > 0 or if (source) |from| from.grid().words != NONE else false;
             self.* = .{ .model = model, .jobs = model.jobs, .solid = try .init(what, model.band(), has_paint), .new_color = new_color, .op = op, .regions = .empty, .lanes = &.{} };
             errdefer self.regions.deinit(gpa);
             try model.findRegions(&self.solid, op, &self.regions);
@@ -2926,7 +2926,7 @@ pub const Model = struct {
             }
             at.is = .same;
             for (colors[0..count], leaf.surface_base..) |*own, i| {
-                const below: picovdb.Color = if (model.grid().colors == NONE) @splat(0) else model.file.colorsOf(model.grid(), @intCast(i), 1)[0];
+                const below: picovdb.Color = if (model.grid().words == NONE) @splat(0) else model.file.colorsOf(model.grid(), @intCast(i), 1)[0];
                 own.* = color.over(below, own.*, 1);
                 if (!std.mem.eql(u8, own, &below)) at.is = .new;
             }
@@ -3266,7 +3266,7 @@ pub const Model = struct {
     /// Finds what a step needs for itself. It must be next to the current state.
     fn measure(self: *Model, step: *Step) void {
         var per_value: usize = picovdb.formatSize(self.format());
-        var per_surface: usize = if (self.grid().colors == NONE) 0 else @sizeOf(picovdb.Color);
+        var per_surface: usize = if (self.grid().words == NONE) 0 else @sizeOf(picovdb.Color);
         for (self.file.channels.items) |*own| {
             const to = if (own.on == .active) &per_value else &per_surface;
             to.* += own.size();
@@ -3653,7 +3653,7 @@ const Slow = struct {
             voxel.* = .{ .value = model.file.getValue(grid, at), .stored = at > 1 };
             const surface = accessor.surfaceIndex();
             voxel.surface = surface != null;
-            if (surface) |i| if (grid.colors != NONE) {
+            if (surface) |i| if (grid.words != NONE) {
                 voxel.color = model.file.colorsOf(grid, i, 1)[0];
             };
             for (model.file.channels.items) |*own| switch (own.on) {
@@ -3724,7 +3724,7 @@ const Slow = struct {
             for (hit.voxel, self.middle) |v, m| n = n * SIDE + @as(usize, @intCast(v - m + SIDE / 2));
             const voxel = self.voxels[n];
             try testing.expect(voxel.surface);
-            if (model.grid().colors != NONE) try testing.expectEqual(voxel.color, model.file.colorsOf(model.grid(), hit.surface, 1)[0]);
+            if (model.grid().words != NONE) try testing.expectEqual(voxel.color, model.file.colorsOf(model.grid(), hit.surface, 1)[0]);
             const value = self.distanceAt(n, origin, unit, hit.distance);
             // Behind the surface it is where the ray comes into the cell.
             if (value < -1e-3) {
@@ -3947,7 +3947,7 @@ const Slow = struct {
                     if (if (on == .surface) surface == null else index < 2) continue;
                     least = away;
                     if (surface) |i| {
-                        if (grid.colors != NONE) found.color = file.colorsOf(grid, i, 1)[0];
+                        if (grid.words != NONE) found.color = file.colorsOf(grid, i, 1)[0];
                     }
                     for (file.channels.items) |*own| {
                         if (own.on != on) continue;
@@ -5744,7 +5744,7 @@ test "paint changes no shape, and a wide brush stays with the model" {
         try testing.expectEqual(0, model.steps.items.len);
     }
     try model.stroke(.{ .kind = .add, .color = .{ 9, 9, 9, 0 } }, &.{ball(0, 9)});
-    try testing.expectEqual(NONE, model.grid().colors); // no paint
+    try testing.expectEqual(NONE, model.grid().words); // no paint
     model.endStroke();
     try testing.expectEqual(8, model.takeChangedRegions(&regions));
     try model.stroke(.{ .kind = .paint, .color = .{ 1, 2, 3, 255 } }, &.{wide});
@@ -6638,7 +6638,7 @@ fn expectSameValues(a: *const Model, b: *const Model) !void {
         const first = one.surfaceIndex();
         const second = two.surfaceIndex();
         try testing.expectEqual(first == null, second == null);
-        if (first) |index| if (a.grid().colors != NONE) try testing.expectEqual(a.file.colorsOf(a.grid(), index, 1)[0], b.file.colorsOf(b.grid(), second.?, 1)[0]);
+        if (first) |index| if (a.grid().words != NONE) try testing.expectEqual(a.file.colorsOf(a.grid(), index, 1)[0], b.file.colorsOf(b.grid(), second.?, 1)[0]);
     }
 }
 

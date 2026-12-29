@@ -68,14 +68,14 @@ function makePoints(points: Vec3[], empty: Vec3[] = []): { file: PicoVDBFile; so
       }
     }
   }
-  const colors = Math.ceil((VALUES_START + ends.length * 2) / 4);
-  const values = new Uint8Array(Math.ceil((colors + sorted.length) / 4) * 16);
+  const words = Math.ceil((VALUES_START + ends.length * 2) / 4);
+  const values = new Uint8Array(Math.ceil((words + sorted.length) / 4) * 16);
   new Uint16Array(values.buffer).set(ends, VALUES_START / 2);
   sorted.forEach((point, i) => {
     const voxel = voxelOf(point);
-    values.set(point.map((v, a) => Math.round((v - voxel[a] + 0.5) * 255)), (colors + i) * 4);
+    values.set(point.map((v, a) => Math.round((v - voxel[a] + 0.5) * 255)), (words + i) * 4);
   });
-  const grid = { upperStart: 0, upperCount: roots.size, coarser: NONE, format: gpu.Format.cases.indexOf('u16'), boundsMin: [0, 0, 0], valueMin: 0, boundsMax: [1, 1, 1], valueScale: 1, outside: 0, inside: 0, kind: gpu.Kind.cases.indexOf('points'), colors };
+  const grid = { upperStart: 0, upperCount: roots.size, coarser: NONE, format: gpu.Format.cases.indexOf('u16'), boundsMin: [0, 0, 0], valueMin: 0, boundsMax: [1, 1, 1], valueScale: 1, outside: 0, inside: 0, kind: gpu.Kind.cases.indexOf('points'), words };
   const keys = [...roots.keys()].flatMap((key) => rootKey(key.split(',').map(Number)));
   return { file: { names: ['dust'], grids: [grid], roots: new Uint32Array(keys), uppers: new Uint32Array(uppers), lowers: new Uint32Array(lowers), leaves: new Uint32Array(leaves), values }, sorted };
 }
@@ -104,7 +104,7 @@ test('points that end before they start are rejected, and points without positio
   const broken = { ...file, values: file.values.slice() };
   new Uint16Array(broken.values.buffer)[4] = ends[5] + 1;
   await expect(decodePicoVDB(await encodePicoVDB(broken))).rejects.toThrow('end before they start');
-  await expect(encodePicoVDB({ ...file, grids: [{ ...file.grids[0], colors: NONE }] })).rejects.toThrow('without positions');
+  await expect(encodePicoVDB({ ...file, grids: [{ ...file.grids[0], words: NONE }] })).rejects.toThrow('without positions');
 });
 
 test.skipIf(!wasm)('a grid of points is not a solid', async () => {

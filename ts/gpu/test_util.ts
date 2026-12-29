@@ -151,7 +151,7 @@ export function voxelsOf(file: PicoVDBFile): Map<string, Voxel> {
       voxels.set([x + (n >> 6), y + ((n >> 3) & 7), z + (n & 7)].join(), {
         value: grid.valueMin + grid.valueScale * values[valueIndex++],
         surface,
-        color: surface && grid.colors !== NONE ? colors[grid.colors + surfaceIndex] : 0,
+        color: surface && grid.words !== NONE ? colors[grid.words + surfaceIndex] : 0,
       });
       if (surface) surfaceIndex++;
     }
@@ -180,13 +180,13 @@ export function joinFiles(a: PicoVDBFile, b: PicoVDBFile): PicoVDBFile {
   // The second file's values follow the first's, without the bytes that no value uses.
   const bytes = a.values.length - VALUES_START;
   const values = bytes / FORMAT_SIZE[FORMATS[b.grids[0].format]];
-  const { colors } = b.grids[0];
+  const { words } = b.grids[0];
   const upper = a.uppers.length / UPPER_U32;
   const lower = a.lowers.length / LOWER_U32;
   const leaf = a.leaves.length / LEAF_U32;
   return {
     names: [...a.names, ...b.names],
-    grids: [...a.grids, { ...b.grids[0], upperStart: upper, colors: colors === NONE ? NONE : colors + bytes / 4 }],
+    grids: [...a.grids, { ...b.grids[0], upperStart: upper, words: words === NONE ? NONE : words + bytes / 4 }],
     roots: joinU32(a.roots, b.roots),
     uppers: joinU32(a.uppers, shiftNodes(b.uppers, UPPER_U32, [lower, 0, values])),
     lowers: joinU32(a.lowers, shiftNodes(b.lowers, LOWER_U32, [leaf, upper, values])),

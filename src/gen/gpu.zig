@@ -34,8 +34,8 @@ pub const Grid = extern struct {
     inside: f32,
     /// What its values mean.
     kind: u32,
-    /// The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each. In a grid of points, the first position instead: x, y and z in the voxel, 8 bits each.
-    colors: u32,
+    /// The word of the values where its colors or positions start, or 0xffffffff when it has neither. A painted grid has a color for each surface voxel: red, green, blue and alpha, 8 bits each. A grid of points has a position for each point, a word each: x, y and z in the voxel, 8 bits each, then 0.
+    words: u32,
 
     comptime {
         std.debug.assert(@sizeOf(@This()) == 64);
@@ -50,7 +50,7 @@ pub const Grid = extern struct {
         std.debug.assert(@offsetOf(@This(), "outside") == 48);
         std.debug.assert(@offsetOf(@This(), "inside") == 52);
         std.debug.assert(@offsetOf(@This(), "kind") == 56);
-        std.debug.assert(@offsetOf(@This(), "colors") == 60);
+        std.debug.assert(@offsetOf(@This(), "words") == 60);
     }
 };
 

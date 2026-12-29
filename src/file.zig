@@ -431,11 +431,11 @@ pub fn encodeAfter(gpa: Allocator, jobs: Jobs, file: *const picovdb.File, compre
             std.debug.assert(grid.format == first.format and grid.kind == first.kind and
                 grid.value_min == first.value_min and grid.value_scale == first.value_scale and
                 grid.outside == first.outside and grid.inside == first.inside and
-                (grid.colors == picovdb.NONE) == (first.colors == picovdb.NONE));
+                (grid.words == picovdb.NONE) == (first.words == picovdb.NONE));
             const values: picovdb.Values = .of(grid);
             var channels: std.ArrayList(picovdb.Channel) = .empty;
             try channels.append(arena, .{ .grid = 0, .name = @tagName(values.kind), .on = .active, .format = values.format, .components = 1, .min = values.min, .max = values.max, .outside = values.outside, .inside = values.inside, .data = file.values });
-            if (grid.colors != picovdb.NONE) try channels.append(arena, .{ .grid = 0, .name = if (values.kind == .points) POSITION else COLOR, .on = if (values.kind == .points) .points else .surface, .format = .u8, .components = if (values.kind == .points) 3 else @sizeOf(picovdb.Color), .data = .fromOwnedSlice(@alignCast(file.values.items[@as(usize, grid.colors) * 4 ..])) });
+            if (grid.words != picovdb.NONE) try channels.append(arena, .{ .grid = 0, .name = if (values.kind == .points) POSITION else COLOR, .on = if (values.kind == .points) .points else .surface, .format = .u8, .components = if (values.kind == .points) 3 else @sizeOf(picovdb.Color), .data = .fromOwnedSlice(@alignCast(file.values.items[@as(usize, grid.words) * 4 ..])) });
             for (file.channels.items) |channel| {
                 if (channel.grid == index) try channels.append(arena, channel);
             }
@@ -976,12 +976,12 @@ test "copies of grids are the same as the source" {
         var expected = from.*;
         expected.upper_start = to.upper_start;
         expected.coarser = picovdb.NONE;
-        expected.colors = to.colors;
+        expected.words = to.words;
         expected.bounds_min = to.bounds_min;
         expected.bounds_max = to.bounds_max;
         try testing.expectEqual(expected, to.*);
         for (to.bounds_min, to.bounds_max, box.min, box.max) |low, high, min, max| try testing.expect(low <= min and high >= max);
-        if (from.colors != picovdb.NONE) {
+        if (from.words != picovdb.NONE) {
             const surface = file.leaves.items[file.lowers.items[file.uppers.items[from.upper_start + from.upper_count - 1].lower_base].leaf_base].surface_base;
             try testing.expectEqualSlices(picovdb.Color, file.colorsOf(from, 0, surface), copy.colorsOf(to, 0, surface));
         }

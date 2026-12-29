@@ -21,7 +21,7 @@ const UPPER_WORDS = 1024;
 const LOWER_WORDS = 128;
 const LEAF_WORDS = 16;
 
-/** No coarser grid, or no colors. */
+/** No coarser grid, or no colors and no positions. */
 export const NONE = 0xffffffff;
 
 /** Where the values of the first grid start, in bytes. Value indices 0 and 1 stand for outside and inside, so no value has them. */
@@ -50,7 +50,7 @@ export interface PicoVDBFile {
 }
 
 /** The fields of a grid without voxels. Its box is inside out. */
-const EMPTY = { upperStart: 0, upperCount: 0, coarser: NONE, colors: NONE, boundsMin: [0, 0, 0], boundsMax: [-1, -1, -1] } satisfies Partial<PicoVDBGrid>;
+const EMPTY = { upperStart: 0, upperCount: 0, coarser: NONE, words: NONE, boundsMin: [0, 0, 0], boundsMax: [-1, -1, -1] } satisfies Partial<PicoVDBGrid>;
 
 /** The format and kind of a grid's values, by name. */
 export function gridType(grid: PicoVDBGrid): { format: gpu.Format; kind: gpu.Kind } {
@@ -222,7 +222,7 @@ export interface Region {
 /**
  * Where a region is in the arrays: the indices of its upper and lower node, and of its first leaf,
  * value, and surface voxel or point. `value` counts values of the grid's format from the start of `values`.
- * `surface` counts from the `colors` of the grid.
+ * `surface` counts from the `words` of the grid.
  */
 export interface Place {
   upper: number;
@@ -259,7 +259,7 @@ interface Upper {
 export class PicoVDBReader {
   /** The name of each grid of the file. `names[i]` is the name of `grids[i]`. */
   readonly names: string[];
-  /** The grids, as PicoVDBFile has them, but for where the colors are. */
+  /** The grids, as PicoVDBFile has them, but for `words`. */
   readonly grids: PicoVDBGrid[] = [];
   readonly uppers: Upper[] = [];
   readonly regions: Region[] = [];
@@ -435,8 +435,8 @@ export class PicoVDBReader {
       }
       end = value * size;
       if (this.hasWords(indices[g])) {
-        grid.colors = alignTo(end, 4) / 4;
-        end = (grid.colors + surface) * 4;
+        grid.words = alignTo(end, 4) / 4;
+        end = (grid.words + surface) * 4;
       }
     });
     return { grids, uppers, lowers, leaves: leaf, values: alignTo(end, 16) };
@@ -473,14 +473,14 @@ export class PicoVDBReader {
         lower: part(file.lowers, i, 1, LOWER_U32),
         leaves: part(file.leaves, place.leaf, leaves, LEAF_U32),
         values: part(file.values, place.value, values, this.valueSize(grid)),
-        words: this.hasWords(grid) ? part(file.values, grids[indices.indexOf(grid)].colors + place.surface, surface, 4) : new Uint8Array(0),
+        words: this.hasWords(grid) ? part(file.values, grids[indices.indexOf(grid)].words + place.surface, surface, 4) : new Uint8Array(0),
       });
     }));
     return file;
   }
 }
 
-/** The record of a level, without colors. */
+/** The record of a level, without `words`. */
 function gridOf(shape: ReturnType<typeof shapeOf>, { boundsMin, boundsMax, uppers }: pvdb.Level, upperStart: number, coarser: number): PicoVDBGrid {
   return {
     upperStart,
@@ -494,7 +494,7 @@ function gridOf(shape: ReturnType<typeof shapeOf>, { boundsMin, boundsMax, upper
     outside: shape.outside,
     inside: shape.inside,
     kind: gpu.Kind.cases.indexOf(shape.name),
-    colors: NONE,
+    words: NONE,
   };
 }
 
@@ -707,12 +707,12 @@ function regionBlock(file: PicoVDBFile, grid: PicoVDBGrid, lower: number): { blo
     const [crossings, values] = countNode(file.leaves, leaf, LEAF_WORDS);
     const items = kind === 'points' ? leafPoints(file.leaves, leaf, file.values) : crossings;
     runs.push([file.leaves[leaf + 2], values]);
-    words.push([grid.colors + file.leaves[leaf], items]);
+    words.push([grid.words + file.leaves[leaf], items]);
     surface += items;
   }
   const values = runs.reduce((n, [, run]) => n + run, 0);
   const channels = [takeValues(file.values, shapeCoded(format), runs)];
-  if (grid.colors !== NONE) channels.push(takeValues(file.values, wordsCoded(kind), words));
+  if (grid.words !== NONE) channels.push(takeValues(file.values, wordsCoded(kind), words));
   return { block: { masks, leaves, channels }, region: { size: 0, leaves: count, values, surface } };
 }
 
@@ -754,9 +754,9 @@ export async function encodePicoVDB(file: PicoVDBFile, options: EncodeOptions = 
     for (const key of ['format', 'kind', 'valueMin', 'valueScale', 'outside', 'inside'] as const) {
       if (chain.some((grid) => grid[key] !== chain[0][key])) throw new Error(`the levels of grid ${index} differ in ${key}`);
     }
-    const painted = chain[0].colors !== NONE;
+    const painted = chain[0].words !== NONE;
     if (kind === 'points' && !painted) throw new Error(`grid ${index} has points without positions`);
-    if (chain.some((grid) => (grid.colors !== NONE) !== painted)) throw new Error(`only some levels of grid ${index} have paint`);
+    if (chain.some((grid) => (grid.words !== NONE) !== painted)) throw new Error(`only some levels of grid ${index} have paint`);
     const channels: pvdb.Channel[] = [{ name: kind, on: 'active', ...shapeCoded(format), min, max: min + valueScale * FORMAT_MAX[format], outside, inside }];
     if (painted) channels.push({ ...(kind === 'points' ? { name: 'position', on: 'points' } : { name: 'color', on: 'surface' }), ...wordsCoded(kind), min: 0, max: 1, outside: 0, inside: 0 });
     grids.push({ name, tree: new Uint8Array([5, 4, 3]), channels, levels: [] });
@@ -773,7 +773,7 @@ export async function encodePicoVDB(file: PicoVDBFile, options: EncodeOptions = 
       if (n > chain.length) continue;
       const grid = chain[chain.length - n];
       const { format } = gridType(grid);
-      const painted = grid.colors !== NONE;
+      const painted = grid.words !== NONE;
       const uppers = await Promise.all(Array.from({ length: grid.upperCount }, async (_, u) => {
         const upper = grid.upperStart + u;
         const at = upper * UPPER_U32;

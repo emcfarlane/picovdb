@@ -33,9 +33,9 @@
     "outside": { "$type": "f32", "$doc": "The value at index 0." },
     "inside": { "$type": "f32", "$doc": "The value at index 1." },
     "kind": { "$type": "u32", "$doc": "What its values mean." },
-    "colors": {
+    "words": {
       "$type": "u32",
-      "$doc": "The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each. In a grid of points, the first position instead: x, y and z in the voxel, 8 bits each."
+      "$doc": "The word of the values where its colors or positions start, or 0xffffffff when it has neither. A painted grid has a color for each surface voxel: red, green, blue and alpha, 8 bits each. A grid of points has a position for each point, a word each: x, y and z in the voxel, 8 bits each, then 0."
     }
   },
   "vec3i": { "$type": "list", "of": "s32", "len": 3 },
