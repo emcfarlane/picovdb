@@ -45,9 +45,9 @@
     "$type": "record",
     "name": {
       "$type": "string",
-      "$doc": "What the values mean. distance or density for a shape. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. Readers skip a name they don't know."
+      "$doc": "What the values mean. distance, density or points for a shape. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. position for where the points are: x, y and z, from 0 to 1 across the voxel, always as planes of u8. Readers skip a name they don't know."
     },
-    "on": { "$type": "voxels", "$doc": "Which voxels have a value." },
+    "on": { "$type": "voxels", "$doc": "What has a value." },
     "format": "gpu.format",
     "components": { "$type": "u8", "$doc": "Numbers per value." },
     "coding": "coding",
@@ -59,11 +59,11 @@
     "outside": "f32",
     "inside": "f32"
   },
-  "voxels": { "$type": "enum", "cases": ["active", "surface"] },
+  "voxels": { "$type": "enum", "cases": ["active", "surface", "points"] },
   "coding": {
     "$type": "enum",
-    "cases": ["raw", "delta"],
-    "$doc": "Delta stores each integer as its difference from the one before it in the leaf, or in the run of constant slots. Each component has the same component before it. The first counts from the middle of the range. For u16 the low bytes of a block come first, then the high bytes."
+    "cases": ["raw", "delta", "planes"],
+    "$doc": "Delta stores each integer as its difference from the one before it in the leaf, or in the run of constant slots. Each component has the same component before it. The first counts from the middle of the range. For u16 the low bytes of a block come first, then the high bytes. Planes is delta for u8, with the first component of a whole block first, then the second one, and so on."
   },
 
   "level": {
@@ -113,7 +113,10 @@
       "$type": "u32",
       "$doc": "Of the shape, constant slots included."
     },
-    "surface": { "$type": "u32", "$doc": "Surface voxels." }
+    "surface": {
+      "$type": "u32",
+      "$doc": "Surface voxels, or points in a grid of points."
+    }
   },
   "regionBlock": {
     "$type": "record",

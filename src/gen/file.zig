@@ -5,9 +5,9 @@ const laze = @import("../laze.zig");
 const gpu = @import("gpu.zig");
 
 pub const Channel = extern struct {
-    /// What the values mean. distance or density for a shape. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. Readers skip a name they don't know.
+    /// What the values mean. distance, density or points for a shape. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. position for where the points are: x, y and z, from 0 to 1 across the voxel, always as planes of u8. Readers skip a name they don't know.
     name: laze.List(u8),
-    /// Which voxels have a value.
+    /// What has a value.
     on: Voxels,
     format: gpu.Format,
     /// Numbers per value.
@@ -34,10 +34,11 @@ pub const Channel = extern struct {
     }
 };
 
-/// Delta stores each integer as its difference from the one before it in the leaf, or in the run of constant slots. Each component has the same component before it. The first counts from the middle of the range. For u16 the low bytes of a block come first, then the high bytes.
+/// Delta stores each integer as its difference from the one before it in the leaf, or in the run of constant slots. Each component has the same component before it. The first counts from the middle of the range. For u16 the low bytes of a block come first, then the high bytes. Planes is delta for u8, with the first component of a whole block first, then the second one, and so on.
 pub const Coding = enum(u8) {
     raw,
     delta,
+    planes,
     _,
 };
 
@@ -103,7 +104,7 @@ pub const Region = extern struct {
     leaves: u32,
     /// Of the shape, constant slots included.
     values: u32,
-    /// Surface voxels.
+    /// Surface voxels, or points in a grid of points.
     surface: u32,
 
     comptime {
@@ -169,5 +170,6 @@ pub const UpperBlock = extern struct {
 pub const Voxels = enum(u8) {
     active,
     surface,
+    points,
     _,
 };

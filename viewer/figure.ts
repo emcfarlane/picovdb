@@ -47,7 +47,17 @@ const cross = (a: number[], b: number[]) => [a[1] * b[2] - a[2] * b[1], a[2] * b
 const fromRows = (rows: number[][]) => [0, 1, 2, 3].flatMap((column) => rows.map((row) => row[column]));
 
 /** Two numbers from 0 to 1 for a sample. The next ones fill the gaps between those before. */
-const quasiRandom = (sample: number) => [0.7548776662, 0.569840291].map((v) => (0.5 + sample * v) % 1);
+export const quasiRandom = (sample: number) => [0.7548776662, 0.569840291].map((v) => (0.5 + sample * v) % 1);
+/** The matrix from voxels to clip space, for a picture whose rays go through their pixels at `shift`. The depth is NEAR divided by how far ahead a point is. */
+export function cameraMatrix({ eye, right, up, forward }: View, width: number, height: number, shift: number[]): number[] {
+  // The middle of a pixel shows the ray that goes through it at `shift`.
+  const [x, y] = [1 - 2 * shift[0], 2 * shift[1] - 1].map((v, axis) => v / [width, height][axis]);
+  const row = (way: number[], scale: number, ahead: number) => {
+    const rows = way.map((v, axis) => v * scale + forward[axis] * ahead);
+    return [...rows, -dot(rows, eye)];
+  };
+  return fromRows([row(right, 1 / dot(right, right), x), row(up, 1 / dot(up, up), y), [0, 0, 0, NEAR], row(forward, 1, 0)]);
+}
 /** A point on a ball with radius 1, from two numbers from 0 to 1. */
 const onBall = ([u, v]: number[]) => {
   const z = 1 - 2 * u;
@@ -151,17 +161,11 @@ export async function createFigure({ device, layouts }: Renderer, file: PicoVDBF
   };
 
   /** Writes the lenses of the camera and of the maps, and returns how many maps the picture needs. */
-  const aim = ({ eye, right, up, forward, toKey }: View, width: number, height: number, sample?: number) => {
+  const aim = (view: View, width: number, height: number, sample?: number) => {
+    const { eye, toKey } = view;
     const isMoving = sample === undefined;
     const shift = isMoving ? [0.5, 0.5] : quasiRandom(sample);
-    // The middle of a pixel shows the ray that goes through it at `shift`.
-    const [x, y] = [1 - 2 * shift[0], 2 * shift[1] - 1].map((v, axis) => v / [width, height][axis]);
-    const row = (way: number[], scale: number, ahead: number) => {
-      const rows = way.map((v, axis) => v * scale + forward[axis] * ahead);
-      return [...rows, -dot(rows, eye)];
-    };
-    const lens = fromRows([row(right, 1 / dot(right, right), x), row(up, 1 / dot(up, up), y), [0, 0, 0, NEAR], row(forward, 1, 0)]);
-    device.queue.writeBuffer(lenses, 0, new Float32Array([...lens, ...eye, 1]));
+    device.queue.writeBuffer(lenses, 0, new Float32Array([...cameraMatrix(view, width, height, shift), ...eye, 1]));
 
     // Not the two numbers of `shift`, or each side of a pixel would only see one side of the light.
     const key = isMoving ? toKey : unit(toKey.map((v, axis) => v + KEY_RADIUS * onBall(quasiRandom(sample * SKY_MAPS))[axis]));

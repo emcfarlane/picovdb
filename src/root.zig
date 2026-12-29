@@ -28,6 +28,7 @@ pub const surfaceVoxels = picovdb.surfaceVoxels;
 pub const Channel = picovdb.Channel;
 pub const Voxels = picovdb.Voxels;
 pub const Color = picovdb.Color;
+pub const Position = picovdb.Position;
 pub const formatSize = picovdb.formatSize;
 pub const copyGrid = picovdb.copyGrid;
 

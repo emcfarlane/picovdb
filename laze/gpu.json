@@ -9,8 +9,8 @@
   },
   "kind": {
     "$type": "enum",
-    "cases": ["distance", "density"],
-    "$doc": "What a grid's values mean. Distances are in voxels, negative inside."
+    "cases": ["distance", "density", "points"],
+    "$doc": "What a grid's values mean. Distances are in voxels, negative inside. In a grid of points, a value is how many points its leaf has up to the end of the voxel."
   },
 
   "grid": {
@@ -35,7 +35,7 @@
     "kind": { "$type": "u32", "$doc": "What its values mean." },
     "colors": {
       "$type": "u32",
-      "$doc": "The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each."
+      "$doc": "The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each. In a grid of points, the first position instead: x, y and z in the voxel, 8 bits each."
     }
   },
   "vec3i": { "$type": "list", "of": "s32", "len": 3 },
@@ -83,7 +83,7 @@
     "$doc": "8^3 voxels.",
     "surfaceBase": {
       "$type": "u32",
-      "$doc": "The surface voxels of the grid before this leaf."
+      "$doc": "The surface voxels of the grid before this leaf, or its points in a grid of points."
     },
     "lower": { "$type": "u32", "$doc": "The lower node that holds it." },
     "valueBase": { "$type": "u32", "$doc": "Its first stored value." },

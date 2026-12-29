@@ -44,6 +44,10 @@ pub const LEVEL_SET_HALF_WIDTH: f32 = 3.0;
 /// says how much paint covers the voxel.
 pub const Color = [4]u8;
 
+/// Where a point is in its voxel: x, y and z, from 0 to 255 across it, and 0.
+/// A voxel reaches half of its size to each side of its sample.
+pub const Position = [4]u8;
+
 /// One bit per slot of a node. Its masks are the state or value words.
 pub const UpperMask = std.bit_set.Array(u32, 32 * 32 * 32);
 pub const LowerMask = std.bit_set.Array(u32, 16 * 16 * 16);
@@ -92,7 +96,7 @@ pub const Channel = struct {
     outside: f32 = 0,
     inside: f32 = 0,
     /// The value index of the grid that the data starts at. Data of surface
-    /// voxels starts at the first one of the grid.
+    /// voxels and of points starts at the first one of the grid.
     first: u32 = 0,
     data: std.ArrayListAligned(u8, .@"4") = .empty,
 
@@ -116,7 +120,7 @@ pub const Channel = struct {
         return channel;
     }
 
-    /// The bytes of a run of voxels, by value index or index among the surface voxels.
+    /// The bytes of a run of voxels or points, by value index, or by index among the surface voxels or points.
     pub fn run(self: *const Channel, start: u32, count: u32) []u8 {
         const bytes = self.size();
         return self.data.items[@as(usize, start - self.first) * bytes ..][0 .. @as(usize, count) * bytes];
@@ -135,7 +139,7 @@ pub const File = struct {
     lowers: std.ArrayList(Lower) = .empty,
     leaves: std.ArrayList(Leaf) = .empty,
     /// The values of every grid, each in its own format. The colors of a painted
-    /// grid follow its values.
+    /// grid follow its values, and so do the positions of a grid of points.
     values: std.ArrayListAligned(u8, .@"4") = .empty,
     /// The further channels of each grid. All levels of a grid have the same ones.
     channels: std.ArrayList(Channel) = .empty,
@@ -185,6 +189,22 @@ pub const File = struct {
         std.debug.assert(grid.colors != NONE);
         return std.mem.bytesAsSlice(Color, self.values.items[(@as(usize, grid.colors) + start) * 4 ..][0 .. @as(usize, count) * 4]);
     }
+
+    /// The positions of a run of points, by index among those of their grid.
+    pub fn positionsOf(self: *const File, grid: *const Grid, start: u32, count: u32) []Position {
+        return self.colorsOf(grid, start, count); // they take the same place
+    }
+
+    /// The values of a leaf, and its surface voxels. In a grid of points, its
+    /// points instead, which are as many as its last value says.
+    pub fn countLeaf(self: *const File, grid: *const Grid, leaf: *const Leaf) Counts {
+        var counts = countWords(&leaf.words);
+        if (grid.kind == @backingInt(Kind.points)) {
+            const ends = self.valuesAs(.u16, leaf.value_base, counts.values);
+            counts.children = if (ends.len == 0) 0 else ends[ends.len - 1];
+        }
+        return counts;
+    }
 };
 
 /// What the values of a grid mean, and how they are stored.
@@ -225,6 +245,10 @@ pub const Values = struct {
     pub fn distance(format: Format, half_width: f32) Values {
         return .init(.distance, format, -half_width, half_width, half_width, -half_width);
     }
+
+    /// The values of a grid of points: how many points a leaf has up to the end
+    /// of each active voxel.
+    pub const points: Values = .init(.points, .u16, 0, 65535, 0, 0);
 };
 
 /// Adds one grid to a file, depth first: an upper node, then its lower nodes
@@ -236,7 +260,7 @@ pub const Builder = struct {
     file: *File,
     values: Values,
     grid: Grid,
-    /// Surface voxels so far.
+    /// Surface voxels or points so far.
     surface: u32 = 0,
 
     pub const Error = error{ OutOfMemory, GridTooLarge };
@@ -301,6 +325,20 @@ pub const Builder = struct {
         }
     }
 
+    /// Counts the points of the last leaf, once its values are stored.
+    pub fn endLeaf(self: *Builder) Error!void {
+        const leaves = self.file.leaves.items;
+        const points = self.file.countLeaf(&self.grid, &leaves[leaves.len - 1]).children;
+        self.surface = std.math.add(u32, self.surface, points) catch return error.GridTooLarge;
+    }
+
+    /// Returns room for the positions of all points, once all values are
+    /// stored. They are in the order of the leaves and then of the voxels.
+    pub fn place(self: *Builder) Error![]Position {
+        std.debug.assert(self.values.kind == .points);
+        return self.paint(); // they take the same place
+    }
+
     /// Paints the surface voxels, once all values are stored. Returns room for
     /// their colors, in the order of the leaves and then of the voxels.
     pub fn paint(self: *Builder) Error![]Color {
@@ -345,9 +383,10 @@ pub const Builder = struct {
 /// Adds a grid of another file under a name, without its coarser levels. The
 /// source can have free room, and nodes in any order. The copy is depth first
 /// without room, and leaves out nodes that are the same everywhere. It stores
-/// the values as `other` says, or as they are for null.
+/// the values as `other` says, or as they are for null, which a grid of points needs.
 pub fn copyGrid(gpa: std.mem.Allocator, to: *File, from: *const File, index: usize, name: []const u8, other: ?Values) Builder.Error!void {
     const grid = &from.grids.items[index];
+    std.debug.assert(other == null or grid.kind != @backingInt(Kind.points));
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -389,7 +428,7 @@ const Copy = struct {
     grid: *const Grid,
     converts: bool,
     builder: Builder,
-    /// Where the values and the surface voxels of the copy were, in its order.
+    /// Where the values and the surface voxels or points of the copy were, in its order.
     values: std.ArrayList(Run) = .empty,
     surface: std.ArrayList(Run) = .empty,
     box: Box = .empty,
@@ -420,7 +459,7 @@ const Copy = struct {
                 leaves += in_lower.children;
                 values += in_lower.values;
                 for (from.leaves.items[lower.leaf_base..][0..in_lower.children]) |*leaf| {
-                    const in_leaf = countWords(&leaf.words);
+                    const in_leaf = from.countLeaf(self.grid, leaf);
                     values += in_leaf.values;
                     surface += in_leaf.children;
                 }
@@ -466,8 +505,9 @@ const Copy = struct {
         for (self.from.leaves.items[lower.leaf_base..][0..countWords(&lower.words).children]) |*leaf| {
             const leaf_state, const leaf_value = splitWords(16, &leaf.words);
             try self.builder.leaf(leaf.slot, &leaf_state, &leaf_value);
-            const counts = countWords(&leaf.words);
+            const counts = self.from.countLeaf(self.grid, leaf);
             try self.addValues(leaf.value_base, counts.values);
+            if (self.builder.values.kind == .points) try self.builder.endLeaf();
             if (counts.children > 0) try self.surface.append(self.arena, .{ .start = leaf.surface_base, .count = counts.children });
             self.box.addLeaf(slotOrigin(origin, leaf.slot, 3, 4), leaf);
         }
@@ -690,6 +730,16 @@ pub const Accessor = struct {
         const surface = word.value & word.state;
         if (surface & bit == 0) return null;
         return leaf.surface_base + (word.counts >> 16) + @popCount(surface & (bit - 1));
+    }
+
+    /// The points of a voxel of a grid of points.
+    pub fn points(self: *Accessor, ijk: [3]i32) []const Position {
+        const index = self.get(ijk);
+        if (index < 2) return &.{};
+        const leaf = &self.file.leaves.items[self.leaf];
+        const ends = self.file.valuesAs(.u16, leaf.value_base, index + 1 - leaf.value_base);
+        const start = if (ends.len > 1) ends[ends.len - 2] else 0;
+        return self.file.positionsOf(self.grid, leaf.surface_base + start, ends[ends.len - 1] - start);
     }
 
     fn findUpper(self: *const Accessor, ijk: [3]i32) ?u32 {

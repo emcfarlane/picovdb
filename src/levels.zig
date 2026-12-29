@@ -29,7 +29,7 @@ const Error = picovdb.Builder.Error;
 pub const SMALLEST = 128;
 
 /// Adds coarser levels to every grid of a file that has none, until they are
-/// small or there are max_levels of them. Jobs that run side by side allocate
+/// small or there are max_levels of them. A grid of points gets none. Jobs that run side by side allocate
 /// too, so `gpa` has to allow that. After an error the file is as it was.
 pub fn addLevels(gpa: Allocator, jobs: Jobs, file: *picovdb.File, max_levels: u32) Error!void {
     return addLevelsAbove(gpa, jobs, file, max_levels, SMALLEST);
@@ -47,6 +47,7 @@ pub fn addLevelsAbove(gpa: Allocator, jobs: Jobs, file: *picovdb.File, max_level
         if (first == end) break;
         for (first..end) |i| {
             const fine = file.grids.items[i]; // a copy, as the array grows
+            if (fine.kind == @backingInt(picovdb.Kind.points)) continue;
             if (fine.coarser != picovdb.NONE or across(&fine) <= smallest) continue;
             const next = std.math.cast(u32, file.grids.items.len) orelse return error.GridTooLarge;
             try file.grids.ensureUnusedCapacity(gpa, 1);

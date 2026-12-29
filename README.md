@@ -52,12 +52,13 @@ The tree reaches down to leaves only where voxels are active. Of the 191 million
 box around the bunny, 5.5 million are active. A lower node with its leaves is called a region.
 
 All other voxels are outside or inside. The grid has one value for all that are outside and one
-for all that are inside. There are two kinds of grids:
+for all that are inside. There are three kinds of grids:
 
 | Kind | Example | Value | Active voxels | Outside | Inside |
 |---|---|---|---|--:|--:|
 | `distance` | the bunny | voxels to the surface, negative inside | up to 3 from the surface | 3 | -3 |
 | `density` | a cloud | how dense the fog is | in the fog | 0 | not used |
+| `points` | sand | how many points the leaf has up to the end of the voxel | around the points | 0 | not used |
 
 Every slot of a node and every voxel of a leaf has two bits:
 
@@ -71,12 +72,15 @@ Every slot of a node and every voxel of a leaf has two bits:
 A voxel and the next ones along x, y, and z are the corners of a cube. The voxel is on the surface
 if the surface passes through that cube.
 
+Points also have a position each, as 8 bits for each of x, y, and z in their voxel. That is exact to
+1/510 of a voxel. The positions follow the values, voxel by voxel. A leaf has room for 65535 points.
+
 All sizes are in voxels. A file doesn't say how large a voxel is or where the model belongs in a
 scene.
 
 ### Levels of detail
 
-A grid can have coarser levels. Each is a tree of its own with half the resolution of the one
+A grid of distances or densities can have coarser levels. Each is a tree of its own with half the resolution of the one
 before. The file has the coarsest level first. This is the file of a dragon, from start to end:
 
 | Part of the file | Voxels across | Regions | Size |
@@ -151,6 +155,9 @@ Then use `./zig-out/bin/picovdb` in place of `./picovdb`.
 ```bash
 # A NanoVDB file of a surface or of fog. The type is u8, u16, f16, or f32, the default.
 ./picovdb convert --type u8 bunny.nvdb bunny.pvdb
+
+# Points, from the NanoVDB file of an OpenVDB grid of points. It keeps their positions only.
+./picovdb convert sphere_points.nvdb sphere_points.pvdb
 
 # A sequence. Each NanoVDB file is a frame, in the order given. A shell sorts them by name, so number
 # them with leading zeros. --grids picks the grids to take from each file.
@@ -327,6 +334,28 @@ are black, so its edge gets slightly darker.
 
 If one number decides the color, such as a temperature, store only that and work out the color in
 the shader. [`viewer/fire.wgsl`](viewer/fire.wgsl) does so for flames, which also give off light.
+
+### Draw points
+
+A shader finds each point by its number. This vertex shader draws one square for each, with
+`draw(4, pointCount)` and a triangle strip:
+
+```wgsl
+struct Points { matrix: mat4x4f, right: vec3f, first_leaf: u32, up: vec3f, leaf_count: u32 }
+
+@group(1) @binding(0) var<uniform> points: Points; // right and up are as long as half a square
+
+@vertex
+fn corner(@builtin(vertex_index) index: u32, @builtin(instance_index) point: u32) -> @builtin(position) vec4f {
+	let position = picovdbGetPointPosition(0u, points.first_leaf, points.leaf_count, point);
+	let at = vec2f(f32(index & 1u), f32(index >> 1u)) * 2.0 - 1.0;
+	return points.matrix * vec4f(position + at.x * points.right + at.y * points.up, 1.0);
+}
+```
+
+`pointsOf(file, 0)` of the package gives the numbers for the first grid. [`viewer/points.wgsl`](viewer/points.wgsl)
+draws balls the same way. To find the points near a position instead, look up a voxel with
+`picovdbReadAccessorGetLevelIndex`. `picovdbGetPoints` then gives its first point and how many it has.
 
 ### Load what is in view
 

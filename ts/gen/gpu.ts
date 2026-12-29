@@ -28,7 +28,7 @@ export interface Grid {
   inside: number;
   /** What its values mean. */
   kind: number;
-  /** The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each. */
+  /** The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each. In a grid of points, the first position instead: x, y and z in the voxel, 8 bits each. */
   colors: number;
 }
 export const Grid: $.Type<Grid> = $.record(64, 4, () => ({
@@ -46,13 +46,13 @@ export const Grid: $.Type<Grid> = $.record(64, 4, () => ({
   colors: [60, $.u32],
 }));
 
-/** What a grid's values mean. Distances are in voxels, negative inside. */
-export type Kind = "distance" | "density";
-export const Kind = $.enumOf(["distance", "density"] as const);
+/** What a grid's values mean. Distances are in voxels, negative inside. In a grid of points, a value is how many points its leaf has up to the end of the voxel. */
+export type Kind = "distance" | "density" | "points";
+export const Kind = $.enumOf(["distance", "density", "points"] as const);
 
 /** 8^3 voxels. */
 export interface Leaf {
-  /** The surface voxels of the grid before this leaf. */
+  /** The surface voxels of the grid before this leaf, or its points in a grid of points. */
   surfaceBase: number;
   /** The lower node that holds it. */
   lower: number;

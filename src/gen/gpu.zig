@@ -34,7 +34,7 @@ pub const Grid = extern struct {
     inside: f32,
     /// What its values mean.
     kind: u32,
-    /// The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each.
+    /// The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each. In a grid of points, the first position instead: x, y and z in the voxel, 8 bits each.
     colors: u32,
 
     comptime {
@@ -54,16 +54,17 @@ pub const Grid = extern struct {
     }
 };
 
-/// What a grid's values mean. Distances are in voxels, negative inside.
+/// What a grid's values mean. Distances are in voxels, negative inside. In a grid of points, a value is how many points its leaf has up to the end of the voxel.
 pub const Kind = enum(u8) {
     distance,
     density,
+    points,
     _,
 };
 
 /// 8^3 voxels.
 pub const Leaf = extern struct {
-    /// The surface voxels of the grid before this leaf.
+    /// The surface voxels of the grid before this leaf, or its points in a grid of points.
     surface_base: u32,
     /// The lower node that holds it.
     lower: u32,

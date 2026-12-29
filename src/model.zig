@@ -3659,7 +3659,7 @@ const Slow = struct {
             for (model.file.channels.items) |*own| switch (own.on) {
                 .surface => if (surface) |i| @memcpy(&voxel.rough, own.run(i, 1)),
                 .active => if (voxel.stored) @memcpy(std.mem.asBytes(&voxel.heat), own.run(at, 1)),
-                _ => unreachable,
+                .points, _ => unreachable,
             };
         }
         return self;

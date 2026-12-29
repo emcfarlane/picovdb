@@ -194,8 +194,8 @@ export class PicoVDBStream {
     this.reader = reader;
     this.options = options;
     this.names = reader.names;
-    // The surface index of a region counts from the start of the values, so colors start there too.
-    this.grids = reader.grids.map((grid, g) => ({ ...grid, colors: reader.isPainted(g) ? 0 : NONE }));
+    // The surface index of a region counts from the start of the values, so colors start there too. So do positions.
+    this.grids = reader.grids.map((grid, g) => ({ ...grid, colors: reader.hasWords(g) ? 0 : NONE }));
 
     const place = this.grids.map(() => ({ grid: 0, scale: 1 }));
     this.names.forEach((_, grid) => {
@@ -211,7 +211,7 @@ export class PicoVDBStream {
         size: 128 * scale,
         needs: {
           leaves: region.leaves,
-          words: Math.ceil((region.values * reader.valueSize(region.grid)) / 4) + (reader.isPainted(region.grid) ? region.surface : 0),
+          words: Math.ceil((region.values * reader.valueSize(region.grid)) / 4) + (reader.hasWords(region.grid) ? region.surface : 0),
           pages: 1,
         },
         state: 'absent',
@@ -411,10 +411,10 @@ export class PicoVDBStream {
       const lower = new Uint32Array(LOWER_U32);
       const nodes = new Uint32Array(leaves.size * LEAF_U32);
       const bytes = new Uint8Array(words.size * 4);
-      const colors = words.size * 4 - (this.reader.isPainted(grid) ? surface * 4 : 0);
+      const colors = words.size * 4 - (this.reader.hasWords(grid) ? surface * 4 : 0);
       put(
         { upper, lower: entry.index, leaf: leaves.start, value: (words.start * 4) / size, surface: words.start + colors / 4 },
-        { lower, leaves: nodes, values: bytes.subarray(0, values * size), colors: bytes.subarray(colors) },
+        { lower, leaves: nodes, values: bytes.subarray(0, values * size), words: bytes.subarray(colors) },
       );
       const { queue } = this.device;
       queue.writeBuffer(this.buffers.leaves, leaves.start * LEAF_U32 * 4, nodes);
