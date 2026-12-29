@@ -335,7 +335,7 @@ test.skipIf(!gpu)('each grid of a file has views of its own', async () => {
     // Two grids with two levels each, and one without voxels.
     let file = joinFiles(await ballFile(60, format), fine);
     const empty = { ...file.grids[1], upperStart: 0, upperCount: 0 };
-    file = joinFiles(file, { names: ['c'], grids: [empty], roots: none, uppers: none, lowers: none, leaves: none, values: new Uint8Array(VALUES_START) });
+    file = joinFiles(file, { names: ['c'], grids: [empty], roots: none, uppers: none, lowers: none, leaves: none, values: new Uint8Array(VALUES_START), channels: [] });
     file = joinFiles(joinFiles(file, await ballFile(30, format)), coarse);
     file.names.splice(0, 5, 'a', 'b', 'c');
     file.grids[0].coarser = 3;

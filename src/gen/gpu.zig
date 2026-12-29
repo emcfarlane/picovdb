@@ -19,7 +19,7 @@ pub const Grid = extern struct {
     upper_count: u32,
     /// The grid with the next level, at half this resolution, or 0xffffffff.
     coarser: u32,
-    /// How its values are stored.
+    /// How its values are stored. In a grid of points, format, valueMin and valueScale are those of the positions instead, from -0.5 to 0.5 across the voxel. The values of points are always u16.
     format: u32,
     bounds_min: [3]i32,
     /// What a stored 0 stands for.
@@ -34,8 +34,8 @@ pub const Grid = extern struct {
     inside: f32,
     /// What its values mean.
     kind: u32,
-    /// The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each.
-    colors: u32,
+    /// The word of the values where its colors or positions start, or 0xffffffff when it has neither. A painted grid has a color for each surface voxel: red, green, blue and alpha, 8 bits each. A grid of points has a position for each point: x, y and z in the voxel, then 0, each in the format of the grid. A position takes one word as u8, two as u16 or f16, and four as f32.
+    words: u32,
 
     comptime {
         std.debug.assert(@sizeOf(@This()) == 64);
@@ -50,20 +50,21 @@ pub const Grid = extern struct {
         std.debug.assert(@offsetOf(@This(), "outside") == 48);
         std.debug.assert(@offsetOf(@This(), "inside") == 52);
         std.debug.assert(@offsetOf(@This(), "kind") == 56);
-        std.debug.assert(@offsetOf(@This(), "colors") == 60);
+        std.debug.assert(@offsetOf(@This(), "words") == 60);
     }
 };
 
-/// What a grid's values mean. Distances are in voxels, negative inside.
+/// What a grid's values mean. Distances are in voxels, negative inside. In a grid of points, a value is a u16: how many points its leaf has up to the end of the voxel, so the values of a leaf never go down.
 pub const Kind = enum(u8) {
     distance,
     density,
+    points,
     _,
 };
 
 /// 8^3 voxels.
 pub const Leaf = extern struct {
-    /// The surface voxels of the grid before this leaf.
+    /// The surface voxels of the grid before this leaf, or its points in a grid of points.
     surface_base: u32,
     /// The lower node that holds it.
     lower: u32,

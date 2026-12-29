@@ -13,7 +13,7 @@ struct PicoVDBGrid {
     upperCount: u32,
     // The grid with the next level, at half this resolution, or 0xffffffff.
     coarser: u32,
-    // How its values are stored.
+    // How its values are stored. In a grid of points, format, valueMin and valueScale are those of the positions instead, from -0.5 to 0.5 across the voxel. The values of points are always u16.
     format: u32,
     boundsMin: vec3i,
     // What a stored 0 stands for.
@@ -28,17 +28,18 @@ struct PicoVDBGrid {
     inside: f32,
     // What its values mean.
     kind: u32,
-    // The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each.
-    colors: u32,
+    // The word of the values where its colors or positions start, or 0xffffffff when it has neither. A painted grid has a color for each surface voxel: red, green, blue and alpha, 8 bits each. A grid of points has a position for each point: x, y and z in the voxel, then 0, each in the format of the grid. A position takes one word as u8, two as u16 or f16, and four as f32.
+    words: u32,
 }
 
-// What a grid's values mean. Distances are in voxels, negative inside.
+// What a grid's values mean. Distances are in voxels, negative inside. In a grid of points, a value is a u16: how many points its leaf has up to the end of the voxel, so the values of a leaf never go down.
 const PICOVDB_KIND_DISTANCE: u32 = 0u;
 const PICOVDB_KIND_DENSITY: u32 = 1u;
+const PICOVDB_KIND_POINTS: u32 = 2u;
 
 // 8^3 voxels.
 struct PicoVDBLeaf {
-    // The surface voxels of the grid before this leaf.
+    // The surface voxels of the grid before this leaf, or its points in a grid of points.
     surfaceBase: u32,
     // The lower node that holds it.
     lower: u32,

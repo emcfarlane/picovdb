@@ -13,7 +13,7 @@ export interface Grid {
   upperCount: number;
   /** The grid with the next level, at half this resolution, or 0xffffffff. */
   coarser: number;
-  /** How its values are stored. */
+  /** How its values are stored. In a grid of points, format, valueMin and valueScale are those of the positions instead, from -0.5 to 0.5 across the voxel. The values of points are always u16. */
   format: number;
   boundsMin: number[];
   /** What a stored 0 stands for. */
@@ -28,8 +28,8 @@ export interface Grid {
   inside: number;
   /** What its values mean. */
   kind: number;
-  /** The first color of its surface voxels, as a word of the values, or 0xffffffff when it has no paint. A color is red, green, blue and alpha, 8 bits each. */
-  colors: number;
+  /** The word of the values where its colors or positions start, or 0xffffffff when it has neither. A painted grid has a color for each surface voxel: red, green, blue and alpha, 8 bits each. A grid of points has a position for each point: x, y and z in the voxel, then 0, each in the format of the grid. A position takes one word as u8, two as u16 or f16, and four as f32. */
+  words: number;
 }
 export const Grid: $.Type<Grid> = $.record(64, 4, () => ({
   upperStart: [0, $.u32],
@@ -43,16 +43,16 @@ export const Grid: $.Type<Grid> = $.record(64, 4, () => ({
   outside: [48, $.f32],
   inside: [52, $.f32],
   kind: [56, $.u32],
-  colors: [60, $.u32],
+  words: [60, $.u32],
 }));
 
-/** What a grid's values mean. Distances are in voxels, negative inside. */
-export type Kind = "distance" | "density";
-export const Kind = $.enumOf(["distance", "density"] as const);
+/** What a grid's values mean. Distances are in voxels, negative inside. In a grid of points, a value is a u16: how many points its leaf has up to the end of the voxel, so the values of a leaf never go down. */
+export type Kind = "distance" | "density" | "points";
+export const Kind = $.enumOf(["distance", "density", "points"] as const);
 
 /** 8^3 voxels. */
 export interface Leaf {
-  /** The surface voxels of the grid before this leaf. */
+  /** The surface voxels of the grid before this leaf, or its points in a grid of points. */
   surfaceBase: number;
   /** The lower node that holds it. */
   lower: number;

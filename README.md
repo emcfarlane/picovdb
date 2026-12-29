@@ -53,12 +53,13 @@ The tree reaches down to leaves only where voxels are active. Of the 191 million
 box around the bunny, 5.5 million are active. A lower node with its leaves is called a region.
 
 All other voxels are outside or inside. The grid has one value for all that are outside and one
-for all that are inside. There are two kinds of grids:
+for all that are inside. There are three kinds of grids:
 
 | Kind | Example | Value | Active voxels | Outside | Inside |
 |---|---|---|---|--:|--:|
 | `distance` | the bunny | voxels to the surface, negative inside | up to 3 from the surface | 3 | -3 |
 | `density` | a cloud | how dense the fog is | in the fog | 0 | not used |
+| `points` | sand | how many points the leaf has up to the end of the voxel | around the points | 0 | not used |
 
 Every slot of a node and every voxel of a leaf has two bits:
 
@@ -72,13 +73,19 @@ Every slot of a node and every voxel of a leaf has two bits:
 A voxel and the next ones along x, y, and z are the corners of a cube. The voxel is on the surface
 if the surface passes through that cube.
 
+Points also have a position each: x, y, and z in their voxel. With 8 bits for each, the default, a
+position is exact to 1/510 of a voxel, and with 16 bits to 1/131070. As `f32` it stays as the source
+has it. A point takes 4, 8, or 16 bytes on the GPU. `f16` takes 8 bytes too, but is less exact than
+`u16`. The positions follow the values, voxel by voxel. A leaf has room for 65535 points.
+
 All sizes are in voxels. A file doesn't say how large a voxel is or where the model belongs in a
 scene.
 
 ### Levels of detail
 
-A grid can have coarser levels. Each is a tree of its own with half the resolution of the one
-before. The file has the coarsest level first. This is the file of a dragon, from start to end:
+A grid of distances or densities can have coarser levels. Each is a tree of its own with half the
+resolution of the one before. The file has the coarsest level first. This is the file of a dragon,
+from start to end:
 
 | Part of the file | Voxels across | Regions | Size |
 |---|--:|--:|--:|
@@ -121,8 +128,9 @@ of the tree. [Laze](https://github.com/lazebuild/laze) generates the structs for
 TypeScript, and WGSL from them.
 
 - **In a file**, a region starts with the two bits of each slot and voxel. Its channels follow. A
-  channel holds one kind of value. The first one holds the distances or densities. The others,
-  such as colors, have values for all active voxels or only for those on the surface.
+  channel holds one kind of value. The first one holds the distances, the densities, or how many
+  points there are. The others, such as colors, have values for all active voxels, for those on
+  the surface, or for each point.
 - **On the GPU**, the nodes are arrays of structs, and the values are packed into words. Each
   word of bits comes with the number of values before it. A shader finds a value with a single
   bit count.
@@ -152,6 +160,14 @@ Then use `./zig-out/bin/picovdb` in place of `./picovdb`.
 ```bash
 # A NanoVDB file of a surface or of fog. The type is u8, u16, f16, or f32, the default.
 ./picovdb convert --type u8 bunny.nvdb bunny.pvdb
+
+# Points, from the NanoVDB file of an OpenVDB grid of points. The type is for their attributes, such
+# as velocities and radii.
+./picovdb convert --type u8 sphere_points.nvdb sphere_points.pvdb
+
+# Positions take 8 bits for each of x, y and z. A simulation that goes on from the file may need 16.
+# With f32 they stay as the source has them. Attributes can have types of their own, too.
+./picovdb convert --type u8,position=u16,v=f16 water.nvdb water.pvdb
 
 # A sequence. Each NanoVDB file is a frame, in the order given. A shell sorts them by name, so number
 # them with leading zeros. --grids picks the grids to take from each file.
@@ -328,6 +344,55 @@ are black, so its edge gets slightly darker.
 
 If one number decides the color, such as a temperature, store only that and work out the color in
 the shader. [`viewer/fire.wgsl`](viewer/fire.wgsl) does so for flames, which also give off light.
+
+### Draw points
+
+A shader finds each point by its number. This vertex shader draws one square for each, with
+`draw(4, pointCount)` and a triangle strip:
+
+```wgsl
+struct Points { matrix: mat4x4f, right: vec3f, first_leaf: u32, up: vec3f, leaf_count: u32 }
+
+@group(1) @binding(0) var<uniform> points: Points; // right and up are as long as half a square
+
+@vertex
+fn corner(@builtin(vertex_index) index: u32, @builtin(instance_index) point: u32) -> @builtin(position) vec4f {
+	let position = picovdbGetPointPosition(0u, points.first_leaf, points.leaf_count, point);
+	let at = vec2f(f32(index & 1u), f32(index >> 1u)) * 2.0 - 1.0;
+	return points.matrix * vec4f(position + at.x * points.right + at.y * points.up, 1.0);
+}
+```
+
+`pointsOf(file, 0)` of the package gives `firstLeaf`, `leafCount` and `pointCount` of the first grid.
+[`viewer/points.wgsl`](viewer/points.wgsl) draws balls the same way. The leaves have to follow each
+other as in a file, so not in a stream. To find the points near a position instead, look up a voxel
+with `picovdbReadAccessorGetLevelIndex`. `picovdbGetPoints` then gives its first point and how many it
+has, and `picovdbGetPointOffset` where each is in the voxel, from -0.5 to 0.5. These functions read
+positions in every format, and the `format` of the grid says which it has. `picovdbGetPointPosition`
+returns `f32` numbers. From 128 voxels off the origin their steps are 1/65536 of a voxel, no finer than
+`u16`. To keep more, work with the voxel and the offset apart.
+
+Points can have more than a position. The converter keeps every attribute with one or three floats, as
+a channel with the same name. Velocities (`v`) and radii (`pscale`) then count in voxels, like
+distances. Each point has the same number in all channels, so give each one a buffer of its own:
+
+```ts
+const velocity = file.channels.find(({ name }) => name === 'v')!;
+const numbers = channelFloats(velocity); // x, y and z of each point, whatever the format
+const buffer = device.createBuffer({ size: numbers.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+device.queue.writeBuffer(buffer, 0, numbers);
+```
+
+```wgsl
+@group(1) @binding(1) var<storage> velocities: array<f32>;
+
+fn point_velocity(point: u32) -> vec3f {
+	return vec3f(velocities[3u * point], velocities[3u * point + 1u], velocities[3u * point + 2u]);
+}
+```
+
+The viewer draws points with the colors in `Cd`, which are linear as in Houdini, and the radii in
+`pscale`. Unsupported channel type values are dropped but reported.
 
 ### Load what is in view
 
@@ -602,8 +667,8 @@ fn hit_material(hit: PicoVDBHit) -> vec4f {
 }
 ```
 
-`editor.save` and `editor.open` keep the channel. All other readers skip it, so a file that you write
-with `encodePicoVDB` doesn't have it.
+`editor.save` and `editor.open` keep the channel. `decodePicoVDB` gives it in `file.channels`, and
+`encodePicoVDB` writes it. A stream skips it.
 
 ### Sculpt
 

@@ -44,7 +44,7 @@ class Builder {
     while (file.values.length % 4) file.values.push(0);
     const value = () => file.values.length / this.size;
     const max = { u8: 255, u16: 65535, f16: 1, f32: 1 }[format];
-    file.grids.push({ upperStart: file.roots.length / 2, upperCount: uppers.length, coarser, format: gpu.Format.cases.indexOf(format), boundsMin: [-9, 0, 7], valueMin: -3, boundsMax: [100, 200, 300], valueScale: Math.fround(6 / max), outside: 3, inside: -3, kind, colors: NONE });
+    file.grids.push({ upperStart: file.roots.length / 2, upperCount: uppers.length, coarser, format: gpu.Format.cases.indexOf(format), boundsMin: [-9, 0, 7], valueMin: -3, boundsMax: [100, 200, 300], valueScale: Math.fround(6 / max), outside: 3, inside: -3, kind, words: NONE });
     for (const { origin, lowers } of uppers) {
       const upper = file.roots.length / 2;
       file.roots.push(...rootKey(origin));
@@ -57,14 +57,14 @@ class Builder {
     }
     if (!painted) return;
     while (file.values.length % 4) file.values.push(0);
-    file.grids[file.grids.length - 1].colors = file.values.length / 4;
+    file.grids[file.grids.length - 1].words = file.values.length / 4;
     for (let i = 0; i < this.surface * 4; i++) file.values.push(Math.floor(this.random() * 256));
   }
 
   done(names: string[]): PicoVDBFile {
     const { file } = this;
     while (file.values.length % 16) file.values.push(0);
-    return { names, grids: file.grids, roots: new Uint32Array(file.roots), uppers: new Uint32Array(file.uppers), lowers: new Uint32Array(file.lowers), leaves: new Uint32Array(file.leaves), values: new Uint8Array(file.values) };
+    return { names, grids: file.grids, roots: new Uint32Array(file.roots), uppers: new Uint32Array(file.uppers), lowers: new Uint32Array(file.lowers), leaves: new Uint32Array(file.leaves), values: new Uint8Array(file.values), channels: [] };
   }
 }
 
@@ -108,7 +108,7 @@ test('levels of one grid share a value range', async () => {
   file.grids[3].valueMin = 0;
   await expect(encodePicoVDB(file)).rejects.toThrow('the levels of grid 1 differ in valueMin');
   file.grids[3].valueMin = file.grids[1].valueMin;
-  file.grids[3].colors = NONE;
+  file.grids[3].words = NONE;
   await expect(encodePicoVDB(file)).rejects.toThrow('only some levels of grid 1 have paint');
 });
 
