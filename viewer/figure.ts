@@ -50,7 +50,6 @@ const fromRows = (rows: number[][]) => [0, 1, 2, 3].flatMap((column) => rows.map
 export const quasiRandom = (sample: number) => [0.7548776662, 0.569840291].map((v) => (0.5 + sample * v) % 1);
 /** The matrix from voxels to clip space, for a picture whose rays go through their pixels at `shift`. The depth is NEAR divided by how far ahead a point is. */
 export function cameraMatrix({ eye, right, up, forward }: View, width: number, height: number, shift: number[]): number[] {
-  // The middle of a pixel shows the ray that goes through it at `shift`.
   const [x, y] = [1 - 2 * shift[0], 2 * shift[1] - 1].map((v, axis) => v / [width, height][axis]);
   const row = (way: number[], scale: number, ahead: number) => {
     const rows = way.map((v, axis) => v * scale + forward[axis] * ahead);

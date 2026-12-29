@@ -32,7 +32,7 @@ struct PicoVDBGrid {
     colors: u32,
 }
 
-// What a grid's values mean. Distances are in voxels, negative inside. In a grid of points, a value is how many points its leaf has up to the end of the voxel.
+// What a grid's values mean. Distances are in voxels, negative inside. In a grid of points, a value is a u16: how many points its leaf has up to the end of the voxel, so the values of a leaf never go down.
 const PICOVDB_KIND_DISTANCE: u32 = 0u;
 const PICOVDB_KIND_DENSITY: u32 = 1u;
 const PICOVDB_KIND_POINTS: u32 = 2u;

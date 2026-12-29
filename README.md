@@ -80,8 +80,9 @@ scene.
 
 ### Levels of detail
 
-A grid of distances or densities can have coarser levels. Each is a tree of its own with half the resolution of the one
-before. The file has the coarsest level first. This is the file of a dragon, from start to end:
+A grid of distances or densities can have coarser levels. Each is a tree of its own with half the
+resolution of the one before. The file has the coarsest level first. This is the file of a dragon,
+from start to end:
 
 | Part of the file | Voxels across | Regions | Size |
 |---|--:|--:|--:|
@@ -124,8 +125,9 @@ of the tree. [Laze](https://github.com/lazebuild/laze) generates the structs for
 TypeScript, and WGSL from them.
 
 - **In a file**, a region starts with the two bits of each slot and voxel. Its channels follow. A
-  channel holds one kind of value. The first one holds the distances or densities. The others,
-  such as colors, have values for all active voxels or only for those on the surface.
+  channel holds one kind of value. The first one holds the distances, the densities, or how many
+  points there are. The others, such as colors, have values for all active voxels, for those on
+  the surface, or for each point.
 - **On the GPU**, the nodes are arrays of structs, and the values are packed into words. Each
   word of bits comes with the number of values before it. A shader finds a value with a single
   bit count.
@@ -353,9 +355,11 @@ fn corner(@builtin(vertex_index) index: u32, @builtin(instance_index) point: u32
 }
 ```
 
-`pointsOf(file, 0)` of the package gives the numbers for the first grid. [`viewer/points.wgsl`](viewer/points.wgsl)
-draws balls the same way. To find the points near a position instead, look up a voxel with
-`picovdbReadAccessorGetLevelIndex`. `picovdbGetPoints` then gives its first point and how many it has.
+`pointsOf(file, 0)` of the package gives `firstLeaf`, `leafCount` and `pointCount` of the first grid.
+[`viewer/points.wgsl`](viewer/points.wgsl) draws balls the same way. The leaves have to follow each
+other as in a file, so not in a stream. To find the points near a position instead, look up a voxel
+with `picovdbReadAccessorGetLevelIndex`. `picovdbGetPoints` then gives its first point and how many it
+has, and `picovdbGetPointOffset` where each is in the voxel, from -0.5 to 0.5.
 
 ### Load what is in view
 

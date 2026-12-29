@@ -4,7 +4,7 @@ import * as $ from "../laze.ts";
 import * as gpu from "./gpu.ts";
 
 export interface Channel {
-  /** What the values mean. distance, density or points for a shape. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. position for where the points are: x, y and z, from 0 to 1 across the voxel, always as planes of u8. Readers skip a name they don't know. */
+  /** What the values mean. distance, density or points for a shape. A shape of points is u16, with no constant slots and no surface voxels. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. position for where the points are: x, y and z, from 0 to 1 across the voxel, always as planes of u8. Readers skip a name they don't know. */
   name: string;
   /** What has a value. */
   on: Voxels;

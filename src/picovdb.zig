@@ -17,7 +17,7 @@ pub const Upper = gpu.Upper;
 pub const Lower = gpu.Lower;
 pub const Leaf = gpu.Leaf;
 pub const MaskWord = gpu.MaskWord;
-/// Which voxels a channel has values for.
+/// What a channel has values for: the active voxels, the surface voxels, or the points.
 pub const Voxels = pvdb.Voxels;
 
 /// No node, no coarser grid, or no colors.
@@ -81,15 +81,16 @@ pub fn Stored(comptime format: Format) type {
     };
 }
 
-/// What a grid has for its voxels besides the shape and the colors, such as
-/// the paint of another program. The bytes are kept as they are.
+/// What a grid has for its voxels or points besides the shape, the colors and
+/// the positions, such as the paint of another program. The bytes are kept as
+/// they are.
 pub const Channel = struct {
     /// The index of the grid. Coarser levels have channels of their own.
     grid: u32,
     name: []const u8,
     on: Voxels,
     format: Format,
-    /// Numbers per voxel.
+    /// Numbers per value.
     components: u8,
     min: f32 = 0,
     max: f32 = 1,
@@ -100,7 +101,7 @@ pub const Channel = struct {
     first: u32 = 0,
     data: std.ArrayListAligned(u8, .@"4") = .empty,
 
-    /// Bytes per voxel.
+    /// Bytes per value.
     pub fn size(self: *const Channel) u32 {
         return formatSize(self.format) * self.components;
     }
@@ -190,11 +191,6 @@ pub const File = struct {
         return std.mem.bytesAsSlice(Color, self.values.items[(@as(usize, grid.colors) + start) * 4 ..][0 .. @as(usize, count) * 4]);
     }
 
-    /// The positions of a run of points, by index among those of their grid.
-    pub fn positionsOf(self: *const File, grid: *const Grid, start: u32, count: u32) []Position {
-        return self.colorsOf(grid, start, count); // they take the same place
-    }
-
     /// The values of a leaf, and its surface voxels. In a grid of points, its
     /// points instead, which are as many as its last value says.
     pub fn countLeaf(self: *const File, grid: *const Grid, leaf: *const Leaf) Counts {
@@ -247,7 +243,9 @@ pub const Values = struct {
     }
 
     /// The values of a grid of points: how many points a leaf has up to the end
-    /// of each active voxel.
+    /// of each active voxel. Only leaves have values, and no voxel has both bits.
+    /// `Builder.endLeaf` follows the values of each leaf, and `Builder.place`
+    /// those of the grid. A leaf has at most 65535 points.
     pub const points: Values = .init(.points, .u16, 0, 65535, 0, 0);
 };
 
@@ -325,7 +323,8 @@ pub const Builder = struct {
         }
     }
 
-    /// Counts the points of the last leaf, once its values are stored.
+    /// Counts the points of the last leaf, once its values are stored. A grid of
+    /// points needs it after each leaf, and no other grid may call it.
     pub fn endLeaf(self: *Builder) Error!void {
         const leaves = self.file.leaves.items;
         const points = self.file.countLeaf(&self.grid, &leaves[leaves.len - 1]).children;
@@ -739,7 +738,7 @@ pub const Accessor = struct {
         const leaf = &self.file.leaves.items[self.leaf];
         const ends = self.file.valuesAs(.u16, leaf.value_base, index + 1 - leaf.value_base);
         const start = if (ends.len > 1) ends[ends.len - 2] else 0;
-        return self.file.positionsOf(self.grid, leaf.surface_base + start, ends[ends.len - 1] - start);
+        return self.file.colorsOf(self.grid, leaf.surface_base + start, ends[ends.len - 1] - start); // positions take the place of colors
     }
 
     fn findUpper(self: *const Accessor, ijk: [3]i32) ?u32 {

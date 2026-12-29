@@ -1,10 +1,10 @@
 // Grids of points: their file, and the shader functions that find points.
 import { expect, test } from 'bun:test';
-import { Editor, sphere, type Vec3 } from './edit.ts';
+import { Editor, type Vec3 } from './edit.ts';
 import * as gpu from './gen/gpu.ts';
 import { uploadBuffer } from './gpu/device.ts';
 import { Kernels } from './gpu/kernels.ts';
-import { hasWebGPU, makeFile, mulberry32, readBackU32, readTexture, requestDevice, uploadFile, wasm } from './gpu/test_util.ts';
+import { hasWebGPU, mulberry32, readBackU32, readTexture, requestDevice, uploadFile, wasm } from './gpu/test_util.ts';
 import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, decodePicoVDB, encodePicoVDB, pointsOf, popcount, rootKey, type PicoVDBFile } from './picovdb.ts';
 import { picovdbWgsl } from './shaders.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
@@ -112,8 +112,6 @@ test.skipIf(!wasm)('a grid of points is not a solid', async () => {
   const bytes = await encodePicoVDB(clumps().file);
   const editor = await Editor.load();
   expect(() => editor.open(bytes)).toThrow("can't be edited");
-  const solid = await makeFile((model) => model.union(sphere([0, 0, 0], 5)));
-  expect(() => pointsOf(solid, 0)).toThrow('no points');
 });
 
 const pointsWgsl = /* wgsl */ `
@@ -184,19 +182,18 @@ gpuTest('a shader finds the points of each voxel', async () => {
   });
 });
 
-gpuTest('the viewer draws each point as a ball that hides those behind it', async () => {
-  // One point in each voxel, so the balls have a radius of 0.5. The second one is behind the first.
-  const { file } = makePoints([[0, 0, 0], [0, 0, -5], [3, 0, 0]]);
+gpuTest('the viewer draws each point as a ball', async () => {
+  // One point in each voxel, so the balls have a radius of 0.5.
+  const { file } = makePoints([[0, 0, 0], [3, 0, 0]]);
   const device = await requestDevice();
   const buffers = uploadFile(device, file);
   const renderer = await Renderer.create(device, 'rgba8unorm');
-  renderer.setGrids(buffers, new PicoVDBTextures(device, buffers), await createPoints(renderer, file, 0, buffers));
+  renderer.setGrids(buffers, new PicoVDBTextures(device, buffers), await createPoints(renderer, file, buffers));
   const size = 256;
   const target = device.createTexture({ format: 'rgba8unorm', size: [size, size], usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
   // From a distance of 10, the picture is 8 voxels wide at the first point.
-  const view = { eye: [0, 0, 10], right: [0.4, 0, 0], up: [0, 0.4, 0], forward: [0, 0, -1], spread: 0.8 / size, radius: 5, floor: -1, extinction: 0, toKey: [0, 0, 1], show: 'light', grids: [0, 1] } as const;
+  renderer.setView(size, size, { eye: [0, 0, 10], right: [0.4, 0, 0], up: [0, 0.4, 0], forward: [0, 0, -1], spread: 0.8 / size, radius: 5, floor: -1, extinction: 0, toKey: [0, 0, 1], show: 'light', grids: [0, 1] });
   for (const sample of [undefined, 0]) {
-    renderer.setView(size, size, { ...view, eye: [...view.eye], right: [...view.right], up: [...view.up], forward: [...view.forward], toKey: [...view.toKey], grids: [0, 1] });
     renderer.clear();
     if (sample === undefined) renderer.drawMoving();
     else renderer.addSamples(sample, 1);

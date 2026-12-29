@@ -102,23 +102,19 @@ const Coded = struct {
     format: picovdb.Format,
     components: u8,
     coding: pvdb.Coding,
-    /// Bytes from one value to the next in the arrays.
+    /// Bytes from one value to the next in the arrays. A position takes a whole
+    /// word, as shaders read it. All else is packed.
     stride: u32,
 
     /// What the writer does. Only integers can be stored as differences. The
     /// positions in a voxel are in order, so their x compresses well on its own.
     fn of(channel: *const picovdb.Channel) Coded {
-        return .{ .format = channel.format, .components = channel.components, .stride = strideOf(channel), .coding = switch (channel.format) {
+        const is_position = channel.on == .points and std.mem.eql(u8, channel.name, POSITION);
+        return .{ .format = channel.format, .components = channel.components, .stride = if (is_position) @sizeOf(picovdb.Position) else channel.size(), .coding = switch (channel.format) {
             .u8 => if (channel.on == .points) .planes else .delta,
             .u16 => .delta,
             else => .raw,
         } };
-    }
-
-    /// A position takes a whole word, as shaders read it. All else is packed.
-    fn strideOf(channel: *const picovdb.Channel) u32 {
-        const is_position = channel.on == .points and std.mem.eql(u8, channel.name, POSITION);
-        return if (is_position) @sizeOf(picovdb.Position) else channel.size();
     }
 
     fn init(channel: *const pvdb.Channel, is_position: bool) !Coded {
@@ -129,8 +125,7 @@ const Coded = struct {
             _ => false,
         };
         if (!known or channel.components == 0) return error.UnsupportedGrid;
-        const packed_size = @as(u32, picovdb.formatSize(channel.format)) * channel.components;
-        return .{ .format = channel.format, .components = channel.components, .coding = channel.coding, .stride = if (is_position) @sizeOf(picovdb.Position) else packed_size };
+        return .{ .format = channel.format, .components = channel.components, .coding = channel.coding, .stride = if (is_position) @sizeOf(picovdb.Position) else picovdb.formatSize(channel.format) * channel.components };
     }
 
     /// Bytes per value in a block.

@@ -419,7 +419,7 @@ fn picovdbGetPointOffset(grid: u32, point: u32) -> vec3f {
     return unpack4x8unorm(picovdb_buffer[picovdb_grids[grid].colors + point]).xyz - 0.5;
 }
 
-// The position of any point, without its voxel. pointsOf in ts/picovdb.ts gives the first leaf of the
+// Where a point is in the grid, by its number alone. pointsOf in ts/picovdb.ts gives the first leaf of the
 // grid, and how many leaves it has. They have to follow each other, as in a file.
 fn picovdbGetPointPosition(grid: u32, first_leaf: u32, leaf_count: u32, point: u32) -> vec3f {
     // The last leaf that doesn't start after the point.

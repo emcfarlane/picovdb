@@ -54,7 +54,7 @@ pub const Grid = extern struct {
     }
 };
 
-/// What a grid's values mean. Distances are in voxels, negative inside. In a grid of points, a value is how many points its leaf has up to the end of the voxel.
+/// What a grid's values mean. Distances are in voxels, negative inside. In a grid of points, a value is a u16: how many points its leaf has up to the end of the voxel, so the values of a leaf never go down.
 pub const Kind = enum(u8) {
     distance,
     density,

@@ -57,11 +57,10 @@ export function gridType(grid: PicoVDBGrid): { format: gpu.Format; kind: gpu.Kin
   return { format: gpu.Format.cases[grid.format], kind: gpu.Kind.cases[grid.kind] };
 }
 
-/** How many leaves, active voxels and points a grid of points has, and its first leaf. A shader needs them to draw the points. */
+/** The first leaf of a grid of points, and how many leaves, active voxels and points it has. picovdbGetPointPosition needs the leaves, and a draw call the points. The leaves have to follow each other, as in a file. Throws if the grid is of another kind. */
 export function pointsOf({ grids, uppers, lowers, leaves, values }: PicoVDBFile, grid: number): { firstLeaf: number; leafCount: number; voxelCount: number; pointCount: number } {
   const { upperStart, upperCount, kind } = grids[grid];
   if (gpu.Kind.cases[kind] !== 'points') throw new Error(`grid ${grid} has no points`);
-  // The leaves of a grid follow each other.
   let [firstLeaf, leafCount, voxelCount, pointCount] = [0, 0, 0, 0];
   for (let upper = upperStart; upper < upperStart + upperCount; upper++) {
     const [lowerCount] = countNode(uppers, upper * UPPER_U32, UPPER_WORDS);
@@ -198,11 +197,8 @@ function wordsOf(grid: pvdb.Grid): { channel: pvdb.Channel; index: number } | nu
   if (index < 0 && isPoints) throw new Error('a grid of points has no positions');
   if (index < 0) return null;
   const channel = grid.channels[index];
-  if (isPoints) {
-    if (channel.on !== 'points' || channel.format !== 'u8' || channel.components !== 3 || channel.coding !== 'planes') throw new Error('a position has three u8 numbers per point, in planes');
-    return { channel, index };
-  }
-  if (channel.on !== 'surface' || channel.format !== 'u8' || channel.components !== 4 || channel.coding === 'planes') throw new Error('a color has four u8 numbers per surface voxel');
+  if (isPoints && (channel.on !== 'points' || channel.format !== 'u8' || channel.components !== 3 || channel.coding !== 'planes')) throw new Error('a position has three u8 numbers per point, in planes');
+  if (!isPoints && (channel.on !== 'surface' || channel.format !== 'u8' || channel.components !== 4 || channel.coding === 'planes')) throw new Error('a color has four u8 numbers per surface voxel');
   return { channel, index };
 }
 
@@ -361,11 +357,10 @@ export class PicoVDBReader {
     if (children !== region.leaves || block.leaves.length !== children * LEAF_WORDS * 2) throw new Error(`a region has ${children} children, and masks for ${block.leaves.length / LEAF_WORDS / 2} of ${region.leaves} leaves`);
     const isPoints = shape.name === 'points';
     if (isPoints && constants > 0) throw new Error('a constant slot has no points');
-    const slots = childSlots(block.masks);
     const values = [constants];
     const items: number[] = []; // surface voxels or points
     let value = place.value + constants;
-    slots.forEach((slot, i) => {
+    childSlots(block.masks).forEach((slot, i) => {
       const [crossings, count] = putNode(out.leaves, i * LEAF_U32, [0, place.lower, value, slot], block.leaves, i * LEAF_WORDS * 2, LEAF_WORDS);
       if (isPoints && crossings > 0) throw new Error('a grid of points has no surface');
       values.push(count);
@@ -376,7 +371,7 @@ export class PicoVDBReader {
     if (isPoints) {
       // The values start with those of the first leaf.
       let first = 0;
-      slots.forEach((_, i) => {
+      items.forEach((_, i) => {
         const ends = new Uint16Array(out.values.buffer, out.values.byteOffset + first * 2, values[i + 1]);
         if (ends.some((end, k) => k > 0 && end < ends[k - 1])) throw new Error('the points of a leaf end before they start');
         items[i] = ends.at(-1) ?? 0;

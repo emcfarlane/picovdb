@@ -80,7 +80,7 @@ interface Scene {
   /** The arrays and textures of the grids. */
   buffers: GPUBuffer[];
   textures: PicoVDBTextures;
-  /** Where it is from. A file with one frame has a stream or a figure, and one with more has a playback. */
+  /** Where it is from. A file with one frame has a stream, a figure or points, and one with more has a playback. */
   file?: { source: Source; mesh?: Mesh };
   stream?: PicoVDBStream;
   playback?: { sequence: PicoVDBSequence; player: Player; fire?: Drawing };
@@ -264,7 +264,7 @@ function pictureOf(renderer: Renderer, context: GPUCanvasContext): Picture {
       return scene!.figure ? 1 : 0.25;
     },
     get sections(): Section[] {
-      return [...(has('distance') || has('points') ? ['surface' as const] : []), ...(has('density') ? ['fog' as const] : []), 'light'];
+      return [...(has('distance') ? ['surface' as const] : []), ...(has('density') ? ['fog' as const] : []), 'light'];
     },
     drawMoving(ratio, last = 'light') {
       look(ratio);
@@ -407,7 +407,7 @@ async function openPoints(range: ReadRange, grid: number): Promise<Opened> {
   const buffers = uploadFile(file);
   // The renderer binds textures, but points have nothing in them.
   const textures = new PicoVDBTextures(gpu!.device, buffers);
-  return { grids: file.grids, buffers, textures, points: await createPoints(gpu!.renderer, file, 0, buffers) };
+  return { grids: file.grids, buffers, textures, points: await createPoints(gpu!.renderer, file, buffers) };
 }
 
 /** Opens a model that bends, and a player for its first clip. */
