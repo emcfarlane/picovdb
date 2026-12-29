@@ -34,16 +34,11 @@ struct Corner {
     @location(3) @interpolate(flat, either) radius: f32,
 }
 
-// The point that an instance draws. It is a random one of each step, or the picture would show the
-// order of the points in their voxels.
-fn point_of(instance: u32) -> u32 {
-    let hash = (instance ^ (instance >> 15u)) * 0x2C1B3C6Du;
-    return min(instance * points.step + (hash ^ (hash >> 12u)) % points.step, points.count - 1u);
-}
-
 @vertex
 fn ball_corner(@builtin(vertex_index) index: u32, @builtin(instance_index) instance: u32) -> Corner {
-    let point = point_of(instance);
+    // A random point of each step, or the picture would show the order of the points in their voxels.
+    let hash = (instance ^ (instance >> 15u)) * 0x2C1B3C6Du;
+    let point = min(instance * points.step + (hash ^ (hash >> 12u)) % points.step, points.count - 1u);
     let center = point_position(point) - points.eye;
     let distance = length(center);
     let ahead = center / distance;

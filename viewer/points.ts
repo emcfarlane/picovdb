@@ -40,7 +40,7 @@ export async function createPoints({ device, layouts }: Renderer, file: PicoVDBF
   // The vertex shader reads the points from the arrays, so there is no copy of them.
   const { firstLeaf, leafCount, voxelCount, pointCount } = pointsOf(file, grid);
   // These have the names of Houdini. Without one, all points look the same.
-  const channelOf = (name: string, components: number) => (pointCount === 0 ? undefined : file.channels.find((channel) => channel.grid === grid && channel.name === name && channel.components === components));
+  const channelOf = (name: string, components: number) => file.channels.find((channel) => channel.grid === grid && channel.name === name && channel.components === components);
   const [painted, sized] = [channelOf('Cd', 3), channelOf('pscale', 1)];
   const colors = uploadBuffer(device, painted ? packColors(painted, pointCount) : Uint8Array.of(...BASE.map((v) => Math.round(255 * Math.sqrt(v))), 0), 'colors');
   // Points of a surface that is one voxel thick are this far apart. Balls that wide just touch.

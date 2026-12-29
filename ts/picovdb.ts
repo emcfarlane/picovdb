@@ -272,7 +272,7 @@ export interface Region {
 
 /**
  * Where a region is in the arrays: the indices of its upper and lower node, and of its first leaf,
- * value, and surface voxel or point. `value` counts values of the grid's format from the start of `values`.
+ * value, and surface voxel or point. `value` counts values of `valueSize` bytes from the start of `values`.
  * `surface` counts from the `words` of the grid.
  */
 export interface Place {
@@ -697,8 +697,7 @@ function putValues(out: Uint8Array, { format, components, coding }: Coded, store
       const end = i + values;
       for (let component = 0; component < components; component++) {
         let value = 32768;
-        for (let n = i; n < end; n++) {
-          const [k, to] = [n * components + component, n * stride + component * 2];
+        for (let k = i * components + component, to = i * stride + component * 2; k < end * components; k += components, to += stride) {
           value = (value + stored[k] + (stored[count * components + k] << 8)) & 0xffff;
           out[to] = value;
           out[to + 1] = value >>> 8;
@@ -762,8 +761,7 @@ function takeValues(from: Uint8Array, { format, components, coding }: Coded, run
     } else {
       for (let component = 0; component < components; component++) {
         let last = 32768;
-        for (let n = 0; n < values; n++) {
-          const [k, at] = [n * components + component, (first + n) * stride + component * 2];
+        for (let k = component, at = first * stride + component * 2; k < values * components; k += components, at += stride) {
           const value = from[at] | (from[at + 1] << 8);
           stored[to + k] = value - last;
           stored[count * components + to + k] = (value - last) >> 8;

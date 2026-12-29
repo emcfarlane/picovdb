@@ -192,7 +192,8 @@ pub const File = struct {
     /// The colors of a run of surface voxels of a painted grid, by index of
     /// Accessor.surfaceIndex.
     pub fn colorsOf(self: *const File, grid: *const Grid, start: u32, count: u32) []Color {
-        return std.mem.bytesAsSlice(Color, self.wordsOf(grid, start, count));
+        std.debug.assert(grid.words != NONE and grid.kind != @backingInt(Kind.points));
+        return std.mem.bytesAsSlice(Color, self.values.items[(@as(usize, grid.words) + start) * 4 ..][0 .. @as(usize, count) * 4]);
     }
 
     /// The bytes of the colors of a run of surface voxels, or of the positions
@@ -255,25 +256,22 @@ pub const Values = struct {
     }
 
     /// The positions of a grid of points in their voxels, as u8 or u16. Its voxels
-    /// have `counts` in place of values. Only leaves have them, and no voxel has
-    /// both bits. `Builder.endLeaf` follows those of each leaf, and
+    /// have counts in place of values, see `ofVoxels`. Only leaves have them, and
+    /// no voxel has both bits. `Builder.endLeaf` follows those of each leaf, and
     /// `Builder.place` those of the grid.
     pub fn points(format: Format) Values {
         std.debug.assert(format == .u8 or format == .u16);
         return .init(.points, format, -0.5, 0.5, 0, 0);
     }
 
-    /// How many points a leaf has up to the end of each active voxel, which is at
-    /// most 65535.
-    pub const counts: Values = .init(.points, .u16, 0, 65535, 0, 0);
-
-    /// What the voxels of a grid of these store.
+    /// What the voxels of a grid of these store. Those of points have how many
+    /// points their leaf has up to the end of each active voxel, at most 65535.
     pub fn ofVoxels(self: Values) Values {
-        return if (self.kind == .points) counts else self;
+        return if (self.kind == .points) .init(.points, .u16, 0, 65535, 0, 0) else self;
     }
 
     /// The bytes of a color, or of a position.
-    pub fn wordSize(self: Values) u32 {
+    fn wordSize(self: Values) u32 {
         return if (self.kind == .points) 4 * formatSize(self.format) else @sizeOf(Color);
     }
 };
