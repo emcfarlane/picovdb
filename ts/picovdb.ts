@@ -47,6 +47,35 @@ export interface PicoVDBFile {
   leaves: Uint32Array<ArrayBuffer>;
   /** The values of every grid, each in its own format. The colors of a painted grid follow its values, and so do the positions of a grid of points. */
   values: Uint8Array<ArrayBuffer>;
+  /** What the grids have besides these arrays, such as the velocities of points. All levels of a grid have the same ones. */
+  channels: PicoVDBChannel[];
+}
+
+/** Data for each point of a grid of points, or for each surface voxel of another grid. A file can also have channels for all active voxels, which aren't read. */
+export interface PicoVDBChannel {
+  /** The index of its grid. */
+  grid: number;
+  name: string;
+  on: 'points' | 'surface';
+  format: gpu.Format;
+  /** How many numbers each point or voxel has. */
+  components: number;
+  /** What a stored 0 stands for. */
+  min: number;
+  /** What the largest integer of the format stands for, or a stored 1 in a float format. */
+  max: number;
+  /** The numbers as the format stores them, without gaps. Points are in the order of their positions, and surface voxels in the order of the colors. */
+  data: Uint8Array<ArrayBuffer>;
+}
+
+/** The numbers of a channel as floats, whatever its format. Number c of point i is at `i * components + c`. */
+export function channelFloats({ format, min, max, data }: PicoVDBChannel): Float32Array<ArrayBuffer> {
+  const { buffer, byteOffset, byteLength } = data;
+  const count = byteLength / FORMAT_SIZE[format];
+  // Older browsers have no Float16Array.
+  const stored = format === 'f16' ? Float16Array : { u8: Uint8Array, u16: Uint16Array, f32: Float32Array }[format];
+  const scale = (max - min) / FORMAT_MAX[format];
+  return Float32Array.from(new stored(buffer, byteOffset, count), (v) => min + v * scale);
 }
 
 /** The fields of a grid without voxels. Its box is inside out. */
@@ -202,6 +231,19 @@ function wordsOf(grid: pvdb.Grid): { channel: pvdb.Channel; index: number } | nu
   return { channel, index };
 }
 
+/** The other channels of a grid with data for its points or surface voxels, and where they are in a block. */
+function extrasOf(grid: pvdb.Grid, words: ReturnType<typeof wordsOf>): { channel: pvdb.Channel; index: number }[] {
+  const on = grid.channels[0].name === 'points' ? 'points' : 'surface';
+  return grid.channels.flatMap((channel, index) => {
+    if (index === 0 || index === words?.index || channel.on === 'active') return [];
+    const { name, format, coding, components } = channel;
+    if (channel.on !== on) throw new Error(`the channel ${name} has data for ${channel.on}, which the grid ${grid.name} has none of`);
+    const isKnown = coding === 'raw' || (coding === 'delta' && FORMAT_MAX[format] > 1) || (coding === 'planes' && format === 'u8' && on === 'points');
+    if (!isKnown || components === 0) throw new Error(`the channel ${name} has ${components} ${format} numbers with the coding ${coding}`);
+    return [{ channel, index }];
+  });
+}
+
 /** A lower node and all that it holds: what a file is compressed in, and loaded in. */
 export interface Region {
   /** The grid that it is part of. */
@@ -239,6 +281,11 @@ export interface RegionArrays {
   values: Uint8Array;
   /** The colors of its surface voxels, or the positions of its points. Empty when the grid has neither. */
   words: Uint8Array;
+  /**
+   * Its part of the data of each channel that `readGrids` returns for the grid, in that order. Without this, they are left out.
+   * @internal
+   */
+  extras?: Uint8Array[];
 }
 
 /** An upper node of a file. */
@@ -266,7 +313,7 @@ export class PicoVDBReader {
   private readonly read: ReadRange;
   private readonly compression: pvdb.Compression;
   /** The channels of each grid. */
-  private readonly channels: { shape: ReturnType<typeof shapeOf>; words: ReturnType<typeof wordsOf> }[] = [];
+  private readonly channels: { shape: ReturnType<typeof shapeOf>; words: ReturnType<typeof wordsOf>; extras: ReturnType<typeof extrasOf> }[] = [];
 
   private constructor(read: ReadRange, head: pvdb.Head) {
     this.read = read;
@@ -277,7 +324,10 @@ export class PicoVDBReader {
   static async open(read: ReadRange): Promise<PicoVDBReader> {
     const head = await readHead(read);
     const reader = new PicoVDBReader(read, head);
-    const grids = head.grids.map((grid) => ({ channels: { shape: shapeOf(grid), words: wordsOf(grid) }, levels: grid.levels }));
+    const grids = head.grids.map((grid) => {
+      const [shape, words] = [shapeOf(grid), wordsOf(grid)];
+      return { channels: { shape, words, extras: extrasOf(grid, words) }, levels: grid.levels };
+    });
     if (grids.some(({ levels }) => levels.length === 0)) throw new Error('a grid has no levels');
     // Full resolution first, so that grid i of the file is grid i here.
     const uppers: pvdb.Upper[] = [];
@@ -352,7 +402,7 @@ export class PicoVDBReader {
 
   private putRegion(index: number, block: pvdb.RegionBlock, place: Place, out: RegionArrays): void {
     const region = this.regions[index];
-    const { shape, words } = this.channels[region.grid];
+    const { shape, words, extras } = this.channels[region.grid];
     const [children, constants] = putNode(out.lower, 0, [place.leaf, place.upper, place.value, region.slot], block.masks, 0, LOWER_WORDS);
     if (children !== region.leaves || block.leaves.length !== children * LEAF_WORDS * 2) throw new Error(`a region has ${children} children, and masks for ${block.leaves.length / LEAF_WORDS / 2} of ${region.leaves} leaves`);
     const isPoints = shape.name === 'points';
@@ -384,7 +434,8 @@ export class PicoVDBReader {
       item += count;
     });
     if (item - place.surface !== region.surface) throw new Error(`a region has ${item - place.surface} ${isPoints ? 'points' : 'surface voxels'}, expected ${region.surface}`);
-    if (words) putValues(out.words, words.channel, block.channels[words.index], items, region.surface);
+    if (words) putValues(out.words, words.channel, block.channels[words.index], items, region.surface, 4);
+    out.extras?.forEach((to, i) => putValues(to, extras[i].channel, block.channels[extras[i].index], items, region.surface));
   }
 
   /** Reads everything. */
@@ -411,6 +462,7 @@ export class PicoVDBReader {
     const grids = indices.map((index) => (index < 0 ? { ...this.grids[0], ...EMPTY } : { ...this.grids[index], coarser: indices.indexOf(this.grids[index].coarser) >>> 0 }));
     const uppers: { index: number; lower: number; value: number }[] = [];
     const lowers: (Place & { index: number })[] = [];
+    const items = grids.map(() => 0); // surface voxels or points
     let end = VALUES_START;
     let leaf = 0;
     grids.forEach((grid, g) => {
@@ -433,13 +485,14 @@ export class PicoVDBReader {
           surface += region.surface;
         }
       }
+      items[g] = surface;
       end = value * size;
       if (this.hasWords(indices[g])) {
         grid.words = alignTo(end, 4) / 4;
         end = (grid.words + surface) * 4;
       }
     });
-    return { grids, uppers, lowers, leaves: leaf, values: alignTo(end, 16) };
+    return { grids, uppers, lowers, leaves: leaf, values: alignTo(end, 16), items };
   }
 
   /**
@@ -449,7 +502,10 @@ export class PicoVDBReader {
    * of the first grid of the file.
    */
   async readGrids(indices: number[]): Promise<PicoVDBFile> {
-    const { grids, uppers, lowers, leaves, values } = this.place(indices);
+    const { grids, uppers, lowers, leaves, values, items } = this.place(indices);
+    const extras = indices.map((index, grid) =>
+      (this.channels[index]?.extras ?? []).map(({ channel: { name, on, format, components, min, max } }): PicoVDBChannel => ({ grid, name, on: on as PicoVDBChannel['on'], format, components, min, max, data: new Uint8Array(items[grid] * FORMAT_SIZE[format] * components) })),
+    );
     const file: PicoVDBFile = {
       names: indices.filter((index) => index < this.names.length).map((index) => this.names[index] ?? ''),
       grids,
@@ -458,6 +514,7 @@ export class PicoVDBReader {
       lowers: new Uint32Array(lowers.length * LOWER_U32),
       leaves: new Uint32Array(leaves * LEAF_U32),
       values: new Uint8Array(values),
+      channels: extras.flat(),
     };
 
     const part = <T extends Uint8Array | Uint32Array>(array: T, first: number, count: number, size: number) => array.subarray(first * size, (first + count) * size) as T;
@@ -469,11 +526,13 @@ export class PicoVDBReader {
       const put = await read;
       const place = lowers[i];
       const { grid, leaves, values, surface } = this.regions[place.index];
+      const g = indices.indexOf(grid);
       put(place, {
         lower: part(file.lowers, i, 1, LOWER_U32),
         leaves: part(file.leaves, place.leaf, leaves, LEAF_U32),
         values: part(file.values, place.value, values, this.valueSize(grid)),
-        words: this.hasWords(grid) ? part(file.values, grids[indices.indexOf(grid)].words + place.surface, surface, 4) : new Uint8Array(0),
+        words: this.hasWords(grid) ? part(file.values, grids[g].words + place.surface, surface, 4) : new Uint8Array(0),
+        extras: extras[g].map(({ data, format, components }) => part(data, place.surface, surface, FORMAT_SIZE[format] * components)),
       });
     }));
     return file;
@@ -547,7 +606,7 @@ async function get(url: string, options: RequestInit): Promise<Response> {
   return response;
 }
 
-/** Reads a .pvdb file, without the channels that `Model.channel` adds. Throws when it is not complete and valid. */
+/** Reads a .pvdb file. Throws when it is not complete and valid. */
 export async function decodePicoVDB(data: ArrayBuffer | Uint8Array<ArrayBuffer>): Promise<PicoVDBFile> {
   return (await PicoVDBReader.open(memoryRange(data))).readAll();
 }
@@ -592,8 +651,8 @@ function putNode(out: Uint32Array, at: number, head: [number, number, number, nu
 /** How a channel stores a value. */
 type Coded = Pick<pvdb.Channel, 'format' | 'components' | 'coding'>;
 
-/** Decodes the values of a block. runs are how many each leaf has, since differences start again there. */
-function putValues(out: Uint8Array, { format, components, coding }: Coded, stored: Uint8Array | undefined, runs: number[], count: number): void {
+/** Decodes the values of a block. runs are how many each leaf has, since differences start again there. A position has a stride of 4 bytes, as it takes a whole word of the arrays. */
+function putValues(out: Uint8Array, { format, components, coding }: Coded, stored: Uint8Array | undefined, runs: number[], count: number, stride = FORMAT_SIZE[format] * components): void {
   const size = FORMAT_SIZE[format] * components;
   const total = runs.reduce((n, values) => n + values, 0);
   if (total !== count || (stored?.length ?? 0) !== count * size) throw new Error(`a block has ${stored?.length ?? 0} bytes of values and ${total} slots for them, expected ${count} values`);
@@ -603,12 +662,11 @@ function putValues(out: Uint8Array, { format, components, coding }: Coded, store
     return;
   }
   if (coding === 'planes') {
-    // Each value takes whole words of the arrays.
     for (let component = 0; component < components; component++) {
       let i = 0;
       for (const values of runs) {
         let value = 128;
-        for (const end = i + values; i < end; i++) out[i * 4 + component] = value = (value + stored[component * count + i]) & 0xff;
+        for (const end = i + values; i < end; i++) out[i * stride + component] = value = (value + stored[component * count + i]) & 0xff;
       }
     }
     return;
@@ -625,12 +683,16 @@ function putValues(out: Uint8Array, { format, components, coding }: Coded, store
     }
   } else {
     for (const values of runs) {
-      let value = 32768;
-      for (const end = i + values; i < end; i++) {
-        value = (value + stored[i] + (stored[count + i] << 8)) & 0xffff;
-        out[i * 2] = value;
-        out[i * 2 + 1] = value >>> 8;
+      const end = i + values * components;
+      for (let component = 0; component < components; component++) {
+        let value = 32768;
+        for (let k = i + component; k < end; k += components) {
+          value = (value + stored[k] + (stored[count * components + k] << 8)) & 0xffff;
+          out[k * 2] = value;
+          out[k * 2 + 1] = value >>> 8;
+        }
       }
+      i = end;
     }
   }
 }
@@ -641,11 +703,13 @@ function putValues(out: Uint8Array, { format, components, coding }: Coded, store
 const shapeCoded = (format: gpu.Format): Coded => ({ format, components: 1, coding: FORMAT_MAX[format] === 1 ? 'raw' : 'delta' });
 const COLOR = { format: 'u8', components: 4, coding: 'delta' } as const satisfies Coded;
 const POSITION = { format: 'u8', components: 3, coding: 'planes' } as const satisfies Coded;
+/** How the numbers of a channel for points or surface voxels are stored. The bytes of points compress better on their own. */
+const extraCoded = ({ format, components, on }: PicoVDBChannel): Coded => ({ format, components, coding: FORMAT_MAX[format] === 1 ? 'raw' : format === 'u8' && on === 'points' ? 'planes' : 'delta' });
 /** The channel of the words that follow the values of a grid. */
 const wordsCoded = (kind: gpu.Kind) => (kind === 'points' ? POSITION : COLOR);
 
 /** The inverse of putValues. */
-function takeValues(from: Uint8Array, { format, components, coding }: Coded, runs: [number, number][]): Uint8Array {
+function takeValues(from: Uint8Array, { format, components, coding }: Coded, runs: [number, number][], stride = FORMAT_SIZE[format] * components): Uint8Array {
   const size = FORMAT_SIZE[format] * components;
   const count = runs.reduce((n, [, values]) => n + values, 0);
   const stored = new Uint8Array(count * size);
@@ -655,7 +719,7 @@ function takeValues(from: Uint8Array, { format, components, coding }: Coded, run
       for (const [first, values] of runs) {
         let last = 128;
         for (let i = first; i < first + values; i++, to++) {
-          const value = from[i * 4 + component];
+          const value = from[i * stride + component];
           stored[to] = value - last;
           last = value;
         }
@@ -671,13 +735,17 @@ function takeValues(from: Uint8Array, { format, components, coding }: Coded, run
       const start = first * size;
       for (let i = start; i < start + values * size; i++) stored[to++] = from[i] - (i < start + size ? 128 : from[i - size]);
     } else {
-      let last = 32768;
-      for (let i = first; i < first + values; i++, to++) {
-        const value = from[i * 2] | (from[i * 2 + 1] << 8);
-        stored[to] = value - last;
-        stored[count + to] = (value - last) >> 8;
-        last = value;
+      const start = first * components;
+      for (let component = 0; component < components; component++) {
+        let last = 32768;
+        for (let k = component; k < values * components; k += components) {
+          const value = from[(start + k) * 2] | (from[(start + k) * 2 + 1] << 8);
+          stored[to + k] = value - last;
+          stored[count * components + to + k] = (value - last) >> 8;
+          last = value;
+        }
       }
+      to += values * components;
     }
   }
   return stored;
@@ -691,7 +759,7 @@ function takeMasks(node: Uint32Array, at: number, words: number, out: Uint32Arra
   }
 }
 
-function regionBlock(file: PicoVDBFile, grid: PicoVDBGrid, lower: number): { block: pvdb.RegionBlock; region: pvdb.Region } {
+function regionBlock(file: PicoVDBFile, grid: PicoVDBGrid, extras: PicoVDBChannel[], lower: number): { block: pvdb.RegionBlock; region: pvdb.Region } {
   const at = lower * LOWER_U32;
   const [count, tiles] = countNode(file.lowers, at, LOWER_WORDS);
   const masks = new Uint32Array(LOWER_WORDS * 2);
@@ -699,20 +767,25 @@ function regionBlock(file: PicoVDBFile, grid: PicoVDBGrid, lower: number): { blo
   const leaves = new Uint32Array(count * LEAF_WORDS * 2);
   const runs: [number, number][] = [[file.lowers[at + 2], tiles]];
   const { format, kind } = gridType(grid);
-  const words: [number, number][] = [];
+  const items: [number, number][] = []; // surface voxels or points
   let surface = 0;
   for (let i = 0; i < count; i++) {
     const leaf = (file.lowers[at] + i) * LEAF_U32;
     takeMasks(file.leaves, leaf, LEAF_WORDS, leaves, i * LEAF_WORDS * 2);
     const [crossings, values] = countNode(file.leaves, leaf, LEAF_WORDS);
-    const items = kind === 'points' ? leafPoints(file.leaves, leaf, file.values) : crossings;
+    const own = kind === 'points' ? leafPoints(file.leaves, leaf, file.values) : crossings;
     runs.push([file.leaves[leaf + 2], values]);
-    words.push([grid.words + file.leaves[leaf], items]);
-    surface += items;
+    items.push([file.leaves[leaf], own]);
+    surface += own;
   }
   const values = runs.reduce((n, [, run]) => n + run, 0);
   const channels = [takeValues(file.values, shapeCoded(format), runs)];
-  if (grid.words !== NONE) channels.push(takeValues(file.values, wordsCoded(kind), words));
+  if (grid.words !== NONE) channels.push(takeValues(file.values, wordsCoded(kind), items.map(([first, count]) => [grid.words + first, count]), 4));
+  for (const extra of extras) {
+    const size = FORMAT_SIZE[extra.format] * extra.components;
+    if (items.some(([first, count]) => (first + count) * size > extra.data.length)) throw new Error(`the channel ${extra.name} has too little data`);
+    channels.push(takeValues(extra.data, extraCoded(extra), items));
+  }
   return { block: { masks, leaves, channels }, region: { size: 0, leaves: count, values, surface } };
 }
 
@@ -745,6 +818,7 @@ export async function encodePicoVDB(file: PicoVDBFile, options: EncodeOptions = 
 
   const grids: pvdb.Grid[] = [];
   const chains: PicoVDBGrid[][] = [];
+  const extrasOfGrid = (grid: PicoVDBGrid) => file.channels.filter((channel) => file.grids[channel.grid] === grid);
   for (const [index, name] of file.names.entries()) {
     const chain: PicoVDBGrid[] = [];
     for (let i = index; i !== NONE; i = file.grids[i].coarser) chain.push(file.grids[i]);
@@ -758,7 +832,15 @@ export async function encodePicoVDB(file: PicoVDBFile, options: EncodeOptions = 
     if (kind === 'points' && !painted) throw new Error(`grid ${index} has points without positions`);
     if (chain.some((grid) => (grid.words !== NONE) !== painted)) throw new Error(`only some levels of grid ${index} have paint`);
     const channels: pvdb.Channel[] = [{ name: kind, on: 'active', ...shapeCoded(format), min, max: min + valueScale * FORMAT_MAX[format], outside, inside }];
-    if (painted) channels.push({ ...(kind === 'points' ? { name: 'position', on: 'points' } : { name: 'color', on: 'surface' }), ...wordsCoded(kind), min: 0, max: 1, outside: 0, inside: 0 });
+    const words = kind === 'points' ? ({ name: 'position', on: 'points' } as const) : ({ name: 'color', on: 'surface' } as const);
+    if (painted) channels.push({ ...words, ...wordsCoded(kind), min: 0, max: 1, outside: 0, inside: 0 });
+    const describe = (grid: PicoVDBGrid): pvdb.Channel[] => extrasOfGrid(grid).map((channel) => ({ name: channel.name, on: channel.on, ...extraCoded(channel), min: channel.min, max: channel.max, outside: 0, inside: 0 }));
+    const extras = describe(chain[0]);
+    for (const { name, on } of extras) {
+      if (on !== words.on || name === words.name) throw new Error(`grid ${index} can't have a channel ${name} for ${on}`);
+    }
+    if (chain.some((grid) => JSON.stringify(describe(grid)) !== JSON.stringify(extras))) throw new Error(`the levels of grid ${index} differ in their channels`);
+    channels.push(...extras);
     grids.push({ name, tree: new Uint8Array([5, 4, 3]), channels, levels: [] });
     chains.push(chain);
   }
@@ -774,12 +856,13 @@ export async function encodePicoVDB(file: PicoVDBFile, options: EncodeOptions = 
       const grid = chain[chain.length - n];
       const { format } = gridType(grid);
       const painted = grid.words !== NONE;
+      const extras = extrasOfGrid(grid);
       const uppers = await Promise.all(Array.from({ length: grid.upperCount }, async (_, u) => {
         const upper = grid.upperStart + u;
         const at = upper * UPPER_U32;
         const [count, tiles] = countNode(file.uppers, at, UPPER_WORDS);
         const packed = await Promise.all(Array.from({ length: count }, async (_, r) => {
-          const { block, region } = regionBlock(file, grid, file.uppers[at] + r);
+          const { block, region } = regionBlock(file, grid, extras, file.uppers[at] + r);
           const bytes = await pack(pvdb.RegionBlock, block);
           return { bytes, region: { ...region, size: bytes.length } };
         }));
@@ -788,6 +871,7 @@ export async function encodePicoVDB(file: PicoVDBFile, options: EncodeOptions = 
         // Constant slots have no surface and no points.
         const channels = [takeValues(file.values, shapeCoded(format), [[file.uppers[at + 2], tiles]])];
         if (painted) channels.push(new Uint8Array(0));
+        channels.push(...extras.map(() => new Uint8Array(0)));
         const bytes = await pack(pvdb.UpperBlock, { masks, regions: packed.map(({ region }) => region), channels });
         return { bytes, regions: packed.map((p) => p.bytes), origin: rootOrigin(file.roots[upper * 2], file.roots[upper * 2 + 1]) };
       }));

@@ -5,7 +5,7 @@ import * as gpu from './gen/gpu.ts';
 import { uploadBuffer } from './gpu/device.ts';
 import { Kernels } from './gpu/kernels.ts';
 import { hasWebGPU, mulberry32, readBackU32, readTexture, requestDevice, uploadFile, wasm } from './gpu/test_util.ts';
-import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, decodePicoVDB, encodePicoVDB, pointsOf, popcount, rootKey, type PicoVDBFile } from './picovdb.ts';
+import { LEAF_U32, LOWER_U32, NONE, UPPER_U32, VALUES_START, decodePicoVDB, encodePicoVDB, channelFloats, pointsOf, popcount, rootKey, type PicoVDBChannel, type PicoVDBFile } from './picovdb.ts';
 import { picovdbWgsl } from './shaders.ts';
 import { PicoVDBTextures } from './gpu/textures.ts';
 import { createPoints } from '../viewer/points.ts';
@@ -77,7 +77,7 @@ function makePoints(points: Vec3[], empty: Vec3[] = []): { file: PicoVDBFile; so
   });
   const grid = { upperStart: 0, upperCount: roots.size, coarser: NONE, format: gpu.Format.cases.indexOf('u16'), boundsMin: [0, 0, 0], valueMin: 0, boundsMax: [1, 1, 1], valueScale: 1, outside: 0, inside: 0, kind: gpu.Kind.cases.indexOf('points'), words };
   const keys = [...roots.keys()].flatMap((key) => rootKey(key.split(',').map(Number)));
-  return { file: { names: ['dust'], grids: [grid], roots: new Uint32Array(keys), uppers: new Uint32Array(uppers), lowers: new Uint32Array(lowers), leaves: new Uint32Array(leaves), values }, sorted };
+  return { file: { names: ['dust'], grids: [grid], roots: new Uint32Array(keys), uppers: new Uint32Array(uppers), lowers: new Uint32Array(lowers), leaves: new Uint32Array(leaves), values, channels: [] }, sorted };
 }
 
 /** Voxels that are active without points. All but the last one are in leaves without any, before and after those with some. */
@@ -96,6 +96,29 @@ test('points read back as written', async () => {
   expect(pointsOf(file, 0)).toEqual({ firstLeaf: 0, leafCount: file.leaves.length / LEAF_U32, voxelCount: new Set([...sorted.map(voxelOf), ...EMPTY].map(String)).size, pointCount: sorted.length });
   const { file: none } = makePoints([]);
   expect(pointsOf(await decodePicoVDB(await encodePicoVDB(none)), 0)).toEqual({ firstLeaf: 0, leafCount: 0, voxelCount: 0, pointCount: 0 });
+});
+
+test('points keep their channels', async () => {
+  const { file, sorted } = clumps();
+  const random = mulberry32(5);
+  file.channels = (['u8', 'u16', 'f16', 'f32'] as const).flatMap((format) => [1, 3].map((components): PicoVDBChannel => {
+    const data = Uint8Array.from({ length: sorted.length * components * { u8: 1, u16: 2, f16: 2, f32: 4 }[format] }, () => Math.floor(random() * 256));
+    return { grid: 0, name: `${format}${components}`, on: 'points', format, components, min: -2, max: 3, data };
+  }));
+  expect(await decodePicoVDB(await encodePicoVDB(file))).toEqual(file);
+  const [short] = file.channels;
+  await expect(encodePicoVDB({ ...file, channels: [{ ...short, data: short.data.subarray(1) }] })).rejects.toThrow('too little data');
+  await expect(encodePicoVDB({ ...file, channels: [{ ...short, name: 'position' }] })).rejects.toThrow("can't have a channel position");
+  await expect(encodePicoVDB({ ...file, channels: [{ ...short, on: 'surface' }] })).rejects.toThrow('for surface');
+});
+
+test('the numbers of a channel as floats', () => {
+  const channel = (format: gpu.Format, data: Uint8Array<ArrayBuffer>): PicoVDBChannel => ({ grid: 0, name: 'heat', on: 'points', format, components: 1, min: format[0] === 'f' ? 0 : -1, max: 1, data });
+  const bytes = (array: Uint16Array<ArrayBuffer> | Float32Array<ArrayBuffer>) => new Uint8Array(array.buffer);
+  expect([...channelFloats(channel('u8', new Uint8Array([0, 255, 51])))]).toEqual([-1, 1, Math.fround(-0.6)]);
+  expect([...channelFloats(channel('u16', bytes(new Uint16Array([0, 65535, 13107]))))]).toEqual([-1, 1, Math.fround(-0.6)]);
+  expect([...channelFloats(channel('f16', bytes(new Uint16Array([0x3c00, 0xc100]))))]).toEqual([1, -2.5]);
+  expect([...channelFloats(channel('f32', bytes(new Float32Array([7, -0.25]))))]).toEqual([7, -0.25]);
 });
 
 test('points that end before they start are rejected, and points without positions', async () => {
@@ -159,6 +182,26 @@ async function runPoints(file: PicoVDBFile, entryPoint: string, voxels: Vec3[], 
   return readBackU32(device, results, count * 4);
 }
 
+/** A picture of 256² pixels from a distance of 10, where it is 8 voxels wide: the color of a pixel, whether it shows a ball, and how many pixels of the middle row do. */
+async function drawPoints(file: PicoVDBFile, sample?: number) {
+  const device = await requestDevice();
+  const buffers = uploadFile(device, file);
+  const renderer = await Renderer.create(device, 'rgba8unorm');
+  renderer.setGrids(buffers, new PicoVDBTextures(device, buffers), await createPoints(renderer, file, 0, buffers));
+  const target = device.createTexture({ format: 'rgba8unorm', size: [256, 256], usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+  renderer.setView(256, 256, { eye: [0, 0, 10], right: [0.4, 0, 0], up: [0, 0.4, 0], forward: [0, 0, -1], spread: 0.8 / 256, radius: 5, floor: -1, extinction: 0, toKey: [0, 0, 1], show: 'light', grids: [0, 1] });
+  renderer.clear();
+  if (sample === undefined) renderer.drawMoving();
+  else renderer.addSamples(sample, 1);
+  renderer.show(target);
+  const picture = await readTexture(device, target, 4);
+  const color = (x: number, y: number) => [0, 8, 16].map((shift) => (picture.at(x, y, 0) >> shift) & 255);
+  // Noise changes a color by up to one step. The background is #c9b8a8.
+  const isBall = (x: number, y: number) => Math.abs(color(x, y)[0] - 0xc9) > 1;
+  const width = (from: number, end: number) => Array.from({ length: end - from }, (_, i) => isBall(from + i, 128)).filter(Boolean).length;
+  return { color, isBall, width };
+}
+
 gpuTest('a shader finds where each point is', async () => {
   const { file, sorted } = clumps();
   const positions = new Float32Array((await runPoints(file, 'find_position', [[0, 0, 0]], sorted.length)).buffer);
@@ -182,29 +225,27 @@ gpuTest('a shader finds the points of each voxel', async () => {
   });
 });
 
+gpuTest('the viewer draws points with their own color and radius', async () => {
+  const { file } = makePoints([[0, 0, 0], [3, 0, 0]]);
+  const floats = (name: string, components: number, numbers: number[]): PicoVDBChannel => ({ grid: 0, name, on: 'points', format: 'f32', components, min: 0, max: 1, data: new Uint8Array(new Float32Array(numbers).buffer) });
+  file.channels = [floats('Cd', 3, [1, 0, 0, 0, 0, 1]), floats('pscale', 1, [1, 0.25])];
+  const { color, width } = await drawPoints(file);
+  // The one in the middle is red and has a radius of 1, the other one is blue and has 0.25.
+  const [red, blue] = [color(128, 128), color(128 + 96, 128)];
+  expect(red[0]).toBeGreaterThan(red[2] + 100);
+  expect(blue[2]).toBeGreaterThan(blue[0] + 100);
+  for (const [radius, from, end] of [[1, 0, 180], [0.25, 180, 256]]) {
+    expect(Math.abs(width(from, end) - (radius / Math.sqrt(100 - radius * radius) / 0.4) * 256)).toBeLessThan(2.5);
+  }
+});
+
 gpuTest('the viewer draws each point as a ball', async () => {
   // One point in each voxel, so the balls have a radius of 0.5.
   const { file } = makePoints([[0, 0, 0], [3, 0, 0]]);
-  const device = await requestDevice();
-  const buffers = uploadFile(device, file);
-  const renderer = await Renderer.create(device, 'rgba8unorm');
-  renderer.setGrids(buffers, new PicoVDBTextures(device, buffers), await createPoints(renderer, file, 0, buffers));
-  const size = 256;
-  const target = device.createTexture({ format: 'rgba8unorm', size: [size, size], usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
-  // From a distance of 10, the picture is 8 voxels wide at the first point.
-  renderer.setView(size, size, { eye: [0, 0, 10], right: [0.4, 0, 0], up: [0, 0.4, 0], forward: [0, 0, -1], spread: 0.8 / size, radius: 5, floor: -1, extinction: 0, toKey: [0, 0, 1], show: 'light', grids: [0, 1] });
   for (const sample of [undefined, 0]) {
-    renderer.clear();
-    if (sample === undefined) renderer.drawMoving();
-    else renderer.addSamples(sample, 1);
-    renderer.show(target);
-    const picture = await readTexture(device, target, 4);
-    // Noise changes a color by up to one step. The background is #c9b8a8.
-    const isBall = (x: number, y: number) => Math.abs((picture.at(x, y, 0) & 255) - 0xc9) > 1;
-    const width = (from: number, end: number) => Array.from({ length: end - from }, (_, i) => isBall(from + i, 128)).filter(Boolean).length;
+    const { isBall, width } = await drawPoints(file, sample);
     // A ball with radius 0.5 at a distance of 10 is 0.5 / sqrt(10^2 - 0.5^2) wide on each side.
-    const expected = (0.5 / Math.sqrt(100 - 0.25) / 0.4) * size;
-    expect(Math.abs(width(0, 180) - expected)).toBeLessThan(2.5);
+    expect(Math.abs(width(0, 180) - (0.5 / Math.sqrt(100 - 0.25) / 0.4) * 256)).toBeLessThan(2.5);
     expect(isBall(128 + 96, 128)).toBe(true); // 3 voxels to the right
     expect(isBall(128, 60)).toBe(false);
   }

@@ -158,8 +158,9 @@ Then use `./zig-out/bin/picovdb` in place of `./picovdb`.
 # A NanoVDB file of a surface or of fog. The type is u8, u16, f16, or f32, the default.
 ./picovdb convert --type u8 bunny.nvdb bunny.pvdb
 
-# Points, from the NanoVDB file of an OpenVDB grid of points. It keeps their positions only.
-./picovdb convert sphere_points.nvdb sphere_points.pvdb
+# Points, from the NanoVDB file of an OpenVDB grid of points. The type is for their attributes, such
+# as velocities and radii.
+./picovdb convert --type u8 sphere_points.nvdb sphere_points.pvdb
 
 # A sequence. Each NanoVDB file is a frame, in the order given. A shell sorts them by name, so number
 # them with leading zeros. --grids picks the grids to take from each file.
@@ -360,6 +361,28 @@ fn corner(@builtin(vertex_index) index: u32, @builtin(instance_index) point: u32
 other as in a file, so not in a stream. To find the points near a position instead, look up a voxel
 with `picovdbReadAccessorGetLevelIndex`. `picovdbGetPoints` then gives its first point and how many it
 has, and `picovdbGetPointOffset` where each is in the voxel, from -0.5 to 0.5.
+
+Points can have more than a position. The converter keeps every attribute with one or three floats, as
+a channel with the same name. Velocities (`v`) and radii (`pscale`) then count in voxels, like
+distances. Each point has the same number in all channels, so give each one a buffer of its own:
+
+```ts
+const velocity = file.channels.find(({ name }) => name === 'v')!;
+const numbers = channelFloats(velocity); // x, y and z of each point, whatever the format
+const buffer = device.createBuffer({ size: numbers.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+device.queue.writeBuffer(buffer, 0, numbers);
+```
+
+```wgsl
+@group(1) @binding(1) var<storage> velocities: array<f32>;
+
+fn point_velocity(point: u32) -> vec3f {
+	return vec3f(velocities[3u * point], velocities[3u * point + 1u], velocities[3u * point + 2u]);
+}
+```
+
+The viewer draws points with the colors in `Cd`, which are linear as in Houdini, and the radii in
+`pscale`. Whole numbers, such as an `id`, are left out, as a channel has no format for them.
 
 ### Load what is in view
 
@@ -634,8 +657,8 @@ fn hit_material(hit: PicoVDBHit) -> vec4f {
 }
 ```
 
-`editor.save` and `editor.open` keep the channel. All other readers skip it, so a file that you write
-with `encodePicoVDB` doesn't have it.
+`editor.save` and `editor.open` keep the channel. `decodePicoVDB` gives it in `file.channels`, and
+`encodePicoVDB` writes it. A stream skips it.
 
 ### Sculpt
 

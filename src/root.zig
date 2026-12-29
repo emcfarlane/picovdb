@@ -26,6 +26,7 @@ pub const slotOrigin = picovdb.slotOrigin;
 pub const surfaceVoxels = picovdb.surfaceVoxels;
 
 pub const Channel = picovdb.Channel;
+pub const formatMax = picovdb.formatMax;
 pub const Voxels = picovdb.Voxels;
 pub const Color = picovdb.Color;
 pub const Position = picovdb.Position;

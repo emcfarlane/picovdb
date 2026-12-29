@@ -8,7 +8,6 @@
 struct Points {
     matrix: mat4x4f, // from voxels to clip space
     eye: vec3f,
-    radius: f32, // of a ball, in voxels
     shift: vec2f, // where the rays go through their pixels, from 0 to 1
     grid: u32,
     first_leaf: u32,
@@ -17,6 +16,11 @@ struct Points {
 
 @group(2) @binding(0) var<uniform> points: Points;
 @group(2) @binding(1) var picture: texture_2d<u32>;
+@group(2) @binding(2) var<storage> looks: array<vec4f>; // the linear color of each point, and its radius in voxels, or one for all points
+
+fn point_look(point: u32) -> vec4f {
+    return looks[min(point, arrayLength(&looks) - 1u)];
+}
 
 fn point_position(point: u32) -> vec3f {
     return picovdbGetPointPosition(points.grid, points.first_leaf, points.leaf_count, point);
@@ -27,6 +31,7 @@ struct Corner {
     @location(0) way: vec3f, // from the eye
     @location(1) @interpolate(flat, either) center: vec3f, // the same way
     @location(2) @interpolate(flat, either) point: u32,
+    @location(3) @interpolate(flat, either) radius: f32,
 }
 
 @vertex
@@ -36,10 +41,11 @@ fn ball_corner(@builtin(vertex_index) index: u32, @builtin(instance_index) point
     let ahead = center / distance;
     let side = normalize(cross(ahead, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(ahead.y) < 0.9)));
     // Rays that touch the ball pass its center a little further away than the radius.
-    let share = min(points.radius / distance, 0.99);
-    let at = (vec2f(f32(index & 1u), f32(index >> 1u)) * 2.0 - 1.0) * points.radius / sqrt(1.0 - share * share);
+    let radius = point_look(point).w;
+    let share = min(radius / distance, 0.99);
+    let at = (vec2f(f32(index & 1u), f32(index >> 1u)) * 2.0 - 1.0) * radius / sqrt(1.0 - share * share);
     let way = center + at.x * side + at.y * cross(side, ahead);
-    return Corner(points.matrix * vec4f(points.eye + way, 1.0), way, center, point);
+    return Corner(points.matrix * vec4f(points.eye + way, 1.0), way, center, point, radius);
 }
 
 struct Found {
@@ -54,7 +60,7 @@ fn find_ball(in: Corner) -> Found {
     let direction = normalize(in.way);
     let along = dot(in.center, direction);
     let away = in.center - along * direction;
-    let half_squared = points.radius * points.radius - dot(away, away);
+    let half_squared = in.radius * in.radius - dot(away, away);
     let distance = along - sqrt(max(half_squared, 0.0));
     if (half_squared < 0.0 || distance <= 0.0) { discard; }
     // Depth is NEAR in figure.ts divided by how far ahead a point is. Any closer than NEAR gets 1.
@@ -77,5 +83,6 @@ fn draw_points(@builtin(global_invocation_id) id: vec3u) {
     // The same light as that of a solid while something moves, without shadows.
     let key = KEY / PI * max(dot(normal, view.to_key), 0.0);
     let shine = 0.5 * pow(max(dot(normal, normalize(view.to_key - direction)), 0.0), 90.0);
-    add_sample(key * (BASE + shine) + BASE * mix(BACKGROUND * 0.4, SKY * 0.8, 0.5 + 0.5 * normal.y));
+    let color = point_look(found.x).rgb;
+    add_sample(key * (color + shine) + color * mix(BACKGROUND * 0.4, SKY * 0.8, 0.5 + 0.5 * normal.y));
 }

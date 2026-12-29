@@ -4,7 +4,7 @@ import * as $ from "../laze.ts";
 import * as gpu from "./gpu.ts";
 
 export interface Channel {
-  /** What the values mean. distance, density or points for a shape. A shape of points is u16, with no constant slots and no surface voxels. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. position for where the points are: x, y and z, from 0 to 1 across the voxel, always as planes of u8. Readers skip a name they don't know. */
+  /** What the values mean. distance, density or points for a shape. A shape of points is u16, with no constant slots and no surface voxels. color for paint: red, green and blue as sRGB, then alpha, which says how much paint covers the voxel. position for where the points are: x, y and z, from 0 to 1 across the voxel, always as planes of u8. A reader keeps the values of any other name as they are, or skips them. */
   name: string;
   /** What has a value. */
   on: Voxels;
@@ -43,7 +43,7 @@ export interface Grid {
   name: string;
   /** Log2 of the slots per axis of each node, top first. Readers accept 5, 4, 3. */
   tree: Uint8Array;
-  /** The first one is the shape: it says which voxels are active. The others describe the same voxels. */
+  /** The first one is the shape: it says which voxels are active. The others have a value for each voxel or point that `on` names. */
   channels: Channel[];
   /** Level 0 is full resolution. Each one after it has half the resolution of the one before. */
   levels: Level[];
