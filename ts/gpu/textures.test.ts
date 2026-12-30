@@ -1,7 +1,7 @@
 // Compares the texels of the leaps and bricks with the arrays, and rays through them with
 // Model.trace, which reads the arrays.
 import { expect, test } from 'bun:test';
-import { ARRAYS, Editor, box, sphere, type Brush, type Model, type Shape, type Vec3 } from '../edit.ts';
+import { ARRAYS, Editor, box, sphere, type Model, type Shape, type Vec3 } from '../edit.ts';
 import { LEAF_U32, LOWER_U32, decodePicoVDB, type PicoVDBFile } from '../picovdb.ts';
 import { picovdbWgsl } from '../shaders.ts';
 import { PicoVDBTextures, regionsOf, sidesOf, type TextureRegion } from './textures.ts';
@@ -260,7 +260,7 @@ test.skipIf(!gpu)('the textures of an empty model follow its first dab', async (
     return (await traceRays(device, buffers, textures, [{ origin: [-50, 0, 0], dir: [1, 0, 0], tmin: 0, tmax: 1e5 }]))[0].distance;
   };
   expect(await trace()).toBe(-1);
-  model.stroke({ kind: 'add' }, [{ from: [0, 0, 0], to: [0, 0, 0], radius: 10 }]);
+  model.stamp('union', [{ from: [0, 0, 0], to: [0, 0, 0], radius: 10 }]);
   expect(await trace()).toBeCloseTo(40, 1);
 });
 
@@ -277,7 +277,12 @@ test.skipIf(!gpu)('the textures follow the edits of a model', async () => {
   for (let step = 0; step < 20; step++) {
     model.endStroke();
     if (step % 6 === 5) model.undo();
-    else if (step > 0) model.stroke({ kind: (['add', 'carve', 'smooth', 'move', 'add'] as const)[step % 5] }, [{ from: point(200), to: point(step % 2 ? 200 : 700), radius: 6 + random() * 20 }]);
+    else if (step > 0) {
+      const kind = (['union', 'subtract', 'smooth', 'move', 'union'] as const)[step % 5];
+      const dabs = [{ from: point(200), to: point(step % 2 ? 200 : 700), radius: 6 + random() * 20 }];
+      if (kind === 'union' || kind === 'subtract') model.stamp(kind, dabs);
+      else model.stroke({ kind }, dabs);
+    }
     copyChanges(device, model, buffers);
     textures.updateModel(model, model.takeChangedRegions());
     const regions = regionsOfModel(model);
@@ -294,18 +299,18 @@ test.skipIf(!gpu)('an edit also changes the bricks that touch it in regions befo
   const ball = sphere([-30, -30, -30], 60);
   const throughCorner = sphere([-20, -20, -20], 20 * Math.sqrt(3) + 0.5);
   // Each changes voxels that a brick of the region before them also has, but nothing in that region.
-  const cases: [Shape, Brush['kind'], number, Vec3[], Vec3][] = [
+  const cases: [Shape, 'union' | 'subtract', number, Vec3[], Vec3][] = [
     // Just after the first voxel of a region along one axis.
-    [ball, 'add', 3, [[2.78, 2.87, 8.01]], [-128, 0, 0]],
-    [ball, 'add', 3, [[6.39, 2.82, 4.63]], [0, -128, 0]],
-    [ball, 'add', 3, [[6.46, 4.7, 2.66]], [0, 0, -128]],
+    [ball, 'union', 3, [[2.78, 2.87, 8.01]], [-128, 0, 0]],
+    [ball, 'union', 3, [[6.39, 2.82, 4.63]], [0, -128, 0]],
+    [ball, 'union', 3, [[6.46, 4.7, 2.66]], [0, 0, -128]],
     // Just after an edge. The two regions next to it don't change either, so the one across it
     // has to follow from (0, 0, 0) alone.
-    [throughCorner, 'carve', 2, [[0.3, 1.6, 1.8]], [0, -128, -128]],
-    [throughCorner, 'carve', 2, [[1.6, 0.3, 1.8]], [-128, 0, -128]],
-    [throughCorner, 'carve', 2, [[1.6, 1.8, 0.3]], [-128, -128, 0]],
+    [throughCorner, 'subtract', 2, [[0.3, 1.6, 1.8]], [0, -128, -128]],
+    [throughCorner, 'subtract', 2, [[1.6, 0.3, 1.8]], [-128, 0, -128]],
+    [throughCorner, 'subtract', 2, [[1.6, 1.8, 0.3]], [-128, -128, 0]],
     // Two dabs, which touch two sides of the same region.
-    [ball, 'add', 3, [[19.4, -40, 2.6], [19.4, 2.6, -40]], [0, -128, -128]],
+    [ball, 'union', 3, [[19.4, -40, 2.6], [19.4, 2.6, -40]], [0, -128, -128]],
   ];
   for (const [shape, kind, radius, dabs, before] of cases) {
     using model = editor.create().union(shape);
@@ -313,7 +318,7 @@ test.skipIf(!gpu)('an edit also changes the bricks that touch it in regions befo
     const textures = new PicoVDBTextures(device, buffers);
     copyChanges(device, model, buffers);
     textures.updateModel(model, model.takeChangedRegions());
-    for (const at of dabs) model.stroke({ kind }, [{ from: at, to: at, radius }]);
+    for (const at of dabs) model.stamp(kind, [{ from: at, to: at, radius }]);
     model.endStroke();
     copyChanges(device, model, buffers);
     const changed = model.takeChangedRegions();

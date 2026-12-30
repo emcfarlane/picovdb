@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const any_brush = @import("any_brush.zig");
 const Allocator = std.mem.Allocator;
 const picovdb = @import("picovdb.zig");
 const blends = @import("blend.zig");
@@ -20,6 +21,7 @@ const melt = @import("melt.zig");
 const clay = @import("clay.zig");
 const Curve = @import("curve.zig").Curve;
 const flatten = @import("flatten.zig");
+const custom = @import("custom.zig");
 const move = @import("move.zig");
 const ray = @import("ray.zig");
 const nearby = @import("closest.zig");
@@ -53,6 +55,9 @@ pub const Shape = solids.Shape;
 pub const Placement = solids.Placement;
 pub const Paint = paints.Paint;
 pub const Image = paints.Image;
+/// A brush whose effect comes from a function of the program.
+pub const CustomBrush = custom.Brush;
+pub const CustomTip = custom.Tip;
 
 /// A ball moved from one point to another, in voxels.
 pub const Dab = extern struct {
@@ -92,13 +97,11 @@ pub const Dab = extern struct {
     }
 };
 
-/// What a stroke does to the surface.
+/// What a stroke does to the surface. The brushes keep the paint that is there,
+/// and `move` takes it along. For exact shapes and for paint, see `Model.stamp`
+/// and `Model.paintDabs`.
 pub const Brush = struct {
     kind: Kind,
-    /// The paint of a `paint` brush, and of the new surface that `add` and
-    /// `carve` make. The other brushes keep the paint that is there, and `move`
-    /// takes it along.
-    color: picovdb.Color = @splat(0),
     /// How strong the brush is. What it means depends on `kind`:
     /// - `smooth`: how much one call smooths, from 0 to 1.
     /// - `move`: how far the surface follows the brush, from 0 to 1.
@@ -107,10 +110,9 @@ pub const Brush = struct {
     ///   the brush digs.
     /// - `flatten`: how fast the surface gets flat, from 0 to 1.
     ///
-    /// The other brushes ignore it. The strength and the radius can change from
-    /// call to call, for example with the pressure of a pen. The `clay` and
-    /// `flatten` brushes work as they move. If you hold one still, it soon
-    /// stops changing the surface.
+    /// The strength and the radius can change from call to call, for example
+    /// with the pressure of a pen. The `clay` and `flatten` brushes work as they
+    /// move. If you hold one still, it soon stops changing the surface.
     strength: f32 = 1,
     /// Whether the dabs come in pairs, as for a mirrored stroke. The first dab
     /// of each pair is for one side, and the second is for the other. Work out
@@ -120,9 +122,8 @@ pub const Brush = struct {
     /// Where both sides overlap and go the same way, they do about as much as
     /// one side alone, and leave no crease. Where the sides of a `clay` or
     /// `flatten` brush cross, each does its own part, so a `clay` stroke
-    /// straight across the middle lays about twice as much. For the `add`,
-    /// `carve`, `paint`, and `smooth` brushes, the result is the same as
-    /// without pairs.
+    /// straight across the middle lays about twice as much. For a `smooth`
+    /// brush, the result is the same as without pairs.
     ///
     /// If the solid and the dabs are mirror images across the plane x = 0, so
     /// is the result. Across another plane, the sides can differ by a small
@@ -135,7 +136,7 @@ pub const Brush = struct {
     /// between: the first mostly at about half the radius, and the second
     /// mostly at about 0.7 of it. Zeros give a narrow brush that acts mostly in
     /// its middle. Ones give a wide brush that stays strong until close to its
-    /// edge. The other brushes ignore the curve.
+    /// edge. A `smooth` brush ignores it.
     ///
     /// To draw the curve, let s be the square of the distance from the middle,
     /// in radii, and a and b the two numbers. The part of the strength that is
@@ -146,14 +147,6 @@ pub const Brush = struct {
     curve: ?[2]f32 = null,
 
     pub const Kind = enum {
-        /// Fills the dabs with solid, also in empty space. Use it to start a
-        /// solid or to draw a tube.
-        add,
-        /// Empties the dabs. Use it to cut a hole. As with `add`, the dabs give
-        /// the exact shape.
-        carve,
-        /// Paints the surface inside the dabs.
-        paint,
         /// Removes ridges and fills dents that are narrower than about half its
         /// radius, a little more with each call. With a radius of 12 voxels or
         /// less, it only evens out detail that is a few voxels wide.
@@ -175,13 +168,6 @@ pub const Brush = struct {
         flatten,
     };
 
-    fn keepsPaint(self: *const Brush) bool {
-        return switch (self.kind) {
-            .add, .carve, .paint => false,
-            .smooth, .move, .clay, .flatten => true,
-        };
-    }
-
     /// Returns the number of sides, which is also how many dabs belong together.
     fn sides(self: *const Brush) usize {
         return if (self.pairs) 2 else 1;
@@ -199,10 +185,10 @@ pub const Brush = struct {
             .move, .clay, .flatten => for (points) |v| {
                 if (!(v >= 0 and v <= 1)) return false;
             },
-            .add, .carve, .paint, .smooth => {},
+            .smooth => {},
         };
         const least: f32 = if (self.kind == .clay) -1 else 0;
-        return !self.keepsPaint() or (self.strength >= least and self.strength <= 1);
+        return self.strength >= least and self.strength <= 1;
     }
 };
 
@@ -302,7 +288,7 @@ pub const Model = struct {
     /// before the path.
     path: move.Path = .{},
     past: Area = .{},
-    /// The end of a clay or flatten stroke so far, for each side of the brush.
+    /// The end of a clay, flatten, or custom stroke so far, for each side of the brush.
     /// A dab that starts there continues the stroke. Null for a side that the
     /// stroke isn't on.
     tip_ends: [2]?clay.End = @splat(null),
@@ -388,22 +374,18 @@ pub const Model = struct {
     /// and call `endStroke` when it lifts. All calls until then are one step to
     /// undo.
     ///
-    /// The `add`, `carve`, `paint`, and `smooth` brushes treat the dabs of a
-    /// call as one shape. The `move`, `clay`, and `flatten` brushes take them
-    /// in order and go on from the last call. So pass the path since then, and
-    /// start it exactly where the last dab ended. If you trace that point
-    /// again, a `clay` brush that is held still adds another layer with each
-    /// call.
+    /// A `smooth` brush treats the dabs of a call as one shape. The other
+    /// brushes take them in order and go on from the last call. So pass the
+    /// path since then, and start it exactly where the last dab ended. If you
+    /// trace that point again, a `clay` brush that is held still adds another
+    /// layer with each call.
     ///
     /// The number of dabs that a path is cut into makes little difference. A
     /// dab of a `clay` or `flatten` brush can be at most 256 times as long as
     /// its radius, and so can the whole path of a call with a `move` brush.
     ///
     /// Where to place the dabs depends on the brush:
-    /// - `clay`, `flatten`, `smooth`, and `paint`: on the surface as it is now.
-    /// - `add` and `carve`: on the surface from before the stroke
-    ///   (`.before_stroke`). Otherwise `add` climbs up what it adds, and
-    ///   `carve` digs deeper with each call.
+    /// - `clay`, `flatten`, and `smooth`: on the surface as it is now.
     /// - `move`: on the surface when the stroke starts. After that, keep the
     ///   same distance from the camera, and the surface follows the pointer. If
     ///   you trace again for each call, the brush slides along the surface
@@ -419,18 +401,11 @@ pub const Model = struct {
     /// memory runs out, can leave a part of its changes. They belong to the
     /// stroke, so `undo` takes back the whole stroke. If the stroke has changed
     /// nothing yet, `undo` takes back the step before it.
-    pub fn stroke(self: *Model, with: Brush, given: []const Dab) (Error || error{ BadDab, BadBrush })!void {
-        var brush = with;
-        if (brush.color[3] == 0 or brush.keepsPaint()) brush.color = @splat(0); // bare
+    pub fn stroke(self: *Model, brush: Brush, given: []const Dab) (Error || error{ BadDab, BadBrush })!void {
         if (!brush.isValid()) return error.BadBrush;
         const sides = brush.sides();
-        if (given.len % sides != 0) return error.BadDab;
         const has_tips = brush.kind == .clay or brush.kind == .flatten;
-        for (given, 0..) |*dab, i| {
-            if (sides == 2 and dab.radius == 0 and given[i ^ 1].radius > 0) continue; // nothing on this side
-            if (!dab.isValid()) return error.BadDab;
-            if (has_tips and !(move.lengthOf(dab) <= clay.LONGEST_DAB * dab.radius)) return error.BadDab;
-        }
+        try checkDabs(given, sides, has_tips);
         if (brush.kind != .move or self.path.isOver(sides, brush.curveOf())) self.endPath();
         errdefer self.endPath();
         defer self.edit.clear();
@@ -439,27 +414,14 @@ pub const Model = struct {
         switch (self.format()) {
             _ => unreachable,
             inline else => |f| switch (brush.kind) {
-                .add, .carve => {
-                    try self.eachLeaf(dabs, self.band(), Reshape(f){ .is_add = brush.kind == .add, .codec = .init(self.grid()) });
-                    try self.resurface(f, brush, dabs, null);
-                },
                 .smooth => {
                     try self.changeSurface(f, dabs, Smoothing{ .model = self, .dabs = dabs, .strength = brush.strength });
-                    try self.resurface(f, brush, dabs, null);
+                    try self.resurface(f, .{ .keeps_paint = true }, dabs, null);
                 },
                 inline .clay, .flatten => |kind| {
                     const tips = TipBrush(kind);
-                    var facing: [2]?[3]f32 = @splat(null);
-                    var parts = tips.partsOf(dabs, sides, brush.curveOf(), brush.strength, self.band(), self.tip_ends);
-                    while (parts.next()) |*part| {
-                        const places = part.places();
-                        try self.changeSurface(f, places, Tipping(tips){ .model = self, .part = part, .facing = &facing });
-                        try self.resurface(f, brush, places, null);
-                        // The next part starts from the surface of this one.
-                        try self.commit(true);
-                        self.edit.clear();
-                    }
-                    self.tip_ends = parts.last;
+                    const parts = tips.partsOf(dabs, sides, brush.curveOf(), brush.strength, self.band(), self.tip_ends);
+                    try self.strokeParts(f, parts, tips{});
                 },
                 .move => {
                     if (self.path.legs.items.len == 0) {
@@ -475,12 +437,102 @@ pub const Model = struct {
                     }
                     if (length == 0 or brush.strength == 0) return;
                     try self.moveSurface(f, swept.items, length);
-                    try self.resurface(f, brush, swept.items, null);
+                    try self.resurface(f, .{ .keeps_paint = true, .is_moved = true }, swept.items, null);
                 },
-                .paint => try self.eachLeaf(dabs, 1, PaintDabs{ .color = brush.color }),
             },
         }
-        try self.commit(brush.kind != .paint);
+        try self.commit(true);
+    }
+
+    /// Fills the dabs with solid, also in empty space (`union`), or empties them
+    /// (`subtract`). Use it to start a solid, to draw a tube, or to cut a hole. The
+    /// dabs give the exact shape, and count as one. The new surface has the color, and
+    /// is bare if that covers nothing. `intersect` is `error.BadOp`.
+    ///
+    /// This is part of a stroke, as `stroke` is. While the pointer moves, place the
+    /// dabs on the surface from before the stroke (`.before_stroke`). Otherwise the
+    /// solid climbs up what it adds, or gets deeper with each call. After an error the
+    /// model is as it was.
+    ///
+    /// To mirror it, pass the dabs of both sides in one call, and leave out a side that
+    /// has nothing to do. Each dab needs a radius above 0, or this is `error.BadDab`.
+    pub fn stamp(self: *Model, op: Op, dabs: []const Dab, with: picovdb.Color) (Error || error{ BadDab, BadOp })!void {
+        if (op == .intersect) return error.BadOp;
+        try checkDabs(dabs, 1, false);
+        self.endPath();
+        defer self.edit.clear();
+        errdefer self.abandon();
+        switch (self.format()) {
+            _ => unreachable,
+            inline else => |f| {
+                try self.eachLeaf(dabs, self.band(), Reshape(f){ .is_add = op == .@"union", .codec = .init(self.grid()) });
+                try self.resurface(f, .{ .color = if (with[3] == 0) @splat(0) else with }, dabs, null);
+            },
+        }
+        try self.commit(true);
+    }
+
+    /// Paints the surface inside the dabs, as a part of a stroke. Place them on the
+    /// surface as it is now. Mirror it as `stamp`. After an error the model is as it was.
+    pub fn paintDabs(self: *Model, dabs: []const Dab, with: picovdb.Color) (Error || error{BadDab})!void {
+        try checkDabs(dabs, 1, false);
+        self.endPath();
+        defer self.edit.clear();
+        errdefer self.abandon();
+        try self.eachLeaf(dabs, 1, PaintDabs{ .color = with });
+        try self.commit(false);
+    }
+
+    /// Does the same as `stroke` with a brush of the program. `CustomBrush` says
+    /// what its function gets and returns. The brush goes over the surface as a
+    /// `clay` brush does. So place the dabs on the surface as it is now, pass the
+    /// path since the last call, and start it exactly where the last dab ended.
+    ///
+    /// Returns `error.BadBrush` if a number of the brush is out of its range, or
+    /// if the function gives something that isn't a number. Returns
+    /// `error.Stopped` if the function stops the call. Both can leave a part of
+    /// the changes of the call, as when a `clay` call fails partway. The tree is
+    /// whole then, and `undo` takes back the whole stroke. If the stroke has
+    /// changed nothing yet, `undo` takes back the step before it. To find out,
+    /// compare `history().current` with the one from before the stroke.
+    pub fn strokeCustom(self: *Model, brush: *const CustomBrush, dabs: []const Dab) (Error || error{ BadDab, BadBrush, Stopped })!void {
+        if (!brush.isValid()) return error.BadBrush;
+        try checkDabs(dabs, brush.sides(), true);
+        self.endPath();
+        defer self.edit.clear();
+        errdefer self.abandon();
+        const parts = brush.partsOf(dabs, self.band(), self.tip_ends);
+        switch (self.format()) {
+            _ => unreachable,
+            inline else => |f| try self.strokeParts(f, parts, brush),
+        }
+    }
+
+    /// Returns `error.BadDab` if a brush can't take the dabs of a call. With
+    /// `has_tips` it is a brush that limits how long they are.
+    fn checkDabs(dabs: []const Dab, sides: usize, has_tips: bool) error{BadDab}!void {
+        if (dabs.len % sides != 0) return error.BadDab;
+        for (dabs, 0..) |*dab, i| {
+            if (sides == 2 and dab.radius == 0 and dabs[i ^ 1].radius > 0) continue; // nothing on this side
+            if (!dab.isValid()) return error.BadDab;
+            if (has_tips and !(move.lengthOf(dab) <= clay.LONGEST_DAB * dab.radius)) return error.BadDab;
+        }
+    }
+
+    /// Applies the parts of a call, one after the other. `tips` is as for
+    /// `Tipping`. They keep the paint.
+    fn strokeParts(self: *Model, comptime f: Format, all: clay.Parts, tips: anytype) !void {
+        var facing: [2]?[3]f32 = @splat(null);
+        var parts = all;
+        while (parts.next()) |*part| {
+            const places = part.places();
+            try self.changeSurface(f, places, Tipping(@TypeOf(tips)){ .tips = tips, .part = part, .facing = &facing });
+            try self.resurface(f, .{ .keeps_paint = true }, places, null);
+            // The next part starts from the surface of this one.
+            try self.commit(true);
+            self.edit.clear();
+        }
+        self.tip_ends = parts.last;
     }
 
     /// Joins the model with another one, cuts the other one off, or keeps only
@@ -1252,8 +1304,8 @@ pub const Model = struct {
         near: std.ArrayList(Dab) = .empty,
         /// Regions without a lower node.
         missing: std.ArrayList([3]i32) = .empty,
-        /// The leaves that a smooth, move, clay, or flatten brush changes, and
-        /// those next to them.
+        /// The leaves that a smooth, move, clay, flatten, or custom brush
+        /// changes, and those next to them.
         area: Area = .{},
         /// What a smooth brush finds out about the surface under it.
         melt: melt.Melt = .{},
@@ -1565,12 +1617,12 @@ pub const Model = struct {
         }
     };
 
-    /// One part of a clay or flatten brush, for `changeSurface`. A part is a few
-    /// rounds of tips, as in clay.zig. `tips` is the file of the brush, from
-    /// `TipBrush`.
-    fn Tipping(comptime tips: type) type {
+    /// One part of a clay, flatten, or custom brush, for `changeSurface`. A part
+    /// is a few rounds of tips, as in clay.zig. `Tips` is a file from `TipBrush`, or
+    /// `*const CustomBrush`.
+    fn Tipping(comptime Tips: type) type {
         return struct {
-            model: *Model,
+            tips: Tips,
             part: *const clay.Part,
             /// The direction that the surface faces at the last tip of each side,
             /// or null before the first one. All parts of a call share it.
@@ -1584,8 +1636,9 @@ pub const Model = struct {
                 return self.part.reach(outside);
             }
 
-            fn apply(self: @This(), area: *Area, jobs: Jobs, outside: f32, inside: f32) Allocator.Error!void {
-                clay.apply(tips, area, jobs, self.part, self.facing, outside, inside);
+            fn apply(self: @This(), area: *Area, jobs: Jobs, outside: f32, inside: f32) !void {
+                if (Tips == *const CustomBrush) return self.tips.apply(area, jobs, self.part, self.facing, outside, inside);
+                clay.apply(Tips, area, jobs, self.part, self.facing, outside, inside);
             }
         };
     }
@@ -1593,7 +1646,7 @@ pub const Model = struct {
     /// Gives the leaves near the dabs new values. `with` is a `Smoothing` or a
     /// `Tipping`. This finds the leaves that its `reach` and `SPREAD` ask for,
     /// reads their values into the area, and has its `apply` change them.
-    fn changeSurface(self: *Model, comptime f: Format, dabs: []const Dab, with: anytype) Error!void {
+    fn changeSurface(self: *Model, comptime f: Format, dabs: []const Dab, with: anytype) !void {
         const Read = struct {
             model: *Model,
             codec: Codec(f),
@@ -1952,10 +2005,20 @@ pub const Model = struct {
         region.changed.set(slot);
     }
 
+    /// What gives new surface its paint and its channels.
+    const Given = struct {
+        /// The color of a stamp or a shape. It covers nothing if they have none.
+        color: picovdb.Color = @splat(0),
+        /// Whether it takes them from the surface next to it.
+        keeps_paint: bool = false,
+        /// Whether it takes them from where the path of a move brush began.
+        is_moved: bool = false,
+    };
+
     /// Finds the surface voxels of the changed leaves. A voxel looks at its
     /// neighbors one up on each axis, so the leaves below look again too. If
     /// `join` has a `subset`, only the leaves in it look.
-    fn resurface(self: *Model, comptime f: Format, brush: Brush, dabs: []const Dab, join: ?*const Join) Error!void {
+    fn resurface(self: *Model, comptime f: Format, given: Given, dabs: []const Dab, join: ?*const Join) Error!void {
         const edit = &self.edit;
         const codec: Codec(f) = .init(self.grid());
         const subset = if (join) |own| own.subset else null;
@@ -1986,7 +2049,7 @@ pub const Model = struct {
             }
         }
         if (edit.looks.items.len == 0) return;
-        const has_color = brush.color[3] > 0 or if (join) |own| if (own.solid.what.source()) |from| from.grid().words != NONE else false else false;
+        const has_color = given.color[3] > 0 or if (join) |own| if (own.solid.what.source()) |from| from.grid().words != NONE else false else false;
         if (has_color and self.grid().words == NONE) try self.layOut(self.values.len, self.surface.len, true);
 
         const has_paint = self.hasPaint();
@@ -1996,7 +2059,7 @@ pub const Model = struct {
         while (first < edit.looks.items.len) : (first += MOST_LOOKS) {
             const looks = edit.looks.items[first..@min(first + MOST_LOOKS, edit.looks.items.len)];
             try edit.sources.resize(self.gpa, looks.len * (1 + @as(usize, @intFromBool(has_active))));
-            self.jobs.each(looks.len, 8, NewRecords(f){ .model = self, .codec = codec, .looks = looks, .brush = brush, .dabs = dabs, .join = join, .has_paint = has_paint, .has_active = has_active });
+            self.jobs.each(looks.len, 8, NewRecords(f){ .model = self, .codec = codec, .looks = looks, .given = given, .dabs = dabs, .join = join, .has_paint = has_paint, .has_active = has_active });
             for (looks) |*look| {
                 if (!look.is_new) continue;
                 const new = &edit.leaves.items[look.leaf];
@@ -2008,7 +2071,7 @@ pub const Model = struct {
                 if (new.has_values) self.markData(.active, new.record.value_base, look.counts.values);
                 edit.regions.values()[look.region].write.set(look.slot);
             }
-            if (has_paint or has_active) self.jobs.each(looks.len, 16, MoveData{ .model = self, .looks = looks, .color = brush.color, .join = join });
+            if (has_paint or has_active) self.jobs.each(looks.len, 16, MoveData{ .model = self, .looks = looks, .color = given.color, .join = join });
         }
     }
 
@@ -2105,7 +2168,7 @@ pub const Model = struct {
             model: *Model,
             codec: Codec(f),
             looks: []Look,
-            brush: Brush,
+            given: Given,
             dabs: []const Dab,
             join: ?*const Join,
             has_paint: bool,
@@ -2144,10 +2207,10 @@ pub const Model = struct {
                     plane.* = now & others;
                 };
                 // A leaf under a move brush always has new values.
-                const is_moved = self.brush.kind == .move and new.has_values;
+                const is_moved = self.given.is_moved and new.has_values;
                 var buffer: [16]Dab = undefined;
                 const near = smooth.dabsNear(Dab, self.dabs, origin, 2, &buffer);
-                if (seam == null and !self.brush.keepsPaint() and self.has_paint) {
+                if (seam == null and !self.given.keeps_paint and self.has_paint) {
                     for (&painted, surface, was, new.moved, new.crossed, 0..) |*plane, now, before, moved, crossed, x| {
                         plane.* |= now & before & moved & crossed;
                         var bits = if (near.len == 0) 0 else now & before & moved;
@@ -2169,14 +2232,14 @@ pub const Model = struct {
                 if (look.moves_surface and self.has_paint) {
                     findSources(of_surface, &surface, &was, &painted, record.surface_base);
                     if (is_moved) model.findMovedSources(of_surface, &surface, near, origin, &values, .surface);
-                    if (self.brush.keepsPaint()) model.findNearSources(of_surface, &surface, origin, .surface);
+                    if (self.given.keeps_paint) model.findNearSources(of_surface, &surface, origin, .surface);
                     if (seam) |*own| self.join.?.blend.?.findSources(own, of_surface, &surface, origin, .surface);
                 }
                 if (new.has_values) if (of_active) |from| {
                     const had: [8]u64 = if (old) |leaf| storedOf(leaf) else @splat(0);
                     findSources(from, &new.planes.stored, &had, if (seam) |*own| &own.others else &@splat(0), if (old) |leaf| leaf.value_base else 0);
                     if (is_moved) model.findMovedSources(from, &new.planes.stored, near, origin, &values, .active);
-                    if (self.brush.keepsPaint()) model.findNearSources(from, &new.planes.stored, origin, .active);
+                    if (self.given.keeps_paint) model.findNearSources(from, &new.planes.stored, origin, .active);
                     if (seam) |*own| self.join.?.blend.?.findSources(own, from, &new.planes.stored, origin, .active);
                 };
             }
@@ -2564,7 +2627,7 @@ pub const Model = struct {
         fn resurface(self: *Join) solids.Error!void {
             switch (self.model.format()) {
                 _ => unreachable,
-                inline else => |f| try self.model.resurface(f, .{ .kind = .add, .color = self.new_color }, &.{}, self),
+                inline else => |f| try self.model.resurface(f, .{ .color = self.new_color }, &.{}, self),
             }
         }
 
@@ -3469,7 +3532,7 @@ const DataMask = struct {
 
 /// How far from a voxel `nearestSource` looks for data, in voxels on each axis.
 /// It can't be more than 8, as `DataMask` only has a leaf and those next to it.
-/// If one edit of a smooth, clay, or flatten brush moves the surface further,
+/// If one edit of a smooth, clay, flatten, or custom brush moves the surface further,
 /// paint gets lost.
 const FURTHEST_SOURCE = 8;
 comptime {
@@ -3771,13 +3834,13 @@ const Slow = struct {
 
     /// Applies a brush to the voxels, as `Model.stroke` does to a model. `fill` is
     /// the fill of the `rough` channel, as for `Model.channel`.
-    fn stroke(self: Slow, grid: *const picovdb.Grid, brush: Brush, dabs: []const Dab, fill: [2]u8) !void {
+    fn stroke(self: Slow, grid: *const picovdb.Grid, brush: any_brush.Brush, dabs: []const Dab, fill: [2]u8) !void {
         var once: Way = .{};
         defer once.deinit();
         const way = self.way orelse &once;
         var facing: [2]?[3]f32 = @splat(null);
         var parts = switch (brush.kind) {
-            inline .clay, .flatten => |kind| TipBrush(kind).partsOf(dabs, brush.sides(), brush.curveOf(), brush.strength, grid.outside, way.tip_ends),
+            inline .clay, .flatten => |kind| TipBrush(@field(Brush.Kind, @tagName(kind))).partsOf(dabs, brush.sides(), brush.own().?.curveOf(), brush.strength, grid.outside, way.tip_ends),
             else => {
                 // The other dab of the pair takes the place of one with a radius
                 // of 0, as in `Edit.withBothSides`.
@@ -3795,14 +3858,14 @@ const Slow = struct {
 
     /// Does the work of `stroke`. For a clay or flatten brush it does one part, and
     /// `tipping` says which.
-    fn strokeWith(self: Slow, grid: *const picovdb.Grid, brush: Brush, dabs: []const Dab, fill: [2]u8, tipping: ?Tipping) !void {
+    fn strokeWith(self: Slow, grid: *const picovdb.Grid, brush: any_brush.Brush, dabs: []const Dab, fill: [2]u8, tipping: ?Tipping) !void {
         const before = try testing.allocator.dupe(Voxel, self.voxels);
         defer testing.allocator.free(before);
         const smoothed = try testing.allocator.alloc(f32, self.voxels.len);
         defer testing.allocator.free(smoothed);
         if (brush.kind == .smooth) try self.smoothInto(grid, brush.strength, dabs, smoothed);
         switch (brush.kind) {
-            inline .clay, .flatten => |kind| try self.tipsInto(TipBrush(kind), grid, tipping.?, smoothed),
+            inline .clay, .flatten => |kind| try self.tipsInto(TipBrush(@field(Brush.Kind, @tagName(kind))), grid, tipping.?, smoothed),
             else => {},
         }
         if (brush.kind == .move) {
@@ -3817,7 +3880,7 @@ const Slow = struct {
                     .paint => unreachable,
                 }, grid.inside, grid.outside);
                 setValue(voxel, grid, after);
-                if (voxel.stored and brush.keepsPaint()) {
+                if (voxel.stored and (brush.own() != null)) {
                     if (self.movedFrom(brush, n, .active)) |from| {
                         voxel.heat = self.way.?.before[from].heat;
                     } else if (!before[n].stored) {
@@ -3827,7 +3890,7 @@ const Slow = struct {
             }
             for (self.voxels, before, 0..) |*voxel, *was, n| {
                 if (!isAtEnd(n)) voxel.surface = voxel.stored and self.isCrossed(n);
-                if (brush.keepsPaint()) {
+                if (brush.own() != null) {
                     if (if (voxel.surface) self.movedFrom(brush, n, .surface) else null) |from| {
                         voxel.color = self.way.?.before[from].color;
                         voxel.rough = self.way.?.before[from].rough;
@@ -4411,13 +4474,13 @@ const Slow = struct {
 
     /// Writes to `out` the values that a move brush gives all voxels. Returns false
     /// if the brush moves nothing, and then writes nothing.
-    fn moveInto(self: Slow, grid: *const picovdb.Grid, brush: *const Brush, dabs: []const Dab, out: []f32) !bool {
+    fn moveInto(self: Slow, grid: *const picovdb.Grid, brush: *const any_brush.Brush, dabs: []const Dab, out: []f32) !bool {
         const gpa = testing.allocator;
         const way = self.way.?;
         const sides = brush.sides();
-        if (way.path.isOver(sides, brush.curveOf())) way.path.clear();
+        if (way.path.isOver(sides, brush.own().?.curveOf())) way.path.clear();
         if (way.path.legs.items.len == 0) {
-            way.path.curve = brush.curveOf();
+            way.path.curve = brush.own().?.curveOf();
             gpa.free(way.before);
             way.before = &.{};
             way.before = try gpa.dupe(Voxel, self.voxels);
@@ -4473,7 +4536,7 @@ const Slow = struct {
     }
 
     /// The voxel that one under a move brush had its data from before the path.
-    fn movedFrom(self: Slow, brush: Brush, n: usize, on: picovdb.Voxels) ?usize {
+    fn movedFrom(self: Slow, brush: any_brush.Brush, n: usize, on: picovdb.Voxels) ?usize {
         if (brush.kind != .move or !self.isUnder(self.way.?.swept.items, n)) return null;
         const at = [3]usize{ n / SIDE / SIDE, n / SIDE % SIDE, n % SIDE };
         var offset: [3]f32 = @splat(0);
@@ -4764,9 +4827,9 @@ fn randomDabs(random: std.Random, around: [3]i32, out: *[3]Dab) []Dab {
     return dabs;
 }
 
-fn randomBrush(random: std.Random) Brush {
-    const kinds = [_]Brush.Kind{ .add, .add, .carve, .carve, .paint, .smooth, .move, .move, .move, .clay, .clay, .flatten, .flatten };
-    var brush: Brush = .{ .kind = kinds[random.uintLessThan(usize, kinds.len)] };
+fn randomBrush(random: std.Random) any_brush.Brush {
+    const kinds = [_]any_brush.Brush.Kind{ .add, .add, .carve, .carve, .paint, .smooth, .move, .move, .move, .clay, .clay, .flatten, .flatten };
+    var brush: any_brush.Brush = .{ .kind = kinds[random.uintLessThan(usize, kinds.len)] };
     if (random.boolean()) brush.strength = random.float(f32);
     if (brush.kind == .clay and random.boolean()) brush.strength = -brush.strength;
     if (random.boolean()) brush.curve = .{ random.float(f32), random.float(f32) };
@@ -4839,7 +4902,7 @@ fn testEdits(format: Format, seed: u64) !void {
                 var brush = randomBrush(random);
                 if (states.items.len == 1) brush.kind = .add; // nothing else does anything yet
                 const dabs = randomDabs(random, middle, &dabs_buffer);
-                brush.pairs = dabs.len == 2 and random.boolean();
+                brush.pairs = dabs.len == 2 and brush.own() != null and random.boolean();
                 // Some dabs go on from where the last one on their side ended.
                 for (way.tip_ends[0..brush.sides()], dabs[0..brush.sides()]) |last, *dab| if (last) |end| {
                     var is_inside = random.boolean();
@@ -4853,7 +4916,7 @@ fn testEdits(format: Format, seed: u64) !void {
                 {
                     errdefer next.deinit();
                     try next.stroke(model.grid(), brush, dabs, if (has_channel) fill else @splat(0));
-                    try model.stroke(brush, dabs);
+                    try any_brush.stroke(&model, brush, dabs);
                 }
                 // An edit without an effect is no step.
                 if (!in_stroke and !model.in_stroke) {
@@ -4969,7 +5032,7 @@ test "a pair of mirrored dabs keeps a symmetric model symmetric" {
     var twice: Model = try model.copy();
     defer twice.deinit();
     const none: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 0 };
-    for ([_]Brush.Kind{ .add, .smooth, .move, .clay, .flatten, .carve }) |kind| {
+    for (std.enums.values(Brush.Kind)) |kind| {
         const dabs = [_]Dab{ .{ .from = .{ 5, 3, 40 }, .to = .{ 7, 9, 41 }, .radius = 15 }, .{ .from = .{ 7, 9, 41 }, .to = .{ 8, 20, 42 }, .radius = 15 } };
         try once.stroke(.{ .kind = kind }, &dabs);
         try twice.stroke(.{ .kind = kind, .pairs = true }, if (kind == .clay) &.{ none, dabs[0], none, dabs[1] } else &.{ dabs[0], none, dabs[1], none });
@@ -5005,7 +5068,7 @@ fn fileWithChannels() !picovdb.File {
     {
         var model: Model = try .create(gpa, .u16, 3);
         defer model.deinit();
-        try model.stroke(.{ .kind = .add, .color = .{ 1, 2, 3, 255 } }, &.{ball(-4, 9)});
+        try model.stamp(.@"union", &.{ball(-4, 9)}, .{ 1, 2, 3, 255 });
         try model.save(testing.allocator, &file, "");
     }
     try addChannels(&file);
@@ -5039,16 +5102,16 @@ test "a smooth brush wider than the solid matches the same edit one voxel at a t
         var model: Model = try .create(gpa, format, 3);
         defer model.deinit();
         var buffer: [3]Dab = undefined;
-        for ([_]Brush.Kind{ .add, .add, .carve, .clay }) |kind| try model.stroke(.{ .kind = kind }, randomDabs(random, Slow.UPPERS, &buffer));
+        for ([_]any_brush.Brush.Kind{ .add, .add, .carve, .clay }) |kind| try any_brush.stroke(&model, .{ .kind = kind }, randomDabs(random, Slow.UPPERS, &buffer));
         var slow: Slow = try .read(&model, Slow.UPPERS);
         defer slow.deinit();
         for (0..3) |i| {
             // One dab is wide, and the others keep their radius.
             const dabs = randomDabs(random, Slow.UPPERS, &buffer);
             dabs[i % dabs.len].radius = widest;
-            const brush: Brush = .{ .kind = .smooth, .strength = 1 - 0.3 * @as(f32, @floatFromInt(i)) };
+            const brush: any_brush.Brush = .{ .kind = .smooth, .strength = 1 - 0.3 * @as(f32, @floatFromInt(i)) };
             try slow.stroke(model.grid(), brush, dabs, @splat(0));
-            try model.stroke(brush, dabs);
+            try any_brush.stroke(&model, brush, dabs);
             try slow.expectModel(&model);
         }
     }
@@ -5065,12 +5128,12 @@ test "channels of a file stay with their voxels" {
     var way: Slow.Way = .{};
     defer way.deinit();
     slow.way = &way;
-    for ([_]Brush.Kind{ .carve, .add, .move, .move, .paint, .move, .move, .move, .smooth, .move, .carve, .smooth, .clay, .flatten }, [_]f32{ 3, 5, -2, 0, 0, 3, -4, -9, -1, -4, -9, -3, 2, 1 }) |kind, offset| {
-        const brush: Brush = .{ .kind = kind, .color = .{ 9, 8, 7, 100 } };
+    for ([_]any_brush.Brush.Kind{ .carve, .add, .move, .move, .paint, .move, .move, .move, .smooth, .move, .carve, .smooth, .clay, .flatten }, [_]f32{ 3, 5, -2, 0, 0, 3, -4, -9, -1, -4, -9, -3, 2, 1 }) |kind, offset| {
+        const brush: any_brush.Brush = .{ .kind = kind, .color = .{ 9, 8, 7, 100 } };
         var dabs = [_]Dab{ball(offset, 7)};
         if (kind == .move) dabs[0].to[1] += 4;
         try slow.stroke(model.grid(), brush, &dabs, @splat(0));
-        try model.stroke(brush, &dabs);
+        try any_brush.stroke(&model, brush, &dabs);
         try slow.expectModel(&model);
     }
 
@@ -5101,9 +5164,9 @@ test "a model opens with its values in another format" {
             var model: Model = try .create(gpa, from, 2.5);
             defer model.deinit();
             _ = try model.channel("rough", .u8, 2, "ab");
-            try model.stroke(.{ .kind = .add, .color = .{ 1, 2, 3, 255 } }, &.{ball(-4, 9.3)});
+            try model.stamp(.@"union", &.{ball(-4, 9.3)}, .{ 1, 2, 3, 255 });
             _ = try model.channel("rough", .u8, 2, "cd");
-            try model.stroke(.{ .kind = .carve, .color = .{ 4, 5, 6, 200 } }, &.{ball(5, 7.1)});
+            try model.stamp(.subtract, &.{ball(5, 7.1)}, .{ 4, 5, 6, 200 });
             try model.save(testing.allocator, &file, "");
             before = try .read(&model, Slow.UPPERS);
         }
@@ -5156,11 +5219,11 @@ test "edits give the same bytes however many jobs share them" {
                 to.* = from.* + 12 * random.float(f32) - 6;
             }
         }
-        const brush: Brush = .{ .kind = random.enumValue(Brush.Kind), .color = .{ random.int(u8), 7, 9, 255 }, .strength = random.float(f32) };
+        const brush: any_brush.Brush = .{ .kind = random.enumValue(any_brush.Brush.Kind), .color = .{ random.int(u8), 7, 9, 255 }, .strength = random.float(f32) };
         const ends = random.uintLessThan(u32, 3) == 0;
         const goes_back = random.uintLessThan(u32, 6) == 0;
         for (&models) |*model| {
-            try model.stroke(brush, dabs[0 .. 1 + i % 3]);
+            try any_brush.stroke(model, brush, dabs[0 .. 1 + i % 3]);
             if (ends) model.endStroke();
             if (goes_back) _ = try model.undo();
         }
@@ -5181,7 +5244,7 @@ test "an edit that runs out of memory changes nothing" {
     try testFailures(.{ .kind = .flatten }, dab);
 }
 
-fn testFailures(brush: Brush, dab: Dab) !void {
+fn testFailures(brush: any_brush.Brush, dab: Dab) !void {
     const gpa = testing.allocator;
     const dabs = [_]Dab{dab};
     var failures: usize = 0;
@@ -5189,7 +5252,7 @@ fn testFailures(brush: Brush, dab: Dab) !void {
         var model: Model = try .create(gpa, .u16, 3);
         defer model.deinit();
         _ = try model.channel("rough", .u8, 2, "ab");
-        try model.stroke(.{ .kind = .add }, &.{ball(5, 4)});
+        try model.stamp(.@"union", &.{ball(5, 4)}, @splat(0));
         // Half of the time it is part of a stroke.
         if (failures % 2 == 0) model.endStroke();
         var before: Slow = try .read(&model, Slow.UPPERS);
@@ -5201,7 +5264,7 @@ fn testFailures(brush: Brush, dab: Dab) !void {
 
         var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = failures });
         model.gpa = failing.allocator();
-        const result = model.stroke(brush, &dabs);
+        const result = any_brush.stroke(&model, brush, &dabs);
         model.gpa = gpa;
         if (result) |_| break else |err| try testing.expectEqual(error.OutOfMemory, err);
         try before.expectModel(&model);
@@ -5211,7 +5274,7 @@ fn testFailures(brush: Brush, dab: Dab) !void {
         // It works the next time.
         if (failures % 8 != 0) continue;
         try before.stroke(model.grid(), brush, &dabs, "ab".*);
-        try model.stroke(brush, &dabs);
+        try any_brush.stroke(&model, brush, &dabs);
         try before.expectModel(&model);
     }
     try testing.expect(failures > 10);
@@ -5230,7 +5293,7 @@ test "room that is made in time is enough for the next stroke" {
     for (0..60) |i| {
         const dab: Dab = ball(@as(f32, @floatFromInt(i)) * 2.5, 12);
         const sizes = sizesOf(&model);
-        try model.stroke(.{ .kind = if (i % 5 == 4) .carve else .add, .color = .{ 1, 2, 3, 255 } }, &.{dab});
+        try model.stamp(if (i % 5 == 4) .subtract else .@"union", &.{dab}, .{ 1, 2, 3, 255 });
         model.endStroke();
         // At first there is so little that one stroke needs more than there is.
         if (i > 12) try testing.expectEqual(sizes, sizesOf(&model));
@@ -5244,10 +5307,10 @@ test "room that is made in time is enough for the next stroke" {
     // Without memory all stays as it was.
     while (try model.values.roomier() == null) {
         // The undo steps keep what each of them replaces.
-        try model.stroke(.{ .kind = .carve }, &.{ball(100, 12)});
-        try model.stroke(.{ .kind = .add }, &.{ball(100, 12)});
+        try model.stamp(.subtract, &.{ball(100, 12)}, @splat(0));
+        try model.stamp(.@"union", &.{ball(100, 12)}, @splat(0));
         model.endStroke();
-        try model.stroke(.{ .kind = .carve }, &.{ball(100, 12)});
+        try model.stamp(.subtract, &.{ball(100, 12)}, @splat(0));
         model.endStroke();
     }
     var failures: usize = 0;
@@ -5279,7 +5342,7 @@ test "an undo that runs out of memory changes nothing" {
     var beside = dab;
     beside.from[0] += 128;
     beside.to[0] += 128;
-    const strokes = [states.len][]const struct { Brush.Kind, f32 }{
+    const strokes = [states.len][]const struct { any_brush.Brush.Kind, f32 }{
         &.{.{ .add, 4 }},
         &.{.{ .add, 24 }},
         &.{.{ .carve, 20 }},
@@ -5292,7 +5355,7 @@ test "an undo that runs out of memory changes nothing" {
                 d.radius = part[1];
                 if (part[0] != .move) d.to = d.from;
             }
-            try model.stroke(.{ .kind = part[0] }, &dabs);
+            try any_brush.stroke(&model, .{ .kind = part[0] }, &dabs);
         }
         model.endStroke();
         states[count] = try .read(&model, Slow.UPPERS);
@@ -5336,7 +5399,7 @@ test "a region grows back after another one took its room" {
     const gpa = testing.allocator;
     var model: Model = try .create(gpa, .u8, 3);
     defer model.deinit();
-    const Part = struct { Brush.Kind, f32, f32 };
+    const Part = struct { any_brush.Brush.Kind, f32, f32 };
     // Two balls, each in a region. A stroke makes the first one small and the
     // other one large, and then the reverse. The move starts a second step.
     const strokes = [2][]const Part{
@@ -5348,7 +5411,7 @@ test "a region grows back after another one took its room" {
         for (parts) |part| {
             const from = [3]f32{ part[1], 64, 64 };
             const to = [3]f32{ part[1], if (part[0] == .move) 65 else 64, 64 };
-            try model.stroke(.{ .kind = part[0] }, &.{.{ .from = from, .to = to, .radius = part[2] }});
+            try any_brush.stroke(&model, .{ .kind = part[0] }, &.{.{ .from = from, .to = to, .radius = part[2] }});
         }
         model.endStroke();
         for (count, model.file.lowers.items[0..2]) |*n, *lower| n.* = childCount(lower);
@@ -5391,8 +5454,8 @@ test "many strokes take little more room for leaves than the model needs" {
         var dab: Dab = .{ .from = undefined, .to = undefined, .radius = 4 };
         for (&dab.from) |*v| v.* = 100 * random.float(f32);
         dab.to = dab.from;
-        const kinds = [_]Brush.Kind{ .add, .add, .carve, .paint };
-        try model.stroke(.{ .kind = kinds[i % 4], .color = .{ 1, 2, 3, 255 } }, &.{dab});
+        const kinds = [_]any_brush.Brush.Kind{ .add, .add, .carve, .paint };
+        try any_brush.stroke(&model, .{ .kind = kinds[i % 4], .color = .{ 1, 2, 3, 255 } }, &.{dab});
         model.endStroke();
         try mirror.follow(&model);
     }
@@ -5417,7 +5480,7 @@ test "a leaf that loses its surface gives back its room" {
     defer model.deinit();
     // The surface moves out of the first leaf, which still has values then.
     for ([_]f32{ 1.5, 8.5 }) |radius| {
-        try model.stroke(.{ .kind = .add }, &.{.{ .from = @splat(3.5), .to = @splat(3.5), .radius = radius }});
+        try model.stamp(.@"union", &.{.{ .from = @splat(3.5), .to = @splat(3.5), .radius = radius }}, @splat(0));
         model.endStroke();
         const leaf = &model.file.leaves.items[model.leafIn(model.regionAt(@splat(0)), 0).node().?];
         try testing.expect(picovdb.countWords(&leaf.words).values > 0);
@@ -5431,7 +5494,7 @@ test "the oldest steps go when the limit is reached" {
     var model: Model = try .create(gpa, .u16, 3);
     defer model.deinit();
     for (0..12) |i| {
-        try model.stroke(.{ .kind = .add }, &.{ball(@floatFromInt(i), 5)});
+        try model.stamp(.@"union", &.{ball(@floatFromInt(i), 5)}, @splat(0));
         model.endStroke();
     }
     try testing.expectEqual(12, model.steps.items.len);
@@ -5458,7 +5521,7 @@ test "the oldest steps go when the limit is reached" {
     try testing.expectEqual(0, count);
     try testing.expect(model.steps.items.len < 12);
     // One that changes nothing has no number.
-    try model.stroke(.{ .kind = .carve }, &.{ball(100, 5)});
+    try model.stamp(.subtract, &.{ball(100, 5)}, @splat(0));
     model.endStroke();
     try testing.expectEqual(Model.History{ .oldest = numbers.oldest, .current = numbers.oldest, .newest = 12 }, model.history());
     // Steps that are undone take room too.
@@ -5467,7 +5530,7 @@ test "the oldest steps go when the limit is reached" {
     try testing.expectEqual(Model.History{ .oldest = numbers.oldest, .current = numbers.oldest, .newest = numbers.oldest }, model.history());
     try checkModel(&model);
     // A stroke of more steps than one is dropped as one.
-    try model.stroke(.{ .kind = .add }, &.{ball(2, 7)});
+    try model.stamp(.@"union", &.{ball(2, 7)}, @splat(0));
     try model.stroke(.{ .kind = .move }, &.{.{ .from = .{ 4096, 0, -4096 }, .to = .{ 4096, 3, -4096 }, .radius = 8 }});
     try testing.expectEqual(2, model.steps.items.len);
     numbers.current = numbers.oldest + 1;
@@ -5484,7 +5547,7 @@ test "a shape larger than a region is inside all through" {
     defer model.deinit();
     // Regions in it that are all inside have a node, as they may be edited more.
     const dab: Dab = .{ .from = .{ 60, 70, 80 }, .to = .{ 60, 70, 300 }, .radius = 150 };
-    try model.stroke(.{ .kind = .add }, &.{dab});
+    try model.stamp(.@"union", &.{dab}, @splat(0));
     try checkModel(&model);
     var accessor: picovdb.Accessor = .init(&model.file, model.grid());
     var prng: std.Random.DefaultPrng = .init(1);
@@ -5497,7 +5560,7 @@ test "a shape larger than a region is inside all through" {
     // Carving all of it leaves nothing in the file.
     var larger = dab;
     larger.radius += 7; // clear of the band on both sides
-    try model.stroke(.{ .kind = .carve }, &.{larger});
+    try model.stamp(.subtract, &.{larger}, @splat(0));
     var file: picovdb.File = .{};
     defer file.deinit(gpa);
     try model.save(testing.allocator, &file, "");
@@ -5515,7 +5578,7 @@ test "a region that is added moves those after it" {
     // Twice in one region, then in one before it, and in one of another upper node.
     const places = [_]f32{ 300, 310, 60, -60, 180 };
     for (places) |place| {
-        try model.stroke(.{ .kind = .add }, &.{.{ .from = @splat(place), .to = @splat(place), .radius = 8 }});
+        try model.stamp(.@"union", &.{.{ .from = @splat(place), .to = @splat(place), .radius = 8 }}, @splat(0));
         model.endStroke();
         try checkModel(&model);
         try mirror.follow(&model);
@@ -5542,7 +5605,7 @@ test "a surface goes across a whole leaf in one call" {
         const offset = @as(f32, @floatFromInt(i / 3)) - 12;
         var model: Model = try .create(gpa, .u16, 3);
         defer model.deinit();
-        try model.stroke(.{ .kind = .add }, &.{ball(offset, 7)});
+        try model.stamp(.@"union", &.{ball(offset, 7)}, @splat(0));
         var slow: Slow = try .read(&model, Slow.UPPERS);
         defer slow.deinit();
         var way: Slow.Way = .{};
@@ -5613,12 +5676,12 @@ test "smoothing takes the surface into a region that was inside all through" {
         defer solid.deinit();
         var middle: [3]f32 = undefined;
         for (&middle, corner) |*v, at| v.* = @floatFromInt(at + 64);
-        try solid.stroke(.{ .kind = .add }, &.{.{ .from = middle, .to = middle, .radius = 118 }});
+        try solid.stamp(.@"union", &.{.{ .from = middle, .to = middle, .radius = 118 }}, @splat(0));
         for (0..3) |axis| {
             var at: [3]f32 = undefined;
             for (&at, corner) |*v, c| v.* = @floatFromInt(c);
             at[axis] -= 1003.2;
-            try solid.stroke(.{ .kind = .carve }, &.{.{ .from = at, .to = at, .radius = 1000 }});
+            try solid.stamp(.subtract, &.{.{ .from = at, .to = at, .radius = 1000 }}, @splat(0));
         }
         try solid.save(testing.allocator, &file, "");
     }
@@ -5647,9 +5710,9 @@ test "paint moves with the surface, and a long stroke is still one to undo" {
     var model: Model = try .create(gpa, .u8, 3);
     defer model.deinit();
     // A spot of paint on a nearly flat surface at z = 0.
-    try model.stroke(.{ .kind = .add }, &.{.{ .from = .{ 0, 0, -400 }, .to = .{ 0, 0, -400 }, .radius = 400 }});
+    try model.stamp(.@"union", &.{.{ .from = .{ 0, 0, -400 }, .to = .{ 0, 0, -400 }, .radius = 400 }}, @splat(0));
     const spot: Dab = .{ .from = @splat(0), .to = @splat(0), .radius = 6 };
-    try model.stroke(.{ .kind = .paint, .color = .{ 1, 2, 3, 255 } }, &.{spot});
+    try model.paintDabs(&.{spot}, .{ 1, 2, 3, 255 });
     model.endStroke();
     var states: [3]Slow = undefined;
     for (&states, 0..) |*state, stroke| {
@@ -5713,7 +5776,7 @@ test "one long move is like many short ones" {
         errdefer for (models[0..i]) |*other| other.deinit();
         model.* = try .create(gpa, .f32, 3);
         errdefer model.deinit();
-        try model.stroke(.{ .kind = .add }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 20 }});
+        try model.stamp(.@"union", &.{.{ .from = @splat(0), .to = @splat(0), .radius = 20 }}, @splat(0));
         var dab: Dab = .{ .from = undefined, .to = .{ 20, 0, 0 }, .radius = 16 };
         for (0..calls) |_| {
             dab.from = dab.to;
@@ -5739,15 +5802,15 @@ test "paint changes no shape, and a wide brush stays with the model" {
     defer model.deinit();
     var regions: [20][3]i32 = undefined;
     const wide: Dab = .{ .from = @splat(0), .to = .{ 0, 1, 0 }, .radius = 1 << 21 };
-    for ([_]Brush.Kind{ .carve, .paint, .smooth, .move, .clay, .flatten }) |kind| {
-        try model.stroke(.{ .kind = kind, .color = .{ 1, 2, 3, 255 } }, &.{wide});
+    for ([_]any_brush.Brush.Kind{ .carve, .paint, .smooth, .move, .clay, .flatten }) |kind| {
+        try any_brush.stroke(&model, .{ .kind = kind, .color = .{ 1, 2, 3, 255 } }, &.{wide});
         try testing.expectEqual(0, model.steps.items.len);
     }
-    try model.stroke(.{ .kind = .add, .color = .{ 9, 9, 9, 0 } }, &.{ball(0, 9)});
+    try model.stamp(.@"union", &.{ball(0, 9)}, .{ 9, 9, 9, 0 });
     try testing.expectEqual(NONE, model.grid().words); // no paint
     model.endStroke();
     try testing.expectEqual(8, model.takeChangedRegions(&regions));
-    try model.stroke(.{ .kind = .paint, .color = .{ 1, 2, 3, 255 } }, &.{wide});
+    try model.paintDabs(&.{wide}, .{ 1, 2, 3, 255 });
     try testing.expect(try model.undo());
     try testing.expect(try model.redo());
     try testing.expectEqual(0, model.takeChangedRegions(&regions));
@@ -5758,7 +5821,7 @@ test "paint changes no shape, and a wide brush stays with the model" {
         try model.stroke(.{ .kind = kind }, &.{wide});
         try testing.expectEqual(8, model.takeChangedRegions(&regions));
     }
-    try model.stroke(.{ .kind = .carve }, &.{wide});
+    try model.stamp(.subtract, &.{wide}, @splat(0));
     try testing.expectEqual(8, model.takeChangedRegions(&regions));
     for (model.file.lowers.items[0..model.lower_count]) |*lower| try testing.expectEqual(0, childCount(lower));
 }
@@ -5769,7 +5832,7 @@ test "a move takes values from regions without leaves" {
     defer model.deinit();
     // It fills the first region, and its surface is right behind the last corner.
     const middle: [3]f32 = @splat(64);
-    try model.stroke(.{ .kind = .add }, &.{.{ .from = middle, .to = middle, .radius = 114 }});
+    try model.stamp(.@"union", &.{.{ .from = middle, .to = middle, .radius = 114 }}, @splat(0));
     model.endStroke();
     const first: [3]i32 = @splat(0);
     try testing.expectEqual(0, childCount(&model.file.lowers.items[model.regionAt(first).node().?]));
@@ -5798,10 +5861,10 @@ test "bad dabs, brushes and grids are refused" {
     for ([_]f32{ 0, -1, std.math.inf(f32), std.math.nan(f32), 1e9 }) |bad| {
         var dab = good;
         dab.radius = bad;
-        try testing.expectError(error.BadDab, model.stroke(.{ .kind = .add }, &.{ good, dab }));
+        try testing.expectError(error.BadDab, model.stamp(.@"union", &.{ good, dab }, @splat(0)));
         dab = good;
         dab.to[1] = if (bad == 0 or bad == -1) -1e9 else bad;
-        try testing.expectError(error.BadDab, model.stroke(.{ .kind = .add }, &.{ good, dab }));
+        try testing.expectError(error.BadDab, model.stamp(.@"union", &.{ good, dab }, @splat(0)));
     }
     for ([_]f32{ -0.1, 1.1, std.math.nan(f32) }) |bad| {
         for ([_]Brush.Kind{ .smooth, .move, .flatten }) |kind| try testing.expectError(error.BadBrush, model.stroke(.{ .kind = kind, .strength = bad }, &.{good}));
@@ -5809,8 +5872,8 @@ test "bad dabs, brushes and grids are refused" {
     }
     for ([_][2]f32{ .{ -0.1, 0 }, .{ 0, 1.1 }, .{ std.math.nan(f32), 0 }, .{ 0, std.math.inf(f32) } }) |bad| {
         for ([_]Brush.Kind{ .move, .clay, .flatten }) |kind| try testing.expectError(error.BadBrush, model.stroke(.{ .kind = kind, .curve = bad }, &.{good}));
-        // The other brushes don't read the curve.
-        try model.stroke(.{ .kind = .paint, .curve = bad }, &.{good});
+        // A smooth brush doesn't read the curve.
+        try model.stroke(.{ .kind = .smooth, .curve = bad }, &.{good});
     }
     var far = good;
     far.to[0] += 257 * far.radius;
@@ -5825,7 +5888,7 @@ test "bad dabs, brushes and grids are refused" {
         try model.stroke(.{ .kind = kind, .pairs = true }, &.{ far, far });
     }
     try testing.expectEqual(0, model.steps.items.len);
-    try model.stroke(.{ .kind = .add }, &.{});
+    try model.stamp(.@"union", &.{}, @splat(0));
     try testing.expect(!try model.undo());
     try testing.expect(!try model.redo());
 
@@ -5896,10 +5959,10 @@ fn blob(format: Format, middle: [3]i32, seed: u64) !Model {
         for (0..3) |_| {
             random.bytes(&bytes);
             _ = try model.channel("rough", .u8, 2, &bytes);
-            try model.stroke(.{ .kind = .add, .color = if (seed % 3 == 1) @splat(0) else .{ random.int(u8), random.int(u8), 7, 255 } }, &.{dabAround(random, middle, 10, 7)});
+            try model.stamp(.@"union", &.{dabAround(random, middle, 10, 7)}, if (seed % 3 == 1) @splat(0) else .{ random.int(u8), random.int(u8), 7, 255 });
         }
-    } else for (0..3) |_| try model.stroke(.{ .kind = .add }, &.{dabAround(random, middle, 10, 7)});
-    try model.stroke(.{ .kind = .carve, .color = if (seed % 3 == 2) .{ 1, random.int(u8), 200, 255 } else @splat(0) }, &.{dabAround(random, middle, 8, 4)});
+    } else for (0..3) |_| try model.stamp(.@"union", &.{dabAround(random, middle, 10, 7)}, @splat(0));
+    try model.stamp(.subtract, &.{dabAround(random, middle, 8, 4)}, if (seed % 3 == 2) .{ 1, random.int(u8), 200, 255 } else @splat(0));
     model.endStroke();
     return model;
 }
@@ -6024,7 +6087,7 @@ test "shapes join as their distances at each voxel do" {
     }
 }
 
-fn expectSameBytes(a: *const Model, b: *const Model) !void {
+pub fn expectSameBytes(a: *const Model, b: *const Model) !void {
     for (0..a.changes.items.len) |array| {
         const which: Array = @fromBackingInt(@intCast(array));
         try testing.expect(std.mem.eql(u8, a.bytesOf(which).?, b.bytesOf(which).?));
@@ -6037,7 +6100,7 @@ test "a capsule gives the same bytes as a dab" {
         var models: [2]Model = undefined;
         for (&models) |*model| model.* = try blob(.u16, Slow.UPPERS, 2);
         defer for (&models) |*model| model.deinit();
-        try models[0].stroke(.{ .kind = if (op == .@"union") .add else .carve, .color = .{ 5, 6, 7, 255 } }, &.{dab});
+        try models[0].stamp(op, &.{dab}, .{ 5, 6, 7, 255 });
         models[0].endStroke();
         try models[1].combineShape(&.capsule(dab.from, dab.to, dab.radius), .{ 5, 6, 7, 255 }, op, 0);
         try expectSameBytes(&models[0], &models[1]);
@@ -6067,7 +6130,7 @@ test "a model that is turned and scaled keeps its shape and its paint" {
         const dab: Dab = .{ .from = .{ -14 * size, 5 * size, 130 }, .to = .{ 15 * size, -4 * size, 125 }, .radius = case.radius };
         var other: Model = try .create(gpa, if (i % 2 == 0) .u16 else .f32, case.other_band);
         defer other.deinit();
-        try other.stroke(.{ .kind = .add }, &.{dab});
+        try other.stamp(.@"union", &.{dab}, @splat(0));
         try other.paint(&.{ .colors = halves });
 
         const placement: Placement = .{ .scale = case.scale, .rotation = .{ 0.1, -0.7, 0.5, 0.5 }, .move = .{ 120.3, -7.6, 250.1 } };
@@ -6170,7 +6233,7 @@ test "a whole model joins with the same bytes however many jobs share it" {
     const gpa = testing.allocator;
     var other: Model = try .create(gpa, .u16, 3);
     defer other.deinit();
-    try other.stroke(.{ .kind = .add }, &.{.{ .from = .{ 0, 0, 0 }, .to = .{ 90, 40, -70 }, .radius = 40 }});
+    try other.stamp(.@"union", &.{.{ .from = .{ 0, 0, 0 }, .to = .{ 90, 40, -70 }, .radius = 40 }}, @splat(0));
     try other.paint(&.{ .colors = halves });
     var one: Model = try .create(gpa, .u16, 4);
     defer one.deinit();
@@ -6696,7 +6759,7 @@ test "a round seam has the same bytes however many jobs share it" {
     const gpa = testing.allocator;
     var other: Model = try .create(gpa, .u16, 3);
     defer other.deinit();
-    try other.stroke(.{ .kind = .add }, &.{.{ .from = .{ 0, 0, 0 }, .to = .{ 50, 20, -30 }, .radius = 20 }});
+    try other.stamp(.@"union", &.{.{ .from = .{ 0, 0, 0 }, .to = .{ 50, 20, -30 }, .radius = 20 }}, @splat(0));
     try other.paint(&.{ .colors = halves });
     var one: Model = try .create(gpa, .u16, 4);
     defer one.deinit();
@@ -6957,7 +7020,7 @@ test "reblend gives the same model as combine with that blend" {
             try testing.expectEqual(0, old.steps.items.len);
         }
         try checkModel(&model);
-        try model.stroke(.{ .kind = .carve }, &.{.{ .from = .{ 4096, 0, -4096 }, .to = .{ 4096, 0, -4096 }, .radius = 6 }});
+        try model.stamp(.subtract, &.{.{ .from = .{ 4096, 0, -4096 }, .to = .{ 4096, 0, -4096 }, .radius = 6 }}, @splat(0));
         try checkUsed(&model);
     }
 }
@@ -6976,7 +7039,7 @@ test "reblend needs the last step to be a combine with the same model" {
     defer joined.deinit();
 
     // A new blend drops the steps that were undone.
-    try box.stroke(.{ .kind = .add }, &.{dab});
+    try box.stamp(.@"union", &.{dab}, @splat(0));
     try testing.expectError(error.NotCombined, box.reblend(&bar, 3));
     try testing.expect(try box.undo());
     try testing.expect(try box.reblend(&bar, 9));
@@ -7021,7 +7084,7 @@ test "reblend needs the last step to be a combine with the same model" {
     try same.paint(&.one(&.{ 9, 9, 9, 255 }));
     try testing.expect(try box.reblend(&same, 9) and try box.reblend(&bar, 2));
     try expectSameModel(&joined, &box);
-    try same.stroke(.{ .kind = .carve }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 9 }});
+    try same.stamp(.subtract, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 9 }}, @splat(0));
     try testing.expectError(error.NotCombined, box.reblend(&same, 9));
 }
 
@@ -7097,7 +7160,7 @@ test "brushes work on a round seam, and undo removes it" {
             const value = accessor.getValue(ijk);
             if (@abs(value) < 1) try testing.expectApproxEqAbs(value, other.getValue(ijk), 0.2);
         }
-        try model.stroke(.{ .kind = .add, .color = .{ 1, 2, 3, 255 } }, &.{.{ .from = seam, .to = seam, .radius = 6 }});
+        try model.stamp(.@"union", &.{.{ .from = seam, .to = seam, .radius = 6 }}, .{ 1, 2, 3, 255 });
         model.endStroke();
         try checkModel(&model);
         for (0..2) |_| try testing.expect(try model.undo());
@@ -7485,7 +7548,7 @@ test "shapes and placements that make no sense are refused" {
     // A band this narrow has nothing between its ends once it gets smaller.
     var thin: Model = try .create(gpa, .u16, 1.4);
     defer thin.deinit();
-    try thin.stroke(.{ .kind = .add }, &.{.{ .from = @splat(0), .to = @splat(0), .radius = 9 }});
+    try thin.stamp(.@"union", &.{.{ .from = @splat(0), .to = @splat(0), .radius = 9 }}, @splat(0));
     try testing.expectError(error.BadPlacement, model.combine(&thin, &.{ .rotation = .{ 0, 0.6, 0, 0.8 } }, .@"union", 0));
     try model.combine(&thin, &.{}, .@"union", 0);
     try checkModel(&model);

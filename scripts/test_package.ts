@@ -24,7 +24,7 @@ const editor = await Editor.load();
 const model = editor.create().union(sphere([0, 0, 0], 20));
 const top: Vec3 = [0, 20, 0];
 const next = model.copy();
-next.stroke({ kind: 'add' }, [{ from: top, to: top, radius: 6 }]);
+next.stamp('union', [{ from: top, to: top, radius: 6 }]);
 const file = await decodePicoVDB(editor.save({ first: model, second: next }));
 assert.deepEqual(file.names, ['first', 'second']);
 
